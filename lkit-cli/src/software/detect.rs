@@ -25,6 +25,20 @@ pub(crate) fn docker_installed() -> bool {
         .any(|candidate| candidate.is_file())
 }
 
+/// 当前主机是否存在无线网卡（用于决定 iw、hostapd 的默认勾选）。
+pub(crate) fn host_has_wireless_interface() -> bool {
+    has_wireless_interface(&paths().sys_class_net)
+}
+
+fn has_wireless_interface(sys_class_net: &Path) -> bool {
+    std::fs::read_dir(sys_class_net).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            path.join("wireless").exists() || path.join("phy80211").exists()
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,5 +74,28 @@ mod tests {
         let path = write_os_release("ID=arch\n");
         assert_eq!(host_version_id(&path), None);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn wireless_interface_detection_checks_network_devices() {
+        let root = std::env::temp_dir().join(format!(
+            "lkit-software-wireless-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let net = root.join("sys/class/net");
+        assert!(!has_wireless_interface(&net));
+        std::fs::create_dir_all(net.join("lo")).unwrap();
+        std::fs::create_dir_all(net.join("eth0")).unwrap();
+        assert!(!has_wireless_interface(&net));
+        std::fs::create_dir_all(net.join("wlan0/wireless")).unwrap();
+        assert!(has_wireless_interface(&net));
+        std::fs::remove_dir_all(net.join("wlan0")).unwrap();
+        let phy = root.join("sys/class/ieee80211/phy0");
+        std::fs::create_dir_all(&phy).unwrap();
+        std::fs::create_dir_all(net.join("wlan1")).unwrap();
+        std::os::unix::fs::symlink(&phy, net.join("wlan1/phy80211")).unwrap();
+        assert!(has_wireless_interface(&net));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

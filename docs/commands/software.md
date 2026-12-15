@@ -61,6 +61,10 @@ Alpine 3.22 的 `ppp` 元包依赖 `ppp-pppoe`；显式列出插件包也覆盖�
 `lkit check` 对缺插件与不完整 iproute2 给出 apk 安装建议。其他包管理器保留按二进制
 检测的语义。基础包安装不配置或启动无线热点，也不执行 PPPoE 拨号。
 
+控制台基础包弹框默认勾选缺失的 `ppp`、`iproute2`、`procps` 与 `ca-certificates`；
+当主机存在无线网卡（`/sys/class/net/*/wireless` 或 `phy80211`）时，`iw` 与 `hostapd`
+也默认勾选，否则默认不勾选，用户仍可手动切换。
+
 ## 安装来源
 
 `--source` 可选 `official`（Docker 官方仓库）、`aliyun`（阿里云镜像）、`tencent`

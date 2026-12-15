@@ -152,10 +152,13 @@ impl BasePackage {
         }
     }
 
-    /// 缺失时在弹框中的默认勾选态:无线工具(iw、hostapd)默认不勾选,仅在
-    /// 明确选中时安装;其余基础依赖默认勾选。
-    pub(crate) fn selected_by_default(self) -> bool {
-        !matches!(self, Self::Iw | Self::Hostapd)
+    /// 缺失时在弹框中的默认勾选态:无线工具(iw、hostapd)仅在主机存在无线网卡时
+    /// 默认勾选,否则仅在明确选中时安装;其余基础依赖默认勾选。
+    pub(crate) fn selected_by_default(self, host_has_wireless: bool) -> bool {
+        match self {
+            Self::Iw | Self::Hostapd => host_has_wireless,
+            _ => true,
+        }
     }
 }
 
@@ -223,13 +226,17 @@ pub(crate) struct BasePackageDialog {
 
 impl BasePackageDialog {
     pub(crate) fn open() -> Self {
+        let host_has_wireless = super::detect::host_has_wireless_interface();
         Self {
             entries: BasePackage::all()
                 .into_iter()
-                .map(|package| BasePackageEntry {
-                    package,
-                    installed: package.installed(),
-                    selected: !package.installed() && package.selected_by_default(),
+                .map(|package| {
+                    let installed = package.installed();
+                    BasePackageEntry {
+                        package,
+                        installed,
+                        selected: !installed && package.selected_by_default(host_has_wireless),
+                    }
                 })
                 .collect(),
             cursor: 0,
@@ -514,13 +521,15 @@ mod tests {
     }
 
     #[test]
-    fn wireless_tools_are_not_selected_by_default() {
-        assert!(BasePackage::Ppp.selected_by_default());
-        assert!(BasePackage::Iproute2.selected_by_default());
-        assert!(BasePackage::Procps.selected_by_default());
-        assert!(BasePackage::CaCertificates.selected_by_default());
-        assert!(!BasePackage::Iw.selected_by_default());
-        assert!(!BasePackage::Hostapd.selected_by_default());
+    fn wireless_tools_are_selected_by_default_only_on_wireless_hosts() {
+        assert!(BasePackage::Ppp.selected_by_default(false));
+        assert!(BasePackage::Iproute2.selected_by_default(false));
+        assert!(BasePackage::Procps.selected_by_default(false));
+        assert!(BasePackage::CaCertificates.selected_by_default(false));
+        assert!(!BasePackage::Iw.selected_by_default(false));
+        assert!(!BasePackage::Hostapd.selected_by_default(false));
+        assert!(BasePackage::Iw.selected_by_default(true));
+        assert!(BasePackage::Hostapd.selected_by_default(true));
     }
 
     #[test]

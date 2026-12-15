@@ -192,10 +192,12 @@ TUNA、中科大 USTC，默认官方仓库），Space/Left/Right 循环切换来
 继续安装。安装的软件包子进程设置 PDEATHSIG，Ctrl+C 退出控制台后自动终止，不留残留；
 完成
 后自动刷新软件状态并把结果写入底栏（Ctrl+C 仍退出控制台）。
-「基础包」行按 Enter/Space 打开多选弹框：列出 pppd、iproute2、procps、iw 与
-hostapd 及其安装状态（已安装的包显示 `✓` 且不可取消勾选），Space/Enter 切换勾选，
-未安装的包中除无线工具 iw、hostapd 外默认勾选；确认行 Enter 提交选择并立即在后台
-安装缺失的包（需要 root），Esc 还原打开前的选择；安装期间 Esc 打开取消确认层
+「基础包」行按 Enter/Space 打开多选弹框：列出 pppd、iproute2、procps、iw、hostapd
+与 ca-certificates 及其安装状态（已安装的包显示 `✓` 且不可取消勾选），Space/Enter
+切换勾选，未安装的包中除无线工具 iw、hostapd 外默认勾选；探测到主机存在无线网卡
+（`/sys/class/net/*/wireless` 或 `phy80211`）时 iw、hostapd 也默认勾选；确认行 Enter
+提交选择并立即在后台安装缺失的包（需要 root），Esc 还原打开前的选择；安装期间 Esc
+打开取消确认层
 （Enter 确认终止、Esc 继续等待），完成后结果写入底栏。
 非 root 或发行版检测失败时确认 Enter 不启动安装，底栏显示权限或检测错误。
 

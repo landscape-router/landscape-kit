@@ -403,6 +403,7 @@ mod tests {
             docker_bin: vec![root.join("usr/bin/docker")],
             ppp_plugins_dir: root.join("usr/lib/pppd"),
             ca_bundle_paths: vec![root.join("etc/ssl/certs/ca-certificates.crt")],
+            sys_class_net: root.join("sys/class/net"),
             allow_non_root: true,
         };
         (paths, root)

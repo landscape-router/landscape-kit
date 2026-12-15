@@ -102,6 +102,19 @@
   `--packages ca-certificates` 可解析选中；控制台基础包弹框显示并默认勾选该行，
   可切换勾选，已安装时置灰不可切换。`software list` 与安装流程共用同一检测。
 
+## SFT-09
+
+**基础包弹框按无线网卡探测决定 iw/hostapd 默认勾选**
+
+- 测试层：Rust 单元
+- 状态：`已覆盖`
+- 证据：[`software::base` 测试](../../../../lkit-cli/src/software/base.rs)、
+  [`software::detect` 测试](../../../../lkit-cli/src/software/detect.rs)、
+  [基础包界面验收文档](../../../interaction/ui/software.md)
+- 说明：探测 `/sys/class/net` 下是否存在带 `wireless` 或 `phy80211` 的接口（测试在
+  临时目录模拟 lo/eth0/wlan0）；不存在无线网卡时 `iw`、`hostapd` 默认不勾选，存在时
+  默认勾选，其余基础包始终默认勾选。
+
 ## SFT-06
 
 **真实发行版容器内的 Docker 安装 E2E**

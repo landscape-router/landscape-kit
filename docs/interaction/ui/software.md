@@ -28,8 +28,9 @@
 - 已安装的包显示 `✓` + 绿字"已安装",置灰不可切换(按 PATH 探测二进制,
   ca-certificates 按 CA bundle 文件探测);
 - 缺失的包显示 `[x]`/`[ ]` 勾选态,Space/Enter 切换;默认勾选 pppd、
-  iproute2、procps、ca-certificates,无线工具 iw、hostapd 默认不勾选(仅在
-  明确选中时安装);
+  iproute2、procps、ca-certificates;无线工具 iw、hostapd 仅当主机存在无线
+  网卡(`/sys/class/net/*/wireless` 或 `phy80211`)时默认勾选,否则默认不勾选
+  (仅在明确选中时安装);
 - 末行绿字动作项 "Install selected packages",选中 `FOCUS_SELECTED`;
 - 底行灰字操作提示(Space 切换 / Enter 确认 / Esc 取消);
 - Enter 在动作行提交:弹框关闭、记录选择并启动后台安装;Esc 关闭且还原

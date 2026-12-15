@@ -157,6 +157,7 @@ pub(crate) struct SoftwarePaths {
     pub(crate) docker_bin: Vec<PathBuf>,
     pub(crate) ppp_plugins_dir: PathBuf,
     pub(crate) ca_bundle_paths: Vec<PathBuf>,
+    pub(crate) sys_class_net: PathBuf,
     /// 测试注入：允许非 root 执行安装（生产恒为 false）。
     #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub(crate) allow_non_root: bool,
@@ -177,6 +178,7 @@ impl SoftwarePaths {
             .into_iter()
             .map(PathBuf::from)
             .collect(),
+            sys_class_net: PathBuf::from("/sys/class/net"),
             apt_keyrings_dir: PathBuf::from(APT_KEYRINGS_DIR),
             apt_sources_list_d: PathBuf::from(APT_SOURCES_LIST_D),
             dnf_repos_dir: PathBuf::from(DNF_REPOS_DIR),

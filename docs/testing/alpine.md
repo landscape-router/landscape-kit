@@ -52,7 +52,8 @@ cgroups 完成启动、CPU controller 可读；bpffs 准备失败仍不作为阻
 
 ## 单元测试与边界
 
-- 基础依赖检测使用临时目录模拟原生二进制、BusyBox 链接与版本化 PPPoE 插件。
+- 基础依赖检测使用临时目录模拟原生二进制、BusyBox 链接、版本化 PPPoE 插件、CA
+  bundle 文件与无线网卡 sysfs 接口。
 - Docker 命令计划、失败即停止、就绪重试上限及取消使用闭包替身，不生成真实进程或等待。
 - repositories 重写、备份恢复及回滚只操作临时目录。
 
