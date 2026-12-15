@@ -156,6 +156,7 @@ pub(crate) struct SoftwarePaths {
     pub(crate) dnf_repos_dir: PathBuf,
     pub(crate) docker_bin: Vec<PathBuf>,
     pub(crate) ppp_plugins_dir: PathBuf,
+    pub(crate) ca_bundle_paths: Vec<PathBuf>,
     /// 测试注入：允许非 root 执行安装（生产恒为 false）。
     #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub(crate) allow_non_root: bool,
@@ -166,6 +167,16 @@ impl SoftwarePaths {
         Self {
             os_release: PathBuf::from(OS_RELEASE_PATH),
             ppp_plugins_dir: PathBuf::from("/usr/lib/pppd"),
+            ca_bundle_paths: [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                "/etc/ssl/ca-bundle.pem",
+                "/etc/ssl/cert.pem",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
             apt_keyrings_dir: PathBuf::from(APT_KEYRINGS_DIR),
             apt_sources_list_d: PathBuf::from(APT_SOURCES_LIST_D),
             dnf_repos_dir: PathBuf::from(DNF_REPOS_DIR),

@@ -6,7 +6,7 @@
 ```text
 lkit software list
 lkit software install docker [--source official|aliyun|tencent|huawei|tuna|ustc] [--yes]
-lkit software install base-packages [--packages ppp,iproute2,iw,hostapd,procps] [--yes]
+lkit software install base-packages [--packages ppp,iproute2,iw,hostapd,procps,ca-certificates] [--yes]
 ```
 
 无参数且连接终端时进入交互选择：先列出受管条目（含安装状态）供选择，再选择安装来源
@@ -15,7 +15,8 @@ lkit software install base-packages [--packages ppp,iproute2,iw,hostapd,procps] 
 
 ## 软件列表与状态
 
-`software list` 只读列出受管条目及安装状态（按 PATH 探测可执行文件，不做版本比较）：
+`software list` 只读列出受管条目及安装状态（按 PATH 探测可执行文件，ca-certificates
+按 CA 证书 bundle 文件探测，不做版本比较）：
 
 ```text
 software: common software for Debian:
@@ -25,18 +26,24 @@ software: common software for Debian:
   - iw (iw) [not installed]
   - hostapd (hostapd) [not installed]
   - sysctl (procps) [installed]
+  - CA certificates (ca-certificates) [installed]
 ```
 
 ## 基础系统包
 
 `base-packages` 安装 Landscape 运行依赖的基础系统包：`ppp`（pppd）、`iproute2`（ip）、
-`iw`、`hostapd`、`procps`（sysctl）。`--packages` 限定子集（逗号分隔），缺省安装全部
-缺失的包；已安装的包自动跳过。包管理器按 PATH 探测的 `apt-get`、`dnf`/`yum`、
-`pacman`、`zypper` 或 `apk` 选择（包名按发行版映射，如 dnf 系的 `iproute`、`procps-ng`，
-Alpine 的 `procps` 对应 `procps-ng`）。Alpine 执行 `apk add --no-cache <包名>`，
-未识别到支持的包管理器时报错。apt 家族会先执行 `apt-get update` 刷新包列表
-（精简镜像可能没有包索引），再执行安装。`--source` 仅适用于 docker，与
-`base-packages` 同时使用属于参数使用错误。
+`iw`、`hostapd`、`procps`（sysctl）、`ca-certificates`（CA 证书信任库）。`--packages`
+限定子集（逗号分隔），缺省安装全部缺失的包；已安装的包自动跳过。包管理器按 PATH
+探测的 `apt-get`、`dnf`/`yum`、`pacman`、`zypper` 或 `apk` 选择（包名按发行版映射，
+如 dnf 系的 `iproute`、`procps-ng`，Alpine 的 `procps` 对应 `procps-ng`）。
+`ca-certificates` 在各包管理器下同名，按常见 CA bundle 文件是否存在判定安装状态：
+`/etc/ssl/certs/ca-certificates.crt`（Debian/Ubuntu/Alpine/Arch）、
+`/etc/pki/tls/certs/ca-bundle.crt` 或
+`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`（Fedora/Rocky/Alma）、
+`/etc/ssl/ca-bundle.pem`（openSUSE）与 `/etc/ssl/cert.pem`。Alpine 执行
+`apk add --no-cache <包名>`，未识别到支持的包管理器时报错。apt 家族会先执行
+`apt-get update` 刷新包列表（精简镜像可能没有包索引），再执行安装。`--source` 仅
+适用于 docker，与 `base-packages` 同时使用属于参数使用错误。
 
 Alpine 的基础依赖映射与检测如下：
 
@@ -47,6 +54,7 @@ Alpine 的基础依赖映射与检测如下：
 | `iw` | `iw` | `iw` 可执行 |
 | `hostapd` | `hostapd` | `hostapd` 可执行 |
 | `procps` | `procps-ng` | 原生 `sysctl`，不接受 BusyBox applet |
+| `ca-certificates` | `ca-certificates` | CA bundle 文件存在（如 `/etc/ssl/certs/ca-certificates.crt`） |
 
 Alpine 3.22 的 `ppp` 元包依赖 `ppp-pppoe`；显式列出插件包也覆盖精简系统只安装
 `ppp-daemon` 的修复路径。`software list`、控制台选中/置灰与实际安装共用完整性检测，

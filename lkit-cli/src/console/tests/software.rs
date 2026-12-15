@@ -415,7 +415,7 @@ fn software_panel_renders_base_packages_row_with_missing_count() {
     let _language = LanguageGuard::set(Language::En);
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
     let mut app = software_ready_app();
-    app.software.base_installed = vec![false, true, false, false, true];
+    app.software.base_installed = vec![false, true, false, false, true, true];
     app.software.selected = SoftwareRow::BasePackages;
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let content = terminal_content(&terminal);
@@ -440,6 +440,34 @@ fn base_packages_dialog_renders_installed_and_selected_rows() {
     assert!(content.contains("[ ]"));
     assert!(content.contains("Install selected packages"));
     assert!(content.contains("Space toggles a package"));
+}
+
+#[test]
+fn base_packages_dialog_renders_selectable_ca_certificates() {
+    use crate::software::base::BasePackageEntry;
+    let _language = LanguageGuard::set(Language::En);
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    let mut app = software_ready_app();
+    app.software.base_packages = BasePackagesState::Choosing {
+        dialog: BasePackageDialog {
+            entries: vec![BasePackageEntry {
+                package: BasePackage::CaCertificates,
+                installed: false,
+                selected: true,
+            }],
+            cursor: 0,
+        },
+        previous: Box::new(BasePackagesState::NotChosen),
+    };
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("CA certificates (ca-certificates)"));
+    assert!(content.contains("[x] CA certificates (ca-certificates)"));
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(
+        !app.software.base_dialog_mut().unwrap().entries[0].selected,
+        "ca-certificates selection must be toggleable"
+    );
 }
 
 #[test]

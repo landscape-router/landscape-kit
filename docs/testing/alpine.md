@@ -23,7 +23,8 @@ CI 使用 `alpine:3.22`，只读挂载本次构建的 `lkit-x86_64` 和测试脚
 - BusyBox `ip`/`sysctl` 不被判定为完整依赖；安装真正的 `iproute2`、`procps-ng`。
 - 从只有 `ppp-daemon` 的状态修复 PPPoE 插件；检查命令、插件文件和包安装状态。
 - 安装 `ppp ppp-pppoe iproute2 iw hostapd procps-ng` 及 Docker、OpenRC 服务脚本、Buildx、
-  Compose，确认从配置的官方 apk 仓库下载且不写入 apt/dnf Docker CE 源。
+  Compose，确认从配置的官方 apk 仓库下载且不写入 apt/dnf Docker CE 源。基础包与
+  `software list` 同时覆盖 `ca-certificates` 的 CA bundle 文件检测与选择。
 
 容器内的 `rc-update`、`rc-service` 和 `docker info` 使用记录型 shim，断言启用、启动、
 最终验证的顺序，不在共享宿主内启动 Docker daemon。真实包安装与文件系统操作仅发生

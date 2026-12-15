@@ -28,7 +28,7 @@ pub enum InstallTarget {
     /// Docker 容器引擎
     #[value(name = "docker")]
     Docker,
-    /// Landscape 依赖的基础系统包(ppp、iproute2、iw、hostapd、procps)
+    /// Landscape 依赖的基础系统包(ppp、iproute2、iw、hostapd、procps、ca-certificates)
     #[value(name = "base-packages")]
     BasePackages,
 }
@@ -431,6 +431,25 @@ mod tests {
             Some([BasePackage::Ppp, BasePackage::Iproute2].as_slice())
         );
         assert!(install.source.is_none());
+    }
+
+    #[test]
+    fn parses_ca_certificates_base_package() {
+        let software = parse(&[
+            "software",
+            "install",
+            "base-packages",
+            "--packages",
+            "ca-certificates",
+        ])
+        .unwrap();
+        let SoftwareAction::Install(install) = software.action.unwrap() else {
+            panic!("expected install action");
+        };
+        assert_eq!(
+            install.packages.as_deref(),
+            Some([BasePackage::CaCertificates].as_slice())
+        );
     }
 
     #[test]

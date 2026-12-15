@@ -126,7 +126,7 @@ apk add --no-cache ppp-daemon
 contains "$work/pppd-only.log" '(ppp) [not installed]'
 "$lkit" --lang en check >"$work/check-pppoe.log" 2>&1 || true
 contains "$work/check-pppoe.log" 'PPPoE plugin is missing'
-"$lkit" --lang en software install base-packages --packages ppp,iproute2,iw,hostapd,procps --yes
+"$lkit" --lang en software install base-packages --packages ppp,iproute2,iw,hostapd,procps,ca-certificates --yes
 for package in ppp ppp-pppoe iproute2 iproute2-tc iw hostapd procps-ng; do
     apk info -e "$package" >/dev/null || fail "missing base package $package"
 done
@@ -135,7 +135,7 @@ for binary in pppd ip tc iw hostapd sysctl; do
 done
 find /usr/lib/pppd -name pppoe.so | grep -q . || fail 'missing PPPoE plugin'
 "$lkit" --lang en software list >"$work/base-after.log"
-for package in ppp iproute2 iw hostapd procps; do
+for package in ppp iproute2 iw hostapd procps ca-certificates; do
     contains "$work/base-after.log" "($package) [installed]"
 done
 [ ! -e "$LKIT_ALPINE_CALL_LOG" ] || fail 'base package installation started Docker'

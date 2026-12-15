@@ -79,13 +79,28 @@
   [真实 Alpine 测试入口](../../../testing/alpine.md)、
   [成功运行记录](https://github.com/landscape-router/landscape-kit/actions/runs/41371564446)
 - 说明：基础包使用 `apk add --no-cache`，PPP 包集合为 `ppp ppp-pppoe`，`procps` 映射为
-  `procps-ng`；PPPoE 插件缺失、BusyBox ip/sysctl 及缺 tc 不视为完整安装。
-  Docker 安装 `docker docker-openrc docker-cli-buildx docker-cli-compose`，依次启用、启动、
-  探测 daemon；命令替身覆盖调用顺序、每一步失败即停止、就绪重试和取消，不运行真实
-  包管理器或服务。Alpine 仅接受 `--source official`（当前 apk 仓库）；控制台不提供
-  CE 镜像切换。CI 容器覆盖真实包下载、缺 community 失败、pppd-only 修复、状态刷新及
-  OpenRC 调用契约；真实服务启动与重启由 [ALP-06](alpine.md#alp-06) 验证。
+  `procps-ng`，`ca-certificates` 同名映射；PPPoE 插件缺失、BusyBox ip/sysctl 及缺 tc
+  不视为完整安装。Docker 安装 `docker docker-openrc docker-cli-buildx docker-cli-compose`，
+  依次启用、启动、探测 daemon；命令替身覆盖调用顺序、每一步失败即停止、就绪重试和取消，
+  不运行真实包管理器或服务。Alpine 仅接受 `--source official`（当前 apk 仓库）；控制台
+  不提供 CE 镜像切换。CI 容器覆盖真实包下载、缺 community 失败、pppd-only 修复、状态
+  刷新及 OpenRC 调用契约；真实服务启动与重启由 [ALP-06](alpine.md#alp-06) 验证。
 - 缺口：非 x86_64、其他 Alpine 版本、实际 PPPoE/无线链路未纳入矩阵。
+
+## SFT-08
+
+**ca-certificates 安装检查与选择**
+
+- 测试层：Rust 单元 + Rust 控制台测试
+- 状态：`已覆盖`
+- 证据：[`software::base` 测试](../../../../lkit-cli/src/software/base.rs)、
+  [`Alpine 基础包测试`](../../../../lkit-cli/src/software/base/alpine_tests.rs)、
+  [`console::tests::software`](../../../../lkit-cli/src/console/tests/software.rs)、
+  [`commands::software` 解析测试](../../../../lkit-cli/src/commands/software.rs)
+- 说明：基础包列表包含 `ca-certificates`，各包管理器包名均为 `ca-certificates`；
+  安装状态按候选 CA bundle 文件是否存在判定（单元测试在临时目录注入文件路径），
+  `--packages ca-certificates` 可解析选中；控制台基础包弹框显示并默认勾选该行，
+  可切换勾选，已安装时置灰不可切换。`software list` 与安装流程共用同一检测。
 
 ## SFT-06
 

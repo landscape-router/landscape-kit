@@ -25,6 +25,7 @@ impl Fixture {
             Some(PackageManager::Apk),
             |name| self.probe(name),
             &self.0.join("plugins"),
+            &[self.0.join("ca-certificates.crt")],
         )
     }
 }
@@ -61,7 +62,18 @@ fn non_apk_detection_keeps_the_binary_only_contract() {
         Some(PackageManager::Apt),
         |name| fixture.probe(name),
         &fixture.0.join("missing-plugins"),
+        &[fixture.0.join("missing-ca-certificates.crt")],
     ));
+}
+
+#[test]
+fn ca_certificates_requires_a_bundle_file() {
+    let fixture = Fixture::new();
+    assert!(!fixture.installed(BasePackage::CaCertificates));
+    std::fs::write(fixture.0.join("ca-certificates.crt"), "fixture").unwrap();
+    assert!(fixture.installed(BasePackage::CaCertificates));
+    std::fs::remove_file(fixture.0.join("ca-certificates.crt")).unwrap();
+    assert!(!fixture.installed(BasePackage::CaCertificates));
 }
 
 #[test]
@@ -101,6 +113,7 @@ fn alpine_install_plan_includes_the_pppoe_subpackage_and_correct_package_names()
             "iw",
             "hostapd",
             "procps-ng",
+            "ca-certificates",
         ]
     );
     assert_eq!(

@@ -27,6 +27,8 @@ pub(crate) const SOFTWARE_BASE_PACKAGE_IPROUTE2: &str = "software.base_package_i
 pub(crate) const SOFTWARE_BASE_PACKAGE_IW: &str = "software.base_package_iw";
 pub(crate) const SOFTWARE_BASE_PACKAGE_HOSTAPD: &str = "software.base_package_hostapd";
 pub(crate) const SOFTWARE_BASE_PACKAGE_PROCPS: &str = "software.base_package_procps";
+pub(crate) const SOFTWARE_BASE_PACKAGE_CA_CERTIFICATES: &str =
+    "software.base_package_ca_certificates";
 pub(crate) const SOFTWARE_BASE_PACKAGES_NO_MANAGER: &str = "software.base_packages_no_manager";
 pub(crate) const SOFTWARE_BASE_PACKAGES_NO_SOURCE: &str = "software.base_packages_no_source";
 pub(crate) const SOFTWARE_BASE_PACKAGES_CONFIRM_INSTALL: &str =

@@ -402,6 +402,7 @@ mod tests {
             dnf_repos_dir: root.join("etc/yum.repos.d"),
             docker_bin: vec![root.join("usr/bin/docker")],
             ppp_plugins_dir: root.join("usr/lib/pppd"),
+            ca_bundle_paths: vec![root.join("etc/ssl/certs/ca-certificates.crt")],
             allow_non_root: true,
         };
         (paths, root)

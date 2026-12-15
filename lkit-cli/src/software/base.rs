@@ -31,16 +31,20 @@ pub(crate) enum BasePackage {
     /// procps 的 sysctl
     #[value(name = "procps")]
     Procps,
+    /// CA 证书信任库
+    #[value(name = "ca-certificates")]
+    CaCertificates,
 }
 
 impl BasePackage {
-    pub(crate) fn all() -> [Self; 5] {
+    pub(crate) fn all() -> [Self; 6] {
         [
             Self::Ppp,
             Self::Iproute2,
             Self::Iw,
             Self::Hostapd,
             Self::Procps,
+            Self::CaCertificates,
         ]
     }
 
@@ -52,6 +56,9 @@ impl BasePackage {
             Self::Iw => crate::tr!(crate::keys::SOFTWARE_BASE_PACKAGE_IW),
             Self::Hostapd => crate::tr!(crate::keys::SOFTWARE_BASE_PACKAGE_HOSTAPD),
             Self::Procps => crate::tr!(crate::keys::SOFTWARE_BASE_PACKAGE_PROCPS),
+            Self::CaCertificates => {
+                crate::tr!(crate::keys::SOFTWARE_BASE_PACKAGE_CA_CERTIFICATES)
+            }
         }
     }
 
@@ -63,26 +70,31 @@ impl BasePackage {
             Self::Iw => "iw",
             Self::Hostapd => "hostapd",
             Self::Procps => "procps",
+            Self::CaCertificates => "ca-certificates",
         }
     }
 
-    /// 探测安装状态的二进制名。
-    fn binary(self) -> &'static str {
+    /// 探测安装状态的二进制名；ca-certificates 没有对应命令，返回 `None`。
+    fn binary(self) -> Option<&'static str> {
         match self {
-            Self::Ppp => "pppd",
-            Self::Iproute2 => "ip",
-            Self::Iw => "iw",
-            Self::Hostapd => "hostapd",
-            Self::Procps => "sysctl",
+            Self::Ppp => Some("pppd"),
+            Self::Iproute2 => Some("ip"),
+            Self::Iw => Some("iw"),
+            Self::Hostapd => Some("hostapd"),
+            Self::Procps => Some("sysctl"),
+            Self::CaCertificates => None,
         }
     }
 
-    /// Alpine 要求真实 iproute2/procps 工具，PPP 还需要内核 PPPoE 插件。
+    /// Alpine 要求真实 iproute2/procps 工具，PPP 还需要内核 PPPoE 插件；
+    /// ca-certificates 按 CA 证书 bundle 文件是否存在判定。
     pub(crate) fn installed(self) -> bool {
+        let paths = super::paths();
         self.installed_with(
             PackageManager::detect(),
             find_in_path,
-            &super::paths().ppp_plugins_dir,
+            &paths.ppp_plugins_dir,
+            &paths.ca_bundle_paths,
         )
     }
 
@@ -91,8 +103,12 @@ impl BasePackage {
         manager: Option<PackageManager>,
         probe: impl Fn(&str) -> Option<PathBuf>,
         ppp_plugins_dir: &Path,
+        ca_bundle_paths: &[PathBuf],
     ) -> bool {
-        let Some(binary) = probe(self.binary()) else {
+        let Some(binary_name) = self.binary() else {
+            return ca_bundle_paths.iter().any(|path| path.is_file());
+        };
+        let Some(binary) = probe(binary_name) else {
             return false;
         };
         if manager != Some(PackageManager::Apk) {
@@ -105,6 +121,7 @@ impl BasePackage {
             }
             Self::Procps => !is_busybox(&binary),
             Self::Iw | Self::Hostapd => true,
+            Self::CaCertificates => unreachable!("ca-certificates has no binary"),
         }
     }
 
@@ -131,6 +148,7 @@ impl BasePackage {
             | (Self::Procps, PackageManager::Pacman)
             | (Self::Procps, PackageManager::Apk) => "procps-ng",
             (Self::Procps, _) => "procps",
+            (Self::CaCertificates, _) => "ca-certificates",
         }
     }
 
@@ -447,6 +465,7 @@ mod tests {
             (BasePackage::Ppp, "ppp"),
             (BasePackage::Iw, "iw"),
             (BasePackage::Hostapd, "hostapd"),
+            (BasePackage::CaCertificates, "ca-certificates"),
         ];
         for (package, expected) in cases {
             for manager in [
@@ -499,8 +518,42 @@ mod tests {
         assert!(BasePackage::Ppp.selected_by_default());
         assert!(BasePackage::Iproute2.selected_by_default());
         assert!(BasePackage::Procps.selected_by_default());
+        assert!(BasePackage::CaCertificates.selected_by_default());
         assert!(!BasePackage::Iw.selected_by_default());
         assert!(!BasePackage::Hostapd.selected_by_default());
+    }
+
+    #[test]
+    fn ca_certificates_detection_checks_any_bundle_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "lkit-base-ca-bundle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let primary = dir.join("ca-certificates.crt");
+        let fallback = dir.join("ca-bundle.crt");
+        let bundles = vec![primary.clone(), fallback.clone()];
+        let installed = |bundles: &[PathBuf]| {
+            BasePackage::CaCertificates.installed_with(
+                Some(PackageManager::Apt),
+                |_| Option::<PathBuf>::None,
+                &dir.join("plugins"),
+                bundles,
+            )
+        };
+        assert!(!installed(&bundles));
+        std::fs::write(&fallback, "certificates").unwrap();
+        assert!(installed(&bundles));
+        std::fs::remove_file(&fallback).unwrap();
+        std::fs::write(&primary, "certificates").unwrap();
+        assert!(installed(&bundles));
+        std::fs::remove_file(&primary).unwrap();
+        assert!(!installed(&bundles));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
