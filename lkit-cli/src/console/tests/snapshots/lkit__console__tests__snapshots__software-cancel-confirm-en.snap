@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││  Base packages  [6 missing]                                              │"
 "│> Common software     ││                                                                          │"
 "│  Reinit         ┌Install Docker────────────────────────────────────────────────┐                 │"
-"│                 ┌Cancel installation───────────────────────────────────────────┐                 │"
+"│  Download proxy ┌Cancel installation───────────────────────────────────────────┐                 │"
 "│                 │The running package manager command is terminated; partially  │                 │"
 "│                 │written source files stay and are replaced on the next        │                 │"
 "│                 │attempt.                                                      │                 │"

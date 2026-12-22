@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││Initialization complete             │console.                             │"
 "│  Common software     ││Install root  /root/.lkit/landscape │lkit version  <VERSION>              │"
 "│  Reinit              ││                                    │                                     │"
-"│                      ││                                    │The lkit daemon is not running       │"
+"│  Download proxy      ││                                    │The lkit daemon is not running       │"
 "│                      ││                                    │> [ Deploy the lkit daemon ]         │"
 "│                      ││                                    │                                     │"
 "│                      ││                                    │                                     │"

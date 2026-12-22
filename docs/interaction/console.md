@@ -22,7 +22,8 @@ lkit --non-interactive install ... # 严格非交互命令模式
 - Update：版本更新表单（仅已安装时可用）；
 - Mirror：主机软件源换源面板（见[`lkit set-mirror`](../commands/mirror.md)）；
 - Software：常用软件安装面板（见[`lkit software`](../commands/software.md)）；
-- Reinit：重新初始化面板（仅已安装、后端为 systemd／OpenRC／SysVinit 且宿主网络服务已被接管时可用）。
+- Reinit：重新初始化面板（仅已安装、后端为 systemd／OpenRC／SysVinit 且宿主网络服务已被接管时可用）；
+- Download proxy：下载代理设置，可在首次安装前配置。
 
 检测到 Landscape 已安装时，Install 菜单（首次安装表单）在侧栏中置灰且不可选中，
 Up/Down 导航会跳过它；面板仍可显示“已安装”提示。反之，未安装、非 root 或安装
@@ -161,6 +162,13 @@ Software 与 Reinit，`Menu::ALL` 中 `Self::Uninstall` 以注释保留，面板
 （绑定已确认安装身份）交给共享命令分发并退出 alternate screen，由 daemon 原生执行，在无侧栏全屏卸载页显示准备、停止服务、注销与清理阶段及结果页，成功时展示
 保护备份 ID 与保留物清单；Esc 取消确认层并留在面板。卸载确认层与 restore 一样承担
 全部确认，命令不再请求 `/dev/tty` 二次确认。
+
+Download proxy 面板（下载代理）由 root 编辑。左右键切换「跟随环境」「手动配置」
+和「始终直连」。手动模式用上下键选择通用代理、HTTPS、HTTP 或直连列表，Enter
+进入编辑，支持粘贴、退格和 Ctrl+U 清空。直连列表用逗号分隔。Enter 接受字段，Esc
+撤销当前字段修改。选中「保存设置」按 Enter 或在非编辑态按 S，将草稿写入
+`config.toml`。校验失败保留草稿并在底栏提示。返回侧栏时放弃未保存修改。
+详见[下载代理与生效范围](../network/proxy.md)。
 
 Mirror 面板（换源）不依赖 Landscape 安装状态，未安装或已安装均可使用。进入面板时在
 后台检测当前发行版并显示主机摘要（发行版家族与软件包管理器），并行探测各镜像的

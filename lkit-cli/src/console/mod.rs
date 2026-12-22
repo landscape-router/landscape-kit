@@ -9,6 +9,7 @@ mod mirror;
 mod network_wizard;
 mod notice;
 mod preflight;
+mod proxy_panel;
 mod reinit;
 mod render;
 mod software;

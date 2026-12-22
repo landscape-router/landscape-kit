@@ -34,7 +34,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 具名双通道客户端：按目标地址分流，代理语义互不影响。
 struct ProbeClientPair {
-    /// 代理通道：遵循 `http_proxy`/`https_proxy`/`all_proxy` 环境变量。
+    /// 代理通道：遵循与下载相同的配置。
     external: Client,
     /// 回环直连通道：禁用全部代理。当前镜像清单全部为外部站点，
     /// 该通道使探测与仓库下载的分流语义保持一致。
@@ -77,6 +77,14 @@ fn build_client(direct: bool) -> Option<Client> {
         .user_agent(concat!("lkit/", env!("CARGO_PKG_VERSION")));
     if direct {
         builder = builder.no_proxy();
+    } else if let Some(rules) = crate::deployment::config::load_proxy()
+        .and_then(|section| section.rules())
+        .ok()?
+    {
+        builder = builder.no_proxy();
+        for rule in rules {
+            builder = builder.proxy(rule);
+        }
     }
     builder.build().ok()
 }
@@ -448,6 +456,8 @@ mod tests {
 
     #[test]
     fn routes_loopback_targets_to_the_direct_client() {
+        let dir = std::env::temp_dir().join(format!("lkit-probe-{}", uuid::Uuid::now_v7()));
+        let _guard = crate::deployment::layout::test_territory(&dir);
         let pair = ProbeClientPair::new().expect("构建双通道客户端");
         for url in [
             "http://127.0.0.1:9000/debian/dists/trixie/Release",

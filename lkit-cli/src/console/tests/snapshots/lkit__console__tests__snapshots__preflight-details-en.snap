@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││WARN   CPU architecture  riscv64                                          │"
 "│  Common software     ││        Release availability is unknown                                   │"
 "│  Reinit              ││        Confirm that a compatible release asset exists                    │"
-"│                      ││                                                                          │"
+"│  Download proxy      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"

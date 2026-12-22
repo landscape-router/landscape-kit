@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│> Mirror              ││  Tencent Cloud                                                           │"
 "│  Common software     ││  Huawei Cloud                                                            │"
 "│  Reinit           ┌Confirm mirror switch─────────────────────────────────────┐                   │"
-"│                   │Switch the Debian package sources to USTC? The current    │                   │"
+"│  Download proxy   │Switch the Debian package sources to USTC? The current    │                   │"
 "│                   │sources are backed up first and can be restored here      │                   │"
 "│                   │later.                                                    │                   │"
 "│                   │                                                          │                   │"

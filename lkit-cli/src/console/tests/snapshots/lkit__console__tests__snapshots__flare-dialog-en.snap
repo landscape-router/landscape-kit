@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror         │[ ] Allow public discovery                                    │                 │"
 "│  Common software│                                                              │ON>              │"
 "│  Reinit         │                                                              │                 │"
-"│                 │Listen devices     any                                        │ot running       │"
+"│  Download proxy │Listen devices     any                                        │ot running       │"
 "│                 │Ethertype          0x88b6                                     │daemon ]         │"
 "│                 │Forward ports      22,6443                                    │                 │"
 "│                 │Discovery token    <unset>                                    │                 │"

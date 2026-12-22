@@ -163,6 +163,10 @@ impl ConsoleApp {
             }
             return None;
         }
+        if self.menu() == Menu::Proxy && self.focus == Focus::Panel {
+            self.handle_proxy_key(key);
+            return None;
+        }
         if self.menu() == Menu::Backup
             && self.focus == Focus::Panel
             && let Some(action) = self.handle_backup_key(key)

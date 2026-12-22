@@ -661,3 +661,23 @@ fn snapshot_wizard_confirm_en() {
         app.network_wizard = Some(wizard);
     });
 }
+
+#[test]
+fn snapshot_proxy_manual_minimum_zh() {
+    let _language = LanguageGuard::set(Language::Zh);
+    let _territory = DaemonTerritory::new("proxy-manual", false);
+    assert_screen_snapshot("proxy-manual-minimum-zh", 72, 18, |app| {
+        app.snapshot = Snapshot::NotInstalled;
+        app.menu_index = Menu::ALL
+            .iter()
+            .position(|&item| item == Menu::Proxy)
+            .unwrap();
+        app.update();
+        app.focus = Focus::Panel;
+        for code in [KeyCode::Right, KeyCode::Down, KeyCode::Enter] {
+            app.handle_key(key(code));
+        }
+        app.handle_paste("http://127.0.0.1:7890");
+        app.handle_key(key(KeyCode::Enter));
+    });
+}

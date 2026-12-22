@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││  20260902-1010-broken  invalid                                           │"
 "│  Common software     ││                                                                          │"
 "│  Reinit       ┌Create backup─────────────────────────────────────────────────────┐               │"
-"│               │A minimal configuration-level snapshot will be created, containing│               │"
+"│  Download prox│A minimal configuration-level snapshot will be created, containing│               │"
 "│               │the minimal set of files needed for restore; the remark is        │               │"
 "│               │optional.                                                         │               │"
 "│               │                                                                  │               │"

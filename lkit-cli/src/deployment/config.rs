@@ -473,11 +473,65 @@ pub(crate) fn update_frontend(
 }
 
 fn save_frontend_locked(section: &FrontendSection) -> Result<(), InstallError> {
+    let mut document = editable_config()?;
+    set_frontend_section(&mut document, section);
+    atomic_write(&layout::territory_config_file(), &document.to_string())
+}
+
+/// Read proxy settings independently of repository selection (including --repository).
+pub(crate) fn load_proxy() -> Result<crate::proxy::ProxySection, String> {
+    #[derive(Deserialize)]
+    struct Settings {
+        proxy: Option<crate::proxy::ProxySection>,
+    }
+    let text = match std::fs::read_to_string(layout::territory_config_file()) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e.to_string()),
+    };
+    // TOML diagnostics may include credentials from the offending line.
+    let settings: Settings =
+        toml::from_str(&text).map_err(|_| crate::tr!(crate::keys::CONSOLE_PROXY_INVALID_CONFIG))?;
+    Ok(settings.proxy.unwrap_or_default())
+}
+
+pub(crate) fn save_proxy(section: &crate::proxy::ProxySection) -> Result<(), String> {
+    section.rules()?;
+    let _lock = config_lock().map_err(|e| e.to_string())?;
+    let mut document = editable_config().map_err(|e| e.to_string())?;
+    let item = document
+        .entry("proxy")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let table = item
+        .as_table_like_mut()
+        .ok_or_else(|| crate::tr!(crate::keys::CONSOLE_PROXY_INVALID_CONFIG))?;
+    table.insert("mode", toml_edit::value(section.mode.key()));
+    for (key, value) in [
+        ("all", &section.all),
+        ("https", &section.https),
+        ("http", &section.http),
+    ] {
+        if let Some(value) = value {
+            table.insert(key, toml_edit::value(value));
+        } else {
+            table.remove(key);
+        }
+    }
+    if section.no_proxy.is_empty() {
+        table.remove("no_proxy");
+    } else {
+        let entries: toml_edit::Array = section.no_proxy.iter().map(String::as_str).collect();
+        table.insert("no_proxy", toml_edit::value(entries));
+    }
+    atomic_write(&layout::territory_config_file(), &document.to_string()).map_err(|e| e.to_string())
+}
+
+fn editable_config() -> Result<toml_edit::DocumentMut, InstallError> {
     let path = layout::territory_config_file();
-    let mut document = match std::fs::read_to_string(&path) {
-        Ok(text) => text.parse::<toml_edit::DocumentMut>().map_err(|error| {
+    let document = match std::fs::read_to_string(&path) {
+        Ok(text) => text.parse::<toml_edit::DocumentMut>().map_err(|_| {
             InstallError::CorruptedState(format!(
-                "{} is not a valid config file: {error}; fix or delete it to configure the frontend",
+                "{} is not a valid config file, fix it before saving",
                 path.display()
             ))
         })?,
@@ -498,8 +552,7 @@ fn save_frontend_locked(section: &FrontendSection) -> Result<(), InstallError> {
             )));
         }
     };
-    set_frontend_section(&mut document, section);
-    atomic_write(&path, &document.to_string())
+    Ok(document)
 }
 
 fn set_frontend_section(document: &mut toml_edit::DocumentMut, section: &FrontendSection) {
@@ -1657,5 +1710,49 @@ token = "old-token"
             "a corrupt config must be left untouched"
         );
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+    }
+
+    #[test]
+    fn proxy_preserves_configuration_and_validates_before_writing() {
+        use crate::proxy::ProxyMode;
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, dir) = setup("proxy");
+        let path = dir.join("config.toml");
+        assert!(load_proxy().unwrap().mode == ProxyMode::Environment);
+        let base = "# keep\nschema_version=1\n[repository]\nkind='github'\nlocation='example/repo'\n[extra]\nkey=1\n";
+        std::fs::write(
+            &path,
+            format!("{base}[proxy]\nhttps='http://127.0.0.1:8080'\nother=42\n"),
+        )
+        .unwrap();
+        let mut proxy = load_proxy().unwrap();
+        assert!(proxy.mode == ProxyMode::Manual);
+        proxy.no_proxy = vec![".example.org".into(), "127.0.0.0/8".into()];
+        proxy.https = Some("socks5h://127.0.0.1:1080".into());
+        save_proxy(&proxy).unwrap();
+        assert!(load_proxy().unwrap() == proxy);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.starts_with(base));
+        assert!(contents.contains("other=42"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for invalid in [
+            "not-a-url",
+            "ftp://user:secret@host/",
+            "http://proxy/path",
+            "http://localhost:0",
+            "socks5://",
+        ] {
+            proxy.https = Some(invalid.into());
+            let error = save_proxy(&proxy).unwrap_err();
+            assert!(!error.contains("secret"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+        proxy.https = Some("http://127.0.0.1:8080".into());
+        proxy.no_proxy = vec!["10.0.0.1/33".into()];
+        assert!(save_proxy(&proxy).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
     }
 }

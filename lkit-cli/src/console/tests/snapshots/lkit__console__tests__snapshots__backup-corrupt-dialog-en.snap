@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││> 20260902-1010-broken  invalid                                           │"
 "│  Common software     ││                                                                          │"
 "│  Reinit              ││                                                                          │"
-"│                      ││                                                                          │"
+"│  Download proxy      ││                                                                          │"
 "│                 ┌Backup corrupt────────────────────────────────────────────────┐                 │"
 "│                 │The full verification failed, so this backup cannot be        │                 │"
 "│                 │restored.                                                     │                 │"

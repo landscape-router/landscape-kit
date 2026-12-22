@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││  Base packages  [6 missing]                                              │"
 "│> Common software     ││                                                                          │"
 "│  Reinit              ││                                                                          │"
-"│                 ┌Install Docker────────────────────────────────────────────────┐                 │"
+"│  Download proxy ┌Install Docker────────────────────────────────────────────────┐                 │"
 "│                 │Choose the source, then confirm.                              │                 │"
 "│                 │                                                              │                 │"
 "│                 │  Source  ◀ Official repository ▶                             │                 │"

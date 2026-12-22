@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││lkit resident service                         │"
 "│  Common software     ││Runs privileged tasks in the background when  │"
 "│  Reinit              ││you install, update, or reinitialize Landscape│"
-"│                      ││from this console.                            │"
+"│  Download proxy      ││from this console.                            │"
 "│                      ││lkit version  <VERSION>                       │"
 "│                      ││                                              │"
 "└──────────────────────┘└──────────────────────────────────────────────┘"

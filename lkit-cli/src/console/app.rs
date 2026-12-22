@@ -36,6 +36,7 @@ pub(super) struct ConsoleApp {
     pub(super) update: UpdatePanel,
     pub(super) update_menu_active: bool,
     pub(super) mirror: MirrorPanel,
+    pub(super) proxy: super::proxy_panel::ProxyPanel,
     pub(super) software: SoftwarePanel,
     pub(super) reinit: ReinitPanel,
     pub(super) uninstall: UninstallPanel,
@@ -74,6 +75,7 @@ impl ConsoleApp {
             update: UpdatePanel::default(),
             update_menu_active: false,
             mirror: MirrorPanel::default(),
+            proxy: Default::default(),
             software: SoftwarePanel::default(),
             reinit: ReinitPanel::default(),
             uninstall: UninstallPanel::default(),
@@ -188,6 +190,11 @@ impl ConsoleApp {
             self.update_menu_active = false;
         }
         self.update.poll(&mut self.notice);
+        if self.menu() == Menu::Proxy && !matches!(self.snapshot, Snapshot::RootRequired) {
+            self.proxy.load();
+        } else {
+            self.proxy = Default::default();
+        }
         if self.menu() == Menu::Mirror {
             self.mirror.ensure_detected();
             self.mirror.poll(&mut self.notice);
@@ -279,6 +286,10 @@ impl ConsoleApp {
             self.exit_state = ExitState::Idle;
             self.notice = Notice::Ready;
         }
+        if self.menu() == Menu::Proxy && self.focus == Focus::Panel {
+            self.proxy.paste(value);
+            return;
+        }
         if !self.install.editing || self.menu() != Menu::Install || self.focus != Focus::Panel {
             return;
         }
@@ -352,6 +363,12 @@ impl ConsoleApp {
             }
         } else if self.menu() == Menu::Uninstall && self.focus == Focus::Panel {
             crate::tr!(crate::keys::CONSOLE_UNINSTALL_HINT_PANEL)
+        } else if self.menu() == Menu::Proxy && self.focus == Focus::Panel {
+            if self.proxy.edit.is_some() {
+                crate::tr!(crate::keys::CONSOLE_PROXY_EDIT_HINT)
+            } else {
+                crate::tr!(crate::keys::CONSOLE_PROXY_HINT)
+            }
         } else if self.menu() == Menu::Mirror && self.focus == Focus::Panel {
             if self.mirror.confirming.is_some() {
                 crate::tr!(crate::keys::CONSOLE_MIRROR_HINT_CONFIRM)
@@ -434,6 +451,7 @@ impl ConsoleApp {
     /// 是否有任意文本字段处于编辑态(决定语言指示是否显示"输入中暂停"解释)。
     pub(super) fn editing_any_field(&self) -> bool {
         self.install.editing
+            || self.proxy.edit.is_some()
             || self.backup.editing
             || self.update.editing
             || self.reinit.editing

@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  换源                ││  20260902-1010-broken  损坏                                              │" Hidden by multi-width symbols: [(4, " "), (6, " "), (50, " "), (52, " ")]
 "│  常用软件            ││                                                                          │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " ")]
 "│  重新初始化          ││                                                                          │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " "), (12, " ")]
-"│                      ││                                                                          │"
+"│  下载代理            ││                                                                          │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " ")]
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"

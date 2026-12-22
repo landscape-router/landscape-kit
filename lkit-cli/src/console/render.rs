@@ -381,6 +381,7 @@ fn render_panel(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: Rect) {
         }
         Menu::Backup => render_backup(frame, app, area),
         Menu::Update => render_update(frame, app, area),
+        Menu::Proxy => super::proxy_panel::render(frame, app, area),
         Menu::Mirror => render_mirror(frame, app, area),
         Menu::Software => render_software(frame, app, area),
         Menu::Reinit => render_reinit(frame, app, area),

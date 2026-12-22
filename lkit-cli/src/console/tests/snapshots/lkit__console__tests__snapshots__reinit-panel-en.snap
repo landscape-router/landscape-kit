@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││firewalld, systemd-resolved stopped/disabled/masked).                     │"
 "│  Common software     ││                                                                          │"
 "│> Reinit              ││Use `lkit install --takeover-network` for a first takeover, or run `lkit  │"
-"│                      ││reinit` from a terminal.                                                  │"
+"│  Download proxy      ││reinit` from a terminal.                                                  │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"

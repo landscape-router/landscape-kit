@@ -189,6 +189,8 @@ pub(crate) enum RepositoryError {
     InvalidUrl(url::ParseError),
     #[error("unsafe repository URL: {0}")]
     UnsafeUrl(String),
+    #[error("config.toml [proxy]: {0}")]
+    ProxyConfig(String),
     #[error("failed to create HTTP client: {0}")]
     BuildClient(reqwest::Error),
     #[error("repository request failed: {0}")]

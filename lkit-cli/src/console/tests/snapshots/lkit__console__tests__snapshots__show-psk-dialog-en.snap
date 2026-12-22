@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││Initialization complete             │console.                             │"
 "│  Com┌Discovery key─────────────────────────────────────────────────────────────────────────┐     │"
 "│  Rei│Only devices with this key can discover the router when public discovery is off.      │     │"
-"│     │                                                                                      │     │"
+"│  Dow│                                                                                      │     │"
 "│     │> Discovery PSK      recovery-psk-example                                             │     │"
 "│     │  Confirm discovery key                                                               │     │"
 "│     │  [ Save ]                                                                            │     │"

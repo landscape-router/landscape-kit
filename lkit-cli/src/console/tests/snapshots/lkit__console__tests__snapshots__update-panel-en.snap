@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││                   [ Start update ]                                       │"
 "│  Common software     ││                                                                          │"
 "│  Reinit              ││                                                                          │"
-"│                      ││                                                                          │"
+"│  Download proxy      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
-use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use reqwest::{Client, Response, StatusCode};
 use semver::Version;
 use url::Url;
 
@@ -32,8 +32,8 @@ pub(crate) const MAX_REDIRECTS: usize = 5;
 /// 具名双通道客户端:按目标地址分流,代理语义互不影响。
 #[derive(Debug)]
 struct ClientPair {
-    /// 外部下载专用:遵循 `http_proxy`/`https_proxy`/`all_proxy` 环境变量。
-    external: Client,
+    /// 首次外部请求才读取代理配置，回环下载和来源格式校验不依赖配置文件。
+    external: tokio::sync::OnceCell<Client>,
     /// 回环直连专用:禁用全部代理。目标是本机(`127.0.0.1`/`localhost`/`::1`,
     /// 见 [`is_loopback_host`])时使用,否则用户 shell 里的代理变量会把本机
     /// 请求也劫持进代理,本地 http 仓库与健康探测随之误报失败。
@@ -43,16 +43,18 @@ struct ClientPair {
 impl ClientPair {
     fn new() -> Result<Self, RepositoryError> {
         Ok(Self {
-            external: build_client(false)?,
+            external: tokio::sync::OnceCell::new(),
             loopback: build_client(true)?,
         })
     }
 
-    fn pick(&self, url: &Url) -> &Client {
+    async fn pick(&self, url: &Url) -> Result<&Client, RepositoryError> {
         if is_loopback_host(url.host_str()) {
-            &self.loopback
+            Ok(&self.loopback)
         } else {
-            &self.external
+            self.external
+                .get_or_try_init(|| async { build_client(false) })
+                .await
         }
     }
 }
@@ -76,6 +78,14 @@ fn build_client(direct: bool) -> Result<Client, RepositoryError> {
         }));
     if direct {
         builder = builder.no_proxy();
+    } else if let Some(rules) = crate::deployment::config::load_proxy()
+        .and_then(|section| section.rules())
+        .map_err(RepositoryError::ProxyConfig)?
+    {
+        builder = builder.no_proxy();
+        for rule in rules {
+            builder = builder.proxy(rule);
+        }
     }
     builder.build().map_err(RepositoryError::BuildClient)
 }
@@ -94,10 +104,6 @@ impl DownloadClient {
             retry_delays: [Duration::from_secs(1), Duration::from_secs(2)],
             jitter_max: Duration::from_millis(250),
         })
-    }
-
-    pub(crate) fn request(&self, url: Url) -> RequestBuilder {
-        self.clients.pick(&url).get(url)
     }
 
     /// 元数据请求：总超时 60 秒、响应体上限 10 MiB、最多 3 次尝试。
@@ -234,6 +240,7 @@ impl DownloadClient {
     ) -> Result<Response, RepositoryError> {
         self.clients
             .pick(&url)
+            .await?
             .get(url)
             .headers(headers)
             .timeout(timeout)
@@ -351,8 +358,8 @@ mod tests {
             )
     }
 
-    #[test]
-    fn routes_loopback_targets_to_the_direct_client() {
+    #[tokio::test]
+    async fn routes_loopback_targets_to_the_direct_client() {
         let pair = ClientPair::new().expect("构建双通道客户端");
         let loopback_urls = [
             Url::parse("http://127.0.0.1:9000/repository/file.txt").unwrap(),
@@ -361,13 +368,19 @@ mod tests {
         ];
         for url in &loopback_urls {
             assert!(
-                std::ptr::eq(pair.pick(url), &pair.loopback),
+                std::ptr::eq(pair.pick(url).await.unwrap(), &pair.loopback),
                 "{url} 应走回环直连通道"
             );
         }
+        assert!(pair.external.get().is_none());
+        let dir = std::env::temp_dir().join(format!("lkit-route-{}", uuid::Uuid::now_v7()));
+        let _guard = crate::deployment::layout::test_territory(&dir);
         let external = Url::parse("https://github.com/ThisSeanZhang/landscape/releases")
             .expect("解析外部 URL");
-        assert!(std::ptr::eq(pair.pick(&external), &pair.external));
+        assert!(std::ptr::eq(
+            pair.pick(&external).await.unwrap(),
+            pair.external.get().unwrap()
+        ));
     }
 
     #[tokio::test]
@@ -632,5 +645,75 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, RepositoryError::AssetSha256Mismatch { .. }));
         assert!(!temp.exists());
+    }
+
+    #[tokio::test]
+    async fn external_requests_use_configured_proxy_and_reload_for_new_clients() {
+        use crate::deployment::{config, layout};
+        use crate::proxy::{ProxyMode, ProxySection};
+        use tokio::io::AsyncReadExt;
+
+        // All destinations, including a potential direct connection, terminate
+        // at temporary loopback listeners. Inspect only the first protocol bytes.
+        let dir = std::env::temp_dir().join(format!("lkit-proxy-{}", uuid::Uuid::now_v7()));
+        let _guard = layout::test_territory(&dir);
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = origin.local_addr().unwrap().port();
+        let url = Url::parse(&format!("https://[::ffff:127.0.0.1]:{port}/")).unwrap();
+        let http_proxy = format!("http://{}", proxy.local_addr().unwrap());
+        let socks_proxy = format!("socks5h://{}", proxy.local_addr().unwrap());
+        for (mode, bypass, override_https, expected) in [
+            (ProxyMode::Manual, "", true, b"CONNECT ".as_slice()),
+            (ProxyMode::Manual, "::ffff:127.0.0.1", true, &[0x16]),
+            (ProxyMode::Manual, "*", true, &[0x16]),
+            (ProxyMode::Direct, "", true, &[0x16]),
+            (ProxyMode::Manual, "", false, &[5, 1, 0]),
+        ] {
+            let section = ProxySection {
+                mode,
+                https: override_https.then(|| http_proxy.clone()),
+                all: Some(if override_https {
+                    format!("http://{}", origin.local_addr().unwrap())
+                } else {
+                    socks_proxy.clone()
+                }),
+                no_proxy: (!bypass.is_empty())
+                    .then(|| bypass.to_owned())
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            config::save_proxy(&section).unwrap();
+            let client = fast_client();
+            let request = client.send_once(url.clone(), HeaderMap::new(), Duration::from_secs(2));
+            // Direct TLS starts with a handshake record (0x16), HTTP tunnels
+            // start with CONNECT and SOCKS5 offers unauthenticated mode.
+            let listener = if expected[0] == 0x16 { &origin } else { &proxy };
+            let inspect = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut prefix = vec![0; expected.len()];
+                socket.read_exact(&mut prefix).await.unwrap();
+                assert_eq!(prefix, expected);
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (response, ()) = tokio::join!(request, inspect);
+                assert!(response.is_err());
+            })
+            .await
+            .unwrap();
+        }
+        std::fs::write(layout::territory_config_file(), "[proxy]\nhttps='bad-url'").unwrap();
+        let pair = ClientPair::new().unwrap();
+        assert!(matches!(
+            pair.pick(&url).await,
+            Err(RepositoryError::ProxyConfig(_))
+        ));
+        assert!(
+            pair.pick(&Url::parse("http://localhost/").unwrap())
+                .await
+                .is_ok()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

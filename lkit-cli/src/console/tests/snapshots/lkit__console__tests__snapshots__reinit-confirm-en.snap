@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││firewalld, systemd-resolved stopped/disabled/masked).                     │"
 "│  Common so┌Confirm reinit────────────────────────────────────────────────────────────┐           │"
 "│> Reinit   │Wipe all configuration except the new credentials and the WAN/LAN plan,   │run `lkit  │"
-"│           │then rebuild the database with the same Landscape version.                │           │"
+"│  Download │then rebuild the database with the same Landscape version.                │           │"
 "│           │                                                                          │           │"
 "│           │The commit waits for `lkit network confirm`; this session may disconnect  │           │"
 "│           │and the reinit otherwise rolls back within the confirmation window.       │           │"

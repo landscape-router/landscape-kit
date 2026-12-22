@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││  Repository       Config/Default         ││for platform, kernel,         │"
 "│  Common software     ││  Install root     /root/.lkit/landscape  ││resources, dependencies,      │"
 "│  Reinit              ││  Admin user       admin                  ││ports, services, and DNS.     │"
-"│                      ││  Password                                ││                              │"
+"│  Download proxy      ││  Password                                ││                              │"
 "│                      ││  Confirm password                        ││                              │"
 "│                      ││                   [ Start installation ] ││                              │"
 "│                      ││                                          ││                              │"

@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│> Mirror              ││  Tencent Cloud (unavailable)                                             │"
 "│  Common software     ││  Huawei Cloud (unknown)                                                  │"
 "│  Reinit              ││  Aliyun                                                                  │"
-"│                      ││  Nanjing University                                                      │"
+"│  Download proxy      ││  Nanjing University                                                      │"
 "│                      ││  SJTU                                                                    │"
 "│                      ││  Zhejiang University                                                     │"
 "│                      ││  Lanzhou University                                                      │"

@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror   │replaced.                                                                 │           │"
 "│  Common so│This backup is a minimal configuration-level snapshot: no SQLite data file│           │"
 "│  Reinit   │(the database is re-initialized from the backup config on restore), API   │           │"
-"│           │token, logs, or metrics. Data created after the backup will be lost.      │           │"
+"│  Download │token, logs, or metrics. Data created after the backup will be lost.      │           │"
 "│           │                                                                          │           │"
 "│           │[ ] B: Continue if the protection backup fails                            │           │"
 "│           │A backup is always attempted. This option allows recovery if it fails,    │           │"

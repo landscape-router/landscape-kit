@@ -8,6 +8,7 @@ mod install;
 mod invariants;
 mod mirror;
 mod ops;
+mod proxy;
 mod reinit;
 mod snapshots;
 mod software;

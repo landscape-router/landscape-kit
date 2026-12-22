@@ -10,6 +10,7 @@ pub(crate) enum Menu {
     Mirror,
     Software,
     Reinit,
+    Proxy,
     /// 卸载面板：暂时从 TUI 侧栏隐藏（功能经 `lkit uninstall` CLI 提供），
     /// 面板渲染、键处理与确认层代码保留；重新启用时把 `Self::Uninstall`
     /// 加回 `ALL` 并放开 `menu_available` 的注释。
@@ -18,7 +19,7 @@ pub(crate) enum Menu {
 }
 
 impl Menu {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Overview,
         Self::Install,
         Self::Backup,
@@ -26,6 +27,7 @@ impl Menu {
         Self::Mirror,
         Self::Software,
         Self::Reinit,
+        Self::Proxy,
         // Self::Uninstall, // TODO(uninstall-console): 暂隐藏,CLI `lkit uninstall` 保留
     ];
 
@@ -37,6 +39,7 @@ impl Menu {
             Self::Update => crate::tr!(crate::keys::CONSOLE_UPDATE_MENU),
             Self::Mirror => crate::tr!(crate::keys::CONSOLE_MIRROR_MENU),
             Self::Software => crate::tr!(crate::keys::CONSOLE_SOFTWARE_MENU),
+            Self::Proxy => crate::tr!(crate::keys::CONSOLE_PROXY_MENU),
             Self::Reinit => crate::tr!(crate::keys::CONSOLE_REINIT_MENU),
             Self::Uninstall => crate::tr!(crate::keys::CONSOLE_UNINSTALL_MENU),
         }

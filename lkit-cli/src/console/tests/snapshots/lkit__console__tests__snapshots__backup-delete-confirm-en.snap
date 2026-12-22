@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││  20260902-1010-broken  invalid                                           │"
 "│  Common software     ││                                                                          │"
 "│  Reinit              ││                                                                          │"
-"│           ┌Confirm delete────────────────────────────────────────────────────────────┐           │"
+"│  Download ┌Confirm delete────────────────────────────────────────────────────────────┐           │"
 "│           │20260807-131500-ab12cd34  version 1.2.3. The backup file will be          │           │"
 "│           │permanently removed.                                                      │           │"
 "│           │                                                                          │           │"

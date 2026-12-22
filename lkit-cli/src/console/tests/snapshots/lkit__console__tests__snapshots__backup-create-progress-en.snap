@@ -12,7 +12,7 @@ expression: terminal.backend()
 "│  Mirror              ││                                                                          │"
 "│  Common software     ││                                                                          │"
 "│  Reinit              ││                                                                          │"
-"│                      ││                                                                          │"
+"│  Download proxy      ││                                                                          │"
 "│                      ││                                                                          │"
 "│           ┌Creating backup───────────────────────────────────────────────────────────┐           │"
 "│           │Exporting configuration from the running Landscape...                     │           │"

@@ -9,6 +9,7 @@
 以下操作会写入 `config.toml`。
 
 - 交互控制台按 `L` 切换语言会写回 `[ui] language`（见[语言预设](#语言预设)）；
+- 控制台「下载代理」面板保存 `[proxy]` 段；
 - `lkit self install --flare-psk-file` 配置私有发现。Linux daemon 首次启动时会记录发现模式。
 
 - `lkit flare setup` 显式写回 `[flare]` 段。
@@ -58,17 +59,32 @@ location = "https://repo.example.com/landscape/"
   忽略，语言解析回落到系统 locale（见[语言预设](#语言预设)）；
 - 未知字段和未知 section 允许并忽略，供未来配置扩展。
 
+## 下载代理（`[proxy]`）
+
+```toml
+[proxy]
+mode = "manual"
+http = "http://127.0.0.1:7890"
+https = "http://127.0.0.1:7890"
+no_proxy = ["repo.example.org", "10.0.0.0/8"]
+```
+
+`mode` 可选 `manual`、`environment` 或 `direct`。可用 `all` 为两种协议设置通用地址。
+省略整个配置段时遵循进程环境。手动模式下 CLI 和常驻服务读取相同的配置，未覆盖的协议
+直连。含认证信息的地址以明文保存在配置文件中，请保持权限为 `0600`。切换模式保留手动
+字段，如需移除地址请在手动模式下清空相应字段后保存。详见[代理规则](../network/proxy.md)。
+
 ## 来源解析优先级
 
 所有命令的仓库来源统一按以下顺序解析：
 
 1. **显式 CLI**：`--repository`（裸参数 = 默认 HTTP 镜像；`github` = 官方 GitHub 仓库；
-   URL = 自定义 protocol v1 HTTP 仓库）。显式参数**完全绕过** `config.toml`，包括配置
-   损坏的情况；
+   URL = 自定义 protocol v1 HTTP 仓库）。显式参数绕过 `[repository]` 来源解析。外部下载仍需读取代理设置，
+   因此文件必须是有效 TOML；
 2. **配置**：`config.toml` 存在且有效时使用其中记录的来源；
 3. **默认**：文件缺失时使用官方 GitHub provider（`ThisSeanZhang/landscape`）。
 
-配置只在命令**实际需要仓库**时才读取：
+仓库来源只在命令**实际需要仓库**时才读取：
 
 - 需要读取：首次安装（配置驱动来源）、`install`/`switch`/`update`（解析版本）、
   `repair`（解析来源）；

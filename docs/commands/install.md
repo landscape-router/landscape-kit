@@ -19,8 +19,8 @@ lkit [--non-interactive] install [--version <VERSION>]
   使用指定 protocol v1 HTTP 仓库；缺省时按 显式 CLI > `config.toml` > 官方 GitHub 的
   优先级解析来源（预置配置生效，缺失时官方 GitHub）。
 - 仓库来源不写入 `state/install-state.json`，`lkit install` 也不创建或更新 `config.toml`；
-  该文件位于 lkit 地盘(`/root/.lkit/config.toml`)，完全由用户维护，只影响后续命令未
-  显式指定 `--repository` 时的缺省来源，见[配置文件](../deployment/config.md)。
+  未显式指定 `--repository` 时使用[配置文件](../deployment/config.md)中的缺省来源。
+  外部下载由常驻服务执行，遵循[下载代理](../network/proxy.md)设置。
 - 首次安装完成时提示 flare L2 恢复通道就绪：daemon（`lkit self install` 部署）恒常托管
   的 flare 服务端在 Landscape 网络配置错误（含接管失败）时仍可用，psK 用 `lkit flare
   setup` 查看或设置，见[flare 协议](../flare/protocol.md)。
