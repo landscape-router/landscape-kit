@@ -141,7 +141,8 @@ pub(crate) struct ConfigFile {
 /// 读取仓库来源配置。文件不存在时返回 `Ok(None)`,调用方按官方 GitHub 默认处理;
 /// 内容损坏或不规范时返回 `CorruptedState` 并阻断命令,提示修复或删除该文件。
 /// 读取时对来源做校验和规范化:HTTP 位置按 protocol v1 规则补全并校验,
-/// GitHub 位置校验 `owner/repo` 格式,与 provider 构造使用同一套规则。
+/// GitHub 位置校验 `owner/repo`、GitHub URL 或 HTTPS 反代前缀形式，
+/// 与 provider 构造使用同一套规则。
 pub(crate) fn load_repository() -> Result<Option<RepositorySource>, InstallError> {
     let path = layout::territory_config_file();
     let text = match std::fs::read_to_string(&path) {
@@ -865,6 +866,29 @@ location = "ThisSeanZhang/landscape"
         )
         .unwrap();
         assert_eq!(load_repository().unwrap().unwrap(), github_source());
+        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+    }
+
+    #[test]
+    fn parses_and_normalizes_github_url_config() {
+        let (_guard, territory) = setup("github-url");
+        std::fs::write(
+            territory.join("config.toml"),
+            br#"schema_version = 1
+
+[repository]
+kind = "github"
+location = "https://gh-proxy.org/https://github.com/owner/repo/"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_repository().unwrap().unwrap(),
+            RepositorySource {
+                kind: RepositorySourceKind::Github,
+                location: "https://gh-proxy.org/https://github.com/owner/repo".into(),
+            }
+        );
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 

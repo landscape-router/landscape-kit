@@ -242,6 +242,7 @@ pub(crate) fn update_ready_app() -> ConsoleApp {
         location: "https://example.com/releases/".into(),
     });
     app.update.repository = UpdateRepositoryMode::Current;
+    app.update.repository_url = "https://example.com/releases/".into();
     app
 }
 
