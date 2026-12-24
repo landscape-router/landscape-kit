@@ -29,10 +29,20 @@ fn format_remaining(seconds: i64) -> String {
 
 pub(crate) fn render_network_wizard(frame: &mut Frame<'_>, wizard: &NetworkWizard) {
     let area = frame.area();
+    let error_lines = wizard
+        .error
+        .as_deref()
+        .map(|error| super::super::render::capped_wrap(error, area.width.max(1)))
+        .unwrap_or_default();
+    let footer_height = if error_lines.is_empty() {
+        2
+    } else {
+        (error_lines.len() as u16) + 1
+    };
     let [title, body, footer] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(8),
-        Constraint::Length(2),
+        Constraint::Length(footer_height),
     ])
     .areas(area);
     frame.render_widget(
@@ -261,10 +271,22 @@ pub(crate) fn render_network_wizard(frame: &mut Frame<'_>, wizard: &NetworkWizar
             .wrap(Wrap { trim: false }),
         body,
     );
-    frame.render_widget(
-        Paragraph::new(wizard_hints(wizard)).style(Style::default().fg(Color::DarkGray)),
-        footer,
-    );
+    if error_lines.is_empty() {
+        frame.render_widget(
+            Paragraph::new(wizard_hints(wizard)).style(Style::default().fg(Color::DarkGray)),
+            footer,
+        );
+    } else {
+        let mut footer_lines: Vec<Line<'_>> = error_lines
+            .into_iter()
+            .map(|line| Line::styled(line, Style::default().fg(Color::Red)))
+            .collect();
+        footer_lines.push(Line::styled(
+            wizard_hints(wizard),
+            Style::default().fg(Color::DarkGray),
+        ));
+        frame.render_widget(Paragraph::new(footer_lines), footer);
+    }
     if wizard.cancel_confirming {
         render_wizard_cancel_confirmation(frame, wizard);
     }

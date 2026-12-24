@@ -92,6 +92,7 @@ fn network_wizard_builds_wan_only_dhcp_plan_without_lan() {
         dhcp_end: String::new(),
         editing: false,
         cancel_confirming: false,
+        error: None,
     };
     let plan = wizard.plan().unwrap();
     assert!(matches!(plan.mode, NetworkMode::WanDhcp { .. }));
@@ -324,4 +325,114 @@ fn wizard_render_shows_gateway_and_confirm_summary() {
     assert!(content.contains("10.1.1.105/24"));
     assert!(content.contains("WAN-only"));
     assert!(content.contains("will have their IPv4/IPv6 addresses flushed"));
+}
+
+#[test]
+fn wizard_renders_validation_error_in_footer_and_clears_on_navigation_or_edit() {
+    let _territory = DaemonTerritory::new("wizard-validation", false);
+    let _language = LanguageGuard::set(Language::En);
+    let mut wizard = sample_network_wizard();
+    wizard.interfaces[0].addresses = vec!["192.168.10.20/24".parse().unwrap()];
+    wizard.routes = vec![crate::network::discovery::DefaultRoute {
+        iface: "ens32".into(),
+        gateway: "192.168.10.254".parse().unwrap(),
+    }];
+
+    let mut app = ConsoleApp::new();
+    app.install.password = "Secret123".into();
+    app.install.password_confirmation = "Secret123".into();
+    app.network_wizard = Some(wizard);
+
+    // Wan -> WanConfig (Static 192.168.10.20/24 gw 192.168.10.254) -> Lan
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.network_wizard.as_ref().unwrap().step, WizardStep::Lan);
+
+    // Select ens33 as LAN -> LanDhcp (default 192.168.10.1/24 overlaps WAN) -> Confirm
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.network_wizard.as_ref().unwrap().step,
+        WizardStep::LanDhcp
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.network_wizard.as_ref().unwrap().step,
+        WizardStep::Confirm
+    );
+
+    // Confirming an overlapping WAN/LAN plan keeps the wizard open and renders the error.
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_none()
+    );
+    let wizard = app.network_wizard.as_ref().unwrap();
+    assert_eq!(wizard.step, WizardStep::Confirm);
+    assert!(
+        wizard
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("WAN and LAN subnets must not overlap"))
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(
+        content.contains("WAN and LAN subnets must not overlap"),
+        "wizard footer must display the validation error:\n{content}"
+    );
+
+    // Narrow minimum terminal (72x18) wraps the error cleanly without dropping the reason or hints.
+    let mut narrow = Terminal::new(TestBackend::new(72, 18)).unwrap();
+    narrow.draw(|frame| render(frame, &mut app)).unwrap();
+    let narrow_content = terminal_content(&narrow);
+    let collapsed = narrow_content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        collapsed.contains("WAN and LAN subnets must not overlap")
+            && narrow_content.contains("Enter start installation"),
+        "narrow wizard footer must render wrapped validation error and hints:\n{narrow_content}"
+    );
+
+    // Navigating back clears the error from state and rendered frame.
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(
+        app.network_wizard.as_ref().unwrap().step,
+        WizardStep::LanDhcp
+    );
+    assert!(app.network_wizard.as_ref().unwrap().error.is_none());
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    assert!(!terminal_content(&terminal).contains("WAN and LAN subnets must not overlap"));
+
+    // Field edit validation error also renders in the wizard footer and clears on edit.
+    let wizard = app.network_wizard.as_mut().unwrap();
+    wizard.focus = 0;
+    wizard.editing = true;
+    wizard.management = "not-a-cidr".into();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.network_wizard.as_ref().unwrap().error.is_some());
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    assert!(terminal_content(&terminal).contains("address/prefix"));
+
+    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert!(app.network_wizard.as_ref().unwrap().error.is_none());
+
+    // Pasting into an edited field after a validation error also clears the stale error.
+    let wizard = app.network_wizard.as_mut().unwrap();
+    wizard.management = "still-bad".into();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.network_wizard.as_ref().unwrap().error.is_some());
+    app.handle_paste("192.168.20.1/24");
+    let wizard = app.network_wizard.as_ref().unwrap();
+    assert!(wizard.error.is_none());
+    assert!(wizard.management.contains("192.168.20.1/24"));
 }

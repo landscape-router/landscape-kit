@@ -7,12 +7,23 @@ pub(crate) struct InstallRequest {
     pub admin_user: String,
     pub network: Option<crate::network::config::NetworkPlan>,
 }
-fn validate(args: &InstallRequest) -> Result<(), InstallError> {
+fn validate_common(args: &InstallRequest) -> Result<(), InstallError> {
     crate::deployment::plan::TargetVersion::parse(&args.target)?;
     args.repository.clone().resolve()?;
     crate::deployment::plan::validate_admin_user(&args.admin_user)?;
+    Ok(())
+}
+pub(super) fn validate(args: &InstallRequest) -> Result<(), InstallError> {
+    validate_common(args)?;
     if let Some(network) = &args.network {
         network.validate()?;
+    }
+    Ok(())
+}
+fn validate_persisted(args: &InstallRequest) -> Result<(), InstallError> {
+    validate_common(args)?;
+    if let Some(network) = &args.network {
+        network.validate_persisted()?;
     }
     Ok(())
 }
@@ -27,7 +38,7 @@ pub(super) fn validate_record(record: &Record) -> Result<(), InstallError> {
     {
         return Err(error("invalid install operation schema"));
     }
-    validate(
+    validate_persisted(
         record
             .install
             .as_ref()

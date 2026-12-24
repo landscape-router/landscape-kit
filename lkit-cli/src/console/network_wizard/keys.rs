@@ -33,9 +33,11 @@ impl ConsoleApp {
                     wizard.move_focus(key.code == KeyCode::Up);
                 }
                 KeyCode::Backspace => {
+                    wizard.error = None;
                     wizard.value_mut().map(String::pop);
                 }
                 KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    wizard.error = None;
                     if let Some(value) = wizard.value_mut()
                         && value.chars().count() < 128
                     {
@@ -44,7 +46,9 @@ impl ConsoleApp {
                 }
                 KeyCode::Enter => {
                     wizard.editing = false;
+                    wizard.error = None;
                     if let Err(error) = wizard.advance_after_edit() {
+                        wizard.error = Some(error.clone());
                         self.notice = Notice::Error(error);
                         wizard.editing = true;
                     }
@@ -72,13 +76,16 @@ impl ConsoleApp {
             WizardStep::WanConfig => match key.code {
                 KeyCode::Up | KeyCode::Down => wizard.move_focus(key.code == KeyCode::Up),
                 KeyCode::Left | KeyCode::Right if wizard.focus == 0 => {
+                    wizard.error = None;
                     wizard.wan_mode = wizard.wan_mode.toggle();
                 }
                 KeyCode::Enter if wizard.focus == 0 => wizard.move_focus(false),
                 KeyCode::Enter if wizard.focus == wizard.focus_max() => {
+                    wizard.error = None;
                     if wizard.wan_mode == WanMode::Static
                         && let Err(error) = wizard.validate_wan_static()
                     {
+                        wizard.error = Some(error.clone());
                         self.notice = Notice::Error(error);
                         return None;
                     }
@@ -88,19 +95,25 @@ impl ConsoleApp {
                 _ => {}
             },
             WizardStep::Lan => match key.code {
-                KeyCode::Up => wizard.lan_cursor = wizard.lan_cursor.saturating_sub(1),
+                KeyCode::Up => {
+                    wizard.error = None;
+                    wizard.lan_cursor = wizard.lan_cursor.saturating_sub(1);
+                }
                 KeyCode::Down => {
+                    wizard.error = None;
                     if !wizard.lan_candidates.is_empty() {
                         wizard.lan_cursor =
                             (wizard.lan_cursor + 1).min(wizard.lan_candidates.len() - 1);
                     }
                 }
                 KeyCode::Char(' ') => {
+                    wizard.error = None;
                     if let Some(selected) = wizard.lan_selected.get_mut(wizard.lan_cursor) {
                         *selected = !*selected;
                     }
                 }
                 KeyCode::Enter => {
+                    wizard.error = None;
                     if wizard.lan_selected.iter().any(|selected| *selected) {
                         wizard.enter_lan_dhcp();
                     } else {
@@ -113,7 +126,9 @@ impl ConsoleApp {
             WizardStep::LanDhcp => match key.code {
                 KeyCode::Up | KeyCode::Down => wizard.move_focus(key.code == KeyCode::Up),
                 KeyCode::Enter if wizard.focus == wizard.focus_max() => {
+                    wizard.error = None;
                     if let Err(error) = wizard.validate_lan_dhcp() {
+                        wizard.error = Some(error.clone());
                         self.notice = Notice::Error(error);
                         return None;
                     }
@@ -124,9 +139,11 @@ impl ConsoleApp {
             },
             WizardStep::Confirm => {
                 if key.code == KeyCode::Enter {
+                    wizard.error = None;
                     let plan = match wizard.plan() {
                         Ok(plan) => plan,
                         Err(error) => {
+                            wizard.error = Some(error.clone());
                             self.notice = Notice::Error(error);
                             return None;
                         }
@@ -147,7 +164,12 @@ impl ConsoleApp {
                             self.network_wizard = None;
                             return Some(action);
                         }
-                        Err(error) => self.notice = Notice::Error(error),
+                        Err(error) => {
+                            if let Some(wizard) = self.network_wizard.as_mut() {
+                                wizard.error = Some(error.clone());
+                            }
+                            self.notice = Notice::Error(error);
+                        }
                     }
                 }
             }

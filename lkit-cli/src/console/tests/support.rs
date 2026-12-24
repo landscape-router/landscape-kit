@@ -146,6 +146,7 @@ pub(crate) fn sample_network_wizard() -> NetworkWizard {
         dhcp_end: String::new(),
         editing: false,
         cancel_confirming: false,
+        error: None,
     };
     wizard.set_wan(0);
     wizard
