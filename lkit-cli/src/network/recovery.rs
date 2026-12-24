@@ -47,6 +47,9 @@ pub(crate) async fn recover(
                 tx.phase,
                 Phase::AwaitingNetworkConfirmation | Phase::Finalizing | Phase::RollingBack
             ) {
+                if tx.operation == transaction::Operation::Reinit {
+                    crate::workflows::reinit::prepare_legacy_data_recovery(root, tx)?;
+                }
                 transaction::mark_phase(root, tx, Phase::RollingBack)?;
             }
             super::takeover::rollback(root, runtime, true).await

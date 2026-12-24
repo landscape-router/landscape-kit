@@ -333,24 +333,22 @@ systemd 服务已经停止且用户显式指定 `--allow-no-backup` 时，事务
 
 systemd 环境中目标版本启动或健康检查失败时：
 
-1. 将事务标记为 `rolling_back`；
+1. 将事务标记为 `rolling_back`，校验事务目录（非符号链接、位于地盘内且归属当前用户）、`releases` 目录解析结果严格位于规范安装根内（支持根内符号链接，拒绝逃逸根外）以及回滚前 `previous-state` 快照（规范安装根、活动版本与服务后端均与事务一致），受恢复屏障保护的 restore 回滚同时撤销上次尝试可能遗留的 `restored-boot-id`；
 2. 停止失败版本；
 3. 保留失败日志和现场；
-4. 将失败后的 `data/` 原子移动到安装根 `releases/.lkit-transactions/<transaction-id>/failed-data/`；
-5. 创建新的空 `data/`；
-6. 在事务临时目录校验并安全解包 `.lkb`（校验归档路径、条目类型和 `static.zip` 条目存在且为普通文件）；
-7. 用备份内二进制和静态目录重建 `releases/<from_version>`；若该目录已存在，先移动到安装根 `releases/.lkit-transactions/<transaction-id>/replaced-release/`，不得原地覆盖；
+4. 校验事务引用的 `.lkb` 为地盘内的普通文件，验证整文件 SHA-256、`backup_id`、`landscape_version` 与架构均与事务和回滚前状态一致，并在非符号链接的事务临时目录安全解包 `.lkb`（校验归档路径、条目类型和 `static.zip` 条目存在且为普通文件）；校验失败时拒绝修改活动 `data/`、`releases/` 和 `current`；
+5. 将失败后的 `data/` 原子移动到安装根 `releases/.lkit-transactions/<transaction-id>/failed-data/`；
+6. 创建新的空 `data/`；
+7. 恢复 `releases/<from_version>`：先协调未完成的 `release-rebuild.json` 替换标记；daemon 托管操作在原 release 目录及其真实 `static/`、`static/index.html` 与非空 `static.zip` 完好时保留原静态资源并使用独占临时文件（`0755`）原子替换 `landscape-webserver`；原 release 或静态文件缺失、为空或为符号链接以及兼容路径则在 `releases/` 同级临时目录完整暂存并同步备份内二进制、`static/`、非空 `static.zip` 与暂存哨兵，持久化 `release-rebuild.json` 后通过 Linux `renameat2(RENAME_EXCHANGE)`（或不支持时的事务绑定可恢复降级协议）原子发布，在 `releases/` 目录同步成功后将首次被替换的旧目录移至安装根 `releases/.lkit-transactions/<transaction-id>/replaced-release/`（重试时保留既有现场并清理被替换目录，中断后同版本 restore 回滚也可依据标记完整找回原 release）；
 8. 将备份内 `geo_tmp/` 恢复到新 `data/geo_tmp/`；
-9. 将 API 导出的配置写为新 `data/landscape_init.toml`，权限 `0600`；
+9. 将 API 导出的配置以独占临时文件原子写为新 `data/landscape_init.toml`，权限 `0600`；
 10. 确保新 data 中不存在数据库、`landscape.toml` 和 `landscape_init.lock`；
 11. 原子恢复 `current -> releases/<from_version>`；
-12. 使用备份内同版本、同架构二进制启动；
-13. Landscape 从导出配置重建数据库和持久配置；
-14. 执行完整健康检查；
-15. 以恢复后实际资产摘要、初始化完成状态和旧仓库来源重新提交旧版本安装状态；
-16. 将事务标记为 `rolled_back`。
+12. 恢复 `/etc/resolv.conf` 与服务注册、启用状态：事务前服务处于活跃状态时在注册恢复成功后写入启动放行凭据并使用备份内同版本、同架构二进制启动，Landscape 从导出配置重建数据库和持久配置后执行完整健康检查；事务前服务已停止时保持停止，不签发启动放行凭据、不执行运行态健康检查；
+13. 按落盘的 `static.zip` 现场重新计算 SHA-256 和字节大小并重新提交旧版本安装状态（兼容路径同时按恢复后的 `landscape-webserver` 重算二进制摘要，daemon 托管路径保留回滚前快照中的二进制基线以保持漂移检测能力；使提交状态与磁盘 `static.zip` 字节一致、兼容后续版本复用校验；事务前服务已停止时因 `data/` 仅含未消费的 `landscape_init.toml`，初始化状态记录为 `pending`、`lock_present = false` 且 `service.verified = false`，以便后续命令和下次启动正常推进）；
+14. 将事务标记为 `rolled_back`。
 
-只有旧版本重新初始化并通过健康检查时，才能报告自动回滚成功。
+事务前服务活跃时，只有旧版本重新初始化并通过健康检查才能报告自动回滚成功；事务前服务停止时，恢复注册与停止状态后完成回滚。
 
 回滚不会恢复：
 
@@ -363,10 +361,9 @@ systemd 环境中目标版本启动或健康检查失败时：
 
 回滚失败时：
 
-- 标记事务 `failed`；
+- 兼容事务标记 `failed`（不继续自动重试），daemon 托管事务保留 `rolling_back` 以阻止后续修改并允许恢复继续执行；
 - 保留 `.lkb`、失败 data、目标版本和旧版本；
 - 返回退出码 `6`；
-- 输出人工恢复所需路径和阶段；
-- 不继续自动重试。
+- 输出人工恢复所需路径和阶段。
 
 版本切换或后端 repair 失败但自动回滚成功时返回退出码 `5`，因为用户请求的目标状态未成功激活。

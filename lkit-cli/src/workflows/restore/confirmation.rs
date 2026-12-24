@@ -48,6 +48,7 @@ pub(super) fn write_pending(
         .restore_confirmation
         .as_ref()
         .ok_or_else(|| InstallError::CorruptedTransaction("missing restore confirmation".into()))?;
+    super::rollback_util::ensure_transaction_dir(&tx.transaction_id)?;
     super::rollback_util::write_file_atomic(
         &layout::territory_relative(&guard.pending_state),
         &serde_json::to_vec_pretty(installed).map_err(InstallError::StateWrite)?,
@@ -197,14 +198,9 @@ pub(super) fn directory_exists(path: &std::path::Path) -> Result<bool, InstallEr
     }
 }
 
-fn data_recovery_path(tx: &TransactionFile) -> std::path::PathBuf {
-    layout::territory_transactions_dir()
-        .join(&tx.transaction_id)
-        .join("data-recovery.json")
-}
-
 fn read_data_recovery(tx: &TransactionFile) -> Result<Option<DataRecovery>, InstallError> {
-    let path = data_recovery_path(tx);
+    let tx_dir = super::rollback_util::validate_transaction_dir(&tx.transaction_id)?;
+    let path = tx_dir.join("data-recovery.json");
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_file() => {}
         Ok(_) => {
@@ -223,15 +219,13 @@ fn read_data_recovery(tx: &TransactionFile) -> Result<Option<DataRecovery>, Inst
 }
 
 fn write_data_recovery(tx: &TransactionFile, progress: DataRecovery) -> Result<(), InstallError> {
-    let path = data_recovery_path(tx);
+    let tx_dir = super::rollback_util::ensure_transaction_dir(&tx.transaction_id)?;
+    let path = tx_dir.join("data-recovery.json");
     super::rollback_util::write_file_atomic(
         &path,
         &serde_json::to_vec(&progress).map_err(InstallError::StateWrite)?,
         0o600,
-    )?;
-    std::fs::File::open(path.parent().unwrap())
-        .and_then(|directory| directory.sync_all())
-        .map_err(InstallError::Io)
+    )
 }
 
 pub(super) fn prepare_data_recovery(
@@ -319,15 +313,17 @@ pub(super) fn data_was_original(
 
 /// Only call after the original release and data have been restored.
 pub(crate) fn permit_restored_start(tx: &TransactionFile) -> Result<(), InstallError> {
+    permit_restored_start_with_boot_id(tx, crate::network::takeover::current_boot_id)
+}
+
+pub(super) fn permit_restored_start_with_boot_id(
+    tx: &TransactionFile,
+    boot_id: impl FnOnce() -> Result<String, InstallError>,
+) -> Result<(), InstallError> {
     if tx.restore_confirmation.is_some() {
-        let permit = layout::territory_transactions_dir()
-            .join(&tx.transaction_id)
-            .join("restored-boot-id");
-        super::rollback_util::write_file_atomic(
-            &permit,
-            crate::network::takeover::current_boot_id()?.as_bytes(),
-            0o600,
-        )?;
+        let tx_dir = super::rollback_util::ensure_transaction_dir(&tx.transaction_id)?;
+        let permit = tx_dir.join("restored-boot-id");
+        super::rollback_util::write_file_atomic(&permit, boot_id()?.as_bytes(), 0o600)?;
     }
     Ok(())
 }
@@ -335,11 +331,20 @@ pub(crate) fn permit_restored_start(tx: &TransactionFile) -> Result<(), InstallE
 /// A retry may rebuild data again; its previous permit cannot cover partial work.
 pub(super) fn revoke_restored_start(tx: &TransactionFile) -> Result<(), InstallError> {
     if tx.restore_confirmation.is_some() {
-        let directory = layout::territory_transactions_dir().join(&tx.transaction_id);
+        let directory = super::rollback_util::validate_transaction_dir(&tx.transaction_id)?;
+        match std::fs::symlink_metadata(&directory) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(InstallError::CorruptedTransaction(format!(
+                    "transaction directory {} is not a real directory",
+                    directory.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(InstallError::Io(error)),
+        }
         match std::fs::remove_file(directory.join("restored-boot-id")) {
-            Ok(()) => std::fs::File::open(directory)
-                .and_then(|file| file.sync_all())
-                .map_err(InstallError::Io)?,
+            Ok(()) => super::rollback_util::sync_directory(&directory)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(InstallError::Io(error)),
         }

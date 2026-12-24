@@ -430,13 +430,45 @@ pub(crate) async fn confirm(
         health::wait_for_startup(&options).await?;
         clear_inherited_wan_ipv4(&network.plan, &runtime.ip_command)?;
         check_confirmation_window(&network, Utc::now(), current_boot_id())?;
-        pending.phase = transaction::Phase::Finalizing;
-        pending.updated_at = Utc::now();
-        transaction::persist(root, &pending)?;
+        persist_finalizing(root, &mut pending, Utc::now())?;
         #[cfg(feature = "test-support")]
         crate::workflows::operation_control::checkpoint("network-finalizing")?;
     }
-    cleanup_recovery(root, &network, manager, false)?;
+    commit_finalizing(root, &pending, &network, manager)?;
+    println!(
+        "network: {}",
+        crate::tr!(crate::keys::TAKEOVER_CONFIRMED_LANDSCAPE_TAKEOVER)
+    );
+    Ok(())
+}
+
+fn persist_finalizing(
+    root: &InstallRoot,
+    pending: &mut transaction::TransactionFile,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), InstallError> {
+    pending.phase = transaction::Phase::Finalizing;
+    pending.touch_updated_at(now);
+    transaction::persist(root, pending)
+}
+
+fn commit_finalizing(
+    root: &InstallRoot,
+    pending: &transaction::TransactionFile,
+    network: &transaction::NetworkTakeoverTransaction,
+    manager: &dyn ServiceManager,
+) -> Result<(), InstallError> {
+    commit_finalizing_in_boot(root, pending, network, manager, current_boot_id)
+}
+
+fn commit_finalizing_in_boot(
+    root: &InstallRoot,
+    pending: &transaction::TransactionFile,
+    network: &transaction::NetworkTakeoverTransaction,
+    manager: &dyn ServiceManager,
+    boot_id: impl FnOnce() -> Result<String, InstallError>,
+) -> Result<(), InstallError> {
+    cleanup_recovery(root, network, manager, false)?;
     let bytes = std::fs::read(layout::territory_relative(&network.pending_state))
         .map_err(InstallError::Io)?;
     let mut install_state: state::InstallState =
@@ -444,15 +476,22 @@ pub(crate) async fn confirm(
             InstallError::CorruptedState(format!("pending install state is invalid: {error}"))
         })?;
     state::validate_state(&install_state)?;
+    if pending.operation == transaction::Operation::Reinit
+        && let Some(before) = &pending.systemd_before
+        && before.systemd_links.is_some()
+    {
+        before.validate_for_backend(install_state.service.manager)?;
+        let current_boot = boot_id()?;
+        if uuid::Uuid::parse_str(&current_boot).is_err() {
+            return Err(InstallError::Systemd("invalid host boot id".into()));
+        }
+        install_state.service.enabled = before.enablement().enabled_for_boot(&current_boot);
+    }
     install_state.last_transaction_id = Some(pending.transaction_id.clone());
     install_state.committed_at = Some(Utc::now());
     state::write_state(root, &install_state)?;
-    transaction::mark_phase(root, &pending, transaction::Phase::Committed)?;
+    transaction::mark_phase(root, pending, transaction::Phase::Committed)?;
     let _ = std::fs::remove_file(layout::territory_relative(&network.pending_state));
-    println!(
-        "network: {}",
-        crate::tr!(crate::keys::TAKEOVER_CONFIRMED_LANDSCAPE_TAKEOVER)
-    );
     Ok(())
 }
 
@@ -1227,5 +1266,258 @@ mod eligibility_tests {
         installed.service.manager = ServiceManagerKind::Sysvinit;
         assert!(require_existing_takeover(&root, &installed, &manager).is_err());
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn confirm_clamps_backward_wall_clock_during_finalizing_and_commit() {
+        let (_guard, temp, root) = setup();
+        let mut pending = install(&root, true, 0);
+        let future_start = Utc::now() + ChronoDuration::hours(24);
+        let awaiting_update = future_start + ChronoDuration::minutes(2);
+        pending.started_at = future_start;
+        pending.updated_at = awaiting_update;
+        pending.phase = transaction::Phase::AwaitingNetworkConfirmation;
+        transaction::begin(&root, &pending).unwrap();
+
+        let network = pending.network_takeover.clone().unwrap();
+        let pending_state: state::InstallState = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "layout_version": 2,
+            "install_root": root.install_root, "canonical_install_root": root.canonical,
+            "active_version": "1.0.0",
+            "assets": {
+                "webserver": {"architecture": "x86_64", "sha256": "a".repeat(64), "size": 1},
+                "static_archive": {"sha256": "b".repeat(64), "size": 1}
+            },
+            "initialization": {"status": "complete", "lock_present": true, "initialized_at": future_start},
+            "service": {"manager": "openrc", "registered": true, "enabled": true, "verified": true,
+                "definition_path": "service/landscape-router.service", "definition_sha256": "c".repeat(64)},
+            "last_transaction_id": null, "committed_at": null
+        }))
+        .unwrap();
+        write_pending_state(&root, &network, &pending_state).unwrap();
+
+        persist_finalizing(&root, &mut pending, Utc::now()).unwrap();
+        assert_eq!(pending.phase, transaction::Phase::Finalizing);
+        assert_eq!(pending.updated_at, awaiting_update);
+        let on_disk = transaction::find_unfinished(&root).unwrap().unwrap();
+        assert_eq!(on_disk.phase, transaction::Phase::Finalizing);
+        assert_eq!(on_disk.updated_at, awaiting_update);
+
+        let manager = crate::service::openrc::Openrc {
+            init_d_dir: temp.join("etc/init.d"),
+            rc_service: temp.join("must-not-run"),
+            rc_update: temp.join("must-not-run"),
+            resolv_conf: temp.join("resolv.conf"),
+        };
+        commit_finalizing(&root, &pending, &network, &manager).unwrap();
+        assert!(transaction::find_unfinished(&root).unwrap().is_none());
+        let committed = transaction::latest_committed_network_takeover(&root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.phase, transaction::Phase::Committed);
+        assert!(committed.updated_at >= committed.started_at);
+        assert_eq!(committed.updated_at, awaiting_update);
+        assert_eq!(
+            state::read_state()
+                .unwrap()
+                .unwrap()
+                .last_transaction_id
+                .as_deref(),
+            Some(pending.transaction_id.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn reinit_finalizing_recomputes_runtime_systemd_enablement_across_reboot_and_preserves_install()
+    {
+        use crate::service::manager::{
+            Registration, RegistrationKind, ServiceBefore, SystemdStartupLinks,
+        };
+
+        const BOOT_A: &str = "11111111-1111-4111-8111-111111111111";
+        const BOOT_B: &str = "22222222-2222-4222-8222-222222222222";
+
+        let systemd_pending_state = |root: &InstallRoot| -> state::InstallState {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "layout_version": 2,
+                "install_root": root.install_root, "canonical_install_root": root.canonical,
+                "active_version": "1.0.0",
+                "assets": {
+                    "webserver": {"architecture": "x86_64", "sha256": "a".repeat(64), "size": 1},
+                    "static_archive": {"sha256": "b".repeat(64), "size": 1}
+                },
+                "initialization": {"status": "complete", "lock_present": true, "initialized_at": Utc::now()},
+                "service": {"manager": "systemd", "registered": true, "enabled": true, "verified": true,
+                    "definition_path": "service/landscape-router.service", "definition_sha256": "c".repeat(64)},
+                "last_transaction_id": null, "committed_at": null
+            }))
+            .unwrap()
+        };
+
+        let make_reinit =
+            |root: &InstallRoot, boot_id: &str, persistent: Vec<String>, runtime: Vec<String>| {
+                let mut tx = install(root, true, 0);
+                tx.operation = transaction::Operation::Reinit;
+                tx.schema_version = 11;
+                tx.from_version = tx.target_version.take();
+                tx.target_release = None;
+                tx.no_backup = true;
+                tx.phase = transaction::Phase::Finalizing;
+                tx.network_takeover.as_mut().unwrap().boot_id = Some(boot_id.into());
+                tx.systemd_before = Some(ServiceBefore {
+                    registration: Registration {
+                        kind: RegistrationKind::Symlink,
+                        target: Some(
+                            root.canonical
+                                .join("service/landscape-router.service")
+                                .display()
+                                .to_string(),
+                        ),
+                    },
+                    enabled: !persistent.is_empty() || !runtime.is_empty(),
+                    active: true,
+                    systemd_links: Some(SystemdStartupLinks {
+                        version: 1,
+                        boot_id: boot_id.into(),
+                        persistent,
+                        runtime,
+                    }),
+                });
+                tx
+            };
+
+        let noop_manager = |temp: &Path| crate::service::openrc::Openrc {
+            init_d_dir: temp.join("etc/init.d"),
+            rc_service: temp.join("must-not-run"),
+            rc_update: temp.join("must-not-run"),
+            resolv_conf: temp.join("resolv.conf"),
+        };
+
+        // 1. Reinit with runtime-only systemd enablement: same boot keeps enabled=true,
+        //    reboot into BOOT_B recomputes enabled=false (instead of stale pending enabled=true).
+        {
+            let (_guard, temp, root) = setup();
+            let manager = noop_manager(&temp);
+            let tx = make_reinit(
+                &root,
+                BOOT_A,
+                vec![],
+                vec!["multi-user.target.wants".into()],
+            );
+            transaction::begin(&root, &tx).unwrap();
+            let network = tx.network_takeover.clone().unwrap();
+            write_pending_state(&root, &network, &systemd_pending_state(&root)).unwrap();
+
+            commit_finalizing_in_boot(&root, &tx, &network, &manager, || Ok(BOOT_A.into()))
+                .unwrap();
+            assert!(
+                state::read_state().unwrap().unwrap().service.enabled,
+                "same boot must preserve runtime-only enablement"
+            );
+            let _ = std::fs::remove_dir_all(temp);
+        }
+        {
+            let (_guard, temp, root) = setup();
+            let manager = noop_manager(&temp);
+            let tx = make_reinit(
+                &root,
+                BOOT_A,
+                vec![],
+                vec!["multi-user.target.wants".into()],
+            );
+            transaction::begin(&root, &tx).unwrap();
+            let network = tx.network_takeover.clone().unwrap();
+            write_pending_state(&root, &network, &systemd_pending_state(&root)).unwrap();
+
+            commit_finalizing_in_boot(&root, &tx, &network, &manager, || Ok(BOOT_B.into()))
+                .unwrap();
+            assert!(
+                !state::read_state().unwrap().unwrap().service.enabled,
+                "reboot after Finalizing must clear expired runtime-only systemd enablement"
+            );
+            let _ = std::fs::remove_dir_all(temp);
+        }
+        // Invalid host boot_id must fail closed rather than committing stale enablement.
+        {
+            let (_guard, temp, root) = setup();
+            let manager = noop_manager(&temp);
+            let tx = make_reinit(
+                &root,
+                BOOT_A,
+                vec![],
+                vec!["multi-user.target.wants".into()],
+            );
+            transaction::begin(&root, &tx).unwrap();
+            let network = tx.network_takeover.clone().unwrap();
+            write_pending_state(&root, &network, &systemd_pending_state(&root)).unwrap();
+
+            assert!(matches!(
+                commit_finalizing_in_boot(&root, &tx, &network, &manager, || Ok(
+                    "not-a-uuid".into()
+                )),
+                Err(InstallError::Systemd(_))
+            ));
+            assert!(state::read_state().unwrap().is_none());
+            let _ = std::fs::remove_dir_all(temp);
+        }
+
+        // 2. Reinit with persistent systemd link still commits enabled=true after reboot.
+        {
+            let (_guard, temp, root) = setup();
+            let manager = noop_manager(&temp);
+            let tx = make_reinit(
+                &root,
+                BOOT_A,
+                vec!["multi-user.target.wants".into()],
+                vec![],
+            );
+            transaction::begin(&root, &tx).unwrap();
+            let network = tx.network_takeover.clone().unwrap();
+            write_pending_state(&root, &network, &systemd_pending_state(&root)).unwrap();
+
+            commit_finalizing_in_boot(&root, &tx, &network, &manager, || Ok(BOOT_B.into()))
+                .unwrap();
+            assert!(
+                state::read_state().unwrap().unwrap().service.enabled,
+                "persistent systemd link must remain enabled across reboot"
+            );
+            let _ = std::fs::remove_dir_all(temp);
+        }
+
+        // 3. First-install finalization preserves installed enablement (enabled=true) even when
+        //    systemd_before captured an absent/disabled pre-install state.
+        {
+            let (_guard, temp, root) = setup();
+            let manager = noop_manager(&temp);
+            let mut tx = install(&root, true, 0);
+            tx.phase = transaction::Phase::Finalizing;
+            tx.systemd_before = Some(ServiceBefore {
+                registration: Registration {
+                    kind: RegistrationKind::Missing,
+                    target: None,
+                },
+                enabled: false,
+                active: false,
+                systemd_links: Some(SystemdStartupLinks {
+                    version: 1,
+                    boot_id: BOOT_A.into(),
+                    persistent: vec![],
+                    runtime: vec![],
+                }),
+            });
+            transaction::begin(&root, &tx).unwrap();
+            let network = tx.network_takeover.clone().unwrap();
+            write_pending_state(&root, &network, &systemd_pending_state(&root)).unwrap();
+
+            commit_finalizing_in_boot(&root, &tx, &network, &manager, || Ok(BOOT_B.into()))
+                .unwrap();
+            assert!(
+                state::read_state().unwrap().unwrap().service.enabled,
+                "first-install finalization must preserve installed enablement semantics"
+            );
+            let _ = std::fs::remove_dir_all(temp);
+        }
     }
 }

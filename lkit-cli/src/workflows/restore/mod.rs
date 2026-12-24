@@ -94,8 +94,9 @@ pub(crate) fn prepare_restore(
     let (bytes, sha256) = resolve_target_backup(root, args)?;
     let metadata = verify_lkb(&bytes)?;
     check_architecture(state, &metadata)?;
-    pipeline::parse_stable_version(&metadata.landscape_version)
+    let target_version = pipeline::parse_stable_version(&metadata.landscape_version)
         .map_err(|error| InstallError::InvalidBackup(format!("invalid backup version: {error}")))?;
+    rollback_util::validate_release_target_dir(root, &target_version.to_string())?;
     Ok(PreparedRestore {
         bytes,
         sha256,
@@ -213,8 +214,14 @@ async fn restore_prepared<P: DocsProbe>(
     rollback_util::write_state_snapshot(root, &transaction.transaction_id, state)?;
     confirmation::prepare_data_recovery(root, &transaction)?;
 
-    // 停止服务前完成安全解包与完整内容校验(必需条目、权限 0700/0600):
-    // 解包失败时服务与现场均未改变,事务直接标记 failed。
+    // 停止服务前校验目标 release 路径不是文件/符号链接,并完成安全解包与完整内容校验:
+    // 任一步失败时服务与现场均未改变,事务直接标记 failed。
+    if let Err(error) =
+        rollback_util::validate_release_target_dir(root, &target_version.to_string())
+    {
+        let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
+        return Err(error);
+    }
     let restore_dir = tx_dir.join("restore");
     let _ = std::fs::remove_dir_all(&restore_dir);
     if let Err(error) = extract_lkb(&bytes, &restore_dir) {
@@ -310,14 +317,8 @@ async fn restore_prepared<P: DocsProbe>(
         let new_state =
             build_restore_state(root, state, &transaction, &metadata, &restore_dir, unit_sha)?;
         if let Some(runtime) = runtime {
-            transaction
-                .restore_confirmation
-                .as_mut()
-                .unwrap()
-                .confirmation_deadline = confirmation::deadline(runtime)?;
-            confirmation::write_pending(&transaction, &new_state)?;
-            super::transaction::persist(root, &transaction)?;
-            super::transaction::mark_phase(root, &transaction, Phase::AwaitingNetworkConfirmation)?;
+            let refreshed_deadline = confirmation::deadline(runtime)?;
+            publish_awaiting_confirmation(root, &mut transaction, &new_state, refreshed_deadline)?;
             #[cfg(feature = "test-support")]
             control::checkpoint("restore-awaiting")?;
             return Ok(());
@@ -399,6 +400,26 @@ async fn restore_prepared<P: DocsProbe>(
             Err(error)
         }
     }
+}
+
+/// 原子发布刷新后的恢复确认截止时间与 `awaiting_network_confirmation` 阶段。
+/// 必须在单次 `mark_phase()` 写盘中同时提交确认元数据与目标阶段，不得用持有旧
+/// `preparing` 阶段的句柄先调用 `persist()` 导致磁盘阶段回退。
+pub(super) fn publish_awaiting_confirmation(
+    root: &InstallRoot,
+    transaction: &mut TransactionFile,
+    new_state: &InstallState,
+    refreshed_deadline: chrono::DateTime<chrono::Utc>,
+) -> Result<(), InstallError> {
+    transaction
+        .restore_confirmation
+        .as_mut()
+        .ok_or_else(|| InstallError::CorruptedTransaction("missing restore confirmation".into()))?
+        .confirmation_deadline = refreshed_deadline;
+    confirmation::write_pending(transaction, new_state)?;
+    super::transaction::mark_phase(root, transaction, Phase::AwaitingNetworkConfirmation)?;
+    transaction.phase = Phase::AwaitingNetworkConfirmation;
+    Ok(())
 }
 
 /// 交互模式确认当前版本、目标版本、备份 ID 和 minimal scope 的数据损失;
