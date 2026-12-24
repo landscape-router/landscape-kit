@@ -72,6 +72,8 @@ mirror::pacman::tests
 mirror::apk::tests
 mirror::apk::apply_tests
 mirror::availability::tests
+proxy::tests
+release::repository::download::tests
 software::docker::tests::apt_source_file
 software::docker::tests::dnf_repo_file
 software::docker::tests::apt_arch_maps_common_architectures
