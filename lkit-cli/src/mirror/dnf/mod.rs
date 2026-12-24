@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use parse::{already_target, rewrite};
+use parse::{already_target, count_skipped_repositories, rewrite};
 
 use super::backend::SourcesBackend;
 use super::common;
@@ -107,7 +107,10 @@ fn apply(family: &Family, mirror: MirrorName) -> Result<ApplyReport, MirrorError
                 skipped_repositories += rewritten.skipped_repositories;
                 rewrites.push((file.clone(), rewritten.content));
             }
-            None => already_matched |= already_target(&original, *family, mirror),
+            None => {
+                skipped_repositories += count_skipped_repositories(&original);
+                already_matched |= already_target(&original, *family, mirror);
+            }
         }
     }
     if rewrites.is_empty() && already_matched {
@@ -306,7 +309,8 @@ mod apply_tests {
         let temp = temp_root("dnf-unknown-only");
         let content = concat!(
             "[custom]\n",
-            "baseurl=https://repo.internal.example.com/rockylinux/$releasever/BaseOS/$basearch/os/\n",
+            "mirrorlist=https://mirrors.internal.example.com/mirrorlist\n",
+            "#baseurl=https://repo.internal.example.com/rockylinux/$releasever/BaseOS/$basearch/os/\n",
         );
         let repo = repo_file(&temp, content);
         let _guard = paths_guard(&temp, repo.parent().unwrap());
@@ -314,6 +318,104 @@ mod apply_tests {
         assert!(apply(&host.family, MirrorName::Tuna).is_err());
         assert_eq!(fs::read_to_string(&repo).unwrap(), content);
         assert!(!temp.join("var/lib/lkit/mirror-backup/rocky").exists());
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn stock_official_is_noop_and_third_party_repo_with_metalink_stays_untouched() {
+        let temp = temp_root("dnf-official-and-third-party");
+        let stock_rocky = concat!(
+            "[baseos]\n",
+            "mirrorlist = https://mirrorlist.rockylinux.org/mirrorlist?repo=baseos-$releasever\n",
+            "#baseurl = http://dl.rockylinux.org/$contentdir/$releasever/BaseOS/$basearch/os/\n",
+        );
+        let third_party = concat!(
+            "[docker-ce-stable]\n",
+            "metalink=https://download.docker.com/linux/centos/metalink\n",
+            "#baseurl=https://download.docker.com/linux/centos/$releasever/$basearch/stable",
+        );
+        let rocky = repo_file(&temp, stock_rocky);
+        let docker = rocky.parent().unwrap().join("docker-ce.repo");
+        fs::write(&docker, third_party).unwrap();
+        let _guard = paths_guard(&temp, rocky.parent().unwrap());
+
+        let noop = apply(&Family::Rocky, MirrorName::Official).unwrap();
+        assert_eq!(noop.changed_files, 0);
+        assert!(noop.backup_path.is_none());
+        assert_eq!(fs::read_to_string(&rocky).unwrap(), stock_rocky);
+        assert_eq!(fs::read_to_string(&docker).unwrap(), third_party);
+
+        let report = apply(&Family::Rocky, MirrorName::Ustc).unwrap();
+        assert_eq!(report.changed_files, 1);
+        assert_eq!(fs::read_to_string(&docker).unwrap(), third_party);
+        assert!(
+            fs::read_to_string(&rocky)
+                .unwrap()
+                .contains("baseurl = http://mirrors.ustc.edu.cn/rockylinux/")
+        );
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn counts_skipped_repositories_across_files_and_preserves_third_party_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = temp_root("dnf-multi-file-skipped-and-symlink");
+        let stock_rocky = concat!(
+            "[baseos]\n",
+            "mirrorlist=https://mirrorlist.rockylinux.org/mirrorlist?repo=baseos-$releasever\n",
+            "#baseurl=http://dl.rockylinux.org/$contentdir/$releasever/BaseOS/$basearch/os/\n",
+        );
+        let extras_without_baseurl = concat!(
+            "[extras]\n",
+            "mirrorlist=https://mirrorlist.rockylinux.org/mirrorlist?repo=extras-$releasever\n",
+        );
+        let external_third_party = temp.join("opt/vendor/custom.repo");
+        fs::create_dir_all(external_third_party.parent().unwrap()).unwrap();
+        let custom_content = "[custom]\nbaseurl=https://packages.vendor.example/rpm/\n";
+        fs::write(&external_third_party, custom_content).unwrap();
+
+        let rocky = repo_file(&temp, stock_rocky);
+        let repos_dir = rocky.parent().unwrap();
+        fs::write(repos_dir.join("extras.repo"), extras_without_baseurl).unwrap();
+        let custom_link = repos_dir.join("custom.repo");
+        symlink(&external_third_party, &custom_link).unwrap();
+
+        let _guard = paths_guard(&temp, repos_dir);
+
+        // Simulated write failure rolls back without replacing the untouched symlink.
+        let blocker = repos_dir.join(format!(".lkit-mirror-{}.tmp", std::process::id()));
+        fs::write(&blocker, "blocker").unwrap();
+        assert!(apply(&Family::Rocky, MirrorName::Tuna).is_err());
+        fs::remove_file(&blocker).unwrap();
+        assert!(
+            fs::symlink_metadata(&custom_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&rocky).unwrap(), stock_rocky);
+
+        let report = apply(&Family::Rocky, MirrorName::Tuna).unwrap();
+        assert_eq!(report.changed_files, 1);
+        assert_eq!(report.skipped_repositories, 1);
+        assert!(
+            fs::symlink_metadata(&custom_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        restore(&Family::Rocky).unwrap();
+        assert!(
+            fs::symlink_metadata(&custom_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "restore must preserve surviving third-party .repo symlinks"
+        );
+        assert_eq!(fs::read_to_string(&custom_link).unwrap(), custom_content);
+        assert_eq!(fs::read_to_string(&rocky).unwrap(), stock_rocky);
         let _ = fs::remove_dir_all(&temp);
     }
 }

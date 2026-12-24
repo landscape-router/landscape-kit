@@ -141,10 +141,14 @@ apt 换源先按源文件格式（one-line `sources.list` 与 deb822 `*.sources`
 - 只有检测不到代号（Debian/Ubuntu 的 os-release 缺 `VERSION`/`VERSION_CODENAME`）
   这种极端情况才保留 "没有可识别的官方软件源" 错误。
 
-dnf/yum 按仓库块（`[section]`）解析：
+dnf/yum 按仓库块（`[section]`，支持首行 UTF-8 BOM 与节头行尾 `#`/`;` 注释）解析：
 
-- 只转换包含 `baseurl=`（含被注释的 `# baseurl=`）的块：解注释并重写官方主机，
-  同时把 `mirrorlist=`/`metalink=` 行注释掉（前缀 `#lkit-mirror: `）；
+- 活动 `baseurl`（含缩进多行续行与可选成对单/双引号，重复键以最后一个赋值为准）严格优先于被注释的
+  `#baseurl`：含活动 `baseurl` 的节只按最终生效的活动 `baseurl` 判定与改写，绝不解注释该节中的
+  `#baseurl`，也不改动被覆盖的早期 `baseurl`；仅在无活动 `baseurl` 时才考察被注释的 `#baseurl`，并在
+  命中官方或已识别公共镜像主机+锚定路径（或已指向所选非 `official` 镜像）时从第 0 列解注释输出；改写时
+  同时把该块中活动的 `mirrorlist`/`metalink`（及其缩进续行）注释掉（前缀 `#lkit-mirror: `）；`baseurl`、
+  `mirrorlist` 与 `metalink` 的 `=` 两侧支持可选水平空白，保留原键名空白、外层引号与文件末尾换行形态；
 - Fedora：`download.fedoraproject.org/pub/fedora` 与 `.../pub/epel` 映射到镜像；
   原生模板中的 `download.example/pub/fedora` 在禁用 metalink 前解析为所选镜像，
   选择 `official` 时解析为规范官方主机，不留下无法使用的占位地址；
@@ -152,14 +156,19 @@ dnf/yum 按仓库块（`[section]`）解析：
   `/etc/yum.repos.d/` 不存在也能处理 vendor 仓库；只读目录写入失败会报错，不重挂载
   或强制覆盖权限。vendor 文件受发行版包管理，升级后应复查镜像配置；
 - Rocky：`dl.rockylinux.org/$contentdir`；AlmaLinux：`repo.almalinux.org/almalinux`；
-- 没有 `baseurl=` 的仓库块原样保留并计入跳过统计，避免把仓库改成空配置；
-- 自定义主机 URL 不受影响；已识别的十一个公共镜像（USTC、腾讯云、华为云、阿里云、
-  NJU、SJTU、ZJU、LZU、HUST、BFSU、TUNA）之间可互转，选择其中一个时其余镜像的
-  URL 一并替换为所选镜像。
+  无活动 `baseurl`、同时具备非空 `mirrorlist`/`metalink` 与官方 `#baseurl` 的原生活动节已视为处于
+  `official` 状态，选择 `official` 时为 no-op；
+- 全部受管 `.repo` 文件的活动 `[section]` 中没有 `baseurl` 的仓库块原样保留并计入跳过统计，避免把
+  仓库改成空配置；被注释的 `# [section]` 禁用块原样保留且不计入跳过统计；
+- 第三方或自定义主机的仓库块（以及重写块中不匹配的第三方 `#baseurl` 行）字节级原样
+  保留，既不解注释其 `#baseurl`，也不注释其 `mirrorlist`/`metalink`；已识别的十一个
+  公共镜像（USTC、腾讯云、华为云、阿里云、NJU、SJTU、ZJU、LZU、HUST、BFSU、TUNA）
+  之间可互转，选择其中一个时其余镜像的 URL 一并替换为所选镜像。
 
 pacman 直接生成新的 `mirrorlist`：注释头说明来源，随后是单个选中的
 `Server = https://<镜像>/archlinux/$repo/os/$arch`（官方源使用
-`geo.mirror.pkgbuild.com`）。
+`geo.mirror.pkgbuild.com`）。当前 `mirrorlist` 字节内容已与目标镜像生成结果一致时视为
+no-op，不重写文件也不覆盖已有备份。
 
 apk 逐行改写已启用的 `http(s)://<已识别主机>/alpine/...`，目标统一使用 HTTPS。
 官方主机为 `dl-cdn.alpinelinux.org` 或 `dl-1` 至 `dl-5.alpinelinux.org`，公共镜像主机
@@ -177,9 +186,13 @@ apk 逐行改写已启用的 `http(s)://<已识别主机>/alpine/...`，目标�
 
 执行换源前把受管源文件备份到 `/var/lib/lkit/mirror-backup/<family>/`（保留相对路径），
 成功后才修改正式文件。每次实际修改都会覆盖上一份备份；no-op（已在目标状态）不会
-触碰已有的备份，因此重复执行同一目标不会丢掉上一次保存的原源。
+触碰已有的备份，因此重复执行同一目标不会丢掉上一次保存的原源。写入源文件与从备份
+写回均通过目标文件同目录下的唯一临时文件完成：显式设置原文件权限位（不受进程
+`umask` 影响，新建文件默认 `0644`）、执行文件 `fsync`、原子 `rename` 并同步父目录，
+出错时清理临时文件；从备份恢复时若目标内容与权限未变化则跳过写入，若目标为存活符号
+链接则原子写回其指向的真实文件以保留符号链接。
 
-`--restore` 把备份的文件按原路径写回并删除备份目录。没有备份时返回错误提示先执行换源。
+`--restore` 把备份的文件按原路径原子写回并删除备份目录。没有备份时返回错误提示先执行换源。
 `--show` 打印当前受管源文件的路径与内容，`--list` 列出当前发行版可用的镜像。
 
 ## 权限与确认

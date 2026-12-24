@@ -64,27 +64,28 @@ fn backup() -> Result<PathBuf, MirrorError> {
     Ok(dir)
 }
 
-/// 把 pacman mirrorlist 切换到指定镜像。写入失败时从备份回滚。
+/// 把 pacman mirrorlist 切换到指定镜像。已在目标镜像时视为 no-op；写入失败时从备份回滚。
 fn apply(mirror: MirrorName) -> Result<ApplyReport, MirrorError> {
-    if !paths().pacman_mirrorlist.is_file() {
+    let path = &paths().pacman_mirrorlist;
+    if !path.is_file() {
         return Err(MirrorError::Message(crate::tr!(
             crate::keys::mirror::MIRROR_NO_SOURCE_FILES
         )));
     }
+    let original = fs::read(path)?;
+    let target = mirrorlist_content(mirror);
+    if original == target.as_bytes() {
+        return Ok(ApplyReport::default());
+    }
     let backup_path = backup()?;
-    if let Err(error) =
-        common::write_atomic(&paths().pacman_mirrorlist, &mirrorlist_content(mirror))
-    {
+    if let Err(error) = common::write_atomic(path, &target) {
         let _ = common::rollback(&backup_path);
         return Err(error);
     }
     Ok(ApplyReport {
         changed_files: 1,
-        skipped_repositories: 0,
         backup_path: Some(backup_path),
-        fallback: None,
-        cdrom_commented: 0,
-        unrecognized_lines: 0,
+        ..ApplyReport::default()
     })
 }
 
@@ -178,5 +179,98 @@ mod tests {
             assert_eq!(content.matches("Server = ").count(), 1);
             assert!(content.starts_with('#'));
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn apply_repeat_noop_and_restore_preserve_backup_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::mirror::{MirrorPaths, test_support::TestPathsGuard};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "lkit-pacman-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/pacman.d")).unwrap();
+        let _guard = TestPathsGuard::set(MirrorPaths {
+            pacman_mirrorlist: root.join("etc/pacman.d/mirrorlist"),
+            backup_root: root.join("var/lib/lkit/mirror-backup"),
+            restore_root: root.clone(),
+            os_release: root.join("etc/os-release"),
+            allow_non_root: true,
+            skip_refresh: true,
+            ..MirrorPaths::production()
+        });
+
+        assert!(PacmanBackend.show().is_err());
+        assert!(PacmanBackend.apply(MirrorName::Ustc, false, true).is_err());
+        assert!(PacmanBackend.restore().is_err());
+
+        let path = &paths().pacman_mirrorlist;
+        let original = "## Arch Linux repository mirrorlist\nServer = https://mirror.example.org/archlinux/$repo/os/$arch\n";
+        fs::write(path, original).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let first = PacmanBackend.apply(MirrorName::Ustc, false, true).unwrap();
+        assert_eq!(first.changed_files, 1);
+        let backup = first.backup_path.expect("first apply creates a backup");
+        let backed_up_file = backup.join("etc/pacman.d/mirrorlist");
+        assert_eq!(fs::read_to_string(&backed_up_file).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            mirrorlist_content(MirrorName::Ustc)
+        );
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+        assert!(
+            PacmanBackend
+                .show()
+                .unwrap()
+                .contains("Server = https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch")
+        );
+
+        let repeat = PacmanBackend.apply(MirrorName::Ustc, false, true).unwrap();
+        assert_eq!(repeat, ApplyReport::default());
+        assert_eq!(
+            fs::read_to_string(&backed_up_file).unwrap(),
+            original,
+            "repeated same-mirror apply must not overwrite the original backup"
+        );
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+
+        PacmanBackend.restore().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+        assert!(!backup_dir(Family::Arch).exists());
+        assert!(PacmanBackend.restore().is_err());
+
+        // Legacy mirrorlist containing non-UTF-8 bytes in comments can still be backed up,
+        // replaced, and restored byte-for-byte.
+        let legacy_non_utf8 =
+            b"# Mirror in M\xfcnchen\nServer = https://mirror.example.org/archlinux/$repo/os/$arch\n";
+        fs::write(path, legacy_non_utf8).unwrap();
+        let report = PacmanBackend.apply(MirrorName::Tuna, false, true).unwrap();
+        assert_eq!(report.changed_files, 1);
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            mirrorlist_content(MirrorName::Tuna)
+        );
+        PacmanBackend.restore().unwrap();
+        assert_eq!(fs::read(path).unwrap(), legacy_non_utf8);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
