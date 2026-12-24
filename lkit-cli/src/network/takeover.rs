@@ -537,6 +537,13 @@ pub(crate) async fn rollback(
         )));
     }
     let health = runtime.health_options()?;
+    if pending.operation == transaction::Operation::Install && pending.schema_version == 12 {
+        crate::workflows::install::native::validate_rollback_preconditions(
+            root,
+            &pending,
+            runtime.service_manager.as_ref(),
+        )?;
+    }
     transaction::mark_phase(root, &pending, transaction::Phase::RollingBack)?;
     #[cfg(feature = "test-support")]
     crate::workflows::operation_control::checkpoint("network-rolling-back")?;
@@ -825,6 +832,160 @@ mod tests {
         std::fs::write(&config, b"SELINUX=disabled\n").unwrap();
         assert!(!selinux_enabled(&dir.join("missing"), &config).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn foreign_registration_conflict_blocks_rollback_before_advancing_phase() {
+        use crate::service::host_network::TestInitManager;
+        use crate::service::manager::{
+            ManagedService, Registration, RegistrationKind, ServiceBefore,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "lkit-takeover-rollback-precheck-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let _guard = layout::test_territory(&dir.join("territory"));
+        let root = crate::deployment::root::normalize_install_root(&dir.join("landscape")).unwrap();
+        let etc = dir.join("etc");
+        let init = etc.join("init.d");
+        std::fs::create_dir_all(&init).unwrap();
+
+        let manager =
+            TestInitManager::new(crate::service::manager::ServiceManagerKind::Openrc, &etc);
+
+        let version = semver::Version::new(1, 0, 0);
+        let mut tx = transaction::TransactionFile::new_install(&root, &version).unwrap();
+        tx.schema_version = 12;
+        tx.systemd_before = Some(ServiceBefore {
+            registration: Registration {
+                kind: RegistrationKind::Missing,
+                target: None,
+            },
+            enabled: false,
+            active: false,
+            systemd_links: None,
+        });
+        tx.network_takeover = Some(transaction::NetworkTakeoverTransaction {
+            boot_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            plan: NetworkPlan {
+                mode: NetworkMode::WanDhcp { wan: "eth0".into() },
+                selected_macs: vec![super::super::config::SelectedInterface {
+                    name: "eth0".into(),
+                    mac: "52:54:00:00:00:01".into(),
+                }],
+            },
+            host_services: Vec::new(),
+            network_manager: Some(Vec::new()),
+            management_bridge_was_absent: false,
+            preserve_startup_links: true,
+            confirmation_deadline: Utc::now() + chrono::Duration::minutes(3),
+            rollback_service: format!("lkit-network-{}-rollback.service", tx.transaction_id),
+            rollback_timer: format!("lkit-network-{}-rollback.timer", tx.transaction_id),
+            boot_rollback_service: format!(
+                "lkit-network-{}-boot-rollback.service",
+                tx.transaction_id
+            ),
+            recovery_binary: "service/lkit-network-recovery".into(),
+            pending_state: format!(
+                "transactions/{}/pending-install-state.json",
+                tx.transaction_id
+            ),
+        });
+        transaction::begin(&root, &tx).unwrap();
+        let tx_dir = layout::territory_transactions_dir().join(&tx.transaction_id);
+        std::fs::create_dir_all(tx_dir.join("before")).unwrap();
+        std::fs::write(
+            tx_dir.join("install-preimage.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "transaction_id": tx.transaction_id,
+                "root": tx.canonical_install_root,
+                "backend": "openrc",
+                "directories": [null, null, null]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        tx.phase = transaction::Phase::AwaitingNetworkConfirmation;
+        transaction::persist(&root, &tx).unwrap();
+
+        // 1. Foreign service acquiring `/etc/init.d/landscape-router.service` and running:
+        // rollback must reject BEFORE persisting RollingBack or calling stop().
+        std::fs::write(init.join("landscape-router.service"), b"foreign-service").unwrap();
+        manager.set_managed_active(ManagedService::LandscapeRouter, true);
+
+        let runtime = InstallRuntime::with_test_manager(Box::new(manager));
+
+        let err = rollback(&root, &runtime, false).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("foreign Landscape service registration"),
+            "unexpected error: {err}"
+        );
+
+        let persisted = transaction::find_unfinished(&root).unwrap().unwrap();
+        assert_eq!(
+            persisted.phase,
+            transaction::Phase::AwaitingNetworkConfirmation
+        );
+        let manager = runtime
+            .service_manager
+            .as_any()
+            .downcast_ref::<TestInitManager>()
+            .unwrap();
+        assert!(manager.is_active(ManagedService::LandscapeRouter).unwrap());
+        assert!(manager.lifecycle_calls().is_empty());
+
+        // 2. Active SysVinit router with a dangling registration symlink (missing origin script):
+        // network rollback must ALSO reject BEFORE persisting RollingBack (preserving confirmation window).
+        let sysv_etc = dir.join("sysv-etc");
+        let sysv_init = sysv_etc.join("init.d");
+        std::fs::create_dir_all(&sysv_init).unwrap();
+        let sysv_manager = TestInitManager::new(
+            crate::service::manager::ServiceManagerKind::Sysvinit,
+            &sysv_etc,
+        );
+        let origin = root.canonical.join("service/landscape-router.service");
+        std::os::unix::fs::symlink(&origin, sysv_init.join("landscape-router.service")).unwrap();
+        assert!(!origin.exists());
+        sysv_manager.set_managed_active(ManagedService::LandscapeRouter, true);
+        std::fs::write(
+            tx_dir.join("install-preimage.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "transaction_id": tx.transaction_id,
+                "root": tx.canonical_install_root,
+                "backend": "sysvinit",
+                "directories": [null, null, null]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let sysv_runtime = InstallRuntime::with_test_manager(Box::new(sysv_manager));
+        let err = rollback(&root, &sysv_runtime, false).await.unwrap_err();
+        assert!(
+            err.to_string().contains("live Landscape router process"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            transaction::find_unfinished(&root).unwrap().unwrap().phase,
+            transaction::Phase::AwaitingNetworkConfirmation
+        );
+        let sysv_manager = sysv_runtime
+            .service_manager
+            .as_any()
+            .downcast_ref::<TestInitManager>()
+            .unwrap();
+        assert!(
+            sysv_manager
+                .is_active(ManagedService::LandscapeRouter)
+                .unwrap()
+        );
+        assert!(sysv_manager.lifecycle_calls().is_empty());
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

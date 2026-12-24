@@ -84,6 +84,31 @@ impl InstallRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_manager(
+        service_manager: Box<dyn ServiceManager + Send + Sync>,
+    ) -> Self {
+        Self {
+            allow_non_root: true,
+            preflight: PreflightPolicy::Skip,
+            prepare_bpffs: false,
+            managed_uid: 0,
+            os_release_path: PathBuf::from("/nonexistent/os-release"),
+            sys_class_net: PathBuf::from("/nonexistent/sys/class/net"),
+            ip_command: PathBuf::from("/nonexistent/ip"),
+            selinux_fs_path: PathBuf::from("/nonexistent/selinux"),
+            selinux_config_path: PathBuf::from("/nonexistent/selinux-config"),
+            network_confirm_timeout: Duration::from_secs(600),
+            test_runtime_path: None,
+            service_manager,
+            export_base_url: "https://127.0.0.1:6443".into(),
+            health_base_url: "https://127.0.0.1:6443".into(),
+            health_ports: Vec::new(),
+            startup_timeout: Duration::from_millis(100),
+            stable_duration: Duration::ZERO,
+        }
+    }
+
     pub(crate) fn health_options(&self) -> Result<HealthOptions<HttpsDocsProbe>, InstallError> {
         Ok(HealthOptions {
             docs: HttpsDocsProbe::new(&self.health_base_url)?,

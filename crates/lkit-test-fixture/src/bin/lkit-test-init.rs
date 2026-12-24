@@ -112,27 +112,112 @@ fn rc_service(config: &InitFixtureConfig, args: &[String]) -> Result<ExitCode> {
 fn parse_command(script: &Path) -> Result<(PathBuf, Vec<String>)> {
     let content = std::fs::read_to_string(script)
         .with_context(|| format!("read init script {}", script.display()))?;
+    parse_command_content(&content)
+}
+
+pub fn parse_command_content(content: &str) -> Result<(PathBuf, Vec<String>)> {
     let command =
-        extract_quoted(&content, "command=").context("init script must declare command=")?;
-    let command_args = extract_quoted(&content, "command_args=")
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+        extract_assignment(content, "command=")?.context("init script must declare command=")?;
+    let command_args = match extract_assignment(content, "command_args=")? {
+        Some(raw) => parse_shell_words(&raw)?,
+        None => Vec::new(),
+    };
     Ok((PathBuf::from(command), command_args))
 }
 
-fn extract_quoted(content: &str, key: &str) -> Option<String> {
-    let line = content
-        .lines()
-        .find(|line| line.trim_start().starts_with(key))?;
-    let value = line.trim_start().trim_start_matches(key);
-    let value = value.trim();
-    if let Some(inner) = value.strip_prefix('"') {
-        inner.strip_suffix('"').map(str::to_string)
-    } else {
-        Some(value.to_string())
+fn extract_assignment(content: &str, key: &str) -> Result<Option<String>> {
+    let mut matched: Option<String> = None;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix(key) else {
+            continue;
+        };
+        let value = rest.trim();
+        let decoded = if value.is_empty() {
+            String::new()
+        } else {
+            let mut words = parse_shell_words(value)?;
+            anyhow::ensure!(
+                words.len() == 1,
+                "expected a single shell word in {key} assignment, got {value}"
+            );
+            words.pop().unwrap()
+        };
+        if let Some(prev) = &matched {
+            anyhow::ensure!(
+                prev == &decoded,
+                "conflicting duplicate {key} assignment in init script"
+            );
+        } else {
+            matched = Some(decoded);
+        }
     }
+    Ok(matched)
+}
+
+fn parse_shell_words(input: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_ascii_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            '#' if !in_word => break,
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => current.push(c),
+                        None => anyhow::bail!("unterminated single quote in {input}"),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => {
+                            let escaped = chars
+                                .next()
+                                .context("unterminated escape in double quotes")?;
+                            if matches!(escaped, '$' | '`' | '"' | '\\' | '\n') {
+                                current.push(escaped);
+                            } else {
+                                current.push('\\');
+                                current.push(escaped);
+                            }
+                        }
+                        Some(c) => current.push(c),
+                        None => anyhow::bail!("unterminated double quote in {input}"),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                let escaped = chars.next().context("dangling backslash")?;
+                current.push(escaped);
+            }
+            c => {
+                in_word = true;
+                current.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    Ok(words)
 }
 
 fn spawn_background(command: &Path, command_args: &[String]) -> Result<u32> {

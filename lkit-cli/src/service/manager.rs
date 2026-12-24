@@ -255,6 +255,14 @@ pub(crate) trait ServiceManager: Send + Sync {
 
     fn main_pid(&self, service: ManagedService) -> Result<u32, InstallError>;
 
+    /// Whether a managed router process for `canonical_root` is currently alive
+    /// independently of init registration files. All production backends
+    /// (`Systemd`, `Openrc`, `Sysvinit`) inspect `/proc`; in-process test
+    /// doubles override or default to `Ok(false)` to stay host-isolated.
+    fn has_live_router_process(&self, _canonical_root: &Path) -> Result<bool, InstallError> {
+        Ok(false)
+    }
+
     /// 恢复注册与 enabled/active 状态(失败回滚用)。默认实现:
     /// 先恢复注册,再按事务前 active 事实启动或停止。
     fn restore_before(

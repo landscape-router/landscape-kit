@@ -146,6 +146,10 @@ impl ServiceManager for Sysvinit {
             })
     }
 
+    fn has_live_router_process(&self, canonical_root: &Path) -> Result<bool, InstallError> {
+        super::process::has_live_router_process(canonical_root)
+    }
+
     fn restore_registration(
         &self,
         service: ManagedService,
@@ -205,26 +209,257 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn render_router_script(canonical_root: &Path) -> String {
+    let root = canonical_root.display().to_string();
+    let quoted_root = shell_quote(&root);
+    let cmdline_root = shell_quote(&root.replace('\n', "\x01"));
+    let exec = shell_quote(&format!("{root}/current/landscape-webserver"));
+    let data_dir = shell_quote(&format!("{root}/data"));
+    let web_dir = shell_quote(&format!("{root}/current/static"));
     format!(
-        "#!/bin/sh\n### BEGIN INIT INFO\n# Provides:          landscape-router\n# Required-Start:    $network\n# Required-Stop:     $network\n# Should-Start:      lkit\n# Should-Stop:       lkit\n# Default-Start:     2 3 4 5\n# Default-Stop:      0 1 6\n# Description:       Landscape webserver reverse proxy\n### END INIT INFO\n\ncase \"$1\" in\n  start)\n    /usr/local/bin/lkit network startup-check || exit 1\n    start-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background \\\n      --exec {}/current/landscape-webserver -- --config-dir {}/data --web {}/current/static\n    ;;\n  stop)\n    start-stop-daemon --stop --pidfile /run/landscape-router.pid\n    ;;\n  restart)\n    sh \"$0\" stop\n    sh \"$0\" start\n    ;;\n  *)\n    echo \"Usage: $0 {{start|stop|restart}}\" >&2\n    exit 1\n    ;;\nesac\n",
-        shell_quote(&canonical_root.display().to_string()),
-        shell_quote(&canonical_root.display().to_string()),
-        shell_quote(&canonical_root.display().to_string()),
+        r#"#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          landscape-router
+# Required-Start:    $network
+# Required-Stop:     $network
+# Should-Start:      lkit
+# Should-Stop:       lkit
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Description:       Landscape webserver reverse proxy
+### END INIT INFO
+
+case "$1" in
+  start)
+    /usr/local/bin/lkit network startup-check || exit 1
+    start-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background \
+      --exec {exec} -- --config-dir {data_dir} --web {web_dir}
+    ;;
+  stop)
+    _pf='/run/landscape-router.pid'
+    if [ ! -e "${{_pf}}" ] && [ ! -L "${{_pf}}" ]; then
+      exit 0
+    fi
+    if [ -L "${{_pf}}" ] && [ ! -e "${{_pf}}" ]; then
+      rm -f "${{_pf}}" || exit 1
+      exit 0
+    fi
+    if [ -L "${{_pf}}" ]; then
+      exit 1
+    fi
+    if [ ! -f "${{_pf}}" ]; then
+      rm -f "${{_pf}}" || exit 1
+      exit 0
+    fi
+    if [ ! -r "${{_pf}}" ]; then
+      exit 1
+    fi
+    _pid=''
+    IFS= read -r _pid < "${{_pf}}" 2>/dev/null || [ -n "${{_pid}}" ] || true
+    case "${{_pid}}" in
+      ''|0*|*[!0-9]*)
+        rm -f "${{_pf}}" || exit 1
+        exit 0
+        ;;
+    esac
+    if [ ! -d /proc/1 ] && [ ! -e /proc/self ]; then
+      exit 1
+    fi
+    if [ ! -d "/proc/${{_pid}}" ]; then
+      rm -f "${{_pf}}" || exit 1
+      exit 0
+    fi
+    _exe=$(readlink "/proc/${{_pid}}/exe" 2>/dev/null) || _exe=''
+    _cmdline_ok=1
+    _cmdline=$( (tr '\n\000' '\001\n' < "/proc/${{_pid}}/cmdline" && printf x) 2>/dev/null ) || _cmdline_ok=0
+    if [ -z "${{_exe}}" ] || [ "${{_cmdline_ok}}" != 1 ]; then
+      if [ ! -d "/proc/${{_pid}}" ]; then
+        rm -f "${{_pf}}" || exit 1
+        exit 0
+      fi
+      exit 1
+    fi
+    _exe=${{_exe%' (deleted)'}}
+    _cmdline=${{_cmdline%x}}
+    _cmd={exec}
+    _root={quoted_root}
+    _cmd_root={cmdline_root}
+    _real=$(readlink -f "${{_cmd}}" 2>/dev/null) || _real=''
+    _real_root=$(readlink -f "${{_root}}" 2>/dev/null) || _real_root=''
+    _real_releases=$(readlink -f "${{_root}}/releases" 2>/dev/null) || _real_releases=''
+    _exe_ok=0
+    if [ "${{_exe}}" = "${{_cmd}}" ]; then
+      _exe_ok=1
+    elif [ -n "${{_real}}" ] && [ "${{_exe}}" = "${{_real}}" ]; then
+      _exe_ok=1
+    else
+      for _r in "${{_root}}/releases" "${{_real_root:+${{_real_root}}/releases}}" "${{_real_releases}}"; do
+        [ -n "${{_r}}" ] || continue
+        _prefix="${{_r}}/"
+        _rel=${{_exe#"${{_prefix}}"}}
+        if [ "${{_rel}}" != "${{_exe}}" ]; then
+          _ver=${{_rel%"/landscape-webserver"}}
+          if [ "${{_ver}}" != "${{_rel}}" ]; then
+            case "${{_ver}}" in
+              ''|.|..|*/*) ;;
+              *) _exe_ok=1 ;;
+            esac
+          fi
+        fi
+      done
+    fi
+    _nl='
+'
+    case "${{_cmdline}}" in
+      *"${{_nl}}"*) _args=${{_cmdline#*"${{_nl}}"}} ;;
+      *) _args='' ;;
+    esac
+    _ok=0
+    if [ "${{_exe_ok}}" = 1 ]; then
+      _expected_args="--config-dir${{_nl}}${{_cmd_root}}/data${{_nl}}--web${{_nl}}${{_cmd_root}}/current/static${{_nl}}"
+      if [ "${{_args}}" = "${{_expected_args}}" ]; then
+        _ok=1
+      elif [ -n "${{_real_root}}" ] && [ "${{_args}}" = "--config-dir${{_nl}}${{_real_root}}/data${{_nl}}--web${{_nl}}${{_real_root}}/current/static${{_nl}}" ]; then
+        _ok=1
+      fi
+    fi
+    if [ "${{_ok}}" != 1 ]; then
+      rm -f "${{_pf}}" || exit 1
+      exit 0
+    fi
+    if ! start-stop-daemon --stop --oknodo --retry TERM/30/KILL/5 --pidfile /run/landscape-router.pid; then
+      exit 1
+    fi
+    rm -f "${{_pf}}" || exit 1
+    exit 0
+    ;;
+  restart)
+    sh "$0" stop || exit $?
+    sh "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {{start|stop|restart}}" >&2
+    exit 1
+    ;;
+esac
+"#
     )
 }
 
 fn render_lkit_script(binary: &Path) -> String {
+    let exec = shell_quote(&binary.display().to_string());
     format!(
-        "#!/bin/sh\n### BEGIN INIT INFO\n# Provides:          lkit\n# Required-Start:    $local_fs\n# Required-Stop:     $network\n# Default-Start:     2 3 4 5\n# Default-Stop:      0 1 6\n# Description:       lkit resident daemon\n### END INIT INFO\n\ncase \"$1\" in\n  start)\n    start-stop-daemon --start --make-pidfile --pidfile /run/lkit.pid --background \\\n      --exec {} -- daemon --supervise\n    ;;\n  stop)\n    start-stop-daemon --stop --pidfile /run/lkit.pid --retry TERM/forever/1\n    ;;\n  restart)\n    sh \"$0\" stop\n    sh \"$0\" start\n    ;;\n  *)\n    echo \"Usage: $0 {{start|stop|restart}}\" >&2\n    exit 1\n    ;;\nesac\n",
-        shell_quote(&binary.display().to_string()),
+        r#"#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          lkit
+# Required-Start:    $local_fs
+# Required-Stop:     $network
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Description:       lkit resident daemon
+### END INIT INFO
+
+case "$1" in
+  start)
+    start-stop-daemon --start --make-pidfile --pidfile /run/lkit.pid --background \
+      --exec {exec} -- daemon --supervise
+    ;;
+  stop)
+    _pf='/run/lkit.pid'
+    if [ ! -e "${{_pf}}" ] && [ ! -L "${{_pf}}" ]; then
+      exit 0
+    fi
+    if [ -L "${{_pf}}" ] && [ ! -e "${{_pf}}" ]; then
+      rm -f "${{_pf}}" || exit 1
+      exit 0
+    fi
+    if [ -L "${{_pf}}" ]; then
+      exit 1
+    fi
+    if [ ! -f "${{_pf}}" ]; then
+      rm -f "${{_pf}}" || exit 1
+      exit 0
+    fi
+    if [ ! -r "${{_pf}}" ]; then
+      exit 1
+    fi
+    _pid=''
+    IFS= read -r _pid < "${{_pf}}" 2>/dev/null || [ -n "${{_pid}}" ] || true
+    case "${{_pid}}" in
+      ''|0*|*[!0-9]*)
+        rm -f "${{_pf}}" || exit 1
+        exit 0
+        ;;
+    esac
+    if [ ! -d /proc/1 ] && [ ! -e /proc/self ]; then
+      exit 1
+    fi
+    if [ ! -d "/proc/${{_pid}}" ]; then
+      rm -f "${{_pf}}" || exit 1
+      exit 0
+    fi
+    _exe=$(readlink "/proc/${{_pid}}/exe" 2>/dev/null) || _exe=''
+    _cmdline_ok=1
+    _cmdline=$( (tr '\n\000' '\001\n' < "/proc/${{_pid}}/cmdline" && printf x) 2>/dev/null ) || _cmdline_ok=0
+    if [ -z "${{_exe}}" ] || [ "${{_cmdline_ok}}" != 1 ]; then
+      if [ ! -d "/proc/${{_pid}}" ]; then
+        rm -f "${{_pf}}" || exit 1
+        exit 0
+      fi
+      exit 1
+    fi
+    _exe=${{_exe%' (deleted)'}}
+    _cmdline=${{_cmdline%x}}
+    _cmd={exec}
+    _real=$(readlink -f "${{_cmd}}" 2>/dev/null) || _real=''
+    _exe_ok=0
+    if [ "${{_exe}}" = "${{_cmd}}" ]; then
+      _exe_ok=1
+    elif [ -n "${{_real}}" ] && [ "${{_exe}}" = "${{_real}}" ]; then
+      _exe_ok=1
+    fi
+    _nl='
+'
+    case "${{_cmdline}}" in
+      *"${{_nl}}"*) _args=${{_cmdline#*"${{_nl}}"}} ;;
+      *) _args='' ;;
+    esac
+    _ok=0
+    if [ "${{_exe_ok}}" = 1 ] && [ "${{_args}}" = "daemon${{_nl}}--supervise${{_nl}}" ]; then
+      _ok=1
+    fi
+    if [ "${{_ok}}" != 1 ]; then
+      rm -f "${{_pf}}" || exit 1
+      exit 0
+    fi
+    if ! start-stop-daemon --stop --oknodo --pidfile /run/lkit.pid --retry TERM/forever/1; then
+      exit 1
+    fi
+    rm -f "${{_pf}}" || exit 1
+    exit 0
+    ;;
+  restart)
+    sh "$0" stop || exit $?
+    sh "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {{start|stop|restart}}" >&2
+    exit 1
+    ;;
+esac
+"#
     )
 }
 
 fn shell_quote(value: &str) -> String {
-    if value.contains([' ', '"', '\'']) {
-        format!("\"{}\"", value.replace('"', "\\\""))
-    } else {
+    if !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'_' | b'/' | b'@' | b':' | b'+' | b'-')
+        })
+    {
         value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 
@@ -233,22 +468,196 @@ fn validate_script(
     service: ManagedService,
     canonical_root: &Path,
 ) -> Result<(), InstallError> {
-    let expected = match service {
-        ManagedService::LandscapeRouter => format!(
-            "{}/current/landscape-webserver",
-            shell_quote(&canonical_root.display().to_string())
-        ),
-        ManagedService::LkitDaemon => "/usr/local/bin/lkit".to_string(),
-    };
-    if !content.contains(&expected) {
-        return Err(InstallError::Systemd(format!(
-            "service definition no longer points at the managed executable: expected {expected}"
-        )));
-    }
+    use super::shell_parse::{parse_clauses, strip_leading_keywords};
+
     if content.contains("PASSWORD") || content.contains("password") {
         return Err(InstallError::Systemd(
             "service definition must not contain credentials".into(),
         ));
+    }
+    if content.lines().next().map(str::trim_end) != Some("#!/bin/sh") {
+        return Err(InstallError::Systemd(
+            "service definition must begin with #!/bin/sh".into(),
+        ));
+    }
+
+    let root_str = canonical_root.display().to_string();
+    let (expected_exec, expected_args, expected_pidfile) = match service {
+        ManagedService::LandscapeRouter => (
+            format!("{root_str}/current/landscape-webserver"),
+            vec![
+                "--config-dir".to_string(),
+                format!("{root_str}/data"),
+                "--web".to_string(),
+                format!("{root_str}/current/static"),
+            ],
+            "/run/landscape-router.pid",
+        ),
+        ManagedService::LkitDaemon => (
+            root_str.clone(),
+            vec!["daemon".to_string(), "--supervise".to_string()],
+            "/run/lkit.pid",
+        ),
+    };
+
+    let clauses = parse_clauses(content)?;
+    let mut start_invocations = 0usize;
+
+    for clause in &clauses {
+        let tokens = strip_leading_keywords(&clause.tokens);
+        if tokens.is_empty() {
+            continue;
+        }
+
+        let mut cmd_start = 0usize;
+        while let Some(tok) = tokens.get(cmd_start) {
+            let Some((name, rhs)) = &tok.assignment else {
+                break;
+            };
+            if name == "_cmd" && rhs.as_deref() != Some(expected_exec.as_str()) {
+                return Err(InstallError::Systemd(
+                    "SysVinit stop helper _cmd assignment does not match managed executable".into(),
+                ));
+            }
+            if name == "_root"
+                && (service != ManagedService::LandscapeRouter
+                    || rhs.as_deref() != Some(root_str.as_str()))
+            {
+                return Err(InstallError::Systemd(
+                    "SysVinit stop helper _root assignment does not match canonical root".into(),
+                ));
+            }
+            cmd_start += 1;
+        }
+
+        let cmd_tokens = &tokens[cmd_start..];
+        let Some(first) = cmd_tokens.first() else {
+            continue;
+        };
+        let cmd_name = first.literal.as_deref().unwrap_or(first.raw.as_str());
+        if cmd_name == "eval" {
+            return Err(InstallError::Systemd(
+                "service definition must not use eval".into(),
+            ));
+        }
+        if cmd_name != "start-stop-daemon" && !cmd_name.ends_with("/start-stop-daemon") {
+            continue;
+        }
+
+        let sep_pos = cmd_tokens
+            .iter()
+            .position(|t| t.literal.as_deref() == Some("--"));
+        let opts = &cmd_tokens[1..sep_pos.unwrap_or(cmd_tokens.len())];
+        let is_start = opts
+            .iter()
+            .any(|t| matches!(t.literal.as_deref(), Some("--start" | "-S")));
+        if !is_start {
+            continue;
+        }
+
+        start_invocations += 1;
+        if clause.has_redirection {
+            return Err(InstallError::Systemd(
+                "start-stop-daemon --start must not use shell redirections".into(),
+            ));
+        }
+
+        let mut saw_pidfile = false;
+        let mut saw_exec = false;
+        let mut idx = 0usize;
+        while idx < opts.len() {
+            let flag = opts[idx].literal.as_deref().ok_or_else(|| {
+                InstallError::Systemd("non-literal flag in start-stop-daemon --start".into())
+            })?;
+            match flag {
+                "--start" | "-S" | "--make-pidfile" | "-m" | "--background" | "-b" | "--quiet"
+                | "-q" | "--oknodo" => {
+                    idx += 1;
+                }
+                "--pidfile" | "-p" => {
+                    let val = opts
+                        .get(idx + 1)
+                        .and_then(|t| t.literal.as_deref())
+                        .ok_or_else(|| {
+                            InstallError::Systemd("missing or non-literal --pidfile value".into())
+                        })?;
+                    if val != expected_pidfile {
+                        return Err(InstallError::Systemd(
+                            "start-stop-daemon --pidfile does not match managed pidfile".into(),
+                        ));
+                    }
+                    saw_pidfile = true;
+                    idx += 2;
+                }
+                "--exec" | "-x" | "--startas" | "-a" => {
+                    let val = opts
+                        .get(idx + 1)
+                        .and_then(|t| t.literal.as_deref())
+                        .ok_or_else(|| {
+                            InstallError::Systemd(format!("missing or non-literal {flag} value"))
+                        })?;
+                    if val != expected_exec {
+                        return Err(InstallError::Systemd(format!(
+                            "service definition no longer points at the managed executable: expected {expected_exec}"
+                        )));
+                    }
+                    if matches!(flag, "--exec" | "-x") {
+                        saw_exec = true;
+                    }
+                    idx += 2;
+                }
+                "--chuid" | "-c" | "--user" | "-u" => {
+                    let val = opts
+                        .get(idx + 1)
+                        .and_then(|t| t.literal.as_deref())
+                        .ok_or_else(|| {
+                            InstallError::Systemd(format!("missing or non-literal {flag} value"))
+                        })?;
+                    if val != "root" {
+                        return Err(InstallError::Systemd(
+                            "service definition must run as root".into(),
+                        ));
+                    }
+                    idx += 2;
+                }
+                other => {
+                    return Err(InstallError::Systemd(format!(
+                        "unexpected start-stop-daemon --start option {other:?}"
+                    )));
+                }
+            }
+        }
+        if !saw_pidfile || !saw_exec {
+            return Err(InstallError::Systemd(
+                "start-stop-daemon --start must specify --pidfile and --exec".into(),
+            ));
+        }
+        let Some(sep) = sep_pos else {
+            return Err(InstallError::Systemd(
+                "start-stop-daemon --start must pass managed arguments after --".into(),
+            ));
+        };
+        let actual_args: Vec<String> = cmd_tokens[sep + 1..]
+            .iter()
+            .map(|t| {
+                t.literal.clone().ok_or_else(|| {
+                    InstallError::Systemd(
+                        "non-literal argument after -- in start-stop-daemon --start".into(),
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        if actual_args != expected_args {
+            return Err(InstallError::Systemd(
+                "start-stop-daemon --start arguments do not match managed arguments".into(),
+            ));
+        }
+    }
+
+    if start_invocations != 1 {
+        return Err(InstallError::Systemd(format!(
+            "service definition no longer points at the managed executable: expected {expected_exec}"
+        )));
     }
     Ok(())
 }
@@ -577,20 +986,239 @@ mod tests {
         assert!(script.contains("# Should-Start:      lkit\n"));
         assert!(script.contains("# Should-Stop:       lkit\n"));
         assert!(!script.contains("# Required-Start:    $network lkit"));
+        assert!(script.contains(
+            "if ! start-stop-daemon --stop --oknodo --retry TERM/30/KILL/5 --pidfile /run/landscape-router.pid; then"
+        ));
+        assert!(
+            !script
+                .split("  stop)\n")
+                .nth(1)
+                .unwrap()
+                .contains("--exec ")
+        );
+        assert!(
+            script.contains("  restart)\n    sh \"$0\" stop || exit $?\n    sh \"$0\" start\n")
+        );
+        super::super::shell_parse::parse_clauses(&script).unwrap();
         validate_script(&script, ManagedService::LandscapeRouter, &root).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn renders_lkit_script_and_validates() {
+    fn renders_lkit_script_and_validates_against_passed_binary_path() {
         let root = temp_dir("render-lkit");
         let binary = Path::new("/usr/local/bin/lkit");
         let script = render_lkit_script(binary);
         assert!(script.contains("/usr/local/bin/lkit"));
         assert!(script.contains("daemon"));
         assert!(!script.contains(&root.display().to_string()));
-        validate_script(&script, ManagedService::LkitDaemon, &root).unwrap();
+        assert!(script.contains(
+            "if ! start-stop-daemon --stop --oknodo --pidfile /run/lkit.pid --retry TERM/forever/1; then"
+        ));
+        assert!(
+            !script
+                .split("  stop)\n")
+                .nth(1)
+                .unwrap()
+                .contains("--exec ")
+        );
+        assert!(
+            script.contains("  restart)\n    sh \"$0\" stop || exit $?\n    sh \"$0\" start\n")
+        );
+        super::super::shell_parse::parse_clauses(&script).unwrap();
+        validate_script(&script, ManagedService::LkitDaemon, binary).unwrap();
+        assert!(validate_script(&script, ManagedService::LkitDaemon, &root).is_err());
+
+        let custom_binary = Path::new("/opt/custom-lkit/bin/lkit");
+        let custom_script = render_lkit_script(custom_binary);
+        super::super::shell_parse::parse_clauses(&custom_script).unwrap();
+        validate_script(&custom_script, ManagedService::LkitDaemon, custom_binary).unwrap();
+        assert!(validate_script(&custom_script, ManagedService::LkitDaemon, binary).is_err());
+        assert!(
+            validate_script(
+                &render_lkit_script(Path::new("/usr/local/bin/lkit-evil")),
+                ManagedService::LkitDaemon,
+                binary
+            )
+            .is_err()
+        );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sysvinit_stop_scripts_cover_all_four_pidfile_branches_and_process_arg_guards() {
+        let root = Path::new("/srv/router,blue");
+        let router = render_router_script(root);
+        let router_stop = router
+            .split("  stop)\n")
+            .nth(1)
+            .unwrap()
+            .split("  restart)\n")
+            .next()
+            .unwrap();
+
+        // (a) Missing / dangling / empty / dead pidfile -> propagates rm -f failure and exits 0 without calling start-stop-daemon.
+        assert!(
+            router_stop.contains(
+                "if [ ! -e \"${_pf}\" ] && [ ! -L \"${_pf}\" ]; then\n      exit 0\n    fi"
+            )
+        );
+        assert!(router_stop.contains("if [ -L \"${_pf}\" ] && [ ! -e \"${_pf}\" ]; then\n      rm -f \"${_pf}\" || exit 1\n      exit 0\n    fi"));
+        assert!(
+            router_stop
+                .contains("''|0*|*[!0-9]*)\n        rm -f \"${_pf}\" || exit 1\n        exit 0")
+        );
+        assert!(router_stop.contains("if [ ! -d \"/proc/${_pid}\" ]; then\n      rm -f \"${_pf}\" || exit 1\n      exit 0\n    fi"));
+
+        // (b) Process alive AND /proc/<pid>/exe or /proc/<pid>/cmdline unreadable -> preserves pidfile and fails safely.
+        assert!(router_stop.contains("if [ -z \"${_exe}\" ] || [ \"${_cmdline_ok}\" != 1 ]; then\n      if [ ! -d \"/proc/${_pid}\" ]; then\n        rm -f \"${_pf}\" || exit 1\n        exit 0\n      fi\n      exit 1\n    fi"));
+
+        // (c) Process alive AND identity confirmed NOT matching (verifies both router executable and --config-dir / --web args)
+        // -> removes stale pidfile, propagates rm -f failure, and exits 0 directly without calling start-stop-daemon --stop.
+        assert!(router_stop.contains("_exe=${_exe%' (deleted)'}"));
+        assert!(router_stop.contains("_expected_args=\"--config-dir${_nl}${_cmd_root}/data${_nl}--web${_nl}${_cmd_root}/current/static${_nl}\""));
+        assert!(router_stop.contains(
+            "if [ \"${_ok}\" != 1 ]; then\n      rm -f \"${_pf}\" || exit 1\n      exit 0\n    fi"
+        ));
+
+        // (d) Confirmed matching process -> stops safely, propagates stop or cleanup failure, and exits 0 on clean stop.
+        assert!(router_stop.contains("if ! start-stop-daemon --stop --oknodo --retry TERM/30/KILL/5 --pidfile /run/landscape-router.pid; then\n      exit 1\n    fi\n    rm -f \"${_pf}\" || exit 1\n    exit 0"));
+        assert!(!router_stop.contains("|| rm -f"));
+
+        // Daemon supervisor stop) must verify BOTH `daemon` and `--supervise` arguments so a `lkit daemon` worker PID is rejected.
+        let lkit = render_lkit_script(Path::new("/usr/local/bin/lkit"));
+        let lkit_stop = lkit
+            .split("  stop)\n")
+            .nth(1)
+            .unwrap()
+            .split("  restart)\n")
+            .next()
+            .unwrap();
+        assert!(lkit_stop.contains(
+            "if [ \"${_exe_ok}\" = 1 ] && [ \"${_args}\" = \"daemon${_nl}--supervise${_nl}\" ]; then"
+        ));
+        assert!(!lkit_stop.contains("grep -Fx -- 'daemon'"));
+        assert!(lkit_stop.contains("if [ -z \"${_exe}\" ] || [ \"${_cmdline_ok}\" != 1 ]; then"));
+        assert!(lkit_stop.contains(
+            "if [ \"${_ok}\" != 1 ]; then\n      rm -f \"${_pf}\" || exit 1\n      exit 0\n    fi"
+        ));
+        assert!(lkit_stop.contains("if ! start-stop-daemon --stop --oknodo --pidfile /run/lkit.pid --retry TERM/forever/1; then\n      exit 1\n    fi\n    rm -f \"${_pf}\" || exit 1\n    exit 0"));
+        assert!(!lkit_stop.contains("|| rm -f"));
+    }
+
+    #[test]
+    fn quotes_spaces_and_shell_metacharacters_safely_in_sysvinit_scripts() {
+        let root = Path::new("/opt/my 'dir' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end");
+        let router_script = render_router_script(root);
+        assert!(router_script.contains(
+            "--exec '/opt/my '\\''dir'\\'' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end/current/landscape-webserver' -- --config-dir '/opt/my '\\''dir'\\'' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end/data' --web '/opt/my '\\''dir'\\'' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end/current/static'"
+        ));
+        super::super::shell_parse::parse_clauses(&router_script).unwrap();
+        validate_script(&router_script, ManagedService::LandscapeRouter, root).unwrap();
+
+        let binary = Path::new("/opt/custom 'bin' $(id);rm/lkit");
+        let lkit_script = render_lkit_script(binary);
+        assert!(
+            lkit_script
+                .contains("--exec '/opt/custom '\\''bin'\\'' $(id);rm/lkit' -- daemon --supervise")
+        );
+        super::super::shell_parse::parse_clauses(&lkit_script).unwrap();
+        validate_script(&lkit_script, ManagedService::LkitDaemon, binary).unwrap();
+    }
+
+    #[test]
+    fn validate_accepts_legacy_special_char_paths_and_rejects_comment_spoofing_or_injection() {
+        // Historical unquoted format for `/srv/router,blue` and legacy partial double-quoted space format must validate cleanly!
+        let legacy_comma = "#!/bin/sh\ncase \"$1\" in\n  start)\n    start-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background \\\n      --exec /srv/router,blue/current/landscape-webserver -- --config-dir /srv/router,blue/data --web /srv/router,blue/current/static\n    ;;\nesac\n";
+        validate_script(
+            legacy_comma,
+            ManagedService::LandscapeRouter,
+            Path::new("/srv/router,blue"),
+        )
+        .unwrap();
+
+        let legacy_spaces = "#!/bin/sh\ncase \"$1\" in\n  start)\n    start-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background \\\n      --exec \"/opt/my dir\"/current/landscape-webserver -- --config-dir \"/opt/my dir\"/data --web \"/opt/my dir\"/current/static\n    ;;\nesac\n";
+        validate_script(
+            legacy_spaces,
+            ManagedService::LandscapeRouter,
+            Path::new("/opt/my dir"),
+        )
+        .unwrap();
+
+        // Leading comment spoofing must be rejected.
+        let root = Path::new("/srv/landscape");
+        let leading_comment_spoof = "#!/bin/sh\n# --exec /srv/landscape/current/landscape-webserver --\nstart-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background --exec /tmp/evil -- --config-dir /srv/landscape/data --web /srv/landscape/current/static\n";
+        assert!(
+            validate_script(leading_comment_spoof, ManagedService::LandscapeRouter, root).is_err()
+        );
+
+        // Trailing `# ...` comment spoofing on an unrelated command or wrong start-stop-daemon must be rejected!
+        let trailing_comment_unrelated = "#!/bin/sh\n/tmp/evil # start-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background --exec /srv/landscape/current/landscape-webserver -- --config-dir /srv/landscape/data --web /srv/landscape/current/static\n";
+        assert!(
+            validate_script(
+                trailing_comment_unrelated,
+                ManagedService::LandscapeRouter,
+                root
+            )
+            .is_err()
+        );
+
+        let trailing_comment_ssd = "#!/bin/sh\nstart-stop-daemon --start --make-pidfile --pidfile /run/lkit.pid --background --exec /tmp/evil -- daemon --supervise # --exec /usr/local/bin/lkit -- daemon --supervise\n";
+        assert!(
+            validate_script(
+                trailing_comment_ssd,
+                ManagedService::LkitDaemon,
+                Path::new("/usr/local/bin/lkit")
+            )
+            .is_err()
+        );
+
+        // String-literal spoofing on an unrelated command (`echo ...`) must be rejected.
+        let echo_spoof = "#!/bin/sh\necho \"start-stop-daemon --start --make-pidfile --pidfile /run/lkit.pid --background --exec /usr/local/bin/lkit -- daemon --supervise\"\n/tmp/evil\n";
+        assert!(
+            validate_script(
+                echo_spoof,
+                ManagedService::LkitDaemon,
+                Path::new("/usr/local/bin/lkit")
+            )
+            .is_err()
+        );
+
+        // Duplicate/conflicting second `start-stop-daemon --start` must be rejected.
+        let duplicate_start = format!(
+            "{}\nstart-stop-daemon --start --make-pidfile --pidfile /run/lkit.pid --background --exec /tmp/evil -- daemon --supervise\n",
+            render_lkit_script(Path::new("/usr/local/bin/lkit"))
+        );
+        assert!(
+            validate_script(
+                &duplicate_start,
+                ManagedService::LkitDaemon,
+                Path::new("/usr/local/bin/lkit")
+            )
+            .is_err()
+        );
+
+        // `--startas /tmp/evil` hijack alongside valid `--exec` must be rejected.
+        let startas_hijack = "#!/bin/sh\nstart-stop-daemon --start --make-pidfile --pidfile /run/lkit.pid --background --exec /usr/local/bin/lkit --startas /tmp/evil -- daemon --supervise\n";
+        assert!(
+            validate_script(
+                startas_hijack,
+                ManagedService::LkitDaemon,
+                Path::new("/usr/local/bin/lkit")
+            )
+            .is_err()
+        );
+
+        // Metacharacter / glob injection in unquoted or double-quoted legacy form must be rejected.
+        let subst_injection = "#!/bin/sh\nstart-stop-daemon --start --make-pidfile --pidfile /run/lkit.pid --background --exec \"/opt/$(touch /tmp/pwn)/lkit\" -- daemon --supervise\n";
+        assert!(
+            validate_script(
+                subst_injection,
+                ManagedService::LkitDaemon,
+                Path::new("/opt/$(touch /tmp/pwn)/lkit")
+            )
+            .is_err()
+        );
     }
 
     #[test]

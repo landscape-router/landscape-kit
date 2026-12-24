@@ -12,7 +12,7 @@ use super::plan::InstallError;
 #[path = "openrc_definition.rs"]
 mod definition;
 pub(crate) use definition::{LKIT_DAEMON_SCRIPT_NAME, ROUTER_SCRIPT_NAME};
-use definition::{render_lkit_script, render_router_script, shell_quote};
+use definition::{render_lkit_script, render_router_script};
 pub(crate) const INIT_D_DIR: &str = "/etc/init.d";
 
 /// OpenRC 后端:通过 rc-service/rc-update 管理生命周期,服务定义是
@@ -149,6 +149,10 @@ impl ServiceManager for Openrc {
             })
     }
 
+    fn has_live_router_process(&self, canonical_root: &Path) -> Result<bool, InstallError> {
+        super::process::has_live_router_process(canonical_root)
+    }
+
     fn restore_registration(
         &self,
         service: ManagedService,
@@ -235,29 +239,380 @@ fn validate_script(
     service: ManagedService,
     canonical_root: &Path,
 ) -> Result<(), InstallError> {
-    let expected_command = match service {
-        ManagedService::LandscapeRouter => format!(
-            "command=\"{}/current/landscape-webserver\"",
-            shell_quote(&canonical_root.display().to_string())
-        ),
-        ManagedService::LkitDaemon => format!(
-            "command=\"{}\"",
-            shell_quote(&canonical_root.display().to_string())
+    use super::shell_parse::{
+        ShellToken, is_safe_for_unquoted_var_expansion, parse_clauses, parse_literal_words,
+        split_posix_ifs_words, strip_leading_keywords,
+    };
+
+    if content.contains("PASSWORD") || content.contains("password") {
+        return Err(InstallError::Systemd(
+            "service definition must not contain credentials".into(),
+        ));
+    }
+    if content.lines().next().map(str::trim_end) != Some("#!/sbin/openrc-run") {
+        return Err(InstallError::Systemd(
+            "service definition must begin with #!/sbin/openrc-run".into(),
+        ));
+    }
+
+    let (expected_exec, expected_args, expected_pidfile) = match service {
+        ManagedService::LandscapeRouter => {
+            let root = canonical_root.display();
+            (
+                format!("{root}/current/landscape-webserver"),
+                vec![
+                    "--config-dir".to_string(),
+                    format!("{root}/data"),
+                    "--web".to_string(),
+                    format!("{root}/current/static"),
+                ],
+                "/run/landscape-router.pid",
+            )
+        }
+        ManagedService::LkitDaemon => (
+            canonical_root.display().to_string(),
+            vec!["daemon".to_string(), "--supervise".to_string()],
+            "/run/lkit.pid",
         ),
     };
-    if !content.contains(&expected_command) {
+
+    let clauses = parse_clauses(content)?;
+    let mut seen_command: Option<String> = None;
+    let mut seen_command_args_raw: Option<String> = None;
+    let mut seen_command_user: Option<String> = None;
+    let mut seen_pidfile: Option<String> = None;
+    let mut start_invocations = 0usize;
+    let mut uses_legacy_var_args = false;
+
+    let mut record_tracked_assignment = |name: &str,
+                                         rhs: Option<&str>,
+                                         standalone: bool|
+     -> Result<(), InstallError> {
+        if !matches!(
+            name,
+            "command" | "command_args" | "command_user" | "pidfile"
+        ) {
+            return Ok(());
+        }
+        if !standalone {
+            return Err(InstallError::Systemd(format!(
+                "service definition contains unsafe or multi-word {name} assignment"
+            )));
+        }
+        let value = rhs.ok_or_else(|| {
+            InstallError::Systemd(format!(
+                "service definition contains non-literal {name} assignment"
+            ))
+        })?;
+        match name {
+            "command" => {
+                if seen_command.is_some() {
+                    return Err(InstallError::Systemd(
+                        "service definition contains duplicate or conflicting command assignment"
+                            .into(),
+                    ));
+                }
+                if value != expected_exec {
+                    return Err(InstallError::Systemd(format!(
+                        "service definition no longer points at the managed executable: expected {expected_exec}"
+                    )));
+                }
+                seen_command = Some(value.to_string());
+            }
+            "command_args" => {
+                if seen_command_args_raw.is_some() {
+                    return Err(InstallError::Systemd(
+                        "service definition contains duplicate or conflicting command_args assignment"
+                            .into(),
+                    ));
+                }
+                seen_command_args_raw = Some(value.to_string());
+            }
+            "command_user" => {
+                if seen_command_user.is_some() {
+                    return Err(InstallError::Systemd(
+                            "service definition contains duplicate or conflicting command_user assignment"
+                                .into(),
+                        ));
+                }
+                if value != "root" {
+                    return Err(InstallError::Systemd(
+                        "service definition must run as root".into(),
+                    ));
+                }
+                seen_command_user = Some(value.to_string());
+            }
+            "pidfile" => {
+                if seen_pidfile.is_some() {
+                    return Err(InstallError::Systemd(
+                        "service definition contains duplicate or conflicting pidfile assignment"
+                            .into(),
+                    ));
+                }
+                if value != expected_pidfile {
+                    return Err(InstallError::Systemd(
+                        "service definition pidfile does not match managed pidfile".into(),
+                    ));
+                }
+                seen_pidfile = Some(value.to_string());
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    };
+
+    for clause in &clauses {
+        let tokens = strip_leading_keywords(&clause.tokens);
+        if tokens.is_empty() {
+            continue;
+        }
+        if let Some(cmd) = tokens[0].literal.as_deref() {
+            if cmd == "eval" {
+                return Err(InstallError::Systemd(
+                    "service definition must not use eval".into(),
+                ));
+            }
+            if cmd == "unset" {
+                for arg in &tokens[1..] {
+                    let Some(name) = arg.literal.as_deref() else {
+                        return Err(InstallError::Systemd(
+                            "service definition must not pass dynamic expansions to unset".into(),
+                        ));
+                    };
+                    if matches!(
+                        name,
+                        "command" | "command_args" | "command_user" | "pidfile"
+                    ) {
+                        return Err(InstallError::Systemd(format!(
+                            "service definition must not unset {name}"
+                        )));
+                    }
+                }
+                continue;
+            }
+            if matches!(cmd, "export" | "readonly" | "local") {
+                let mut non_flag_args = Vec::new();
+                let mut after_double_dash = false;
+                for arg in &tokens[1..] {
+                    let Some(decoded) = arg.literal.as_deref() else {
+                        return Err(InstallError::Systemd(format!(
+                            "service definition must not pass dynamic expansions to {cmd}"
+                        )));
+                    };
+                    if !after_double_dash && decoded == "--" {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    if !after_double_dash && decoded.starts_with('-') && decoded.len() > 1 {
+                        continue;
+                    }
+                    non_flag_args.push(decoded);
+                }
+                let standalone = !clause.has_redirection && non_flag_args.len() == 1;
+                for decoded in non_flag_args {
+                    if let Some((name, val)) = decoded.split_once('=') {
+                        record_tracked_assignment(name, Some(val), standalone)?;
+                    } else if matches!(
+                        decoded,
+                        "command" | "command_args" | "command_user" | "pidfile"
+                    ) {
+                        return Err(InstallError::Systemd(format!(
+                            "service definition contains bare {cmd} modifier on {decoded}"
+                        )));
+                    }
+                }
+                continue;
+            }
+        }
+
+        let mut cmd_start = 0usize;
+        while let Some(tok) = tokens.get(cmd_start) {
+            let Some((name, rhs)) = &tok.assignment else {
+                break;
+            };
+            let standalone = !clause.has_redirection && tokens.len() == 1;
+            record_tracked_assignment(name, rhs.as_deref(), standalone)?;
+            cmd_start += 1;
+        }
+
+        let cmd_tokens = &tokens[cmd_start..];
+        let Some(first) = cmd_tokens.first() else {
+            continue;
+        };
+        let cmd_name = first.literal.as_deref().unwrap_or(first.raw.as_str());
+        if cmd_name != "start-stop-daemon" && !cmd_name.ends_with("/start-stop-daemon") {
+            continue;
+        }
+
+        let sep_pos = cmd_tokens
+            .iter()
+            .position(|t| t.literal.as_deref() == Some("--"));
+        let opts = &cmd_tokens[1..sep_pos.unwrap_or(cmd_tokens.len())];
+        let is_start = opts
+            .iter()
+            .any(|t| matches!(t.literal.as_deref(), Some("--start" | "-S")));
+        if !is_start {
+            continue;
+        }
+        start_invocations += 1;
+        if clause.has_redirection {
+            return Err(InstallError::Systemd(
+                "start-stop-daemon --start must not use shell redirections".into(),
+            ));
+        }
+
+        let mut saw_pidfile = false;
+        let mut saw_exec = false;
+        let mut idx = 0usize;
+        while idx < opts.len() {
+            let flag = opts[idx].literal.as_deref().ok_or_else(|| {
+                InstallError::Systemd("non-literal flag in start-stop-daemon --start".into())
+            })?;
+            match flag {
+                "--start" | "-S" | "--make-pidfile" | "-m" | "--background" | "-b" | "--quiet"
+                | "-q" | "--oknodo" => {
+                    idx += 1;
+                }
+                "--pidfile" | "-p" => {
+                    let val = opts
+                        .get(idx + 1)
+                        .and_then(|t| t.literal.as_deref())
+                        .ok_or_else(|| {
+                            InstallError::Systemd("missing or non-literal --pidfile value".into())
+                        })?;
+                    if val != expected_pidfile {
+                        return Err(InstallError::Systemd(
+                            "start-stop-daemon --pidfile does not match managed pidfile".into(),
+                        ));
+                    }
+                    saw_pidfile = true;
+                    idx += 2;
+                }
+                "--stdout" | "--stderr" => {
+                    let val = opts
+                        .get(idx + 1)
+                        .and_then(|t| t.literal.as_deref())
+                        .ok_or_else(|| {
+                            InstallError::Systemd(format!("missing or non-literal {flag} value"))
+                        })?;
+                    if service != ManagedService::LkitDaemon || val != "/var/log/lkit.log" {
+                        return Err(InstallError::Systemd(format!(
+                            "unexpected {flag} target in service definition"
+                        )));
+                    }
+                    idx += 2;
+                }
+                "--exec" | "-x" | "--startas" | "-a" => {
+                    let arg: &ShellToken = opts
+                        .get(idx + 1)
+                        .ok_or_else(|| InstallError::Systemd(format!("missing {flag} argument")))?;
+                    match arg.raw.as_str() {
+                        "\"${command}\"" | "\"$command\"" => {}
+                        "${command}" | "$command" => {
+                            if !is_safe_for_unquoted_var_expansion(&expected_exec) {
+                                return Err(InstallError::Systemd(
+                                    "unquoted ${command} is unsafe for executable path with whitespace or globs"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        _ => {
+                            if arg.literal.as_deref() != Some(expected_exec.as_str()) {
+                                return Err(InstallError::Systemd(format!(
+                                    "start-stop-daemon {flag} does not match managed executable"
+                                )));
+                            }
+                        }
+                    }
+                    if matches!(flag, "--exec" | "-x") {
+                        saw_exec = true;
+                    }
+                    idx += 2;
+                }
+                other => {
+                    return Err(InstallError::Systemd(format!(
+                        "unexpected start-stop-daemon --start option {other:?}"
+                    )));
+                }
+            }
+        }
+        if !saw_pidfile || !saw_exec {
+            return Err(InstallError::Systemd(
+                "start-stop-daemon --start must specify --pidfile and --exec".into(),
+            ));
+        }
+        let Some(sep) = sep_pos else {
+            return Err(InstallError::Systemd(
+                "start-stop-daemon --start must pass managed arguments after --".into(),
+            ));
+        };
+        let after_sep = &cmd_tokens[sep + 1..];
+        let legacy_var_args = after_sep.len() == 1
+            && matches!(
+                after_sep[0].raw.as_str(),
+                "${command_args}" | "$command_args"
+            );
+        if legacy_var_args {
+            if !expected_args
+                .iter()
+                .all(|a| is_safe_for_unquoted_var_expansion(a))
+            {
+                return Err(InstallError::Systemd(
+                    "unquoted ${command_args} is unsafe for arguments with whitespace or globs"
+                        .into(),
+                ));
+            }
+            uses_legacy_var_args = true;
+        } else {
+            let actual_args: Vec<String> = after_sep
+                .iter()
+                .map(|t| {
+                    t.literal.clone().ok_or_else(|| {
+                        InstallError::Systemd(
+                            "non-literal argument after -- in start-stop-daemon --start".into(),
+                        )
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            if actual_args != expected_args {
+                return Err(InstallError::Systemd(
+                    "start-stop-daemon --start arguments do not match managed arguments".into(),
+                ));
+            }
+        }
+    }
+
+    if seen_command.is_none() {
         return Err(InstallError::Systemd(format!(
-            "service definition no longer points at the managed executable: expected {expected_command}"
+            "service definition no longer points at the managed executable: expected {expected_exec}"
         )));
     }
-    if !content.contains("command_user=\"root\"") {
+    let raw_command_args = seen_command_args_raw.ok_or_else(|| {
+        InstallError::Systemd("service definition is missing command_args".into())
+    })?;
+    if seen_command_user.as_deref() != Some("root") {
         return Err(InstallError::Systemd(
             "service definition must run as root".into(),
         ));
     }
-    if content.contains("PASSWORD") || content.contains("password") {
+    if seen_pidfile.is_none() {
         return Err(InstallError::Systemd(
-            "service definition must not contain credentials".into(),
+            "service definition is missing pidfile".into(),
+        ));
+    }
+    if start_invocations != 1 {
+        return Err(InstallError::Systemd(
+            "service definition must contain exactly one start-stop-daemon --start command".into(),
+        ));
+    }
+    let parsed_command_args = if uses_legacy_var_args {
+        split_posix_ifs_words(&raw_command_args)?
+    } else {
+        parse_literal_words(&raw_command_args)?
+    };
+    if parsed_command_args != expected_args {
+        return Err(InstallError::Systemd(
+            "service definition command_args do not match managed arguments".into(),
         ));
     }
     Ok(())
@@ -565,6 +920,19 @@ mod tests {
         assert!(script.contains(&format!("use {LKIT_DAEMON_SCRIPT_NAME}\n")));
         assert!(script.contains(&format!("after {LKIT_DAEMON_SCRIPT_NAME}\n")));
         assert!(!script.contains("need lkit"));
+        assert!(script.contains(
+            "if ! EINFO_VERBOSE=no start-stop-daemon --stop --retry TERM/30/KILL/5 --pidfile /run/landscape-router.pid && [ -d \"/proc/${_pid}\" ]; then"
+        ));
+        assert!(!script.contains("--oknodo"));
+        assert!(
+            !script
+                .split("stop() {\n")
+                .nth(1)
+                .unwrap()
+                .contains("--exec ")
+        );
+        assert!(!script.contains("-- ${command_args}"));
+        super::super::shell_parse::parse_clauses(&script).unwrap();
         validate_script(&script, ManagedService::LandscapeRouter, &root).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -573,11 +941,220 @@ mod tests {
     fn renders_lkit_script_and_validates() {
         let binary = Path::new("/usr/local/bin/lkit");
         let script = render_lkit_script(binary);
-        assert!(script.contains("command=\"/usr/local/bin/lkit\""));
+        assert!(script.contains("command=/usr/local/bin/lkit\n"));
         assert!(script.contains("command_args=\"daemon --supervise\""));
+        assert!(script.contains(
+            "if ! EINFO_VERBOSE=no start-stop-daemon --stop --pidfile /run/lkit.pid --retry TERM/forever/1 && [ -d \"/proc/${_pid}\" ]; then"
+        ));
+        assert!(!script.contains("--oknodo"));
+        assert!(
+            !script
+                .split("stop() {\n")
+                .nth(1)
+                .unwrap()
+                .contains("--exec ")
+        );
         assert!(!script.contains("/srv/landscape"));
         assert!(!script.contains("need cgroups"));
+        super::super::shell_parse::parse_clauses(&script).unwrap();
         validate_script(&script, ManagedService::LkitDaemon, binary).unwrap();
+        assert!(
+            validate_script(&script, ManagedService::LkitDaemon, Path::new("/opt/lkit")).is_err()
+        );
+    }
+
+    #[test]
+    fn openrc_stop_scripts_cover_all_four_pidfile_branches_and_process_arg_guards() {
+        let root = Path::new("/srv/router,blue");
+        let router = render_router_script(root);
+        let router_stop = router.split("stop() {\n").nth(1).expect("router stop()");
+
+        // (a) Missing / dangling / empty / dead pidfile -> propagates rm -f failure and returns 0 before start-stop-daemon.
+        assert!(router_stop.contains("if [ ! -e \"${_pf}\" ] && [ ! -L \"${_pf}\" ]; then\n        eend 0\n        return 0\n    fi"));
+        assert!(router_stop.contains("if [ -L \"${_pf}\" ] && [ ! -e \"${_pf}\" ]; then\n        rm -f \"${_pf}\" || { eend 1; return 1; }\n        eend 0\n        return 0\n    fi"));
+        assert!(router_stop.contains("''|0*|*[!0-9]*)\n            rm -f \"${_pf}\" || { eend 1; return 1; }\n            eend 0\n            return 0"));
+        assert!(router_stop.contains("if [ ! -d \"/proc/${_pid}\" ]; then\n        rm -f \"${_pf}\" || { eend 1; return 1; }\n        eend 0\n        return 0\n    fi"));
+
+        // (b) Process alive AND /proc/<pid>/exe or /proc/<pid>/cmdline unreadable -> preserves pidfile and fails safely.
+        assert!(router_stop.contains("if [ -z \"${_exe}\" ] || [ \"${_cmdline_ok}\" != 1 ]; then"));
+        assert!(router_stop.contains("if [ ! -d \"/proc/${_pid}\" ]; then\n            rm -f \"${_pf}\" || { eend 1; return 1; }\n            eend 0\n            return 0\n        fi\n        eend 1\n        return 1"));
+
+        // (c) Process alive AND identity confirmed NOT matching (checks both executable and managed --config-dir / --web args)
+        // -> removes stale pidfile, propagates rm -f failure, and returns 0 directly without calling start-stop-daemon --stop.
+        assert!(router_stop.contains("_exe=${_exe%' (deleted)'}"));
+        assert!(router_stop.contains("_expected_args=\"--config-dir${_nl}${_cmd_root}/data${_nl}--web${_nl}${_cmd_root}/current/static${_nl}\""));
+        assert!(router_stop.contains("if [ \"${_ok}\" != 1 ]; then\n        rm -f \"${_pf}\" || { eend 1; return 1; }\n        eend 0\n        return 0\n    fi"));
+
+        // (d) Confirmed matching process -> stops safely, verifies exit status / process state, and propagates rm -f failure.
+        assert!(router_stop.contains("if ! EINFO_VERBOSE=no start-stop-daemon --stop --retry TERM/30/KILL/5 --pidfile /run/landscape-router.pid && [ -d \"/proc/${_pid}\" ]; then\n        eend 1\n        return 1\n    fi\n    rm -f \"${_pf}\" || { eend 1; return 1; }\n    eend 0\n    return 0"));
+        assert!(!router_stop.contains("|| rm -f"));
+
+        // Daemon supervisor stop() must require BOTH `daemon` and `--supervise` arguments so a `lkit daemon` worker PID is rejected.
+        let lkit = render_lkit_script(Path::new("/usr/local/bin/lkit"));
+        let lkit_stop = lkit.split("stop() {\n").nth(1).expect("lkit stop()");
+        assert!(lkit_stop.contains(
+            "if [ \"${_exe_ok}\" = 1 ] && [ \"${_args}\" = \"daemon${_nl}--supervise${_nl}\" ]; then"
+        ));
+        assert!(!lkit_stop.contains("grep -Fx -- 'daemon'"));
+        assert!(lkit_stop.contains("if [ -z \"${_exe}\" ] || [ \"${_cmdline_ok}\" != 1 ]; then"));
+        assert!(lkit_stop.contains("if [ \"${_ok}\" != 1 ]; then\n        rm -f \"${_pf}\" || { eend 1; return 1; }\n        eend 0\n        return 0\n    fi"));
+        assert!(lkit_stop.contains("if ! EINFO_VERBOSE=no start-stop-daemon --stop --pidfile /run/lkit.pid --retry TERM/forever/1 && [ -d \"/proc/${_pid}\" ]; then\n        eend 1\n        return 1\n    fi\n    rm -f \"${_pf}\" || { eend 1; return 1; }\n    eend 0\n    return 0"));
+        assert!(!lkit_stop.contains("|| rm -f"));
+    }
+
+    #[test]
+    fn quotes_spaces_and_shell_metacharacters_safely_in_openrc_scripts() {
+        let root = Path::new("/opt/my 'dir' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end");
+        let router_script = render_router_script(root);
+        assert!(!router_script.contains("command=\"\""));
+        assert!(router_script.contains("--exec \"${command}\""));
+        assert!(router_script.contains(
+            "command='/opt/my '\\''dir'\\'' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end/current/landscape-webserver'\n"
+        ));
+        assert!(router_script.contains(
+            "-- --config-dir '/opt/my '\\''dir'\\'' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end/data' --web '/opt/my '\\''dir'\\'' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end/current/static'"
+        ));
+        super::super::shell_parse::parse_clauses(&router_script).unwrap();
+        validate_script(&router_script, ManagedService::LandscapeRouter, root).unwrap();
+
+        let binary = Path::new("/opt/custom 'bin' $(id);rm/lkit");
+        let lkit_script = render_lkit_script(binary);
+        assert!(!lkit_script.contains("command=\"\""));
+        assert!(lkit_script.contains("command='/opt/custom '\\''bin'\\'' $(id);rm/lkit'\n"));
+        super::super::shell_parse::parse_clauses(&lkit_script).unwrap();
+        validate_script(&lkit_script, ManagedService::LkitDaemon, binary).unwrap();
+        assert!(
+            validate_script(
+                &lkit_script,
+                ManagedService::LkitDaemon,
+                Path::new("/usr/local/bin/lkit")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_accepts_legacy_special_char_paths_and_rejects_overrides_or_injection() {
+        // Historical double-quoted format for `/srv/router,blue` and `/srv/R&D` (and other
+        // shell operator chars safe inside double-quotes + POSIX IFS expansion) must validate cleanly!
+        for legacy_root in ["/srv/router,blue", "/srv/R&D", "/srv/team(1);a|b&c#2"] {
+            let legacy_script = format!(
+                "#!/sbin/openrc-run\ncommand=\"{legacy_root}/current/landscape-webserver\"\ncommand_args=\"--config-dir {legacy_root}/data --web {legacy_root}/current/static\"\ncommand_user=\"root\"\npidfile=\"/run/landscape-router.pid\"\nstart() {{\n    start-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background --exec ${{command}} -- ${{command_args}}\n}}\n"
+            );
+            validate_script(
+                &legacy_script,
+                ManagedService::LandscapeRouter,
+                Path::new(legacy_root),
+            )
+            .unwrap();
+
+            let modern_script = render_router_script(Path::new(legacy_root));
+            validate_script(
+                &modern_script,
+                ManagedService::LandscapeRouter,
+                Path::new(legacy_root),
+            )
+            .unwrap();
+        }
+
+        let modern_comma = render_router_script(Path::new("/srv/router,blue"));
+
+        // Quoted modifier overrides (`export "command=/evil"`, `readonly 'pidfile=/tmp/x'`, etc.)
+        // MUST NOT escape duplicate/override detection!
+        for modifier_override in [
+            "export \"command=/tmp/evil\"",
+            "export -- \"command=/tmp/evil\"",
+            "readonly 'pidfile=/tmp/x'",
+            "local \"command_user=nobody\"",
+            "export 'command_args=--config-dir /tmp/evil'",
+            "export \"$dynamic_override\"",
+        ] {
+            let tampered = format!("{modern_comma}\n{modifier_override}\n");
+            assert!(
+                validate_script(
+                    &tampered,
+                    ManagedService::LandscapeRouter,
+                    Path::new("/srv/router,blue"),
+                )
+                .is_err(),
+                "expected rejection for modifier override: {modifier_override}"
+            );
+        }
+
+        // Conflicting duplicate/later override on `command` must be rejected!
+        let conflicting_command = format!("{modern_comma}\ncommand=/tmp/evil\n");
+        assert!(
+            validate_script(
+                &conflicting_command,
+                ManagedService::LandscapeRouter,
+                Path::new("/srv/router,blue")
+            )
+            .is_err()
+        );
+
+        // Conflicting duplicate/later override on `command_args` must be rejected!
+        let conflicting_args = format!("{modern_comma}\ncommand_args='--config-dir /tmp/evil'\n");
+        assert!(
+            validate_script(
+                &conflicting_args,
+                ManagedService::LandscapeRouter,
+                Path::new("/srv/router,blue")
+            )
+            .is_err()
+        );
+
+        // Conflicting duplicate/later override on `pidfile` must be rejected!
+        let conflicting_pidfile = format!("{modern_comma}\npidfile=/tmp/evil.pid\n");
+        assert!(
+            validate_script(
+                &conflicting_pidfile,
+                ManagedService::LandscapeRouter,
+                Path::new("/srv/router,blue")
+            )
+            .is_err()
+        );
+
+        // Conflicting duplicate/later override on `command_user` (or commented root user) must be rejected!
+        let conflicting_user = format!("{modern_comma}\ncommand_user=\"nobody\"\n");
+        assert!(
+            validate_script(
+                &conflicting_user,
+                ManagedService::LandscapeRouter,
+                Path::new("/srv/router,blue")
+            )
+            .is_err()
+        );
+
+        // Suffix tampering, broken double-quotes, and command substitution inside double-quotes must be rejected!
+        let suffix_tampered = "#!/sbin/openrc-run\ncommand=/usr/local/bin/lkit-evil\ncommand_args=\"daemon --supervise\"\ncommand_user=\"root\"\npidfile=\"/run/lkit.pid\"\n";
+        assert!(
+            validate_script(
+                suffix_tampered,
+                ManagedService::LkitDaemon,
+                Path::new("/usr/local/bin/lkit")
+            )
+            .is_err()
+        );
+
+        let broken_double_quotes = "#!/sbin/openrc-run\ncommand=\"\"/opt/my dir\"/current/landscape-webserver\"\ncommand_args=\"--config-dir /opt/my\\ dir/data --web /opt/my\\ dir/current/static\"\ncommand_user=\"root\"\npidfile=\"/run/landscape-router.pid\"\n";
+        assert!(
+            validate_script(
+                broken_double_quotes,
+                ManagedService::LandscapeRouter,
+                Path::new("/opt/my dir")
+            )
+            .is_err()
+        );
+
+        let command_subst_injection = "#!/sbin/openrc-run\ncommand=\"/srv/$(touch /tmp/pwn)/current/landscape-webserver\"\ncommand_args=\"--config-dir '/srv/$(touch /tmp/pwn)/data' --web '/srv/$(touch /tmp/pwn)/current/static'\"\ncommand_user=\"root\"\npidfile=\"/run/landscape-router.pid\"\n";
+        assert!(
+            validate_script(
+                command_subst_injection,
+                ManagedService::LandscapeRouter,
+                Path::new("/srv/$(touch /tmp/pwn)")
+            )
+            .is_err()
+        );
     }
 
     #[test]

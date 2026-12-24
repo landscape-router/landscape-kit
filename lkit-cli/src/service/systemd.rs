@@ -198,6 +198,10 @@ impl ServiceManager for Systemd {
         main_pid_at(self, self.service_name(service))
     }
 
+    fn has_live_router_process(&self, canonical_root: &Path) -> Result<bool, InstallError> {
+        super::process::has_live_router_process(canonical_root)
+    }
+
     fn restore_registration(
         &self,
         service: ManagedService,

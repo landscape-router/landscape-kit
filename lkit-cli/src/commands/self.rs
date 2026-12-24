@@ -389,7 +389,20 @@ fn install_with(
     };
     std::fs::create_dir_all(origin.parent().expect("service definition has a parent"))
         .map_err(InstallError::Io)?;
+    // On OpenRC and SysVinit, stop any running service while its existing definition
+    // (such as a historical unsupervised `lkit daemon` script) is still in place,
+    // because the new `--supervise` stop guard intentionally ignores unsupervised worker PIDs.
+    let stop_before_overwrite = manager.kind() != ServiceManagerKind::Systemd
+        && before.registered
+        && before.active
+        && before
+            .definition
+            .as_ref()
+            .is_some_and(|(old, _)| old != &content);
     let result = (|| {
+        if stop_before_overwrite {
+            manager.stop_and_wait(service, &|| matches!(manager.is_active(service), Ok(false)))?;
+        }
         write_unit_origin(origin, &content, mode)?;
         if let Some(psk) = flare_psk {
             write_flare_psk(psk)?;
@@ -398,7 +411,7 @@ fn install_with(
         if !before.enablement.enabled {
             manager.enable(service)?;
         }
-        if before.active {
+        if before.active && !stop_before_overwrite {
             manager.restart(service)?;
         } else {
             manager.start(service)?;
@@ -425,6 +438,17 @@ fn restore_install_before(
     let registered = owned_registration(manager, origin)?;
     if before.registered {
         let current = existing_definition(origin)?;
+        let definition_changed = match (&current, &before.definition) {
+            (Some((cur, _)), Some((old, _))) => cur != old,
+            _ => false,
+        };
+        if manager.kind() != ServiceManagerKind::Systemd
+            && registered
+            && definition_changed
+            && manager.is_active(service)?
+        {
+            manager.stop_and_wait(service, &|| matches!(manager.is_active(service), Ok(false)))?;
+        }
         if let Some((definition, mode)) = &before.definition {
             write_unit_origin(origin, definition, *mode)?;
         } else if current.is_none() {
@@ -1532,6 +1556,294 @@ mod tests {
         assert!(!state.active && !state.enabled);
         assert!(state.calls.contains(&"stop"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn openrc_and_sysvinit_self_install_stops_legacy_unsupervised_daemon_before_overwriting_and_rolls_back_cleanly()
+     {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum RunningProcess {
+            LegacyUnsupervised,
+            Supervised,
+        }
+
+        struct LegacyMigrationState {
+            registration: SystemRegistration,
+            enabled: bool,
+            running: Option<RunningProcess>,
+            leaked_unsupervised_lock: bool,
+            calls: Vec<&'static str>,
+        }
+
+        struct LegacyMigrationManager {
+            kind: ServiceManagerKind,
+            origin: PathBuf,
+            state: std::sync::Mutex<LegacyMigrationState>,
+        }
+
+        impl LegacyMigrationManager {
+            fn script_requires_supervise(&self) -> bool {
+                std::fs::read_to_string(&self.origin)
+                    .map(|text| text.contains("--supervise"))
+                    .unwrap_or(false)
+            }
+        }
+
+        impl ServiceManager for LegacyMigrationManager {
+            fn kind(&self) -> ServiceManagerKind {
+                self.kind
+            }
+            fn probe(&self) -> Availability {
+                Availability::Available {
+                    version: "test".into(),
+                }
+            }
+            fn service_name(&self, _: ManagedService) -> &str {
+                "lkit.service"
+            }
+            fn render_definition(
+                &self,
+                service: ManagedService,
+                binary: &Path,
+            ) -> Result<String, InstallError> {
+                match self.kind {
+                    ServiceManagerKind::Openrc => crate::service::openrc::Openrc {
+                        rc_service: PathBuf::new(),
+                        rc_update: PathBuf::new(),
+                        init_d_dir: PathBuf::new(),
+                        resolv_conf: PathBuf::new(),
+                    }
+                    .render_definition(service, binary),
+                    ServiceManagerKind::Sysvinit => crate::service::sysvinit::Sysvinit {
+                        update_rc_d: PathBuf::new(),
+                        init_d_dir: PathBuf::new(),
+                        rc_d_glob: PathBuf::new(),
+                        resolv_conf: PathBuf::new(),
+                    }
+                    .render_definition(service, binary),
+                    ServiceManagerKind::Systemd => unreachable!(),
+                }
+            }
+            fn validate_definition(
+                &self,
+                service: ManagedService,
+                content: &str,
+                binary: &Path,
+            ) -> Result<(), InstallError> {
+                match self.kind {
+                    ServiceManagerKind::Openrc => crate::service::openrc::Openrc {
+                        rc_service: PathBuf::new(),
+                        rc_update: PathBuf::new(),
+                        init_d_dir: PathBuf::new(),
+                        resolv_conf: PathBuf::new(),
+                    }
+                    .validate_definition(service, content, binary),
+                    ServiceManagerKind::Sysvinit => crate::service::sysvinit::Sysvinit {
+                        update_rc_d: PathBuf::new(),
+                        init_d_dir: PathBuf::new(),
+                        rc_d_glob: PathBuf::new(),
+                        resolv_conf: PathBuf::new(),
+                    }
+                    .validate_definition(service, content, binary),
+                    ServiceManagerKind::Systemd => unreachable!(),
+                }
+            }
+            fn query_registration(
+                &self,
+                _: ManagedService,
+            ) -> Result<SystemRegistration, InstallError> {
+                Ok(self.state.lock().unwrap().registration.clone())
+            }
+            fn register(&self, _: ManagedService, origin: &Path) -> Result<(), InstallError> {
+                let mut state = self.state.lock().unwrap();
+                state.calls.push("register");
+                state.registration = SystemRegistration::Symlink {
+                    target: origin.to_path_buf(),
+                };
+                Ok(())
+            }
+            fn unregister(&self, _: ManagedService, _: &Path) -> Result<(), InstallError> {
+                let mut state = self.state.lock().unwrap();
+                state.calls.push("unregister");
+                state.registration = SystemRegistration::Missing;
+                Ok(())
+            }
+            fn is_enabled(&self, _: ManagedService) -> Result<bool, InstallError> {
+                Ok(self.state.lock().unwrap().enabled)
+            }
+            fn enable(&self, _: ManagedService) -> Result<(), InstallError> {
+                let mut state = self.state.lock().unwrap();
+                state.calls.push("enable");
+                state.enabled = true;
+                Ok(())
+            }
+            fn disable(&self, _: ManagedService) -> Result<(), InstallError> {
+                let mut state = self.state.lock().unwrap();
+                state.calls.push("disable");
+                state.enabled = false;
+                Ok(())
+            }
+            fn is_active(&self, _: ManagedService) -> Result<bool, InstallError> {
+                Ok(self.state.lock().unwrap().running.is_some())
+            }
+            fn active_state(&self, service: ManagedService) -> Result<String, InstallError> {
+                Ok(if self.is_active(service)? {
+                    "active".into()
+                } else {
+                    "inactive".into()
+                })
+            }
+            fn start(&self, _: ManagedService) -> Result<(), InstallError> {
+                let requires_supervise = self.script_requires_supervise();
+                let mut state = self.state.lock().unwrap();
+                state.calls.push("start");
+                if state.leaked_unsupervised_lock || state.running.is_some() {
+                    return Err(InstallError::Systemd(
+                        "previous daemon process still holds the instance lock".into(),
+                    ));
+                }
+                state.running = Some(if requires_supervise {
+                    RunningProcess::Supervised
+                } else {
+                    RunningProcess::LegacyUnsupervised
+                });
+                Ok(())
+            }
+            fn stop(&self, _: ManagedService) -> Result<(), InstallError> {
+                let requires_supervise = self.script_requires_supervise();
+                let mut state = self.state.lock().unwrap();
+                state.calls.push("stop");
+                match (requires_supervise, state.running) {
+                    // Models the exact OpenRC/SysVinit `--supervise` stop-guard behavior:
+                    // if the new `--supervise` script runs against an unsupervised `lkit daemon`,
+                    // it clears the pidfile without stopping the worker, leaking the instance lock!
+                    (true, Some(RunningProcess::LegacyUnsupervised)) => {
+                        state.leaked_unsupervised_lock = true;
+                        state.running = None;
+                    }
+                    (false, Some(RunningProcess::Supervised)) => {
+                        // Legacy unsupervised stop without `--supervise` guard or mismatch.
+                        state.running = None;
+                    }
+                    _ => {
+                        state.running = None;
+                    }
+                }
+                Ok(())
+            }
+            fn restart(&self, service: ManagedService) -> Result<(), InstallError> {
+                self.state.lock().unwrap().calls.push("restart");
+                self.stop(service)?;
+                self.start(service)
+            }
+            fn main_pid(&self, _: ManagedService) -> Result<u32, InstallError> {
+                Ok(1)
+            }
+            fn restore_registration(
+                &self,
+                _: ManagedService,
+                _: &crate::service::manager::ServiceBefore,
+                _: &Path,
+            ) -> Result<(), InstallError> {
+                Ok(())
+            }
+            fn resolv_conf(&self) -> &Path {
+                &self.origin
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        for kind in [ServiceManagerKind::Openrc, ServiceManagerKind::Sysvinit] {
+            // 1. Successful migration from running legacy unsupervised `lkit daemon` to `--supervise`.
+            {
+                let dir = std::env::temp_dir().join(format!(
+                    "lkit-self-legacy-migrate-ok-{}",
+                    uuid::Uuid::now_v7()
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                let binary = dir.join("lkit");
+                std::fs::write(&binary, b"fixture-binary").unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let origin = dir.join("lkit.service");
+                let legacy_script = if kind == ServiceManagerKind::Openrc {
+                    format!(
+                        "#!/sbin/openrc-run\ncommand=\"{}\"\ncommand_args=\"daemon\"\ncommand_user=\"root\"\npidfile=\"/run/lkit.pid\"\n",
+                        binary.display()
+                    )
+                } else {
+                    format!(
+                        "#!/bin/sh\nstart-stop-daemon --start --make-pidfile --pidfile /run/lkit.pid --background --exec {} -- daemon\n",
+                        binary.display()
+                    )
+                };
+                write_unit_origin(&origin, &legacy_script, 0o755).unwrap();
+
+                let manager = LegacyMigrationManager {
+                    kind,
+                    origin: origin.clone(),
+                    state: std::sync::Mutex::new(LegacyMigrationState {
+                        registration: SystemRegistration::Symlink {
+                            target: origin.clone(),
+                        },
+                        enabled: true,
+                        running: Some(RunningProcess::LegacyUnsupervised),
+                        leaked_unsupervised_lock: false,
+                        calls: Vec::new(),
+                    }),
+                };
+
+                install_with(&manager, &binary, &origin, None, || Ok(())).unwrap();
+                let state = manager.state.lock().unwrap();
+                assert!(!state.leaked_unsupervised_lock);
+                assert_eq!(state.running, Some(RunningProcess::Supervised));
+                assert_eq!(state.calls, vec!["stop", "register", "start"]);
+                assert!(
+                    std::fs::read_to_string(&origin)
+                        .unwrap()
+                        .contains("--supervise")
+                );
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+
+            // 2. Failed readiness after starting the new supervisor stops the new supervisor
+            // under the new script, restores the legacy script, and restarts the legacy daemon.
+            {
+                let dir = std::env::temp_dir().join(format!(
+                    "lkit-self-legacy-migrate-rollback-{}",
+                    uuid::Uuid::now_v7()
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                let binary = dir.join("lkit");
+                std::fs::write(&binary, b"fixture-binary").unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let origin = dir.join("lkit.service");
+                let legacy_script = format!("# legacy {kind:?} unsupervised daemon\n");
+                write_unit_origin(&origin, &legacy_script, 0o755).unwrap();
+
+                let manager = LegacyMigrationManager {
+                    kind,
+                    origin: origin.clone(),
+                    state: std::sync::Mutex::new(LegacyMigrationState {
+                        registration: SystemRegistration::Symlink {
+                            target: origin.clone(),
+                        },
+                        enabled: true,
+                        running: Some(RunningProcess::LegacyUnsupervised),
+                        leaked_unsupervised_lock: false,
+                        calls: Vec::new(),
+                    }),
+                };
+
+                assert!(install_with(&manager, &binary, &origin, None, readiness_failure).is_err());
+                let state = manager.state.lock().unwrap();
+                assert!(!state.leaked_unsupervised_lock);
+                assert_eq!(state.running, Some(RunningProcess::LegacyUnsupervised));
+                assert_eq!(std::fs::read_to_string(&origin).unwrap(), legacy_script);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
     }
 
     #[test]

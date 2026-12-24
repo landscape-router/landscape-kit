@@ -179,9 +179,18 @@ daemon 额外要求 `KillMode=process`),且不含凭据内容。
 - 生命周期:`rc-service <name> {start|stop|restart|status}`;`status` 退出码
   3 表示停止,其他非零视为错误;
 - 启用:`rc-update add|del <name> default`,`rc-update show` 解析启用表;
-- 定义:`#!/sbin/openrc-run` 可执行脚本,`command=`/`command_args=` 指向受管可执行文件,
-  校验 command 与 `command_user="root"` 且不含凭据；daemon 使用 pidfile 与有界停止等待，
-  stdout/stderr 写入 `0600` 的 `/var/log/lkit.log`；
+- 定义:`#!/sbin/openrc-run` 可执行脚本,`command=`/`command_args=` 以 POSIX 单引号安全转义
+  指向受管可执行文件与参数；定义校验解析全部有效 `command`/`command_args`/`command_user`/
+  `pidfile` 赋值、`export`/`readonly`/`local` 修饰赋值（含引号包裹的 `NAME=value`）与启动调用
+  （按历史双引号加 POSIX `IFS` 分词或单引号字面量兼容既有受管定义，拒绝重复/覆盖赋值、`eval`、
+  元字符注入与凭据）；
+  `stop` 区分四类 pidfile 现场：缺失/损坏/进程已退出时移除陈旧 pidfile（清理失败直接报错返回）
+  并返回 0；进程存活但 `/proc/<pid>/exe` 或 `/proc/<pid>/cmdline` 不可读时保留 pidfile 并安全失败；
+  进程存活但身份不匹配（Landscape 同时核对受管二进制与 `--config-dir`/`--web` 参数，lkit daemon
+  同时核对二进制与 `daemon --supervise` 监管参数以区分工作子进程）时移除陈旧 pidfile 并直接返回 0
+  而不调用 `start-stop-daemon --stop`；身份确认匹配时通过 `start-stop-daemon --stop` 配合 `--pidfile`
+  与退出重试等待（Landscape 为有界 `TERM/30/KILL/5`，daemon 为 `TERM/forever/1`）停止进程并清理
+  pidfile；daemon 的 stdout/stderr 写入 `0600` 的 `/var/log/lkit.log`；
 - `main_pid`:扫描 `/proc/*/cmdline`(OpenRC 无 MainPID 概念),轮询等待
   服务进程出现;
 - `refresh` 为 no-op。
@@ -205,7 +214,13 @@ Landscape 脚本通过 `use lkit.service` 与 `after lkit.service` 声明对 dae
   (定义原件是受管文本文件,不要求可执行位);
 - 启用:`update-rc.d enable|disable <name>`,`is_enabled` 扫描 `/etc/rc?.d`
   各运行级目录的 `S*<name>` 链接;
-- 定义:`#!/bin/sh` LSB 脚本,内含 `start-stop-daemon` 调用；Landscape 通过
+- 定义:`#!/bin/sh` LSB 脚本,路径参数经 POSIX 单引号转义后传给 `start-stop-daemon`；定义校验剥离行首与
+  行尾注释后解析实际 `start-stop-daemon --start` 调用与辅助赋值（兼容安全的历史字面量格式，校验
+  Landscape 安装根或传入的 daemon 二进制路径及受管参数，拒绝注释伪装、元字符注入与凭据）；
+  `stop` 按与 OpenRC 一致的四分支核对 `/proc/<pid>/exe` 与 `/proc/<pid>/cmdline`（区分监管进程
+  `daemon --supervise` 与 `lkit daemon` 工作子进程，不可读时保留 pidfile 报错，陈旧/复用 pidfile
+  清理失败直接报错，确认匹配后通过 `start-stop-daemon --stop --oknodo` 与退出重试等待停止进程并清理
+  pidfile），`restart` 在 `stop` 失败时直接传播退出码而不继续 `start`；Landscape 通过
   `Should-Start: lkit` / `Should-Stop: lkit` 声明相对 daemon 的可选启动/停止顺序；
 - `main_pid` 同 OpenRC 的 `/proc` 扫描。
 
@@ -223,7 +238,10 @@ Landscape 脚本通过 `use lkit.service` 与 `after lkit.service` 声明对 dae
 
 网络接管通过 `service::host_network` 调用各后端的服务状态与恢复操作。systemd 保存
 原 enable/mask 状态；OpenRC 保存各 runlevel 链接；SysVinit 保存 S/K 链接名称、顺序
-及目标。恢复按原运行状态启动或停止服务。
+及目标。恢复按原运行状态启动或停止服务。OpenRC 与 SysVinit 注销受管服务时，逐跳校验
+所有匹配 runlevel／`rc?.d` 启动链接链均收敛至本注册链接或定义原件（支持多跳链式启动链接及定义原件已缺失的
+恢复重试现场，带环路检测并按先别名后目标顺序移除），通过后再移除启动链接与 `/etc/init.d/<name>`；任一启动链接指向外部目标、
+存在符号链接环路或注册已缺失却仍残留匹配启动链接时整体拒绝且不删除任何链接。
 
 三个后端渲染的 Landscape 启动入口均执行 `/usr/local/bin/lkit network startup-check`。
 服务启动检查与 daemon 进程存活依赖分开：已确认的 Landscape 不因 daemon 重启而停服。
