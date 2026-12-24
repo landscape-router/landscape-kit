@@ -23,6 +23,13 @@ fn invalid() -> InstallError {
     InstallError::CorruptedTransaction("invalid service enablement snapshot".into())
 }
 
+fn same_boot_id(left: &str, right: &str) -> bool {
+    uuid::Uuid::parse_str(left)
+        .ok()
+        .zip(uuid::Uuid::parse_str(right).ok())
+        .is_some_and(|(left, right)| left == right)
+}
+
 pub(crate) fn validate_membership(name: &str) -> Result<(), InstallError> {
     let unit = name
         .strip_suffix(".wants")
@@ -69,7 +76,8 @@ impl Enablement {
     }
     pub(crate) fn enabled_for_boot(&self, boot: &str) -> bool {
         self.systemd_links.as_ref().map_or(self.enabled, |links| {
-            !links.persistent.is_empty() || (links.boot_id == boot && !links.runtime.is_empty())
+            !links.persistent.is_empty()
+                || (same_boot_id(&links.boot_id, boot) && !links.runtime.is_empty())
         })
     }
     pub(crate) fn enabled_now(&self) -> Result<bool, InstallError> {
@@ -92,7 +100,7 @@ impl Enablement {
         let runtime: BTreeSet<_> = expected
             .runtime
             .iter()
-            .filter(|_| expected.boot_id == actual.boot_id)
+            .filter(|_| same_boot_id(&expected.boot_id, &actual.boot_id))
             .collect();
         Ok(self.enabled_for_boot(&actual.boot_id) == current.enabled
             && persistent == actual.persistent.iter().collect()
@@ -120,19 +128,61 @@ impl ServiceBefore {
     pub(crate) fn enabled_now(&self) -> Result<bool, InstallError> {
         self.enablement().enabled_now()
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn matches_current_state(
         &self,
         current: &Enablement,
         active: bool,
     ) -> Result<bool, InstallError> {
-        let same_boot = self
+        self.matches_current_state_in_boot(current, active, None, None)
+    }
+    pub(crate) fn matches_current_state_in_boot(
+        &self,
+        current: &Enablement,
+        active: bool,
+        before_boot_id: Option<&str>,
+        current_boot_id: Option<&str>,
+    ) -> Result<bool, InstallError> {
+        let before_boot = before_boot_id
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|_| invalid())?;
+        let current_boot = current_boot_id
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|_| invalid())?;
+        let enablement_matches = self.enablement().matches_current(current)?;
+        let before_links_boot = self
             .systemd_links
             .as_ref()
-            .zip(current.systemd_links.as_ref())
-            .is_none_or(|(before, now)| before.boot_id == now.boot_id);
+            .map(|links| uuid::Uuid::parse_str(&links.boot_id))
+            .transpose()
+            .map_err(|_| invalid())?;
+        let current_links_boot = current
+            .systemd_links
+            .as_ref()
+            .map(|links| uuid::Uuid::parse_str(&links.boot_id))
+            .transpose()
+            .map_err(|_| invalid())?;
+        if let (Some(links_boot), Some(boot)) = (before_links_boot, before_boot)
+            && links_boot != boot
+        {
+            return Err(invalid());
+        }
+        if let (Some(links_boot), Some(boot)) = (current_links_boot, current_boot)
+            && links_boot != boot
+        {
+            return Err(invalid());
+        }
+        let same_boot = match (before_links_boot, current_links_boot) {
+            (Some(before), Some(now)) => before == now,
+            _ => before_boot
+                .zip(current_boot)
+                .is_none_or(|(before, now)| before == now),
+        };
         // Active state is a fact about one kernel boot. A definition-only repair
         // never starts/stops the service to replay activity from an expired boot.
-        Ok(self.enablement().matches_current(current)? && (!same_boot || self.active == active))
+        Ok(enablement_matches && (!same_boot || self.active == active))
     }
     pub(crate) fn validate(&self) -> Result<(), InstallError> {
         self.enablement().validate()?;
@@ -312,5 +362,159 @@ mod tests {
         let mut value = serde_json::to_value(before()).unwrap();
         value["enabled"]["enabled"] = false.into();
         assert!(serde_json::from_value::<ServiceBefore>(value).is_err());
+    }
+    #[test]
+    fn non_systemd_state_verification_uses_boot_ids_for_reboot_activity() {
+        let before = ServiceBefore {
+            registration: Registration {
+                kind: RegistrationKind::Symlink,
+                target: Some("/install/service/landscape-router.service".into()),
+            },
+            enabled: false,
+            active: true,
+            systemd_links: None,
+        };
+        let same_enablement = Enablement {
+            enabled: false,
+            systemd_links: None,
+        };
+        let changed_enablement = Enablement {
+            enabled: true,
+            systemd_links: None,
+        };
+        // Same boot requires active state to match.
+        assert!(
+            before
+                .matches_current_state_in_boot(&same_enablement, true, Some(BOOT), Some(BOOT))
+                .unwrap()
+        );
+        assert!(
+            !before
+                .matches_current_state_in_boot(&same_enablement, false, Some(BOOT), Some(BOOT))
+                .unwrap()
+        );
+        // Equivalent UUID with different hex letter case is still the same boot.
+        const HEX_BOOT_LOWER: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        const HEX_BOOT_UPPER: &str = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+        assert!(
+            !before
+                .matches_current_state_in_boot(
+                    &same_enablement,
+                    false,
+                    Some(HEX_BOOT_UPPER),
+                    Some(HEX_BOOT_LOWER),
+                )
+                .unwrap()
+        );
+        assert!(
+            before
+                .matches_current_state_in_boot(
+                    &same_enablement,
+                    true,
+                    Some(HEX_BOOT_UPPER),
+                    Some(HEX_BOOT_LOWER),
+                )
+                .unwrap()
+        );
+        // Across a reboot, active state may change while enablement must still match.
+        assert!(
+            before
+                .matches_current_state_in_boot(&same_enablement, false, Some(BOOT), Some(NEXT))
+                .unwrap()
+        );
+        assert!(
+            before
+                .matches_current_state_in_boot(&same_enablement, true, Some(BOOT), Some(NEXT))
+                .unwrap()
+        );
+        assert!(
+            !before
+                .matches_current_state_in_boot(&changed_enablement, false, Some(BOOT), Some(NEXT))
+                .unwrap()
+        );
+        assert!(
+            !before
+                .matches_current_state_in_boot(&changed_enablement, true, Some(BOOT), Some(NEXT))
+                .unwrap()
+        );
+        // Legacy snapshots without a boot id conservatively enforce same-boot activity.
+        assert!(
+            !before
+                .matches_current_state_in_boot(&same_enablement, false, None, Some(NEXT))
+                .unwrap()
+        );
+        assert!(
+            before
+                .matches_current_state_in_boot(&same_enablement, true, None, Some(NEXT))
+                .unwrap()
+        );
+        // Malformed boot ids fail closed.
+        assert!(
+            before
+                .matches_current_state_in_boot(
+                    &same_enablement,
+                    false,
+                    Some("not-a-uuid"),
+                    Some(NEXT)
+                )
+                .is_err()
+        );
+        assert!(
+            before
+                .matches_current_state_in_boot(
+                    &same_enablement,
+                    false,
+                    Some(BOOT),
+                    Some("not-a-uuid")
+                )
+                .is_err()
+        );
+    }
+    #[test]
+    fn systemd_state_verification_rejects_mismatched_boot_ids() {
+        const HEX_BOOT_LOWER: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        const HEX_BOOT_UPPER: &str = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+        let before = before();
+        let current = before.enablement();
+        assert!(
+            before
+                .matches_current_state_in_boot(&current, true, Some(BOOT), Some(BOOT))
+                .unwrap()
+        );
+        assert!(
+            before
+                .matches_current_state_in_boot(&current, true, Some(NEXT), Some(BOOT))
+                .is_err()
+        );
+        assert!(
+            before
+                .matches_current_state_in_boot(&current, true, Some(BOOT), Some(NEXT))
+                .is_err()
+        );
+        // Equivalent hex UUIDs differing only by case match consistently for systemd links.
+        let mut mixed_before = before;
+        mixed_before.systemd_links.as_mut().unwrap().boot_id = HEX_BOOT_LOWER.into();
+        let mut mixed_current = mixed_before.enablement();
+        mixed_current.systemd_links.as_mut().unwrap().boot_id = HEX_BOOT_UPPER.into();
+        assert!(
+            mixed_before
+                .matches_current_state_in_boot(
+                    &mixed_current,
+                    true,
+                    Some(HEX_BOOT_UPPER),
+                    Some(HEX_BOOT_LOWER),
+                )
+                .unwrap()
+        );
+        assert!(
+            !mixed_before
+                .matches_current_state_in_boot(
+                    &mixed_current,
+                    false,
+                    Some(HEX_BOOT_UPPER),
+                    Some(HEX_BOOT_LOWER),
+                )
+                .unwrap()
+        );
     }
 }

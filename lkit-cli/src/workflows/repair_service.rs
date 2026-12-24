@@ -18,6 +18,8 @@ struct Snapshot {
     replacement: String,
     permissions: u32,
     before: ServiceBefore,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
     startup_links: Option<String>,
     state: state::InstallState,
 }
@@ -67,7 +69,7 @@ pub(crate) fn run_locked(
 
 #[cfg(test)]
 fn repair(root: &InstallRoot, manager: &dyn ServiceManager) -> Result<(), InstallError> {
-    repair_associated(root, manager, &mut |_| Ok(()))
+    repair_associated_in_boot(root, manager, &mut |_| Ok(()), tests::BOOT_A)
 }
 
 fn repair_associated(
@@ -75,6 +77,18 @@ fn repair_associated(
     manager: &dyn ServiceManager,
     associate: &mut dyn FnMut(&TransactionFile) -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
+    let boot_id = crate::network::takeover::current_boot_id()?;
+    repair_associated_in_boot(root, manager, associate, &boot_id)
+}
+
+fn repair_associated_in_boot(
+    root: &InstallRoot,
+    manager: &dyn ServiceManager,
+    associate: &mut dyn FnMut(&TransactionFile) -> Result<(), InstallError>,
+    boot_id: &str,
+) -> Result<(), InstallError> {
+    let current_boot =
+        uuid::Uuid::parse_str(boot_id).map_err(|_| failure("invalid host boot id"))?;
     let installed =
         state::load_state(root)?.ok_or_else(|| failure("missing committed installation state"))?;
     if installed.service.manager != manager.kind() {
@@ -83,6 +97,14 @@ fn repair_associated(
     let path = definition(root);
     let original = std::fs::read_to_string(&path).map_err(InstallError::Io)?;
     let before = manager::capture_before(manager, ManagedService::LandscapeRouter)?;
+    before.validate_for_backend(manager.kind())?;
+    if let Some(links) = &before.systemd_links
+        && uuid::Uuid::parse_str(&links.boot_id).ok() != Some(current_boot)
+    {
+        return Err(failure(
+            "service enablement boot id does not match current boot",
+        ));
+    }
     check_registration(manager, &path)?;
     if installed.service.definition_sha256.as_deref() != Some(&hash_str(&original)) {
         return Err(failure(
@@ -122,6 +144,7 @@ fn repair_associated(
         replacement,
         permissions: permissions.permissions().mode() & 0o7777,
         before,
+        boot_id: Some(boot_id.to_owned()),
         startup_links: manager.startup_links(ManagedService::LandscapeRouter)?,
         state: installed,
     };
@@ -131,16 +154,16 @@ fn repair_associated(
         transaction::mark_phase(root, &tx, Phase::Activating)?;
         atomic_write(&path, snapshot.replacement.as_bytes(), snapshot.permissions)?;
         manager.refresh_definition(ManagedService::LandscapeRouter, &path)?;
-        verify(root, &snapshot, manager, true)?;
+        verify_in_boot(root, &snapshot, manager, true, Some(boot_id))?;
         transaction::mark_phase(root, &tx, Phase::Finalizing)?;
         tx.phase = Phase::Finalizing;
-        commit(root, &tx, &snapshot)
+        commit(root, &tx, &snapshot, Some(boot_id))
     })();
     if let Err(error) = result {
         // Reload the durable phase: a failed phase write must not choose the
         // opposite recovery direction from a successfully persisted commit.
         if let Some(pending) = transaction::find_unfinished(root)? {
-            recover(root, &pending, manager)?;
+            recover_with_boot_id(root, &pending, manager, || Ok(boot_id.to_owned()))?;
         }
         return Err(error);
     }
@@ -160,36 +183,62 @@ fn check_registration(manager: &dyn ServiceManager, path: &Path) -> Result<(), I
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), InstallError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| {
+            InstallError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path must include a parent directory",
+            ))
+        })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        InstallError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must include a file name",
+        ))
+    })?;
+    let mut temp_name = file_name.to_os_string();
+    temp_name.push(format!(".{}.tmp", uuid::Uuid::now_v7()));
+    let temporary = parent.join(temp_name);
     let mut file = std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(mode)
         .open(&temporary)
         .map_err(InstallError::Io)?;
-    file.write_all(bytes).map_err(InstallError::Io)?;
-    file.set_permissions(std::fs::Permissions::from_mode(mode))
-        .map_err(InstallError::Io)?;
-    file.sync_all().map_err(InstallError::Io)?;
-    std::fs::rename(&temporary, path).map_err(InstallError::Io)?;
-    std::fs::File::open(path.parent().unwrap())
+    let write_and_rename = (|| {
+        file.write_all(bytes)?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    if let Err(error) = write_and_rename {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(InstallError::Io(error));
+    }
+    std::fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(InstallError::Io)
 }
 fn write_snapshot(tx: &TransactionFile, snapshot: &Snapshot) -> Result<(), InstallError> {
     let path = snapshot_path(tx);
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(InstallError::Io)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(InstallError::Io)?;
+    }
     atomic_write(
         &path,
         &serde_json::to_vec(snapshot).map_err(InstallError::StateWrite)?,
         0o600,
     )
 }
-fn verify(
+fn verify_in_boot(
     root: &InstallRoot,
     snapshot: &Snapshot,
     manager: &dyn ServiceManager,
     target: bool,
+    current_boot_id: Option<&str>,
 ) -> Result<(), InstallError> {
     check_registration(manager, &definition(root))?;
     let expected = if target {
@@ -206,21 +255,36 @@ fn verify(
     if manager.startup_links(ManagedService::LandscapeRouter)? != snapshot.startup_links {
         return Err(failure("service startup links changed during repair"));
     }
-    if !snapshot.before.matches_current_state(
+    if !snapshot.before.matches_current_state_in_boot(
         &manager.capture_enablement(ManagedService::LandscapeRouter)?,
         manager.is_active(ManagedService::LandscapeRouter)?,
+        snapshot.boot_id.as_deref(),
+        current_boot_id,
     )? {
         return Err(failure("service state changed during definition repair"));
     }
     Ok(())
 }
+fn effective_enabled(
+    before: &ServiceBefore,
+    current_boot_id: Option<&str>,
+) -> Result<bool, InstallError> {
+    before.validate()?;
+    let enablement = before.enablement();
+    if enablement.systemd_links.is_none() {
+        return Ok(enablement.enabled);
+    }
+    let boot_id = current_boot_id.ok_or_else(|| failure("invalid host boot id"))?;
+    Ok(enablement.enabled_for_boot(boot_id))
+}
 fn commit(
     root: &InstallRoot,
     tx: &TransactionFile,
     snapshot: &Snapshot,
+    current_boot_id: Option<&str>,
 ) -> Result<(), InstallError> {
     let mut installed = snapshot.state.clone();
-    installed.service.enabled = snapshot.before.enabled_now()?;
+    installed.service.enabled = effective_enabled(&snapshot.before, current_boot_id)?;
     installed.service.definition_sha256 = Some(hash_str(&snapshot.replacement));
     installed.last_transaction_id = Some(tx.transaction_id.clone());
     installed.committed_at = Some(chrono::Utc::now());
@@ -232,6 +296,25 @@ pub(crate) fn recover(
     root: &InstallRoot,
     tx: &TransactionFile,
     manager: &dyn ServiceManager,
+) -> Result<(), InstallError> {
+    recover_with_boot_id(root, tx, manager, crate::network::takeover::current_boot_id)
+}
+
+#[cfg(test)]
+fn recover_in_boot(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+    manager: &dyn ServiceManager,
+    current_boot_id: &str,
+) -> Result<(), InstallError> {
+    recover_with_boot_id(root, tx, manager, || Ok(current_boot_id.to_owned()))
+}
+
+fn recover_with_boot_id(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+    manager: &dyn ServiceManager,
+    current_boot_id: impl FnOnce() -> Result<String, InstallError>,
 ) -> Result<(), InstallError> {
     if tx.phase == Phase::Preparing {
         // The definition cannot have changed before Prepared is persisted.
@@ -247,6 +330,19 @@ pub(crate) fn recover(
             != Some(&hash_str(&snapshot.original))
     {
         return Err(failure("invalid service repair snapshot"));
+    }
+    snapshot.before.validate_for_backend(snapshot.backend)?;
+    if let Some(ref boot_id) = snapshot.boot_id {
+        let snapshot_boot = uuid::Uuid::parse_str(boot_id).map_err(|_| {
+            InstallError::CorruptedTransaction("invalid service repair snapshot boot id".into())
+        })?;
+        if let Some(links) = &snapshot.before.systemd_links
+            && uuid::Uuid::parse_str(&links.boot_id).ok() != Some(snapshot_boot)
+        {
+            return Err(InstallError::CorruptedTransaction(
+                "service repair snapshot boot id does not match systemd links".into(),
+            ));
+        }
     }
     state::validate_state(&snapshot.state)?;
     check_registration(manager, &definition(root))?;
@@ -268,6 +364,15 @@ pub(crate) fn recover(
             "service definition changed externally; refusing recovery overwrite",
         ));
     }
+    let current_boot = if snapshot.boot_id.is_some() || snapshot.before.systemd_links.is_some() {
+        let boot = current_boot_id()?;
+        if uuid::Uuid::parse_str(&boot).is_err() {
+            return Err(failure("invalid host boot id"));
+        }
+        Some(boot)
+    } else {
+        None
+    };
     if tx.phase == Phase::Finalizing {
         manager.validate_definition(
             ManagedService::LandscapeRouter,
@@ -275,8 +380,8 @@ pub(crate) fn recover(
             &root.canonical,
         )?;
         manager.refresh_definition(ManagedService::LandscapeRouter, &definition(root))?;
-        verify(root, &snapshot, manager, true)?;
-        return commit(root, tx, &snapshot);
+        verify_in_boot(root, &snapshot, manager, true, current_boot.as_deref())?;
+        return commit(root, tx, &snapshot, current_boot.as_deref());
     }
     transaction::mark_phase(root, tx, Phase::RollingBack)?;
     atomic_write(
@@ -285,9 +390,9 @@ pub(crate) fn recover(
         snapshot.permissions,
     )?;
     manager.refresh_definition(ManagedService::LandscapeRouter, &definition(root))?;
-    verify(root, &snapshot, manager, false)?;
+    verify_in_boot(root, &snapshot, manager, false, current_boot.as_deref())?;
     let mut restored = snapshot.state.clone();
-    restored.service.enabled = snapshot.before.enabled_now()?;
+    restored.service.enabled = effective_enabled(&snapshot.before, current_boot.as_deref())?;
     state::write_state(root, &restored)?;
     transaction::mark_phase(root, tx, Phase::RolledBack)
 }
@@ -472,19 +577,24 @@ mod tests {
             false,
         );
         let mut calls = 0;
-        let result = repair_associated(&root, &manager, &mut |tx| {
-            calls += 1;
-            assert!(
-                !layout::territory_transactions_dir()
-                    .join(format!("{}.json", tx.transaction_id))
-                    .exists()
-            );
-            assert_eq!(
-                std::fs::read_to_string(&manager.path).unwrap(),
-                "old definition"
-            );
-            Err(failure("operation association could not be persisted"))
-        });
+        let result = repair_associated_in_boot(
+            &root,
+            &manager,
+            &mut |tx| {
+                calls += 1;
+                assert!(
+                    !layout::territory_transactions_dir()
+                        .join(format!("{}.json", tx.transaction_id))
+                        .exists()
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&manager.path).unwrap(),
+                    "old definition"
+                );
+                Err(failure("operation association could not be persisted"))
+            },
+            BOOT_A,
+        );
         assert!(result.is_err());
         assert_eq!(calls, 1);
         assert!(transaction::find_unfinished(&root).unwrap().is_none());
@@ -568,7 +678,7 @@ mod tests {
         assert!(repair(&root, &manager).is_err());
         let pending = transaction::find_unfinished(&root).unwrap().unwrap();
         assert_eq!(pending.phase, Phase::RollingBack);
-        recover(&root, &pending, &manager).unwrap();
+        recover_in_boot(&root, &pending, &manager, BOOT_A).unwrap();
         assert_eq!(
             std::fs::read_to_string(&manager.path).unwrap(),
             "old definition"
@@ -617,6 +727,7 @@ mod tests {
                 replacement: "new startup-check".into(),
                 permissions: 0o750,
                 before: tx.systemd_before.clone().unwrap(),
+                boot_id: None,
                 startup_links: None,
                 state: installed.clone(),
             };
@@ -624,7 +735,7 @@ mod tests {
             tx.phase = phase;
             transaction::persist(&root, &tx).unwrap();
             atomic_write(&manager.path, b"new startup-check", 0o750).unwrap();
-            recover(&root, &tx, &manager).unwrap();
+            recover_in_boot(&root, &tx, &manager, BOOT_A).unwrap();
             assert!(transaction::find_unfinished(&root).unwrap().is_none());
             let expected = if phase == Phase::Finalizing {
                 "new startup-check"
@@ -700,6 +811,308 @@ mod tests {
                         enabled
                     );
                 }
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    pub(super) const BOOT_A: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const BOOT_B: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn prepare_interrupted_repair(
+        root: &InstallRoot,
+        manager: &Fake,
+        phase: Phase,
+        boot_id: Option<&str>,
+    ) -> TransactionFile {
+        let installed = state::load_state(root).unwrap().unwrap();
+        let mut tx = TransactionFile::new_install(root, &semver::Version::new(1, 0, 0)).unwrap();
+        tx.schema_version = 6;
+        tx.operation = Operation::RepairService;
+        tx.target_release = None;
+        tx.systemd_before =
+            Some(manager::capture_before(manager, ManagedService::LandscapeRouter).unwrap());
+        transaction::begin(root, &tx).unwrap();
+        let snapshot = Snapshot {
+            version: 1,
+            backend: manager.backend,
+            original: "old definition".into(),
+            replacement: "new startup-check".into(),
+            permissions: 0o750,
+            before: tx.systemd_before.clone().unwrap(),
+            boot_id: boot_id.map(str::to_owned),
+            startup_links: None,
+            state: installed,
+        };
+        write_snapshot(&tx, &snapshot).unwrap();
+        tx.phase = phase;
+        transaction::persist(root, &tx).unwrap();
+        atomic_write(&manager.path, b"new startup-check", 0o750).unwrap();
+        tx
+    }
+
+    #[test]
+    fn openrc_and_sysvinit_interrupted_repair_recovers_across_reboot() {
+        for backend in [ServiceManagerKind::Openrc, ServiceManagerKind::Sysvinit] {
+            for phase in [Phase::Activating, Phase::Finalizing] {
+                let dir = std::env::temp_dir()
+                    .join(format!("lkit-service-reboot-{}", uuid::Uuid::now_v7()));
+                let _guard = layout::test_territory(&dir.join("territory"));
+                let (root, manager) = setup(&dir.join("landscape"), backend, true, false);
+                let tx = prepare_interrupted_repair(&root, &manager, phase, Some(BOOT_A));
+
+                // After reboot, the disabled service is no longer active.
+                manager.running.store(false, Ordering::SeqCst);
+                recover_in_boot(&root, &tx, &manager, BOOT_B).unwrap();
+
+                assert!(transaction::find_unfinished(&root).unwrap().is_none());
+                let expected = if phase == Phase::Finalizing {
+                    "new startup-check"
+                } else {
+                    "old definition"
+                };
+                assert_eq!(std::fs::read_to_string(&manager.path).unwrap(), expected);
+                assert_eq!(*manager.published.lock().unwrap(), expected);
+                let saved = state::load_state(&root).unwrap().unwrap();
+                assert_eq!(saved.service.definition_sha256, Some(hash_str(expected)));
+                assert!(!saved.service.enabled);
+                assert_eq!(manager.starts.load(Ordering::SeqCst), 0);
+                assert_eq!(manager.stops.load(Ordering::SeqCst), 0);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn openrc_and_sysvinit_repair_records_boot_id_and_rejects_same_boot_or_enablement_drift() {
+        for backend in [ServiceManagerKind::Openrc, ServiceManagerKind::Sysvinit] {
+            let dir = std::env::temp_dir()
+                .join(format!("lkit-service-same-boot-{}", uuid::Uuid::now_v7()));
+            let _guard = layout::test_territory(&dir.join("territory"));
+            let (root, mut manager) = setup(&dir.join("landscape"), backend, true, false);
+            // Force reload + rollback reload failure so the snapshot written by
+            // repair_associated_in_boot remains on disk for inspection and recovery.
+            manager.failures.store(2, Ordering::SeqCst);
+            assert!(repair_associated_in_boot(&root, &manager, &mut |_| Ok(()), BOOT_A).is_err());
+            let pending = transaction::find_unfinished(&root).unwrap().unwrap();
+            assert_eq!(pending.phase, Phase::RollingBack);
+            let snapshot: Snapshot =
+                serde_json::from_slice(&std::fs::read(snapshot_path(&pending)).unwrap()).unwrap();
+            assert_eq!(snapshot.boot_id.as_deref(), Some(BOOT_A));
+
+            // Within the same boot, losing active state must still fail recovery.
+            manager.running.store(false, Ordering::SeqCst);
+            let err = recover_in_boot(&root, &pending, &manager, BOOT_A).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("service state changed during definition repair"),
+                "unexpected error: {err}"
+            );
+
+            // Across a reboot, changed enablement must still fail recovery.
+            manager.enabled = true;
+            let err = recover_in_boot(&root, &pending, &manager, BOOT_B).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("service state changed during definition repair"),
+                "unexpected error: {err}"
+            );
+
+            // Once enablement matches again across the reboot, recovery succeeds.
+            manager.enabled = false;
+            recover_in_boot(&root, &pending, &manager, BOOT_B).unwrap();
+            assert!(transaction::find_unfinished(&root).unwrap().is_none());
+            assert_eq!(
+                std::fs::read_to_string(&manager.path).unwrap(),
+                "old definition"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn recover_rejects_malformed_or_mismatched_snapshot_boot_id() {
+        // Malformed non-UUID boot_id fails closed before mutating transaction or definition.
+        for bad_boot_id in ["not-a-uuid", ""] {
+            let dir = std::env::temp_dir()
+                .join(format!("lkit-service-bad-boot-{}", uuid::Uuid::now_v7()));
+            let _guard = layout::test_territory(&dir.join("territory"));
+            let (root, manager) = setup(
+                &dir.join("landscape"),
+                ServiceManagerKind::Openrc,
+                true,
+                false,
+            );
+            let tx =
+                prepare_interrupted_repair(&root, &manager, Phase::Activating, Some(bad_boot_id));
+            let err = recover_in_boot(&root, &tx, &manager, BOOT_B).unwrap_err();
+            assert!(matches!(err, InstallError::CorruptedTransaction(_)));
+            assert_eq!(
+                transaction::find_unfinished(&root).unwrap().unwrap().phase,
+                Phase::Activating
+            );
+            assert_eq!(
+                std::fs::read_to_string(&manager.path).unwrap(),
+                "new startup-check"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // Mismatched snapshot.boot_id vs before.systemd_links.boot_id fails closed.
+        let dir = std::env::temp_dir().join(format!(
+            "lkit-service-mismatch-boot-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let _guard = layout::test_territory(&dir.join("territory"));
+        let (root, manager) = setup(
+            &dir.join("landscape"),
+            ServiceManagerKind::Systemd,
+            true,
+            true,
+        );
+        let installed = state::load_state(&root).unwrap().unwrap();
+        let before = ServiceBefore {
+            registration: crate::service::manager::Registration {
+                kind: crate::service::manager::RegistrationKind::Symlink,
+                target: Some(manager.path.display().to_string()),
+            },
+            enabled: true,
+            active: true,
+            systemd_links: Some(crate::service::manager::SystemdStartupLinks {
+                version: 1,
+                boot_id: BOOT_A.into(),
+                persistent: vec!["multi-user.target.wants".into()],
+                runtime: vec![],
+            }),
+        };
+        let mut tx = TransactionFile::new_install(&root, &semver::Version::new(1, 0, 0)).unwrap();
+        tx.schema_version = 6;
+        tx.operation = Operation::RepairService;
+        tx.target_release = None;
+        tx.systemd_before = Some(before.clone());
+        transaction::begin(&root, &tx).unwrap();
+        let snapshot = Snapshot {
+            version: 1,
+            backend: ServiceManagerKind::Systemd,
+            original: "old definition".into(),
+            replacement: "new startup-check".into(),
+            permissions: 0o750,
+            before,
+            boot_id: Some(BOOT_B.into()),
+            startup_links: None,
+            state: installed,
+        };
+        write_snapshot(&tx, &snapshot).unwrap();
+        tx.phase = Phase::Activating;
+        transaction::persist(&root, &tx).unwrap();
+        atomic_write(&manager.path, b"new startup-check", 0o750).unwrap();
+
+        let err = recover_in_boot(&root, &tx, &manager, BOOT_B).unwrap_err();
+        assert!(matches!(err, InstallError::CorruptedTransaction(_)));
+        assert_eq!(
+            transaction::find_unfinished(&root).unwrap().unwrap().phase,
+            Phase::Activating
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manager.path).unwrap(),
+            "new startup-check"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_on_failure_and_rejects_parentless_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "lkit-atomic-write-cleanup-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_dir = dir.join("existing-directory");
+        std::fs::create_dir(&target_dir).unwrap();
+
+        // Renaming a regular file over an existing directory fails; no .tmp file may remain.
+        assert!(atomic_write(&target_dir, b"payload", 0o600).is_err());
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["existing-directory"]);
+
+        // Root and bare paths fail cleanly without panicking.
+        assert!(atomic_write(Path::new("/"), b"payload", 0o600).is_err());
+        assert!(atomic_write(Path::new(""), b"payload", 0o600).is_err());
+        assert!(atomic_write(Path::new("bare-name"), b"payload", 0o600).is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preparing_and_legacy_non_systemd_snapshots_recover_without_boot_id_source() {
+        let unavailable_boot_id = || -> Result<String, InstallError> {
+            Err(InstallError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "boot_id unavailable",
+            )))
+        };
+
+        // Phase::Preparing must fail the transaction without reading boot_id.
+        {
+            let dir = std::env::temp_dir()
+                .join(format!("lkit-service-preparing-{}", uuid::Uuid::now_v7()));
+            let _guard = layout::test_territory(&dir.join("territory"));
+            let (root, manager) = setup(
+                &dir.join("landscape"),
+                ServiceManagerKind::Openrc,
+                true,
+                false,
+            );
+            let mut tx =
+                TransactionFile::new_install(&root, &semver::Version::new(1, 0, 0)).unwrap();
+            tx.schema_version = 6;
+            tx.operation = Operation::RepairService;
+            tx.target_release = None;
+            tx.systemd_before =
+                Some(manager::capture_before(&manager, ManagedService::LandscapeRouter).unwrap());
+            tx.phase = Phase::Preparing;
+            transaction::begin(&root, &tx).unwrap();
+            recover_with_boot_id(&root, &tx, &manager, unavailable_boot_id).unwrap();
+            assert!(transaction::find_unfinished(&root).unwrap().is_none());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // Legacy non-systemd snapshots without boot_id must recover without reading boot_id,
+        // while preserving conservative same-boot activity enforcement.
+        for backend in [ServiceManagerKind::Openrc, ServiceManagerKind::Sysvinit] {
+            for phase in [Phase::Activating, Phase::Finalizing] {
+                let dir = std::env::temp_dir()
+                    .join(format!("lkit-service-legacy-{}", uuid::Uuid::now_v7()));
+                let _guard = layout::test_territory(&dir.join("territory"));
+                let (root, manager) = setup(&dir.join("landscape"), backend, true, false);
+                let tx = prepare_interrupted_repair(&root, &manager, phase, None);
+                let raw = std::fs::read_to_string(snapshot_path(&tx)).unwrap();
+                assert!(!raw.contains("boot_id"));
+
+                // Active-state drift is still rejected conservatively without boot_id.
+                manager.running.store(false, Ordering::SeqCst);
+                let err =
+                    recover_with_boot_id(&root, &tx, &manager, unavailable_boot_id).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("service state changed during definition repair"),
+                    "unexpected error: {err}"
+                );
+
+                // When active state still matches, recovery succeeds without a boot_id source.
+                manager.running.store(true, Ordering::SeqCst);
+                let pending = transaction::find_unfinished(&root).unwrap().unwrap();
+                recover_with_boot_id(&root, &pending, &manager, unavailable_boot_id).unwrap();
+                assert!(transaction::find_unfinished(&root).unwrap().is_none());
+                let expected = if phase == Phase::Finalizing {
+                    "new startup-check"
+                } else {
+                    "old definition"
+                };
+                assert_eq!(std::fs::read_to_string(&manager.path).unwrap(), expected);
                 std::fs::remove_dir_all(dir).unwrap();
             }
         }
