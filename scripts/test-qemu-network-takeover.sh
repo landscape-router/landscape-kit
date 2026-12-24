@@ -262,16 +262,22 @@ lan_ssh() {
 
 collect_guest_diagnostics() {
   local scenario=$1
+  local preferred=${2:-lan}
   local output=$artifact_dir/$scenario-guest-diagnostics.log
   # This script expands variables only inside the guest.
   # shellcheck disable=SC2016
   local diagnostic_command='set +e
 echo "== recovery journal =="
-journalctl -b --no-pager -u lkit.service -u NetworkManager.service -u lkit-qemu-recovery-check.service
+journalctl -b --no-pager -o short-precise -u lkit.service -u NetworkManager.service -u lkit-qemu-recovery-check.service
+echo "== systemd-resolved journal =="
+journalctl -b --no-pager -o short-precise -u systemd-resolved.service
+echo "== resolver state =="
+resolvectl status || true
+resolvectl statistics || true
 echo "== NetworkManager connections =="
 nmcli connection show --active
 echo "== landscape journal =="
-journalctl -b --no-pager -u landscape-router.service
+journalctl -b --no-pager -o short-precise -u landscape-router.service
 echo "== landscape files =="
 find /srv/landscape -maxdepth 4 -type f -printf "%p\n" | sort
 echo "== landscape logs =="
@@ -280,6 +286,8 @@ echo "== restore command results =="
 for file in /var/lib/lkit-qemu/journey/restore-*.log; do test -f "$file" && { echo "--- $file"; tail -n 100 "$file"; }; done
 echo "== transactions =="
 for file in /root/.lkit/transactions/*.json; do test -f "$file" && { echo "--- $file"; cat "$file"; }; done
+echo "== operation records and timeline =="
+for file in /root/.lkit/run/operations/*.json /root/.lkit/run/operations/*.events; do test -f "$file" && ! test -L "$file" && { echo "--- $file"; cat "$file"; echo; }; done
 echo "== service state =="
 systemctl --no-pager --full status landscape-router.service NetworkManager.service firewalld.service systemd-resolved.service
 echo "== network state =="
@@ -290,11 +298,37 @@ echo "== kernel state =="
 uname -a
 mount
 sysctl net.ipv4.ip_forward kernel.unprivileged_bpf_disabled'
-
-  if lan_ssh "$diagnostic_command" >"$output" 2>&1; then
-    return
+  if [[ $active_wan_up == true ]]; then
+    diagnostic_command+='
+echo "== network timing probe =="
+unset GITHUB_TOKEN
+timeout 10 resolvectl query api.github.com || true
+timeout 10 getent ahosts api.github.com || true
+timeout 12 curl --silent --show-error --output /dev/null --connect-timeout 5 --max-time 10 -w '\''dns=%{time_namelookup}s connect=%{time_connect}s tls=%{time_appconnect}s total=%{time_total}s code=%{http_code}\n'\'' https://api.github.com/zen || true'
   fi
-  wan_ssh "$diagnostic_command" >"$output" 2>&1 || true
+  diagnostic_command+='
+true'
+
+  local fallback=$test_root/$scenario-fallback-diagnostics.log
+  if [[ $preferred == wan ]]; then
+    if wan_ssh "$diagnostic_command" >"$output" 2>&1; then
+      return
+    fi
+    if lan_ssh "$diagnostic_command" >"$fallback" 2>&1; then
+      mv "$fallback" "$output"
+      return
+    fi
+  else
+    if lan_ssh "$diagnostic_command" >"$output" 2>&1; then
+      return
+    fi
+    if wan_ssh "$diagnostic_command" >"$fallback" 2>&1; then
+      mv "$fallback" "$output"
+      return
+    fi
+  fi
+  cat "$fallback" >>"$output" 2>/dev/null || true
+  rm -f "$fallback"
 }
 
 assert_lan() {
@@ -480,6 +514,7 @@ start_takeover() {
       echo "failed to ensure the resident lkit daemon" >&2
       return 1
     }
+  local install_started=$SECONDS
   printf '%s\n1\n\n\n\n' "$wan_index" | timeout 900 ssh "${ssh_common[@]}" \
     -tt -p "$active_ssh_port" root@127.0.0.1 \
     bash /var/lib/lkit-qemu/install.sh --takeover-network \
@@ -488,11 +523,12 @@ start_takeover() {
     --version "$landscape_version" \
     >"$artifact_dir/$scenario-install.log" 2>&1
   local install_status=$?
+  local install_elapsed=$((SECONDS - install_started))
   set -e
   if [[ $install_status -ne 0 && $install_status -ne 124 && $install_status -ne 255 ]]; then
+    echo "takeover command failed before the expected SSH disconnect (status $install_status after ${install_elapsed}s)" >&2
     wait_for_ssh wan || true
-    collect_guest_diagnostics "$scenario"
-    echo "takeover command failed before the expected SSH disconnect (status $install_status)" >&2
+    collect_guest_diagnostics "$scenario" wan
     return 1
   fi
   wait_for_ssh lan || {
