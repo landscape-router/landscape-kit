@@ -580,6 +580,25 @@ pub(crate) fn daemon_reload(systemd: &Systemd) -> Result<(), InstallError> {
     run_systemctl(systemd, &["daemon-reload"], None).map(|_| ())
 }
 
+/// Confirm whether a host systemd unit is loaded and currently `active`.
+/// Fails closed with `Err` on unexpected `systemctl` errors or output.
+pub(crate) fn is_host_unit_active(systemd: &Systemd, unit: &str) -> Result<bool, InstallError> {
+    validate_unit_name(unit)?;
+    let load = unit_property(systemd, unit, "LoadState")?;
+    let installed = !matches!(load.as_str(), "not-found" | "error" | "");
+    if !installed {
+        return Ok(false);
+    }
+    let output = systemctl_output(systemd, &["is-active", unit])?;
+    let state = String::from_utf8_lossy(&output.stdout);
+    match state.trim() {
+        "active" => Ok(true),
+        "inactive" | "failed" | "activating" | "deactivating" | "reloading" | "maintenance"
+        | "unknown" => Ok(false),
+        value => Err(query_error(systemd, &["is-active", unit], &output, value)),
+    }
+}
+
 pub(crate) fn inspect_host_service(
     systemd: &Systemd,
     unit: &str,

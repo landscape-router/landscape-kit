@@ -40,6 +40,40 @@ impl Status {
     }
 }
 
+/// Host service owning a detected port listener that network takeover may stop
+/// on a matching service-manager backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortListenerService {
+    SystemdResolved,
+}
+
+/// Ownership classification of a detected port listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortListenerKind {
+    /// lkit-managed Landscape instance matching the recorded binary digest,
+    /// install path, and arguments.
+    Managed,
+    /// lkit-managed Landscape instance whose running binary digest drifted from
+    /// the recorded install state.
+    ManagedDigestDrift,
+    /// Suspected Landscape instance not managed by this lkit installation.
+    ExternalInstance,
+    /// Known host service whose lifecycle is tied to a specific init backend.
+    HostService(PortListenerService),
+    /// Any other identified process.
+    Foreign,
+    /// Listener owner could not be read or exited before inspection.
+    Unreadable,
+}
+
+/// Structured listener inspection metadata attached to port checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortInspection {
+    /// True only when all required `/proc/net` tables were readable.
+    pub complete: bool,
+    pub listeners: Vec<PortListenerKind>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CheckResult {
     pub id: &'static str,
@@ -49,6 +83,9 @@ pub struct CheckResult {
     pub reason: String,
     pub suggestion: String,
     pub details: Vec<String>,
+    pub port_inspection: Option<PortInspection>,
+    /// Structured active state attached to host-service checks when known.
+    pub service_active: Option<bool>,
 }
 
 impl CheckResult {
@@ -61,6 +98,8 @@ impl CheckResult {
             reason: String::new(),
             suggestion: String::new(),
             details: Vec::new(),
+            port_inspection: None,
+            service_active: None,
         }
     }
 
@@ -83,6 +122,16 @@ impl CheckResult {
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.details.push(detail.into());
+        self
+    }
+
+    pub fn port_inspection(mut self, inspection: PortInspection) -> Self {
+        self.port_inspection = Some(inspection);
+        self
+    }
+
+    pub fn service_active(mut self, active: bool) -> Self {
+        self.service_active = Some(active);
         self
     }
 }

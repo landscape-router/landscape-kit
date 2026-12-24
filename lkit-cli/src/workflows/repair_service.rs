@@ -252,7 +252,12 @@ fn verify_in_boot(
     if manager.definition_needs_refresh(ManagedService::LandscapeRouter, &definition(root))? {
         return Err(failure("published service definition verification failed"));
     }
-    if manager.startup_links(ManagedService::LandscapeRouter)? != snapshot.startup_links {
+    if !crate::service::host_network::startup_links_snapshots_match(
+        manager
+            .startup_links(ManagedService::LandscapeRouter)?
+            .as_deref(),
+        snapshot.startup_links.as_deref(),
+    )? {
         return Err(failure("service startup links changed during repair"));
     }
     if !snapshot.before.matches_current_state_in_boot(
@@ -412,6 +417,7 @@ mod tests {
         registrations: AtomicUsize,
         needs_publication: std::sync::atomic::AtomicBool,
         published: std::sync::Mutex<String>,
+        sysvinit_links: Option<crate::service::sysvinit::Sysvinit>,
     }
     impl ServiceManager for Fake {
         fn kind(&self) -> ServiceManagerKind {
@@ -453,6 +459,12 @@ mod tests {
         }
         fn unregister(&self, _: ManagedService, _: &Path) -> Result<(), InstallError> {
             panic!("must not unregister")
+        }
+        fn startup_links(&self, service: ManagedService) -> Result<Option<String>, InstallError> {
+            match &self.sysvinit_links {
+                Some(sysv) => crate::service::host_network::startup_links_snapshot(sysv, service),
+                None => Ok(None),
+            }
         }
         fn is_enabled(&self, _: ManagedService) -> Result<bool, InstallError> {
             Ok(self.enabled)
@@ -562,6 +574,7 @@ mod tests {
             registrations: AtomicUsize::new(0),
             needs_publication: std::sync::atomic::AtomicBool::new(false),
             published: std::sync::Mutex::new("old definition".into()),
+            sysvinit_links: None,
         };
         (root, manager)
     }
@@ -841,7 +854,9 @@ mod tests {
             permissions: 0o750,
             before: tx.systemd_before.clone().unwrap(),
             boot_id: boot_id.map(str::to_owned),
-            startup_links: None,
+            startup_links: manager
+                .startup_links(ManagedService::LandscapeRouter)
+                .unwrap(),
             state: installed,
         };
         write_snapshot(&tx, &snapshot).unwrap();
@@ -1115,6 +1130,180 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&manager.path).unwrap(), expected);
                 std::fs::remove_dir_all(dir).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn legacy_sysvinit_repair_snapshot_with_aliased_runlevel_dir_recovers_and_rejects_conflicts() {
+        let setup_aliased_sysv = |tag: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "lkit-service-legacy-aliased-rc-{tag}-{}",
+                uuid::Uuid::now_v7()
+            ));
+            let guard = layout::test_territory(&dir.join("territory"));
+            let (root, mut manager) = setup(
+                &dir.join("landscape"),
+                ServiceManagerKind::Sysvinit,
+                true,
+                true,
+            );
+
+            let etc = dir.join("etc");
+            let init = etc.join("init.d");
+            let rc2 = etc.join("rc2.d");
+            let rc3 = etc.join("rc3.d");
+            std::fs::create_dir_all(&init).unwrap();
+            std::fs::create_dir_all(&rc2).unwrap();
+            std::os::unix::fs::symlink("rc2.d", &rc3).unwrap();
+            let service_name = "landscape-router.service";
+            let reg = init.join(service_name);
+            std::os::unix::fs::symlink(&manager.path, &reg).unwrap();
+            let real_link = rc2.join(format!("S20{service_name}"));
+            let aliased_link = rc3.join(format!("S20{service_name}"));
+            let target = PathBuf::from(format!("../init.d/{service_name}"));
+            std::os::unix::fs::symlink(&target, &real_link).unwrap();
+
+            manager.sysvinit_links = Some(crate::service::sysvinit::Sysvinit {
+                init_d_dir: init,
+                rc_d_glob: etc.join("rc?.d"),
+                update_rc_d: dir.join("must-not-run"),
+                resolv_conf: dir.join("resolv.conf"),
+            });
+            (dir, guard, root, manager, real_link, aliased_link, target)
+        };
+
+        // 1. Pre-upgrade snapshot listing BOTH logical paths (rc2.d and rc3.d -> rc2.d)
+        // for the same physical startup link recovers cleanly in Activating and Finalizing.
+        for phase in [Phase::Activating, Phase::Finalizing] {
+            let (dir, _guard, root, manager, real_link, aliased_link, target) =
+                setup_aliased_sysv(phase.key());
+            let tx = prepare_interrupted_repair(&root, &manager, phase, Some(BOOT_A));
+            let legacy_links =
+                serde_json::to_string(&vec![(real_link, target.clone()), (aliased_link, target)])
+                    .unwrap();
+            let mut snap: Snapshot =
+                serde_json::from_slice(&std::fs::read(snapshot_path(&tx)).unwrap()).unwrap();
+            snap.startup_links = Some(legacy_links);
+            write_snapshot(&tx, &snap).unwrap();
+
+            recover_in_boot(&root, &tx, &manager, BOOT_A).unwrap();
+            assert!(transaction::find_unfinished(&root).unwrap().is_none());
+            let expected = if phase == Phase::Finalizing {
+                "new startup-check"
+            } else {
+                "old definition"
+            };
+            assert_eq!(std::fs::read_to_string(&manager.path).unwrap(), expected);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // 2. Conflicting targets for the same physical link MUST still be rejected.
+        {
+            let (dir, _guard, root, manager, real_link, aliased_link, target) =
+                setup_aliased_sysv("conflict");
+            let tx = prepare_interrupted_repair(&root, &manager, Phase::Activating, Some(BOOT_A));
+            let conflicting_links = serde_json::to_string(&vec![
+                (real_link, target),
+                (aliased_link, PathBuf::from("../init.d/other.service")),
+            ])
+            .unwrap();
+            let mut snap: Snapshot =
+                serde_json::from_slice(&std::fs::read(snapshot_path(&tx)).unwrap()).unwrap();
+            snap.startup_links = Some(conflicting_links);
+            write_snapshot(&tx, &snap).unwrap();
+
+            let err = recover_in_boot(&root, &tx, &manager, BOOT_A).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("conflicting duplicate startup link"),
+                "unexpected error: {err}"
+            );
+            assert!(transaction::find_unfinished(&root).unwrap().is_some());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // 3. Actual startup-link drift on disk (e.g. link removed) MUST still be rejected.
+        {
+            let (dir, _guard, root, manager, real_link, aliased_link, target) =
+                setup_aliased_sysv("drift");
+            let tx = prepare_interrupted_repair(&root, &manager, Phase::Activating, Some(BOOT_A));
+            let legacy_links = serde_json::to_string(&vec![
+                (real_link.clone(), target.clone()),
+                (aliased_link, target),
+            ])
+            .unwrap();
+            let mut snap: Snapshot =
+                serde_json::from_slice(&std::fs::read(snapshot_path(&tx)).unwrap()).unwrap();
+            snap.startup_links = Some(legacy_links);
+            write_snapshot(&tx, &snap).unwrap();
+            std::fs::remove_file(&real_link).unwrap();
+
+            let err = recover_in_boot(&root, &tx, &manager, BOOT_A).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("service startup links changed during repair"),
+                "unexpected error: {err}"
+            );
+            assert!(transaction::find_unfinished(&root).unwrap().is_some());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // 4. Trailing-slash corruption on a live startup link (even with an intact rc4.d link
+        // keeping enablement true) MUST NOT pass verification due to PathBuf normalization.
+        {
+            let (dir, _guard, root, manager, real_link, _aliased_link, target) =
+                setup_aliased_sysv("trailing-slash-drift");
+            let rc4 = dir.join("etc").join("rc4.d");
+            std::fs::create_dir_all(&rc4).unwrap();
+            std::os::unix::fs::symlink(&target, rc4.join("S20landscape-router.service")).unwrap();
+
+            let tx = prepare_interrupted_repair(&root, &manager, Phase::Activating, Some(BOOT_A));
+            let snap: Snapshot =
+                serde_json::from_slice(&std::fs::read(snapshot_path(&tx)).unwrap()).unwrap();
+            assert!(snap.startup_links.is_some());
+
+            let broken_target = PathBuf::from(format!("{}/", target.display()));
+            std::fs::remove_file(&real_link).unwrap();
+            std::os::unix::fs::symlink(&broken_target, &real_link).unwrap();
+
+            let err = recover_in_boot(&root, &tx, &manager, BOOT_A).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("service startup links changed during repair"),
+                "unexpected error: {err}"
+            );
+            assert!(transaction::find_unfinished(&root).unwrap().is_some());
+
+            // Restoring the exact target (without trailing slash) allows recovery to succeed.
+            std::fs::remove_file(&real_link).unwrap();
+            std::os::unix::fs::symlink(&target, &real_link).unwrap();
+            recover_in_boot(&root, &tx, &manager, BOOT_A).unwrap();
+            assert!(transaction::find_unfinished(&root).unwrap().is_none());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // 5. Conflicting legacy targets differing only by a trailing slash MUST be rejected.
+        {
+            let (dir, _guard, root, manager, real_link, aliased_link, target) =
+                setup_aliased_sysv("trailing-slash-conflict");
+            let tx = prepare_interrupted_repair(&root, &manager, Phase::Activating, Some(BOOT_A));
+            let broken_target = PathBuf::from(format!("{}/", target.display()));
+            let conflicting_links =
+                serde_json::to_string(&vec![(real_link, target), (aliased_link, broken_target)])
+                    .unwrap();
+            let mut snap: Snapshot =
+                serde_json::from_slice(&std::fs::read(snapshot_path(&tx)).unwrap()).unwrap();
+            snap.startup_links = Some(conflicting_links);
+            write_snapshot(&tx, &snap).unwrap();
+
+            let err = recover_in_boot(&root, &tx, &manager, BOOT_A).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("conflicting duplicate startup link"),
+                "unexpected error: {err}"
+            );
+            assert!(transaction::find_unfinished(&root).unwrap().is_some());
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 }

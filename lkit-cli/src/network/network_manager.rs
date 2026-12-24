@@ -293,7 +293,7 @@ pub(crate) fn restore(
     )
 }
 
-fn has_active_network_manager(services: &[HostServiceBefore]) -> bool {
+pub(crate) fn has_active_network_manager(services: &[HostServiceBefore]) -> bool {
     services.iter().any(|service| {
         service.active && crate::service::host_network::is_network_manager(&service.unit)
     })
@@ -304,7 +304,12 @@ mod tests {
     use super::*;
     #[test]
     fn all_network_manager_service_aliases_require_connection_snapshots() {
-        for name in ["networkmanager", "NetworkManager", "NetworkManager.service"] {
+        for name in [
+            "network-manager",
+            "networkmanager",
+            "NetworkManager",
+            "NetworkManager.service",
+        ] {
             let mut service = HostServiceBefore {
                 unit: name.into(),
                 installed: true,

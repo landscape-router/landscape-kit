@@ -629,6 +629,7 @@ fn preempts_a_plain_file_legacy_unit_at_the_managed_path() {
         exe_link: String::new(),
         exe_sha256: None,
         args: Vec::new(),
+        cgroup: None,
     };
 
     let before =
