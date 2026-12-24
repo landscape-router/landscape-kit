@@ -364,9 +364,9 @@ impl ConsoleApp {
         {
             crate::tr!(crate::keys::CONSOLE_HINT_CTRL_C_EXIT_EDIT)
         } else if self.menu() == Menu::Update && self.focus == Focus::Panel {
-            if self.update.confirming.is_some() {
+            if self.update.confirming.is_some() || self.update.lkit_confirming.is_some() {
                 crate::tr!(crate::keys::CONSOLE_UPDATE_HINT_CONFIRM)
-            } else if self.update.resolving.is_some() {
+            } else if self.update.resolving.is_some() || self.update.lkit_resolving.is_some() {
                 crate::tr!(crate::keys::CONSOLE_UPDATE_HINT_RESOLVING)
             } else if self.update.editing {
                 crate::tr!(crate::keys::CONSOLE_HINT_CTRL_C_EXIT_EDIT)

@@ -33,6 +33,7 @@ use crate::deployment::plan::InstallError;
 use crate::deployment::runtime::InstallRuntime;
 use crate::release::repository::Architecture;
 use crate::release::repository::download::{DownloadClient, validate_network_url};
+use crate::release::repository::github::{GithubLocation, parse_github_location};
 use crate::release::repository::{Asset, AssetEncoding, RepositoryError};
 use crate::service::manager::ServiceManagerKind;
 use crate::service::manager::{
@@ -73,8 +74,6 @@ fn unit_origin_dir() -> PathBuf {
 }
 
 const GITHUB_API_ROOT: &str = "https://api.github.com";
-const RELEASES_DOWNLOAD_ROOT: &str =
-    "https://github.com/landscape-router/landscape-kit/releases/download";
 
 #[derive(Debug, Args)]
 pub struct SelfCommand {
@@ -120,6 +119,9 @@ pub struct UpgradeArgs {
     /// 自动选择版本时包含已发布的预发布版本（如 RC）；默认仅 stable
     #[arg(long)]
     pub include_prerelease: bool,
+    /// 控制台确认后的仓库 URL 上下文；不经由命令行参数解析。
+    #[arg(skip)]
+    pub(crate) repository_url: Option<String>,
     /// 测试用 Release API 根地址(仅 test-support 构建,隐藏参数)
     #[cfg(feature = "test-support")]
     #[arg(long, value_name = "URL", hide = true)]
@@ -528,6 +530,43 @@ fn upgrade_asset_name(architecture: Architecture) -> &'static str {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedSelfUpdate {
+    pub(crate) current: Version,
+    pub(crate) target: Version,
+    pub(crate) repository: String,
+}
+
+/// 控制台 Update 面板的 Landscape-kit 目标解析：与 `lkit self upgrade` 共享
+/// Release 读取与版本校验语义，网络只读、零副作用。
+pub(crate) async fn resolve_console_update(
+    repository_url: &str,
+    version: &str,
+) -> Result<ResolvedSelfUpdate, InstallError> {
+    let parsed = parse_github_location(repository_url).map_err(InstallError::Repository)?;
+    let location = parsed.location.clone();
+    let source = UpgradeSource::from_location(parsed)?;
+    let current = current_version()?;
+    let requested = if version == "latest" {
+        None
+    } else {
+        let parsed = parse_upgrade_version(version)?;
+        Some(format!("v{parsed}"))
+    };
+    let release = fetch_release(&source, requested.as_deref(), false).await?;
+    let target = upgrade_release_version(&release, requested.as_deref(), false)?;
+    Ok(ResolvedSelfUpdate {
+        current,
+        target,
+        repository: location,
+    })
+}
+
+fn source_for_repository_url(location: &str) -> Result<UpgradeSource, InstallError> {
+    let parsed = parse_github_location(location).map_err(InstallError::Repository)?;
+    UpgradeSource::from_location(parsed)
+}
+
 async fn upgrade(runtime: &InstallRuntime, args: &UpgradeArgs) -> Result<(), InstallError> {
     let manager = runtime.service_manager.as_ref();
     if matches!(manager.probe(), Availability::Available { .. }) {
@@ -572,7 +611,11 @@ async fn upgrade(runtime: &InstallRuntime, args: &UpgradeArgs) -> Result<(), Ins
     let client = DownloadClient::new()?;
     let checksums_url = source.download_url(&format!("{}/SHA256SUMS", release.tag_name))?;
     let Some((_, body)) = client
-        .get_metadata(checksums_url, github_headers()?, false)
+        .get_metadata(
+            checksums_url,
+            github_headers(source.proxy_prefix.is_none())?,
+            false,
+        )
         .await
         .map_err(InstallError::Repository)?
     else {
@@ -583,8 +626,7 @@ async fn upgrade(runtime: &InstallRuntime, args: &UpgradeArgs) -> Result<(), Ins
             "SHA256SUMS does not contain exactly one valid entry for {asset_name}"
         )))
     })?;
-    let asset_url = Url::parse(&asset.browser_download_url).map_err(RepositoryError::InvalidUrl)?;
-    validate_network_url(&asset_url)?;
+    let asset_url = source.asset_url(&asset.browser_download_url)?;
     let asset = Asset::checked(asset_url, checksum, asset.size, AssetEncoding::Identity)?;
 
     let binary = lkit_binary();
@@ -725,14 +767,44 @@ fn refresh_daemon_at(manager: &dyn ServiceManager, origin: &Path) -> Result<(), 
 struct UpgradeSource {
     api_root: Url,
     download_root: Url,
+    repository: String,
+    proxy_prefix: Option<String>,
 }
 
 impl UpgradeSource {
     fn production() -> Result<Self, InstallError> {
+        let parsed = parse_github_location(LKIT_REPOSITORY).map_err(InstallError::Repository)?;
+        Self::from_location(parsed)
+    }
+
+    fn from_location(parsed: GithubLocation) -> Result<Self, InstallError> {
+        let prefix = parsed.proxy_prefix.as_deref().unwrap_or("");
+        let api_root = source_root(&format!("{prefix}{GITHUB_API_ROOT}"))?;
+        let download_root = source_root(&format!(
+            "{prefix}https://github.com/{}/releases/download",
+            parsed.repository
+        ))?;
         Ok(Self {
-            api_root: source_root(GITHUB_API_ROOT)?,
-            download_root: source_root(RELEASES_DOWNLOAD_ROOT)?,
+            api_root,
+            download_root,
+            repository: parsed.repository,
+            proxy_prefix: parsed.proxy_prefix,
         })
+    }
+
+    fn asset_url(&self, raw: &str) -> Result<Url, InstallError> {
+        let url = Url::parse(raw)
+            .map_err(RepositoryError::InvalidUrl)
+            .map_err(InstallError::Repository)?;
+        validate_network_url(&url).map_err(InstallError::Repository)?;
+        let Some(prefix) = &self.proxy_prefix else {
+            return Ok(url);
+        };
+        let prefixed = Url::parse(&format!("{prefix}{url}"))
+            .map_err(RepositoryError::InvalidUrl)
+            .map_err(InstallError::Repository)?;
+        validate_network_url(&prefixed).map_err(InstallError::Repository)?;
+        Ok(prefixed)
     }
 
     fn api_url(&self, path: &str) -> Result<Url, InstallError> {
@@ -751,8 +823,6 @@ impl UpgradeSource {
 }
 
 fn upgrade_source(args: &UpgradeArgs) -> Result<UpgradeSource, InstallError> {
-    #[cfg(not(feature = "test-support"))]
-    let _ = args;
     #[cfg(feature = "test-support")]
     {
         match (
@@ -764,6 +834,8 @@ fn upgrade_source(args: &UpgradeArgs) -> Result<UpgradeSource, InstallError> {
                 return Ok(UpgradeSource {
                     api_root: source_root(api_root)?,
                     download_root: source_root(download_root)?,
+                    repository: LKIT_REPOSITORY.into(),
+                    proxy_prefix: None,
                 });
             }
             _ => {
@@ -773,6 +845,9 @@ fn upgrade_source(args: &UpgradeArgs) -> Result<UpgradeSource, InstallError> {
                 ));
             }
         }
+    }
+    if let Some(location) = args.repository_url.as_deref() {
+        return source_for_repository_url(location);
     }
     UpgradeSource::production()
 }
@@ -800,7 +875,7 @@ async fn fetch_release(
         return fetch_release_json(
             &client,
             source,
-            &format!("repos/{LKIT_REPOSITORY}/releases/tags/{tag}"),
+            &format!("repos/{}/releases/tags/{tag}", source.repository),
         )
         .await;
     }
@@ -808,7 +883,7 @@ async fn fetch_release(
         return fetch_release_json(
             &client,
             source,
-            &format!("repos/{LKIT_REPOSITORY}/releases/latest"),
+            &format!("repos/{}/releases/latest", source.repository),
         )
         .await;
     }
@@ -819,7 +894,10 @@ async fn fetch_release(
         let releases: Vec<GithubRelease> = fetch_release_json(
             &client,
             source,
-            &format!("repos/{LKIT_REPOSITORY}/releases?per_page=100&page={page}"),
+            &format!(
+                "repos/{}/releases?per_page=100&page={page}",
+                source.repository
+            ),
         )
         .await?;
         let count = releases.len();
@@ -854,7 +932,11 @@ async fn fetch_release_json<T: serde::de::DeserializeOwned>(
     path: &str,
 ) -> Result<T, InstallError> {
     let Some((_, body)) = client
-        .get_metadata(source.api_url(path)?, github_headers()?, false)
+        .get_metadata(
+            source.api_url(path)?,
+            github_headers(source.proxy_prefix.is_none())?,
+            false,
+        )
         .await
         .map_err(InstallError::Repository)?
     else {
@@ -910,7 +992,7 @@ fn upgrade_version_precedence(mut version: Version) -> Version {
     version
 }
 
-fn github_headers() -> Result<HeaderMap, InstallError> {
+fn github_headers(include_token: bool) -> Result<HeaderMap, InstallError> {
     let mut headers = HeaderMap::new();
     headers.insert(
         ACCEPT,
@@ -924,9 +1006,10 @@ fn github_headers() -> Result<HeaderMap, InstallError> {
         HeaderName::from_static("x-github-api-version"),
         HeaderValue::from_static("2022-11-28"),
     );
-    if let Some(token) = std::env::var("GITHUB_TOKEN")
-        .ok()
-        .filter(|value| !value.is_empty())
+    if include_token
+        && let Some(token) = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .filter(|value| !value.is_empty())
     {
         let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
             InstallError::Repository(RepositoryError::UnsafeUrl(

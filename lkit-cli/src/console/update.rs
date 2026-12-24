@@ -14,6 +14,7 @@ use super::render::{dialog_hint_line, display_pad, panel_block};
 use super::widgets::Focus;
 use super::{ConsoleAction, ConsoleApp, Notice};
 use crate::commands::Commands;
+use crate::commands::lkit_self::{LKIT_REPOSITORY, ResolvedSelfUpdate};
 use crate::commands::update::{ResolvedUpdate, resolve_update_target};
 use crate::deployment::config::{RepositorySource, RepositorySourceKind};
 use crate::deployment::{plan, state};
@@ -45,6 +46,29 @@ fn resolve_update_from_console(
         .block_on(resolve_update_target(&state, repository, &target))
         .map_err(|error| error.to_string())
 }
+
+/// Update 面板的 Landscape-kit 目标解析：与 `lkit self upgrade` 共用 Release
+/// 读取与版本校验语义（网络只读，零副作用）。
+fn resolve_self_update_from_console(
+    repository_url: &str,
+    version: &str,
+) -> Result<ResolvedSelfUpdate, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .thread_name_fn(
+            landscape_terrain_proto::concurrency::runtime_thread_name_fn(
+                crate::task_names::UPDATE_RUNTIME,
+            ),
+        )
+        .build()
+        .map_err(|error| format!("build update resolve runtime: {error}"))?;
+    runtime
+        .block_on(crate::commands::lkit_self::resolve_console_update(
+            repository_url,
+            version,
+        ))
+        .map_err(|error| error.to_string())
+}
 /// Update 面板的仓库来源选择,选项顺序与命令模式 `lkit update` 的渠道列表一致。
 /// Current 只在 `config.toml` 存在且有效时提供。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,9 +79,33 @@ pub(crate) enum UpdateRepositoryMode {
     Custom,
 }
 
+/// Update 面板的更新目标：托管 Landscape 安装或 lkit 自身。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UpdateTarget {
+    Landscape,
+    Lkit,
+}
+
+impl UpdateTarget {
+    fn label(self) -> String {
+        match self {
+            Self::Landscape => crate::tr!(crate::keys::CONSOLE_UPDATE_TARGET_LANDSCAPE),
+            Self::Lkit => crate::tr!(crate::keys::CONSOLE_UPDATE_TARGET_LKIT),
+        }
+    }
+
+    fn toggled(self) -> Self {
+        match self {
+            Self::Landscape => Self::Lkit,
+            Self::Lkit => Self::Landscape,
+        }
+    }
+}
+
 /// Update 面板表单字段:声明顺序即表单次序,`Start` 恒为最后一个字段。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UpdateField {
+    Target,
     Version,
     Repository,
     RepositoryUrl,
@@ -65,7 +113,8 @@ pub(crate) enum UpdateField {
 }
 
 impl UpdateField {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Target,
         Self::Version,
         Self::Repository,
         Self::RepositoryUrl,
@@ -74,6 +123,7 @@ impl UpdateField {
 
     fn label(self) -> String {
         match self {
+            Self::Target => crate::tr!(crate::keys::CONSOLE_UPDATE_TARGET_LABEL),
             Self::Version => crate::tr!(crate::keys::CONSOLE_VERSION_LABEL),
             Self::Repository => crate::tr!(crate::keys::CONSOLE_REPOSITORY_LABEL),
             Self::RepositoryUrl => crate::tr!(crate::keys::CONSOLE_REPOSITORY_URL_LABEL),
@@ -83,8 +133,12 @@ impl UpdateField {
 
     fn value(self, panel: &UpdatePanel) -> String {
         match self {
+            Self::Target => panel.target.label(),
             Self::Version => panel.version.clone(),
-            Self::Repository => panel.repository.label(panel.current_source.as_ref()),
+            Self::Repository => match panel.target {
+                UpdateTarget::Landscape => panel.repository.label(panel.current_source.as_ref()),
+                UpdateTarget::Lkit => crate::tr!(crate::keys::CONSOLE_UPDATE_LKIT_REPOSITORY),
+            },
             Self::RepositoryUrl => panel.repository_url.clone(),
             Self::Start => crate::tr!(crate::keys::CONSOLE_UPDATE_BUTTON),
         }
@@ -138,6 +192,12 @@ pub(crate) trait UpdateOps {
         repository: plan::RepositoryChoice,
         version: String,
     ) -> Receiver<Result<ResolvedUpdate, String>>;
+
+    fn resolve_self(
+        &self,
+        repository_url: String,
+        version: String,
+    ) -> Receiver<Result<ResolvedSelfUpdate, String>>;
 }
 
 /// 生产实现:后台线程执行与 `lkit update` 相同语义的目标解析。
@@ -162,6 +222,25 @@ impl UpdateOps for RealUpdateOps {
         );
         receiver
     }
+
+    fn resolve_self(
+        &self,
+        repository_url: String,
+        version: String,
+    ) -> Receiver<Result<ResolvedSelfUpdate, String>> {
+        let (sender, receiver) = mpsc::channel();
+        let language = crate::i18n::current();
+        landscape_terrain_proto::concurrency::spawn_thread(
+            crate::task_names::CONSOLE_UPDATE,
+            move || {
+                let result = crate::i18n::with_language(language, || {
+                    resolve_self_update_from_console(&repository_url, &version)
+                });
+                let _ = sender.send(result);
+            },
+        );
+        receiver
+    }
 }
 
 fn default_update_ops() -> Arc<dyn UpdateOps> {
@@ -172,6 +251,7 @@ fn default_update_ops() -> Arc<dyn UpdateOps> {
 #[cfg(test)]
 pub(crate) struct MockUpdateOps {
     resolve_tx: std::sync::Mutex<Option<mpsc::Sender<Result<ResolvedUpdate, String>>>>,
+    resolve_self_tx: std::sync::Mutex<Option<mpsc::Sender<Result<ResolvedSelfUpdate, String>>>>,
 }
 
 #[cfg(test)]
@@ -179,6 +259,7 @@ impl MockUpdateOps {
     pub(crate) fn manual() -> Self {
         Self {
             resolve_tx: std::sync::Mutex::new(None),
+            resolve_self_tx: std::sync::Mutex::new(None),
         }
     }
 
@@ -188,6 +269,14 @@ impl MockUpdateOps {
             .unwrap()
             .take()
             .expect("resolve() must be called before grabbing the sender")
+    }
+
+    pub(crate) fn resolve_self_sender(&self) -> mpsc::Sender<Result<ResolvedSelfUpdate, String>> {
+        self.resolve_self_tx
+            .lock()
+            .unwrap()
+            .take()
+            .expect("resolve_self() must be called before grabbing the sender")
     }
 }
 
@@ -202,12 +291,23 @@ impl UpdateOps for MockUpdateOps {
         *self.resolve_tx.lock().unwrap() = Some(sender);
         receiver
     }
+
+    fn resolve_self(
+        &self,
+        _repository_url: String,
+        _version: String,
+    ) -> Receiver<Result<ResolvedSelfUpdate, String>> {
+        let (sender, receiver) = mpsc::channel();
+        *self.resolve_self_tx.lock().unwrap() = Some(sender);
+        receiver
+    }
 }
 
 /// 已是最新与降级在面板内提示,只有升级才打开确认层。
 pub(crate) struct UpdatePanel {
     /// 后台操作接缝,默认真实现;测试注入 mock。
     pub(crate) ops: Arc<dyn UpdateOps>,
+    pub(crate) target: UpdateTarget,
     pub(crate) version: String,
     pub(crate) repository: UpdateRepositoryMode,
     pub(crate) repository_url: String,
@@ -217,12 +317,15 @@ pub(crate) struct UpdatePanel {
     pub(crate) config_error: Option<String>,
     pub(crate) resolving: Option<Receiver<Result<ResolvedUpdate, String>>>,
     pub(crate) confirming: Option<ResolvedUpdate>,
+    pub(crate) lkit_resolving: Option<Receiver<Result<ResolvedSelfUpdate, String>>>,
+    pub(crate) lkit_confirming: Option<ResolvedSelfUpdate>,
 }
 
 impl Default for UpdatePanel {
     fn default() -> Self {
         Self {
             ops: default_update_ops(),
+            target: UpdateTarget::Landscape,
             version: "latest".into(),
             repository: UpdateRepositoryMode::Github,
             repository_url: github::web_url(github::DEFAULT_REPOSITORY),
@@ -232,6 +335,8 @@ impl Default for UpdatePanel {
             config_error: None,
             resolving: None,
             confirming: None,
+            lkit_resolving: None,
+            lkit_confirming: None,
         }
     }
 }
@@ -268,7 +373,9 @@ impl UpdatePanel {
                 self.config_error = Some(error);
             }
         }
-        if self.repository != previous_mode || self.repository_url == previous_default {
+        if self.target == UpdateTarget::Landscape
+            && (self.repository != previous_mode || self.repository_url == previous_default)
+        {
             self.repository_url = self.default_repository_url(self.repository);
         }
     }
@@ -287,6 +394,20 @@ impl UpdatePanel {
                 plan::DEFAULT_HTTP_MIRROR.into()
             }
         }
+    }
+
+    pub(crate) fn default_target_url(&self, target: UpdateTarget) -> String {
+        match target {
+            UpdateTarget::Landscape => self.default_repository_url(self.repository),
+            UpdateTarget::Lkit => github::web_url(LKIT_REPOSITORY),
+        }
+    }
+
+    pub(crate) fn change_target(&mut self) {
+        self.confirming = None;
+        self.lkit_confirming = None;
+        self.target = self.target.toggled();
+        self.repository_url = self.default_target_url(self.target);
     }
 
     /// 按当前来源与 URL 字段构造并校验仓库选择；所有模式都使用同一可见 URL 字段。
@@ -338,7 +459,11 @@ impl UpdatePanel {
     }
 
     pub(crate) fn change(&mut self, forward: bool) {
+        if self.target == UpdateTarget::Lkit {
+            return;
+        }
         self.confirming = None;
+        self.lkit_confirming = None;
         let options = self.repository_options();
         let position = options.iter().position(|mode| *mode == self.repository);
         let next = match position {
@@ -365,6 +490,7 @@ impl UpdatePanel {
 
     pub(crate) fn editable_value_mut(&mut self) -> Option<&mut String> {
         self.confirming = None;
+        self.lkit_confirming = None;
         match self.selected {
             UpdateField::Version => Some(&mut self.version),
             UpdateField::RepositoryUrl => Some(&mut self.repository_url),
@@ -375,6 +501,7 @@ impl UpdatePanel {
     /// 消费后台解析结果,按与命令模式相同的规则分支。
     pub(crate) fn apply_resolution(&mut self, notice: &mut Notice, resolved: ResolvedUpdate) {
         self.confirming = None;
+        self.lkit_confirming = None;
         match resolved.current.cmp(&resolved.target) {
             std::cmp::Ordering::Equal => {
                 *notice = Notice::Info(crate::tr!(
@@ -393,26 +520,69 @@ impl UpdatePanel {
         }
     }
 
-    pub(crate) fn poll(&mut self, notice: &mut Notice) {
-        let result = match &self.resolving {
-            Some(receiver) => receiver.try_recv(),
-            None => return,
-        };
-        match result {
-            Ok(Ok(resolved)) => {
-                self.resolving = None;
-                self.apply_resolution(notice, resolved);
-            }
-            Ok(Err(error)) => {
-                self.resolving = None;
-                *notice = Notice::Error(error);
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.resolving = None;
-                *notice = Notice::Error(crate::tr!(
-                    crate::keys::CONSOLE_UPDATE_RESOLVE_WORKER_STOPPED
+    pub(crate) fn apply_self_resolution(
+        &mut self,
+        notice: &mut Notice,
+        resolved: ResolvedSelfUpdate,
+    ) {
+        self.confirming = None;
+        self.lkit_confirming = None;
+        match resolved.current.cmp(&resolved.target) {
+            std::cmp::Ordering::Equal => {
+                *notice = Notice::Info(crate::tr!(
+                    crate::keys::UPDATE_ALREADY_UP_TO_DATE,
+                    version = resolved.current
                 ));
+            }
+            std::cmp::Ordering::Greater => {
+                *notice = Notice::Error(crate::tr!(
+                    crate::keys::SWITCH_DOWNGRADE_NOT_SUPPORTED,
+                    from_version = resolved.current,
+                    version = resolved.target
+                ));
+            }
+            std::cmp::Ordering::Less => self.lkit_confirming = Some(resolved),
+        }
+    }
+
+    pub(crate) fn poll(&mut self, notice: &mut Notice) {
+        if let Some(receiver) = &self.resolving {
+            match receiver.try_recv() {
+                Ok(Ok(resolved)) => {
+                    self.resolving = None;
+                    self.apply_resolution(notice, resolved);
+                }
+                Ok(Err(error)) => {
+                    self.resolving = None;
+                    *notice = Notice::Error(error);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.resolving = None;
+                    *notice = Notice::Error(crate::tr!(
+                        crate::keys::CONSOLE_UPDATE_RESOLVE_WORKER_STOPPED
+                    ));
+                }
+            }
+            return;
+        }
+        if let Some(receiver) = &self.lkit_resolving {
+            match receiver.try_recv() {
+                Ok(Ok(resolved)) => {
+                    self.lkit_resolving = None;
+                    self.apply_self_resolution(notice, resolved);
+                }
+                Ok(Err(error)) => {
+                    self.lkit_resolving = None;
+                    *notice = Notice::Error(error);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.lkit_resolving = None;
+                    *notice = Notice::Error(crate::tr!(
+                        crate::keys::CONSOLE_UPDATE_RESOLVE_WORKER_STOPPED
+                    ));
+                }
             }
         }
     }
@@ -422,21 +592,27 @@ impl ConsoleApp {
     /// Update 面板按键：确认层、解析中、编辑与表单导航。返回 `None` 表示按键
     /// 未消费（如 Esc 返回菜单选择），回落到主处理流程。
     pub(crate) fn handle_update_key(&mut self, key: KeyEvent) -> Option<Option<ConsoleAction>> {
-        if self.update.confirming.is_some() {
+        if self.update.confirming.is_some() || self.update.lkit_confirming.is_some() {
             match key.code {
                 KeyCode::Enter => {
-                    let action = self.update_action();
+                    let action = if self.update.lkit_confirming.is_some() {
+                        self.lkit_update_action()
+                    } else {
+                        self.update_action()
+                    };
                     self.update.confirming = None;
+                    self.update.lkit_confirming = None;
                     return Some(Some(action));
                 }
                 KeyCode::Esc => {
                     self.update.confirming = None;
+                    self.update.lkit_confirming = None;
                     return Some(None);
                 }
                 _ => return Some(None),
             }
         }
-        if self.update.resolving.is_some() {
+        if self.update.resolving.is_some() || self.update.lkit_resolving.is_some() {
             return Some(None);
         }
         if self.update.editing {
@@ -492,10 +668,14 @@ impl ConsoleApp {
             KeyCode::Left if self.update.selected == UpdateField::Repository => {
                 self.update.change(false)
             }
+            KeyCode::Right | KeyCode::Left if self.update.selected == UpdateField::Target => {
+                self.update.change_target()
+            }
             // 其余字段没有左右语义:Left/Right 在此消费为 no-op,不落穿到主
             // 处理(否则 Left 会意外把焦点跳回侧栏),与 Install 表单一致。
             KeyCode::Left | KeyCode::Right => {}
             KeyCode::Enter | KeyCode::Char(' ') => match self.update.selected {
+                UpdateField::Target => self.update.change_target(),
                 UpdateField::Version | UpdateField::RepositoryUrl => self.update.editing = true,
                 UpdateField::Repository => self.update.change(true),
                 UpdateField::Start => {
@@ -511,15 +691,27 @@ impl ConsoleApp {
 
     /// 校验表单并启动后台目标解析（与命令模式相同的版本、来源与 URL 校验）。
     pub(crate) fn start_update_resolution(&mut self) -> Result<(), String> {
-        if self.update.resolving.is_some() {
+        if self.update.resolving.is_some() || self.update.lkit_resolving.is_some() {
             return Ok(());
         }
         self.update.confirming = None;
+        self.update.lkit_confirming = None;
         plan::TargetVersion::parse(self.update.version.trim())
             .map_err(|error| error.to_string())?;
-        let repository = self.update.repository_choice()?;
         let version = self.update.version.trim().to_string();
-        self.update.resolving = Some(self.update.ops.resolve(repository, version));
+        match self.update.target {
+            UpdateTarget::Landscape => {
+                let repository = self.update.repository_choice()?;
+                self.update.resolving = Some(self.update.ops.resolve(repository, version));
+            }
+            UpdateTarget::Lkit => {
+                let repository_url = self.update.repository_url.trim().to_string();
+                github::parse_github_location(&repository_url)
+                    .map_err(|error| error.to_string())?;
+                self.update.lkit_resolving =
+                    Some(self.update.ops.resolve_self(repository_url, version));
+            }
+        }
         Ok(())
     }
 
@@ -603,6 +795,32 @@ impl ConsoleApp {
         // Native dispatch carries the confirmation in memory, never through argv.
         ConsoleAction::Command { command }
     }
+
+    /// 确认层 Enter（Landscape-kit 目标）：构造携带精确版本和仓库 URL 的
+    /// `lkit self upgrade` 请求；内部上下文不经由命令行参数传递。
+    pub(crate) fn lkit_update_action(&self) -> ConsoleAction {
+        let resolved = self
+            .update
+            .lkit_confirming
+            .clone()
+            .expect("lkit confirmation context is required");
+        let command = Commands::Self_(crate::commands::lkit_self::SelfCommand {
+            action: crate::commands::lkit_self::SelfAction::Upgrade(
+                crate::commands::lkit_self::UpgradeArgs {
+                    version: Some(format!("v{}", resolved.target)),
+                    include_prerelease: false,
+                    repository_url: Some(resolved.repository),
+                    #[cfg(feature = "test-support")]
+                    test_release_api_root: None,
+                    #[cfg(feature = "test-support")]
+                    test_release_download_root: None,
+                    #[cfg(feature = "test-support")]
+                    test_runtime: crate::console::test_runtime_path(),
+                },
+            ),
+        });
+        ConsoleAction::Command { command }
+    }
 }
 
 pub(crate) fn render_update(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: Rect) {
@@ -631,17 +849,23 @@ pub(crate) fn render_update(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: R
     }
     let mut lines = Vec::new();
     if let Snapshot::Installed { version, .. } = &app.snapshot {
+        let version_label = crate::tr!(crate::keys::CONSOLE_UPDATE_CURRENT_VERSION_LABEL);
+        lines.push(Line::styled(
+            format!("[Landscape] {version_label}  {version}"),
+            Style::default().fg(Color::Green),
+        ));
         lines.push(Line::styled(
             format!(
-                "{}  {}",
-                crate::tr!(crate::keys::CONSOLE_UPDATE_CURRENT_VERSION_LABEL),
-                version
+                "[Landscape-kit] {version_label}  {}",
+                env!("CARGO_PKG_VERSION")
             ),
             Style::default().fg(Color::Green),
         ));
         lines.push(Line::raw(""));
     }
-    if let Some(error) = &app.update.config_error {
+    if app.update.target == UpdateTarget::Landscape
+        && let Some(error) = &app.update.config_error
+    {
         lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
         lines.push(Line::raw(""));
     }
@@ -689,7 +913,7 @@ pub(crate) fn render_update(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: R
             lines.push(line);
         }
     }
-    if app.update.resolving.is_some() {
+    if app.update.resolving.is_some() || app.update.lkit_resolving.is_some() {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             crate::tr!(crate::keys::CONSOLE_UPDATE_RESOLVING),
@@ -708,7 +932,21 @@ pub(crate) fn render_update(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: R
 }
 
 pub(crate) fn render_update_confirmation(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
-    let Some(resolved) = &app.update.confirming else {
+    let (current, target, location, note) = if let Some(resolved) = &app.update.confirming {
+        (
+            resolved.current.to_string(),
+            resolved.target.to_string(),
+            resolved.repository_location().to_string(),
+            crate::tr!(crate::keys::CONSOLE_UPDATE_CONFIRM_NOTE),
+        )
+    } else if let Some(resolved) = &app.update.lkit_confirming {
+        (
+            resolved.current.to_string(),
+            resolved.target.to_string(),
+            resolved.repository.clone(),
+            crate::tr!(crate::keys::CONSOLE_UPDATE_LKIT_CONFIRM_NOTE),
+        )
+    } else {
         return;
     };
     let screen = frame.area();
@@ -725,11 +963,11 @@ pub(crate) fn render_update_confirmation(frame: &mut Frame<'_>, app: &mut Consol
         Paragraph::new(vec![
             Line::raw(crate::tr!(
                 crate::keys::CONSOLE_UPDATE_CONFIRM_PLAN,
-                current = resolved.current,
-                target = resolved.target
+                current = current,
+                target = target
             )),
-            Line::raw(resolved.repository_location()),
-            Line::raw(crate::tr!(crate::keys::CONSOLE_UPDATE_CONFIRM_NOTE)),
+            Line::raw(location),
+            Line::raw(note),
             Line::raw(""),
             dialog_hint_line(app),
         ])

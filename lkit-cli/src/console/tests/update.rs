@@ -3,6 +3,7 @@ use super::support::*;
 
 use super::super::update::*;
 use super::super::widgets::*;
+use crate::commands::lkit_self::ResolvedSelfUpdate;
 use crate::deployment::config::RepositorySourceKind;
 use crate::i18n::Language;
 use ratatui::backend::TestBackend;
@@ -14,8 +15,13 @@ fn update_panel_renders_current_version_and_form() {
     let mut app = update_ready_app();
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let content = terminal_content(&terminal);
-    assert!(content.contains("Current version"));
-    assert!(content.contains("1.2.3"));
+    assert!(content.contains("[Landscape] Current version  1.2.3"));
+    assert!(content.contains(&format!(
+        "[Landscape-kit] Current version  {}",
+        env!("CARGO_PKG_VERSION")
+    )));
+    assert!(content.contains("Target"));
+    assert!(content.contains("Landscape"));
     assert!(content.contains("latest"));
     assert!(content.contains("Current source (http: https://example.com/releases/)"));
     assert!(content.contains("[ Start update ]"));
@@ -52,6 +58,10 @@ fn update_panel_navigation_edits_version_and_repository_url_for_all_sources() {
     assert_eq!(app.update.selected, UpdateField::Repository);
     app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     assert_eq!(app.update.selected, UpdateField::Version);
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.update.selected, UpdateField::Target);
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.update.selected, UpdateField::Version);
 
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(app.update.editing);
@@ -75,6 +85,134 @@ fn update_panel_navigation_edits_version_and_repository_url_for_all_sources() {
         "https://gh-proxy.org/https://github.com/owner/repo"
     );
     assert_eq!(app.exit_state, ExitState::Idle);
+}
+
+#[test]
+fn update_target_switch_prefills_lkit_repository_url() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = update_ready_app();
+    app.update.selected = UpdateField::Target;
+    assert_eq!(app.update.target, UpdateTarget::Landscape);
+    assert_eq!(app.update.repository_url, "https://example.com/releases/");
+
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.update.target, UpdateTarget::Lkit);
+    assert_eq!(
+        app.update.repository_url,
+        crate::release::repository::github::web_url(crate::commands::lkit_self::LKIT_REPOSITORY)
+    );
+    let lkit_url = app.update.repository_url.clone();
+    app.update.selected = UpdateField::RepositoryUrl;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.update.editing);
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    app.handle_paste("https://gh-proxy.org/https://github.com/owner/lkit");
+    assert_eq!(
+        app.update.repository_url,
+        "https://gh-proxy.org/https://github.com/owner/lkit"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    app.update.selected = UpdateField::Target;
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(app.update.target, UpdateTarget::Landscape);
+    assert_eq!(app.update.repository_url, "https://example.com/releases/");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.update.target, UpdateTarget::Lkit);
+    assert_eq!(app.update.repository_url, lkit_url);
+}
+
+#[test]
+fn update_lkit_resolution_branches_confirm_and_dispatch() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = update_ready_app();
+    let mock = std::sync::Arc::new(MockUpdateOps::manual());
+    app.update.ops = mock.clone();
+    app.update.target = UpdateTarget::Lkit;
+    app.update.repository_url = "https://gh-proxy.org/https://github.com/owner/lkit".into();
+    app.update.version = "latest".into();
+    app.update.selected = UpdateField::Start;
+    let mut notice = Notice::Ready;
+
+    app.start_update_resolution().unwrap();
+    assert!(app.update.lkit_resolving.is_some());
+    mock.resolve_self_sender()
+        .send(Ok(ResolvedSelfUpdate {
+            current: semver::Version::new(0, 6, 2),
+            target: semver::Version::new(0, 7, 0),
+            repository: "https://gh-proxy.org/https://github.com/owner/lkit".into(),
+        }))
+        .unwrap();
+    app.update.poll(&mut notice);
+    assert!(app.update.lkit_resolving.is_none());
+    assert!(app.update.lkit_confirming.is_some());
+    assert!(notice.is_empty());
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("Confirm update"));
+    assert!(content.contains("0.6.2 -> target 0.7.0"));
+    assert!(content.contains("https://gh-proxy.org/https://github.com/owner/lkit"));
+    assert!(content.contains("atomically replaces"));
+    assert!(content.contains("/usr/local/bin/lkit"));
+    assert!(content.contains("Ctrl+C Exit  Enter Update  Esc Cancel"));
+
+    let action = app
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    let ConsoleAction::Command { command } = action else {
+        panic!("expected lkit update command");
+    };
+    let Commands::Self_(self_command) = command else {
+        panic!("expected self upgrade command");
+    };
+    let crate::commands::lkit_self::SelfAction::Upgrade(args) = self_command.action else {
+        panic!("expected self upgrade action");
+    };
+    assert_eq!(args.version.as_deref(), Some("v0.7.0"));
+    assert!(!args.include_prerelease);
+    assert_eq!(
+        args.repository_url.as_deref(),
+        Some("https://gh-proxy.org/https://github.com/owner/lkit")
+    );
+    assert!(app.update.lkit_confirming.is_none());
+
+    app.update.apply_self_resolution(
+        &mut notice,
+        ResolvedSelfUpdate {
+            current: semver::Version::new(0, 7, 0),
+            target: semver::Version::new(0, 7, 0),
+            repository: "https://github.com/owner/lkit".into(),
+        },
+    );
+    assert!(notice.contains("already up to date"));
+    assert!(app.update.lkit_confirming.is_none());
+
+    notice = Notice::Ready;
+    app.update.apply_self_resolution(
+        &mut notice,
+        ResolvedSelfUpdate {
+            current: semver::Version::new(0, 7, 0),
+            target: semver::Version::new(0, 6, 0),
+            repository: "https://github.com/owner/lkit".into(),
+        },
+    );
+    assert!(notice.contains("downgrading"));
+    assert!(app.update.lkit_confirming.is_none());
+}
+
+#[test]
+fn update_lkit_rejects_invalid_repository_url_before_resolving() {
+    let mut app = update_ready_app();
+    let mock = std::sync::Arc::new(MockUpdateOps::manual());
+    app.update.ops = mock;
+    app.update.target = UpdateTarget::Lkit;
+    app.update.repository_url = "https://gh-proxy.org/http://github.com/owner/lkit".into();
+    app.update.selected = UpdateField::Start;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.update.lkit_resolving.is_none());
+    assert!(matches!(app.notice, Notice::Error(_)));
 }
 
 #[test]

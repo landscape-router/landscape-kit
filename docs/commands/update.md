@@ -59,11 +59,15 @@ lkit switch --version latest
 ## 控制台分发
 
 [Update 面板](../interaction/console.md)在后台解析版本，只有解析成功且目标更高时
-显示确认层。面板的仓库 URL 字段对所有来源可见且可编辑，切换来源时预填该来源的默认
-URL；GitHub URL 可用 HTTPS 反代前缀包裹（例如
-`https://gh-proxy.org/https://github.com/owner/repo`），元数据与资产请求均经该前缀
-转发。确认层显示精确版本和具体来源；修改来源、仓库 URL 或版本输入、刷新解析结果会使
-原确认失效。Enter 提交该确认上下文，Esc 关闭确认层且不提交操作。
+显示确认层。面板顶部显示 `[Landscape]` 与 `[Landscape-kit]` 两行当前版本，表单的更新
+目标可在两者间切换：Landscape 目标沿用 `lkit update` 的仓库来源与确认语义；
+Landscape-kit 目标更新 lkit 自身，在后台按 `lkit self upgrade` 相同规则解析目标版本，
+确认后以精确版本和仓库 URL 委托 `lkit self upgrade`。面板的仓库 URL 字段对所有来源
+和目标可见且可编辑，切换来源或目标时预填对应默认 URL；GitHub URL 可用 HTTPS 反代
+前缀包裹（例如 `https://gh-proxy.org/https://github.com/owner/repo`），元数据与资产
+请求均经该前缀转发，使用第三方反代时不携带 `GITHUB_TOKEN`。确认层显示精确版本和
+具体来源/仓库地址；修改目标、来源、仓库 URL 或版本输入、刷新解析结果会使原确认失效。
+Enter 提交该确认上下文，Esc 关闭确认层且不提交操作。
 
 共享分发使用已解析的精确版本、具体来源和确认时的安装状态摘要，不能用表单中的
 `latest` 替换精确版本，也不能在提交时重新读取 state 并把新摘要当成已获确认的现场。

@@ -24,10 +24,10 @@ pub(crate) struct GithubRepository {
     token: Option<String>,
 }
 
-struct GithubLocation {
-    repository: String,
-    location: String,
-    proxy_prefix: Option<String>,
+pub(crate) struct GithubLocation {
+    pub(crate) repository: String,
+    pub(crate) location: String,
+    pub(crate) proxy_prefix: Option<String>,
 }
 
 /// 将仓库位置格式化为用户可见 URL：`owner/repo` 补全为 GitHub URL，其余原样返回。
@@ -335,7 +335,7 @@ fn github_headers(token: Option<&str>) -> Result<HeaderMap, RepositoryError> {
     Ok(headers)
 }
 
-fn parse_github_location(input: &str) -> Result<GithubLocation, RepositoryError> {
+pub(crate) fn parse_github_location(input: &str) -> Result<GithubLocation, RepositoryError> {
     const MARKER: &str = "https://github.com/";
     let input = input.trim();
     if !input.contains("://") {
