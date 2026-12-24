@@ -90,6 +90,19 @@ pub(crate) fn dns_listener_service_active(
     manager: &dyn ServiceManager,
     service: crate::check::model::PortListenerService,
 ) -> bool {
+    dns_listener_service_active_with(manager, service, |backend, unit| {
+        if !backend.systemctl.is_file() {
+            return Err(error("systemctl binary is missing"));
+        }
+        systemd::is_host_unit_active(backend, unit)
+    })
+}
+
+fn dns_listener_service_active_with(
+    manager: &dyn ServiceManager,
+    service: crate::check::model::PortListenerService,
+    query_systemd_active: impl FnOnce(&systemd::Systemd, &str) -> Result<bool, InstallError>,
+) -> bool {
     if !stops_dns_listener_service(manager.kind(), service) {
         return false;
     }
@@ -98,7 +111,7 @@ pub(crate) fn dns_listener_service_active(
             ServiceManagerKind::Systemd,
             crate::check::model::PortListenerService::SystemdResolved,
         ) => systemd::downcast(manager)
-            .and_then(|backend| systemd::is_host_unit_active(backend, "systemd-resolved.service"))
+            .and_then(|backend| query_systemd_active(backend, "systemd-resolved.service"))
             .unwrap_or(false),
         _ => false,
     }
@@ -309,6 +322,10 @@ fn init_dir(manager: &dyn ServiceManager) -> Result<&Path, InstallError> {
     if let Some(backend) = manager.as_any().downcast_ref::<Sysvinit>() {
         return Ok(&backend.init_d_dir);
     }
+    #[cfg(test)]
+    if let Some(backend) = manager.as_any().downcast_ref::<TestInitManager>() {
+        return Ok(&backend.init_d_dir);
+    }
     Err(error("host network service backend is unavailable"))
 }
 
@@ -351,6 +368,10 @@ fn run_init_command(
     verb: &str,
 ) -> Result<bool, InstallError> {
     validate_name(name)?;
+    #[cfg(test)]
+    if let Some(backend) = manager.as_any().downcast_ref::<TestInitManager>() {
+        return backend.run_host_verb(name, verb);
+    }
     let output = if let Some(backend) = manager.as_any().downcast_ref::<Openrc>() {
         Command::new(&backend.rc_service)
             .args([name, verb])
@@ -453,6 +474,9 @@ fn managed_matching_links(
                     && &filename_str[3..] == name
             };
             if matches && seen_links.insert((dir_id, filename)) {
+                if !entry.file_type().map_err(InstallError::Io)?.is_symlink() {
+                    return Err(error("managed startup link entry is not a symlink"));
+                }
                 links.push((
                     entry.path(),
                     std::fs::read_link(entry.path()).map_err(InstallError::Io)?,
@@ -911,6 +935,154 @@ fn restore_with(
     Ok(())
 }
 
+/// Resolve a symlink target against `base_dir` without following the leaf entry,
+/// allowing a deleted tail (such as `<root>/service/landscape-router.service`
+/// during a crash retry) while still canonicalizing existing parent directories
+/// and rejecting `..` traversal beneath missing directories.
+fn resolve_link_entry(base_dir: &Path, target: &Path) -> Result<Option<PathBuf>, InstallError> {
+    use std::path::Component;
+
+    let raw = target.as_os_str().as_encoded_bytes();
+    if raw.is_empty()
+        || raw == b"."
+        || raw == b".."
+        || raw.ends_with(b"/")
+        || raw.ends_with(b"/.")
+        || raw.ends_with(b"/..")
+    {
+        return Ok(None);
+    }
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::fs::canonicalize(base_dir)
+            .map_err(InstallError::Io)?
+            .join(target)
+    };
+    let (Some(parent), Some(leaf)) = (joined.parent(), joined.file_name()) else {
+        return Ok(None);
+    };
+    let mut current = PathBuf::new();
+    let mut missing = false;
+    for component in parent.components() {
+        match component {
+            Component::Prefix(_) => return Ok(None),
+            Component::RootDir => {
+                current.clear();
+                current.push(Path::new("/"));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if missing {
+                    return Ok(None);
+                }
+                current.pop();
+            }
+            Component::Normal(segment) => {
+                let next = current.join(segment);
+                if missing {
+                    current = next;
+                    continue;
+                }
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_dir() => current = next,
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let real = match std::fs::canonicalize(&next) {
+                            Ok(real) => real,
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::NotFound
+                                        | std::io::ErrorKind::NotADirectory
+                                ) =>
+                            {
+                                return Ok(None);
+                            }
+                            Err(err) => return Err(InstallError::Io(err)),
+                        };
+                        match std::fs::metadata(&real) {
+                            Ok(meta) if meta.is_dir() => current = real,
+                            Ok(_) => return Ok(None),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                return Ok(None);
+                            }
+                            Err(err) => return Err(InstallError::Io(err)),
+                        }
+                    }
+                    Ok(_) => return Ok(None),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        missing = true;
+                        current = next;
+                    }
+                    Err(err) => return Err(InstallError::Io(err)),
+                }
+            }
+        }
+    }
+    Ok(Some(current.join(leaf)))
+}
+
+/// Step one symlink hop at a time from `(link_path, link_target)` (up to
+/// `MAX_SNAPSHOT_SYMLINK_DEPTH` hops with cycle detection) to confirm that the
+/// startup link chain terminates at `expected_registration` or `expected_origin`
+/// (allowing `expected_origin` to be already removed during a crash retry).
+/// Also returns the first intermediate index in `link_index_by_resolved` (if any)
+/// so callers can remove aliases before the target links they reference.
+fn resolve_managed_startup_link(
+    link_path: &Path,
+    link_target: &Path,
+    expected_registration: &Path,
+    expected_origin: &Path,
+    link_index_by_resolved: &HashMap<PathBuf, usize>,
+) -> Result<Option<Option<usize>>, InstallError> {
+    let (Some(start_parent), Some(start_name)) = (link_path.parent(), link_path.file_name()) else {
+        return Ok(None);
+    };
+    let Some(start_resolved) = resolve_link_entry(start_parent, Path::new(start_name))? else {
+        return Ok(None);
+    };
+    let mut visited = HashSet::from([start_resolved]);
+    let mut cur_base = start_parent.to_path_buf();
+    let mut cur_target = link_target.to_path_buf();
+    let mut first_dep: Option<usize> = None;
+
+    for _ in 0..MAX_SNAPSHOT_SYMLINK_DEPTH {
+        let Some(resolved) = resolve_link_entry(&cur_base, &cur_target)? else {
+            return Ok(None);
+        };
+        if resolved == expected_registration || resolved == expected_origin {
+            return Ok(Some(first_dep));
+        }
+        if !visited.insert(resolved.clone()) {
+            return Ok(None);
+        }
+        if first_dep.is_none()
+            && let Some(&dep_idx) = link_index_by_resolved.get(&resolved)
+        {
+            first_dep = Some(dep_idx);
+        }
+        let meta = match std::fs::symlink_metadata(&resolved) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(InstallError::Io(err)),
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok(None);
+        }
+        let Some(next_parent) = resolved.parent() else {
+            return Ok(None);
+        };
+        let next_target = match std::fs::read_link(&resolved) {
+            Ok(target) => target,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(InstallError::Io(err)),
+        };
+        cur_base = next_parent.to_path_buf();
+        cur_target = next_target;
+    }
+    Ok(None)
+}
+
 /// Remove only links owned by this managed service before its init script is
 /// unregistered. Validate every link first so a conflict leaves the set intact.
 pub(crate) fn remove_managed_startup_links(
@@ -918,25 +1090,82 @@ pub(crate) fn remove_managed_startup_links(
     service: ManagedService,
     origin: &Path,
 ) -> Result<(), InstallError> {
-    match manager.query_registration(service)? {
-        SystemRegistration::Missing => return Ok(()),
-        SystemRegistration::Symlink { target } if target == origin => {}
+    let registration_missing = match manager.query_registration(service)? {
+        SystemRegistration::Missing => true,
+        SystemRegistration::Symlink { target } if target == origin => false,
         _ => return Err(error("managed service registration has changed")),
-    }
-    let links = managed_matching_links(manager, manager.service_name(service))?;
+    };
+    let name = manager.service_name(service);
+    let links = managed_matching_links(manager, name)?;
     if links.is_empty() {
         return Ok(());
     }
-    let expected = std::fs::canonicalize(origin).map_err(InstallError::Io)?;
-    for (path, _) in &links {
-        if std::fs::canonicalize(path).map_err(InstallError::Io)? != expected {
+    if registration_missing {
+        return Err(error(
+            "refusing to remove foreign managed service startup link",
+        ));
+    }
+    let init = init_dir(manager)?;
+    let expected_registration = resolve_link_entry(init, Path::new(name))?
+        .ok_or_else(|| error("invalid managed service registration path"))?;
+    let expected_origin = resolve_link_entry(init, origin)?
+        .ok_or_else(|| error("invalid managed service origin path"))?;
+
+    let mut link_index_by_resolved = HashMap::with_capacity(links.len());
+    for (idx, (path, _)) in links.iter().enumerate() {
+        let (Some(parent), Some(fname)) = (path.parent(), path.file_name()) else {
             return Err(error(
                 "refusing to remove foreign managed service startup link",
             ));
+        };
+        let resolved_self = resolve_link_entry(parent, Path::new(fname))?
+            .ok_or_else(|| error("refusing to remove foreign managed service startup link"))?;
+        link_index_by_resolved.insert(resolved_self, idx);
+    }
+
+    let mut direct_dep: Vec<Option<usize>> = vec![None; links.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); links.len()];
+    for (idx, (path, target)) in links.iter().enumerate() {
+        let Some(dep) = resolve_managed_startup_link(
+            path,
+            target,
+            &expected_registration,
+            &expected_origin,
+            &link_index_by_resolved,
+        )?
+        else {
+            return Err(error(
+                "refusing to remove foreign managed service startup link",
+            ));
+        };
+        if let Some(target_idx) = dep {
+            direct_dep[idx] = Some(target_idx);
+            dependents[target_idx].push(idx);
         }
     }
-    for (path, _) in links {
-        std::fs::remove_file(path).map_err(InstallError::Io)?;
+
+    // Order links topologically (targets before aliases), then remove in reverse
+    // order so aliases are unlinked before the links they target.
+    let mut ready: BTreeSet<usize> = direct_dep
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, dep)| dep.is_none().then_some(idx))
+        .collect();
+    let mut ordered_indices = Vec::with_capacity(links.len());
+    while let Some(idx) = ready.pop_first() {
+        ordered_indices.push(idx);
+        for &dependent in &dependents[idx] {
+            ready.insert(dependent);
+        }
+    }
+    if ordered_indices.len() != links.len() {
+        return Err(error(
+            "refusing to remove foreign managed service startup link",
+        ));
+    }
+
+    for idx in ordered_indices.into_iter().rev() {
+        std::fs::remove_file(&links[idx].0).map_err(InstallError::Io)?;
     }
     Ok(())
 }
@@ -972,6 +1201,420 @@ pub(crate) fn restore_all(
         restore(manager, before)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestInitState {
+    pub active_managed: Vec<ManagedService>,
+    pub live_router_roots: HashSet<PathBuf>,
+    pub active_host_services: HashSet<String>,
+    pub lifecycle_calls: Vec<String>,
+}
+
+/// Pure in-process OpenRC / SysVinit test double that manipulates isolated
+/// temp-dir registration and runlevel symlinks while tracking service and
+/// host-network running states in memory (zero subprocesses, zero `/proc` scans).
+#[cfg(test)]
+pub(crate) struct TestInitManager {
+    pub kind: ServiceManagerKind,
+    pub init_d_dir: PathBuf,
+    pub resolv_conf: PathBuf,
+    pub state: std::sync::Mutex<TestInitState>,
+}
+
+#[cfg(test)]
+impl TestInitManager {
+    pub(crate) fn new(kind: ServiceManagerKind, etc_dir: &Path) -> Self {
+        assert!(matches!(
+            kind,
+            ServiceManagerKind::Openrc | ServiceManagerKind::Sysvinit
+        ));
+        Self {
+            kind,
+            init_d_dir: etc_dir.join("init.d"),
+            resolv_conf: etc_dir.join("resolv.conf"),
+            state: std::sync::Mutex::new(TestInitState::default()),
+        }
+    }
+
+    pub(crate) fn set_host_active(&self, name: &str, active: bool) {
+        let mut state = self.state.lock().unwrap();
+        if active {
+            state.active_host_services.insert(name.to_owned());
+        } else {
+            state.active_host_services.remove(name);
+        }
+    }
+
+    pub(crate) fn is_host_active(&self, name: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .active_host_services
+            .contains(name)
+    }
+
+    pub(crate) fn set_managed_active(&self, service: ManagedService, active: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.active_managed.retain(|entry| *entry != service);
+        if active {
+            state.active_managed.push(service);
+        }
+    }
+
+    pub(crate) fn set_live_router_process(&self, canonical_root: &Path, live: bool) {
+        let mut state = self.state.lock().unwrap();
+        if live {
+            state.live_router_roots.insert(canonical_root.to_path_buf());
+        } else {
+            state.live_router_roots.remove(canonical_root);
+        }
+    }
+
+    pub(crate) fn lifecycle_calls(&self) -> Vec<String> {
+        self.state.lock().unwrap().lifecycle_calls.clone()
+    }
+
+    fn run_host_verb(&self, name: &str, verb: &str) -> Result<bool, InstallError> {
+        if !self.init_d_dir.join(name).exists() {
+            return Err(error(format!("host service {name} is not installed")));
+        }
+        let mut state = self.state.lock().unwrap();
+        state.lifecycle_calls.push(format!("host:{name}:{verb}"));
+        match verb {
+            "start" => {
+                state.active_host_services.insert(name.to_owned());
+                Ok(true)
+            }
+            "stop" => {
+                state.active_host_services.remove(name);
+                Ok(true)
+            }
+            "status" => Ok(state.active_host_services.contains(name)),
+            _ => Err(error(format!("unsupported host verb {verb}"))),
+        }
+    }
+
+    fn etc_dir(&self) -> Result<&Path, InstallError> {
+        self.init_d_dir
+            .parent()
+            .ok_or_else(|| error("init_d_dir has no parent"))
+    }
+
+    fn registration_path(&self, service: ManagedService) -> PathBuf {
+        self.init_d_dir.join(self.service_name(service))
+    }
+}
+
+#[cfg(test)]
+impl ServiceManager for TestInitManager {
+    fn kind(&self) -> ServiceManagerKind {
+        self.kind
+    }
+
+    fn probe(&self) -> super::manager::Availability {
+        super::manager::Availability::Available {
+            version: "test-init".into(),
+        }
+    }
+
+    fn service_name(&self, service: ManagedService) -> &str {
+        match service {
+            ManagedService::LandscapeRouter => super::openrc::ROUTER_SCRIPT_NAME,
+            ManagedService::LkitDaemon => super::openrc::LKIT_DAEMON_SCRIPT_NAME,
+        }
+    }
+
+    fn render_definition(
+        &self,
+        service: ManagedService,
+        canonical_root: &Path,
+    ) -> Result<String, InstallError> {
+        match self.kind {
+            ServiceManagerKind::Openrc => Openrc {
+                rc_service: PathBuf::new(),
+                rc_update: PathBuf::new(),
+                init_d_dir: self.init_d_dir.clone(),
+                resolv_conf: self.resolv_conf.clone(),
+            }
+            .render_definition(service, canonical_root),
+            ServiceManagerKind::Sysvinit => Sysvinit {
+                update_rc_d: PathBuf::new(),
+                init_d_dir: self.init_d_dir.clone(),
+                rc_d_glob: self.etc_dir()?.join("rc?.d"),
+                resolv_conf: self.resolv_conf.clone(),
+            }
+            .render_definition(service, canonical_root),
+            ServiceManagerKind::Systemd => unreachable!(),
+        }
+    }
+
+    fn validate_definition(
+        &self,
+        service: ManagedService,
+        content: &str,
+        canonical_root: &Path,
+    ) -> Result<(), InstallError> {
+        match self.kind {
+            ServiceManagerKind::Openrc => Openrc {
+                rc_service: PathBuf::new(),
+                rc_update: PathBuf::new(),
+                init_d_dir: self.init_d_dir.clone(),
+                resolv_conf: self.resolv_conf.clone(),
+            }
+            .validate_definition(service, content, canonical_root),
+            ServiceManagerKind::Sysvinit => Sysvinit {
+                update_rc_d: PathBuf::new(),
+                init_d_dir: self.init_d_dir.clone(),
+                rc_d_glob: self.etc_dir()?.join("rc?.d"),
+                resolv_conf: self.resolv_conf.clone(),
+            }
+            .validate_definition(service, content, canonical_root),
+            ServiceManagerKind::Systemd => unreachable!(),
+        }
+    }
+
+    fn query_registration(
+        &self,
+        service: ManagedService,
+    ) -> Result<SystemRegistration, InstallError> {
+        let path = self.registration_path(service);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = std::fs::read_link(&path).map_err(InstallError::Io)?;
+                Ok(SystemRegistration::Symlink { target })
+            }
+            Ok(metadata) => Ok(SystemRegistration::Conflict {
+                file_type: format!("{:?}", metadata.file_type()),
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok(SystemRegistration::Missing)
+            }
+            Err(err) => Err(InstallError::Io(err)),
+        }
+    }
+
+    fn register(&self, service: ManagedService, origin: &Path) -> Result<(), InstallError> {
+        let path = self.registration_path(service);
+        match self.query_registration(service)? {
+            SystemRegistration::Missing => {}
+            SystemRegistration::Symlink { target } if target == origin => return Ok(()),
+            _ => {
+                return Err(InstallError::Systemd(format!(
+                    "{} is an ownership conflict; refusing to overwrite",
+                    path.display()
+                )));
+            }
+        }
+        std::fs::create_dir_all(&self.init_d_dir).map_err(InstallError::Io)?;
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(origin, &tmp).map_err(InstallError::Io)?;
+        std::fs::rename(&tmp, &path).map_err(InstallError::Io)
+    }
+
+    fn unregister(&self, service: ManagedService, origin: &Path) -> Result<(), InstallError> {
+        remove_managed_startup_links(self, service, origin)?;
+        let path = self.registration_path(service);
+        match std::fs::read_link(&path) {
+            Ok(target) if target == origin => std::fs::remove_file(&path).map_err(InstallError::Io),
+            Ok(_) => Err(InstallError::Systemd(format!(
+                "registration {} points at a different origin",
+                path.display()
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(InstallError::Io(err)),
+        }
+    }
+
+    fn startup_links(&self, service: ManagedService) -> Result<Option<String>, InstallError> {
+        startup_links_snapshot(self, service)
+    }
+
+    fn is_enabled(&self, service: ManagedService) -> Result<bool, InstallError> {
+        let etc = self.etc_dir()?;
+        let name = self.service_name(service);
+        match self.kind {
+            ServiceManagerKind::Openrc => Ok(etc.join("runlevels/default").join(name).exists()),
+            ServiceManagerKind::Sysvinit => {
+                let mut found = false;
+                for level in ["0", "1", "2", "3", "4", "5", "6", "S"] {
+                    let link = etc.join(format!("rc{level}.d")).join(format!("S20{name}"));
+                    if let Ok(target) = std::fs::read_link(&link)
+                        && target.to_string_lossy().ends_with(&format!("/{name}"))
+                    {
+                        found = true;
+                        break;
+                    }
+                    if let Ok(entries) = std::fs::read_dir(etc.join(format!("rc{level}.d"))) {
+                        for entry in entries.flatten() {
+                            let fname = entry.file_name().to_string_lossy().into_owned();
+                            if fname.len() == name.len() + 3
+                                && fname.starts_with('S')
+                                && fname.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+                                && &fname[3..] == name
+                                && std::fs::read_link(entry.path()).is_ok_and(|t| {
+                                    t.to_string_lossy().ends_with(&format!("/{name}"))
+                                })
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if found {
+                        break;
+                    }
+                }
+                Ok(found)
+            }
+            ServiceManagerKind::Systemd => unreachable!(),
+        }
+    }
+
+    fn enable(&self, service: ManagedService) -> Result<(), InstallError> {
+        let etc = self.etc_dir()?;
+        let name = self.service_name(service);
+        match self.kind {
+            ServiceManagerKind::Openrc => {
+                let dir = etc.join("runlevels/default");
+                std::fs::create_dir_all(&dir).map_err(InstallError::Io)?;
+                let link = dir.join(name);
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(format!("../../init.d/{name}"), link)
+                    .map_err(InstallError::Io)
+            }
+            ServiceManagerKind::Sysvinit => {
+                let rc2 = etc.join("rc2.d");
+                let rc0 = etc.join("rc0.d");
+                std::fs::create_dir_all(&rc2).map_err(InstallError::Io)?;
+                std::fs::create_dir_all(&rc0).map_err(InstallError::Io)?;
+                let s_link = rc2.join(format!("S20{name}"));
+                let k_link = rc0.join(format!("K80{name}"));
+                let _ = std::fs::remove_file(&s_link);
+                let _ = std::fs::remove_file(&k_link);
+                std::os::unix::fs::symlink(format!("../init.d/{name}"), s_link)
+                    .map_err(InstallError::Io)?;
+                std::os::unix::fs::symlink(format!("../init.d/{name}"), k_link)
+                    .map_err(InstallError::Io)
+            }
+            ServiceManagerKind::Systemd => unreachable!(),
+        }
+    }
+
+    fn disable(&self, service: ManagedService) -> Result<(), InstallError> {
+        let etc = self.etc_dir()?;
+        let name = self.service_name(service);
+        match self.kind {
+            ServiceManagerKind::Openrc => {
+                let _ = std::fs::remove_file(etc.join("runlevels/default").join(name));
+                Ok(())
+            }
+            ServiceManagerKind::Sysvinit => {
+                for level in ["0", "1", "2", "3", "4", "5", "6", "S"] {
+                    if let Ok(entries) = std::fs::read_dir(etc.join(format!("rc{level}.d"))) {
+                        for entry in entries.flatten() {
+                            let fname = entry.file_name().to_string_lossy().into_owned();
+                            if fname.len() == name.len() + 3
+                                && fname.starts_with('S')
+                                && fname.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+                                && &fname[3..] == name
+                            {
+                                let _ = std::fs::remove_file(entry.path());
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ServiceManagerKind::Systemd => unreachable!(),
+        }
+    }
+
+    fn is_active(&self, service: ManagedService) -> Result<bool, InstallError> {
+        Ok(self.state.lock().unwrap().active_managed.contains(&service))
+    }
+
+    fn active_state(&self, service: ManagedService) -> Result<String, InstallError> {
+        Ok(if self.is_active(service)? {
+            "active".into()
+        } else {
+            "inactive".into()
+        })
+    }
+
+    fn start(&self, service: ManagedService) -> Result<(), InstallError> {
+        let name = self.service_name(service).to_owned();
+        let mut state = self.state.lock().unwrap();
+        state.lifecycle_calls.push(format!("start:{name}"));
+        if !state.active_managed.contains(&service) {
+            state.active_managed.push(service);
+        }
+        Ok(())
+    }
+
+    fn stop(&self, service: ManagedService) -> Result<(), InstallError> {
+        let name = self.service_name(service).to_owned();
+        let mut state = self.state.lock().unwrap();
+        state.lifecycle_calls.push(format!("stop:{name}"));
+        state.active_managed.retain(|entry| *entry != service);
+        if service == ManagedService::LandscapeRouter {
+            state.live_router_roots.clear();
+        }
+        Ok(())
+    }
+
+    fn restart(&self, service: ManagedService) -> Result<(), InstallError> {
+        let name = self.service_name(service).to_owned();
+        let mut state = self.state.lock().unwrap();
+        state.lifecycle_calls.push(format!("restart:{name}"));
+        if !state.active_managed.contains(&service) {
+            state.active_managed.push(service);
+        }
+        Ok(())
+    }
+
+    fn main_pid(&self, service: ManagedService) -> Result<u32, InstallError> {
+        if self.is_active(service)? {
+            Ok(4242)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn has_live_router_process(&self, canonical_root: &Path) -> Result<bool, InstallError> {
+        let state = self.state.lock().unwrap();
+        Ok(state.live_router_roots.contains(canonical_root)
+            || state
+                .active_managed
+                .contains(&ManagedService::LandscapeRouter))
+    }
+
+    fn restore_registration(
+        &self,
+        service: ManagedService,
+        before: &super::manager::ServiceBefore,
+        origin: &Path,
+    ) -> Result<(), InstallError> {
+        before.validate_for_backend(self.kind())?;
+        if before.registration.kind == super::manager::RegistrationKind::Missing {
+            return self.unregister(service, origin);
+        }
+        let path = self.registration_path(service);
+        if std::fs::read_link(&path).ok().as_deref() != Some(origin) {
+            self.register(service, origin)?;
+        }
+        self.restore_enablement(service, origin, &before.enablement())
+    }
+
+    fn resolv_conf(&self) -> &Path {
+        &self.resolv_conf
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 #[cfg(test)]
@@ -1154,6 +1797,254 @@ mod tests {
                 );
             }
             assert!(foreign.exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn remove_managed_startup_links_succeeds_when_origin_is_missing_and_rejects_foreign_links() {
+        use super::*;
+        for openrc in [true, false] {
+            for symlinked_etc in [false, true] {
+                let root = std::env::temp_dir().join(format!(
+                    "lkit-dangling-managed-links-{}",
+                    uuid::Uuid::now_v7()
+                ));
+                let etc = root.join("etc");
+                let (init, real_init) = if symlinked_etc && !openrc {
+                    let real_init = etc.join("rc.d/init.d");
+                    std::fs::create_dir_all(&real_init).unwrap();
+                    for level in ["0", "2"] {
+                        let real_rc = etc.join(format!("rc.d/rc{level}.d"));
+                        std::fs::create_dir_all(&real_rc).unwrap();
+                        std::os::unix::fs::symlink(
+                            format!("rc.d/rc{level}.d"),
+                            etc.join(format!("rc{level}.d")),
+                        )
+                        .unwrap();
+                    }
+                    let init = etc.join("init.d");
+                    std::os::unix::fs::symlink("rc.d/init.d", &init).unwrap();
+                    (init, real_init)
+                } else if symlinked_etc {
+                    let real_etc = root.join("real-etc");
+                    let real_init = real_etc.join("init.d");
+                    std::fs::create_dir_all(&real_init).unwrap();
+                    std::os::unix::fs::symlink(&real_etc, &etc).unwrap();
+                    (etc.join("init.d"), real_init)
+                } else {
+                    let init = etc.join("init.d");
+                    std::fs::create_dir_all(&init).unwrap();
+                    (init.clone(), init)
+                };
+
+                let origin_dir = root.join("landscape/service");
+                std::fs::create_dir_all(&origin_dir).unwrap();
+                let origin = origin_dir.join("landscape-router.service");
+                std::fs::write(&origin, "managed").unwrap();
+
+                let manager: Box<dyn ServiceManager> = if openrc {
+                    Box::new(Openrc {
+                        init_d_dir: init.clone(),
+                        rc_service: root.join("unused"),
+                        rc_update: root.join("unused"),
+                        resolv_conf: etc.join("resolv.conf"),
+                    })
+                } else {
+                    Box::new(Sysvinit {
+                        init_d_dir: init.clone(),
+                        rc_d_glob: etc.join("rc?.d"),
+                        update_rc_d: root.join("unused"),
+                        resolv_conf: etc.join("resolv.conf"),
+                    })
+                };
+
+                let service = ManagedService::LandscapeRouter;
+                let name = manager.service_name(service);
+                let registration = init.join(name);
+                std::os::unix::fs::symlink(&origin, &registration).unwrap();
+
+                let foreign_script = real_init.join("foreign-router");
+                std::fs::write(&foreign_script, "foreign").unwrap();
+
+                let links = if openrc {
+                    let boot = etc.join("runlevels/boot");
+                    let default = etc.join("runlevels/default");
+                    std::fs::create_dir_all(&boot).unwrap();
+                    std::fs::create_dir_all(&default).unwrap();
+                    let boot_link = boot.join(name);
+                    let default_link = default.join(name);
+                    std::os::unix::fs::symlink(format!("../../init.d/{name}"), &boot_link).unwrap();
+                    std::os::unix::fs::symlink(&registration, &default_link).unwrap();
+                    vec![
+                        (boot_link, PathBuf::from(format!("../../init.d/{name}"))),
+                        (default_link, registration.clone()),
+                    ]
+                } else {
+                    let rc2 = etc.join("rc2.d");
+                    let rc0 = etc.join("rc0.d");
+                    std::fs::create_dir_all(&rc2).unwrap();
+                    std::fs::create_dir_all(&rc0).unwrap();
+                    let start_link = rc2.join(format!("S20{name}"));
+                    let stop_link = rc0.join(format!("K80{name}"));
+                    std::os::unix::fs::symlink(format!("../init.d/{name}"), &start_link).unwrap();
+                    std::os::unix::fs::symlink(&origin, &stop_link).unwrap();
+                    vec![
+                        (start_link, PathBuf::from(format!("../init.d/{name}"))),
+                        (stop_link, origin.clone()),
+                    ]
+                };
+
+                // Simulate crash-retry where `<root>/service` was already deleted.
+                std::fs::remove_dir_all(&origin_dir).unwrap();
+                assert!(std::fs::symlink_metadata(&origin).is_err());
+
+                let foreign_targets = if openrc {
+                    vec![
+                        PathBuf::from("../../init.d/foreign-router"),
+                        PathBuf::from("../../init.d/missing-foreign"),
+                        PathBuf::from(format!("../../missing/../init.d/{name}")),
+                    ]
+                } else {
+                    vec![
+                        PathBuf::from("../init.d/foreign-router"),
+                        PathBuf::from("../init.d/missing-foreign"),
+                        PathBuf::from(format!("../missing/../init.d/{name}")),
+                    ]
+                };
+
+                for bad_target in foreign_targets {
+                    std::fs::remove_file(&links[1].0).unwrap();
+                    std::os::unix::fs::symlink(&bad_target, &links[1].0).unwrap();
+                    let err = remove_managed_startup_links(manager.as_ref(), service, &origin)
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            &err,
+                            InstallError::Preflight(msg)
+                                if msg.contains("refusing to remove foreign managed service startup link")
+                        ),
+                        "expected foreign link rejection for {bad_target:?}, got {err:?}"
+                    );
+                    assert!(manager.unregister(service, &origin).is_err());
+                    assert!(std::fs::symlink_metadata(&registration).is_ok());
+                    assert!(
+                        links
+                            .iter()
+                            .all(|(path, _)| std::fs::symlink_metadata(path).is_ok())
+                    );
+                }
+
+                std::fs::remove_file(&links[1].0).unwrap();
+                std::os::unix::fs::symlink(&links[1].1, &links[1].0).unwrap();
+
+                for _ in 0..2 {
+                    manager.unregister(service, &origin).unwrap();
+                    assert!(std::fs::symlink_metadata(&registration).is_err());
+                    assert!(
+                        links
+                            .iter()
+                            .all(|(path, _)| std::fs::symlink_metadata(path).is_err())
+                    );
+                }
+
+                // When registration is Missing, any remaining/foreign matching startup link must still be rejected.
+                std::os::unix::fs::symlink(&foreign_script, &links[0].0).unwrap();
+                assert!(remove_managed_startup_links(manager.as_ref(), service, &origin).is_err());
+                assert!(std::fs::symlink_metadata(&links[0].0).is_ok());
+                std::fs::remove_file(&links[0].0).unwrap();
+
+                assert!(foreign_script.exists());
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn chained_sysvinit_k_startup_links_unregister_cleanly_with_or_without_origin_and_reject_cycles()
+     {
+        use super::*;
+
+        for missing_origin in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "lkit-chained-k-managed-links-{}",
+                uuid::Uuid::now_v7()
+            ));
+            let etc = root.join("etc");
+            let init = etc.join("init.d");
+            let rc0 = etc.join("rc0.d");
+            let rc6 = etc.join("rc6.d");
+            std::fs::create_dir_all(&init).unwrap();
+            std::fs::create_dir_all(&rc0).unwrap();
+            std::fs::create_dir_all(&rc6).unwrap();
+
+            let origin_dir = root.join("landscape/service");
+            std::fs::create_dir_all(&origin_dir).unwrap();
+            let origin = origin_dir.join("landscape-router.service");
+            std::fs::write(&origin, "#!/bin/sh\n").unwrap();
+
+            let manager = Sysvinit {
+                init_d_dir: init.clone(),
+                rc_d_glob: etc.join("rc?.d"),
+                update_rc_d: root.join("unused"),
+                resolv_conf: etc.join("resolv.conf"),
+            };
+            let service = ManagedService::LandscapeRouter;
+            let name = manager.service_name(service);
+            let registration = init.join(name);
+            std::os::unix::fs::symlink(&origin, &registration).unwrap();
+
+            // `K02landscape-router.service -> ../init.d/landscape-router.service`
+            // `K01alias -> K02landscape-router.service`
+            // `rc6.d/K01landscape-router.service -> ../rc0.d/K01alias`
+            // `rc0.d/K01landscape-router.service -> K02landscape-router.service`
+            let k02 = rc0.join(format!("K02{name}"));
+            let k01_alias = rc0.join("K01alias");
+            let k01_direct = rc0.join(format!("K01{name}"));
+            let k01_via_alias = rc6.join(format!("K01{name}"));
+            std::os::unix::fs::symlink(format!("../init.d/{name}"), &k02).unwrap();
+            std::os::unix::fs::symlink(format!("K02{name}"), &k01_alias).unwrap();
+            std::os::unix::fs::symlink(format!("K02{name}"), &k01_direct).unwrap();
+            std::os::unix::fs::symlink("../rc0.d/K01alias", &k01_via_alias).unwrap();
+
+            if missing_origin {
+                std::fs::remove_dir_all(&origin_dir).unwrap();
+                assert!(std::fs::symlink_metadata(&origin).is_err());
+            }
+
+            let expected_reg = resolve_link_entry(&init, Path::new(name)).unwrap().unwrap();
+            let expected_orig = resolve_link_entry(&init, &origin).unwrap().unwrap();
+            assert!(
+                resolve_managed_startup_link(
+                    &k01_alias,
+                    Path::new(&format!("K02{name}")),
+                    &expected_reg,
+                    &expected_orig,
+                    &HashMap::new(),
+                )
+                .unwrap()
+                .is_some(),
+                "K01alias -> K02{name} -> ../init.d/{name} must resolve cleanly (missing_origin={missing_origin})"
+            );
+
+            // Cycle rejection: `K02 -> K01_direct -> K02` must fail closed without deleting any link.
+            std::fs::remove_file(&k02).unwrap();
+            std::os::unix::fs::symlink(format!("K01{name}"), &k02).unwrap();
+            assert!(manager.unregister(service, &origin).is_err());
+            assert!(std::fs::symlink_metadata(&registration).is_ok());
+            assert!(std::fs::symlink_metadata(&k01_direct).is_ok());
+            assert!(std::fs::symlink_metadata(&k01_via_alias).is_ok());
+            assert!(std::fs::symlink_metadata(&k02).is_ok());
+
+            // Restore valid `K02 -> ../init.d/<name>` chain and verify clean unregister.
+            std::fs::remove_file(&k02).unwrap();
+            std::os::unix::fs::symlink(format!("../init.d/{name}"), &k02).unwrap();
+            manager.unregister(service, &origin).unwrap();
+            assert!(std::fs::symlink_metadata(&registration).is_err());
+            assert!(std::fs::symlink_metadata(&k01_direct).is_err());
+            assert!(std::fs::symlink_metadata(&k01_via_alias).is_err());
+            assert!(std::fs::symlink_metadata(&k02).is_err());
+
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -1747,6 +2638,16 @@ mod tests {
         assert!(!dns_listener_service_active(
             &systemd,
             PortListenerService::SystemdResolved
+        ));
+        assert!(!dns_listener_service_active_with(
+            &systemd,
+            PortListenerService::SystemdResolved,
+            |_, _| Err(error("lookup failed"))
+        ));
+        assert!(dns_listener_service_active_with(
+            &systemd,
+            PortListenerService::SystemdResolved,
+            |_, unit| Ok(unit == "systemd-resolved.service")
         ));
 
         let openrc = Openrc {

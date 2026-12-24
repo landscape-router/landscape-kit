@@ -554,6 +554,60 @@ pub(crate) fn is_managed_relaxed(
     web.as_deref() == Some(expected_static.as_path())
 }
 
+/// Inspect `/proc` to determine whether a Landscape router process belonging to
+/// `canonical_root` is currently alive, independently of init registration files.
+pub(crate) fn has_live_router_process(canonical_root: &Path) -> Result<bool, InstallError> {
+    has_live_router_process_in(Path::new("/proc"), canonical_root)
+}
+
+fn has_live_router_process_in(
+    proc_root: &Path,
+    canonical_root: &Path,
+) -> Result<bool, InstallError> {
+    let entries = std::fs::read_dir(proc_root).map_err(InstallError::Io)?;
+    let expected_data = canonical_root.join("data");
+    let expected_static = canonical_root.join("current/static");
+    let real_releases = std::fs::canonicalize(canonical_root.join("releases")).ok();
+
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        let pid_dir = entry.path();
+        if let Ok(raw_exe) = std::fs::read_link(pid_dir.join("exe")) {
+            let raw_exe_str = raw_exe.to_string_lossy();
+            let exe = exe_path(&raw_exe_str);
+            if exe.file_name() == Some(OsStr::new("landscape-webserver"))
+                && (exe.starts_with(canonical_root)
+                    || real_releases
+                        .as_ref()
+                        .is_some_and(|releases| exe.starts_with(releases)))
+            {
+                return Ok(true);
+            }
+        }
+        let args = read_cmdline_at(&pid_dir.join("cmdline"));
+        if !args.is_empty() {
+            let (config_dir, web) = path_args(&args);
+            let matches_both = config_dir.as_deref() == Some(expected_data.as_path())
+                && web.as_deref() == Some(expected_static.as_path());
+            let matches_router_arg = (config_dir.as_deref() == Some(expected_data.as_path())
+                || web.as_deref() == Some(expected_static.as_path()))
+                && Path::new(&args[0]).file_name() == Some(OsStr::new("landscape-webserver"));
+            if matches_both || matches_router_arg {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -581,6 +635,86 @@ mod tests {
         ];
 
         assert_eq!(matching_inodes(6443, &sockets), HashSet::from([101, 202]));
+    }
+
+    #[test]
+    fn has_live_router_process_in_matches_deleted_binary_symlinked_releases_and_router_args() {
+        let dir =
+            std::env::temp_dir().join(format!("lkit-live-router-proc-{}", uuid::Uuid::now_v7()));
+        let proc_dir = dir.join("proc");
+        let root_a = dir.join("srv/landscape-a");
+        let root_b = dir.join("srv/landscape-b");
+        let shared_releases = dir.join("real-releases");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::create_dir_all(shared_releases.join("1.0.0")).unwrap();
+        std::os::unix::fs::symlink(&shared_releases, root_a.join("releases")).unwrap();
+
+        // Unrelated `lkit daemon --supervise` and another root's router must NOT match `root_a`.
+        std::fs::create_dir_all(proc_dir.join("100")).unwrap();
+        std::os::unix::fs::symlink("/usr/local/bin/lkit", proc_dir.join("100/exe")).unwrap();
+        std::fs::write(
+            proc_dir.join("100/cmdline"),
+            b"/usr/local/bin/lkit\0daemon\0--supervise\0",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(proc_dir.join("200")).unwrap();
+        std::os::unix::fs::symlink(
+            root_b.join("releases/1.0.0/landscape-webserver"),
+            proc_dir.join("200/exe"),
+        )
+        .unwrap();
+        std::fs::write(
+            proc_dir.join("200/cmdline"),
+            format!(
+                "{}/current/landscape-webserver\0--config-dir\0{}/data\0--web\0{}/current/static\0",
+                root_b.display(),
+                root_b.display(),
+                root_b.display()
+            ),
+        )
+        .unwrap();
+
+        assert!(!has_live_router_process_in(&proc_dir, &root_a).unwrap());
+        assert!(has_live_router_process_in(&proc_dir, &root_b).unwrap());
+
+        // Deleted binary under `root_a` matches.
+        std::fs::create_dir_all(proc_dir.join("300")).unwrap();
+        std::os::unix::fs::symlink(
+            format!(
+                "{} (deleted)",
+                root_a.join("releases/1.0.0/landscape-webserver").display()
+            ),
+            proc_dir.join("300/exe"),
+        )
+        .unwrap();
+        assert!(has_live_router_process_in(&proc_dir, &root_a).unwrap());
+
+        // Symlinked `releases` target also matches when `exe` points to real_releases.
+        std::fs::remove_file(proc_dir.join("300/exe")).unwrap();
+        std::os::unix::fs::symlink(
+            shared_releases.join("1.0.0/landscape-webserver"),
+            proc_dir.join("300/exe"),
+        )
+        .unwrap();
+        assert!(has_live_router_process_in(&proc_dir, &root_a).unwrap());
+
+        // Matching `--config-dir` + `--web` cmdline matches even if `exe` is unreadable.
+        std::fs::remove_file(proc_dir.join("300/exe")).unwrap();
+        std::fs::write(
+            proc_dir.join("300/cmdline"),
+            format!(
+                "landscape-webserver\0--config-dir\0{}/data\0--web\0{}/current/static\0",
+                root_a.display(),
+                root_a.display()
+            ),
+        )
+        .unwrap();
+        assert!(has_live_router_process_in(&proc_dir, &root_a).unwrap());
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn temp_dir(name: &str) -> PathBuf {

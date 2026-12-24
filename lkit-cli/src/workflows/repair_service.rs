@@ -1306,4 +1306,213 @@ mod tests {
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
+
+    #[test]
+    fn legacy_finalizing_repair_with_comma_in_install_root_recovers_and_migrates_to_single_quoted()
+    {
+        use crate::service::host_network::TestInitManager;
+
+        let legacy_openrc_router = |canonical_root: &Path, with_startup_check: bool| -> String {
+            let root = canonical_root.display();
+            let startup = if with_startup_check {
+                "    /usr/local/bin/lkit network startup-check || return 1\n"
+            } else {
+                ""
+            };
+            format!(
+                "#!/sbin/openrc-run\n\nname=\"Landscape Router\"\ndescription=\"Landscape webserver reverse proxy\"\n\ndepend() {{\n    need cgroups\n    use lkit.service\n    after lkit.service\n}}\n\ncommand=\"{root}/current/landscape-webserver\"\ncommand_args=\"--config-dir {root}/data --web {root}/current/static\"\ncommand_user=\"root\"\npidfile=\"/run/landscape-router.pid\"\n\nstart() {{\n{startup}    ebegin \"Starting Landscape\"\n    start-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background --exec ${{command}} -- ${{command_args}}\n    eend $?\n}}\n\nstop() {{\n    ebegin \"Stopping Landscape\"\n    start-stop-daemon --stop --pidfile /run/landscape-router.pid\n    eend $?\n}}\n"
+            )
+        };
+
+        let legacy_sysvinit_router = |canonical_root: &Path, with_startup_check: bool| -> String {
+            let root = canonical_root.display();
+            let startup = if with_startup_check {
+                "    /usr/local/bin/lkit network startup-check || exit 1\n"
+            } else {
+                ""
+            };
+            format!(
+                "#!/bin/sh\n### BEGIN INIT INFO\n# Provides:          landscape-router\n# Required-Start:    $network\n# Required-Stop:     $network\n# Should-Start:      lkit\n# Should-Stop:       lkit\n# Default-Start:     2 3 4 5\n# Default-Stop:      0 1 6\n# Description:       Landscape webserver reverse proxy\n### END INIT INFO\n\ncase \"$1\" in\n  start)\n{startup}    start-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background \\\n      --exec {root}/current/landscape-webserver -- --config-dir {root}/data --web {root}/current/static\n    ;;\n  stop)\n    start-stop-daemon --stop --pidfile /run/landscape-router.pid\n    ;;\n  restart)\n    sh \"$0\" stop\n    sh \"$0\" start\n    ;;\n  *)\n    echo \"Usage: $0 {{start|stop|restart}}\" >&2\n    exit 1\n    ;;\nesac\n"
+            )
+        };
+
+        // Direct validation check on literal `/srv/router,blue` (OpenRC & SysVinit)
+        // and `/srv/R&D` (OpenRC historical double-quoted + modern single-quoted).
+        let literal_comma_root = Path::new("/srv/router,blue");
+        for kind in [ServiceManagerKind::Openrc, ServiceManagerKind::Sysvinit] {
+            let dir = std::env::temp_dir()
+                .join(format!("lkit-repair-comma-direct-{}", uuid::Uuid::now_v7()));
+            let manager = TestInitManager::new(kind, &dir.join("etc"));
+            let old_fmt = if kind == ServiceManagerKind::Openrc {
+                legacy_openrc_router(literal_comma_root, true)
+            } else {
+                legacy_sysvinit_router(literal_comma_root, true)
+            };
+            let new_fmt = manager
+                .render_definition(ManagedService::LandscapeRouter, literal_comma_root)
+                .unwrap();
+            assert!(new_fmt.contains("'/srv/router,blue/current/landscape-webserver'"));
+            manager
+                .validate_definition(
+                    ManagedService::LandscapeRouter,
+                    &old_fmt,
+                    literal_comma_root,
+                )
+                .unwrap();
+            manager
+                .validate_definition(
+                    ManagedService::LandscapeRouter,
+                    &new_fmt,
+                    literal_comma_root,
+                )
+                .unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        {
+            let dir = std::env::temp_dir()
+                .join(format!("lkit-repair-amp-direct-{}", uuid::Uuid::now_v7()));
+            let amp_root = Path::new("/srv/R&D");
+            let manager = TestInitManager::new(ServiceManagerKind::Openrc, &dir.join("etc"));
+            let old_fmt = legacy_openrc_router(amp_root, true);
+            let new_fmt = manager
+                .render_definition(ManagedService::LandscapeRouter, amp_root)
+                .unwrap();
+            assert!(new_fmt.contains("'/srv/R&D/current/landscape-webserver'"));
+            manager
+                .validate_definition(ManagedService::LandscapeRouter, &old_fmt, amp_root)
+                .unwrap();
+            manager
+                .validate_definition(ManagedService::LandscapeRouter, &new_fmt, amp_root)
+                .unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // End-to-end interrupted pre-upgrade `Finalizing` recovery fixtures on
+        // `<temp>/srv/router,blue` (OpenRC & SysVinit) and `<temp>/srv/R&D` (OpenRC).
+        for (kind, sub_path) in [
+            (ServiceManagerKind::Openrc, "srv/router,blue"),
+            (ServiceManagerKind::Sysvinit, "srv/router,blue"),
+            (ServiceManagerKind::Openrc, "srv/R&D"),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "lkit-repair-special-finalizing-{}",
+                uuid::Uuid::now_v7()
+            ));
+            let _guard = layout::test_territory(&dir.join("territory"));
+            let install_path = dir.join(sub_path);
+            std::fs::create_dir_all(install_path.join("service")).unwrap();
+            std::fs::create_dir_all(install_path.join("releases/1.0.0")).unwrap();
+            std::os::unix::fs::symlink("releases/1.0.0", install_path.join("current")).unwrap();
+            let root = crate::deployment::root::normalize_install_root(&install_path).unwrap();
+            assert!(root.canonical.ends_with(sub_path));
+
+            let etc = dir.join("etc");
+            std::fs::create_dir_all(etc.join("init.d")).unwrap();
+            let manager = TestInitManager::new(kind, &etc);
+            manager.set_managed_active(ManagedService::LandscapeRouter, true);
+
+            let legacy_orig = if kind == ServiceManagerKind::Openrc {
+                legacy_openrc_router(&root.canonical, false)
+            } else {
+                legacy_sysvinit_router(&root.canonical, false)
+            };
+            let legacy_replacement = if kind == ServiceManagerKind::Openrc {
+                legacy_openrc_router(&root.canonical, true)
+            } else {
+                legacy_sysvinit_router(&root.canonical, true)
+            };
+
+            let def_path = definition(&root);
+            atomic_write(&def_path, legacy_replacement.as_bytes(), 0o750).unwrap();
+            manager
+                .register(ManagedService::LandscapeRouter, &def_path)
+                .unwrap();
+            manager.enable(ManagedService::LandscapeRouter).unwrap();
+
+            let installed: state::InstallState = serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "layout_version": 2,
+                "install_root": root.canonical,
+                "canonical_install_root": root.canonical,
+                "active_version": "1.0.0",
+                "assets": {
+                    "webserver": { "architecture": "x86_64", "sha256": "a".repeat(64), "size": 1 },
+                    "static_archive": { "sha256": "b".repeat(64), "size": 1 }
+                },
+                "initialization": {
+                    "status": "complete",
+                    "lock_present": true,
+                    "initialized_at": chrono::Utc::now()
+                },
+                "service": {
+                    "manager": kind,
+                    "registered": true,
+                    "enabled": true,
+                    "verified": true,
+                    "definition_path": "service/landscape-router.service",
+                    "definition_sha256": hash_str(&legacy_orig)
+                },
+                "last_transaction_id": null,
+                "committed_at": chrono::Utc::now()
+            }))
+            .unwrap();
+            state::write_state(&root, &installed).unwrap();
+
+            let mut tx =
+                TransactionFile::new_install(&root, &semver::Version::new(1, 0, 0)).unwrap();
+            tx.schema_version = 6;
+            tx.operation = Operation::RepairService;
+            tx.target_release = None;
+            tx.systemd_before =
+                Some(manager::capture_before(&manager, ManagedService::LandscapeRouter).unwrap());
+            transaction::begin(&root, &tx).unwrap();
+            let snapshot = Snapshot {
+                version: 1,
+                backend: kind,
+                original: legacy_orig,
+                replacement: legacy_replacement.clone(),
+                permissions: 0o750,
+                before: tx.systemd_before.clone().unwrap(),
+                boot_id: Some(BOOT_A.into()),
+                startup_links: manager
+                    .startup_links(ManagedService::LandscapeRouter)
+                    .unwrap(),
+                state: installed,
+            };
+            write_snapshot(&tx, &snapshot).unwrap();
+            tx.phase = Phase::Finalizing;
+            transaction::persist(&root, &tx).unwrap();
+
+            // Pre-upgrade Finalizing transaction recovers and commits cleanly after upgrade.
+            recover_in_boot(&root, &tx, &manager, BOOT_A).unwrap();
+            assert!(transaction::find_unfinished(&root).unwrap().is_none());
+            assert_eq!(
+                std::fs::read_to_string(&def_path).unwrap(),
+                legacy_replacement
+            );
+            assert_eq!(
+                state::load_state(&root)
+                    .unwrap()
+                    .unwrap()
+                    .service
+                    .definition_sha256,
+                Some(hash_str(&legacy_replacement))
+            );
+
+            // Subsequent repair upgrades the definition to the new POSIX single-quoted format.
+            repair_associated_in_boot(&root, &manager, &mut |_| Ok(()), BOOT_A).unwrap();
+            let upgraded = std::fs::read_to_string(&def_path).unwrap();
+            let expected_modern = manager
+                .render_definition(ManagedService::LandscapeRouter, &root.canonical)
+                .unwrap();
+            assert_eq!(upgraded, expected_modern);
+            assert!(upgraded.contains(&format!(
+                "'{}/current/landscape-webserver'",
+                root.canonical.display()
+            )));
+            assert!(manager.lifecycle_calls().is_empty());
+
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 }

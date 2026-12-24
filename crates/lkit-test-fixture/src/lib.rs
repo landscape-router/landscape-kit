@@ -241,4 +241,59 @@ mod tests {
         };
         assert!(config.validate().is_err());
     }
+
+    #[test]
+    fn init_parser_handles_unquoted_double_quoted_and_posix_single_quoted_paths() {
+        let clean = "command=/srv/landscape/current/landscape-webserver\ncommand_args='--config-dir /srv/landscape/data --web /srv/landscape/current/static'\n";
+        let (cmd, args) = init_program::parse_command_content(clean).unwrap();
+        assert_eq!(cmd, Path::new("/srv/landscape/current/landscape-webserver"));
+        assert_eq!(
+            args,
+            vec![
+                "--config-dir",
+                "/srv/landscape/data",
+                "--web",
+                "/srv/landscape/current/static",
+            ]
+        );
+
+        let legacy = "command=\"/srv/router,blue/current/landscape-webserver\"\ncommand_args=\"--config-dir /srv/router,blue/data --web /srv/router,blue/current/static\"\n";
+        let (cmd, args) = init_program::parse_command_content(legacy).unwrap();
+        assert_eq!(
+            cmd,
+            Path::new("/srv/router,blue/current/landscape-webserver")
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--config-dir",
+                "/srv/router,blue/data",
+                "--web",
+                "/srv/router,blue/current/static",
+            ]
+        );
+
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let data_dir = quote("/opt/my 'dir' $(x)/data");
+        let web_dir = quote("/opt/my 'dir' $(x)/current/static");
+        let special = format!(
+            "# comment\ncommand={}\ncommand_args={} # trailing comment\n",
+            quote("/opt/my 'dir' $(x)/current/landscape-webserver"),
+            quote(&format!("--config-dir {data_dir} --web {web_dir}")),
+        );
+        let (cmd, args) = init_program::parse_command_content(&special).unwrap();
+        assert_eq!(
+            cmd,
+            Path::new("/opt/my 'dir' $(x)/current/landscape-webserver")
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--config-dir",
+                "/opt/my 'dir' $(x)/data",
+                "--web",
+                "/opt/my 'dir' $(x)/current/static",
+            ]
+        );
+    }
 }
