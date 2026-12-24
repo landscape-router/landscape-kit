@@ -52,6 +52,7 @@ pub(crate) struct NetworkWizard {
     pub(crate) dhcp_end: String,
     pub(crate) editing: bool,
     pub(crate) cancel_confirming: bool,
+    pub(crate) error: Option<String>,
 }
 
 impl NetworkWizard {
@@ -82,6 +83,7 @@ impl NetworkWizard {
             dhcp_end: String::new(),
             editing: false,
             cancel_confirming: false,
+            error: None,
         };
         wizard.set_wan(0);
         Ok(wizard)
@@ -104,11 +106,13 @@ impl NetworkWizard {
         self.lan_cursor = 0;
         self.focus = 0;
         self.cancel_confirming = false;
+        self.error = None;
     }
 
     /// 进入 WAN 模式选择前按与 CLI 相同的发现规则计算默认模式与预填值。
     pub(crate) fn apply_wan_selection(&mut self) {
         self.cancel_confirming = false;
+        self.error = None;
         let wan = self.selected_wan();
         match discovery::discovered_static(wan, &self.routes) {
             Some((address, gateway)) => {
@@ -128,6 +132,7 @@ impl NetworkWizard {
     pub(crate) fn back(&mut self) {
         self.editing = false;
         self.cancel_confirming = false;
+        self.error = None;
         match self.step {
             WizardStep::WanConfig => self.step = WizardStep::Wan,
             WizardStep::Lan => self.step = WizardStep::WanConfig,
@@ -169,6 +174,7 @@ impl NetworkWizard {
     /// 在页面内移动焦点;落到字段上时立即进入编辑。
     pub(crate) fn move_focus(&mut self, up: bool) {
         self.editing = false;
+        self.error = None;
         let max = self.focus_max();
         self.focus = if up {
             self.focus.saturating_sub(1)
@@ -180,6 +186,7 @@ impl NetworkWizard {
 
     /// 从 LAN 选择进入单页 DHCP 配置:按管理地址的默认池预填 DHCP 范围。
     pub(crate) fn enter_lan_dhcp(&mut self) {
+        self.error = None;
         if self.dhcp_start.is_empty()
             && let Ok(management) = self.management.trim().parse::<Ipv4Cidr>()
             && let Ok((start, end)) = management.default_pool()
@@ -221,21 +228,24 @@ impl NetworkWizard {
     }
 
     pub(crate) fn value_mut(&mut self) -> Option<&mut String> {
-        match self.step {
+        let field = match self.step {
             WizardStep::WanConfig if self.wan_mode == WanMode::Static && self.focus == 1 => {
-                Some(&mut self.address)
+                &mut self.address
             }
             WizardStep::WanConfig if self.wan_mode == WanMode::Static && self.focus == 2 => {
-                Some(&mut self.gateway)
+                &mut self.gateway
             }
-            WizardStep::LanDhcp if self.focus == 0 => Some(&mut self.management),
-            WizardStep::LanDhcp if self.focus == 1 => Some(&mut self.dhcp_start),
-            WizardStep::LanDhcp if self.focus == 2 => Some(&mut self.dhcp_end),
-            _ => None,
-        }
+            WizardStep::LanDhcp if self.focus == 0 => &mut self.management,
+            WizardStep::LanDhcp if self.focus == 1 => &mut self.dhcp_start,
+            WizardStep::LanDhcp if self.focus == 2 => &mut self.dhcp_end,
+            _ => return None,
+        };
+        self.error = None;
+        Some(field)
     }
 
     pub(crate) fn advance_after_edit(&mut self) -> Result<(), String> {
+        self.error = None;
         match self.step {
             WizardStep::WanConfig if self.wan_mode == WanMode::Static && self.focus == 1 => {
                 self.address

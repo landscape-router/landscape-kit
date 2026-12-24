@@ -1240,3 +1240,183 @@ fn recovery_retry_replaces_obsolete_errors_only_when_recovery_finishes() {
     );
     assert_eq!(record.status, Status::Failed);
 }
+
+#[test]
+fn persisted_legacy_network_operations_do_not_wedge_queue_while_new_submissions_are_rejected() {
+    use std::net::Ipv4Addr;
+
+    use crate::network::config::{
+        Ipv4Cidr, MANAGEMENT_BRIDGE, NetworkMode, NetworkPlan, SelectedInterface, WanIpv4Config,
+    };
+
+    let f = Fixture::new();
+    let root = normalize_install_root(&f.dir.join("landscape"))
+        .unwrap()
+        .canonical
+        .to_string_lossy()
+        .into_owned();
+
+    let overlapping_plan = NetworkPlan {
+        mode: NetworkMode::RoutedLan {
+            wan: "ens3".into(),
+            wan_ipv4: Some(WanIpv4Config::Static {
+                address: "192.168.10.2/24".parse().unwrap(),
+                gateway: Ipv4Addr::new(192, 168, 10, 254),
+            }),
+            lan: vec!["ens4".into()],
+            management: "192.168.10.1/24".parse().unwrap(),
+            dhcp_start: Ipv4Addr::new(192, 168, 10, 100),
+            dhcp_end: Ipv4Addr::new(192, 168, 10, 250),
+        },
+        selected_macs: vec![
+            SelectedInterface {
+                name: "ens3".into(),
+                mac: "02:00:00:00:00:03".into(),
+            },
+            SelectedInterface {
+                name: "ens4".into(),
+                mac: "02:00:00:00:00:04".into(),
+            },
+        ],
+    };
+    let reserved_plan = NetworkPlan {
+        mode: NetworkMode::WanDhcp {
+            wan: MANAGEMENT_BRIDGE.into(),
+        },
+        selected_macs: vec![SelectedInterface {
+            name: MANAGEMENT_BRIDGE.into(),
+            mac: "02:00:00:00:00:03".into(),
+        }],
+    };
+    let zero_host_wan_plan = NetworkPlan {
+        mode: NetworkMode::WanOnly {
+            wan: "ens3".into(),
+            address: Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 0),
+                prefix: 24,
+            },
+            gateway: Ipv4Addr::new(192, 168, 10, 1),
+        },
+        selected_macs: vec![SelectedInterface {
+            name: "ens3".into(),
+            mac: "02:00:00:00:00:03".into(),
+        }],
+    };
+
+    // New submissions with overlapping subnets, reserved names, or non-host WAN CIDRs
+    // must be rejected.
+    for plan in [&overlapping_plan, &reserved_plan, &zero_host_wan_plan] {
+        let mut req = first_install_request();
+        req.network = Some(plan.clone());
+        assert!(install::submit(root.clone(), req, "Secret123").is_err());
+
+        let mut req = reinit_request(&f);
+        req.network = plan.clone();
+        assert!(reinit::submit(root.clone(), req, "Secret123").is_err());
+    }
+    assert!(list().unwrap().is_empty());
+
+    // Persist pre-upgrade cancelled install and reinit records with overlapping subnets
+    // and legacy zero-host static WAN CIDRs.
+    let mut legacy_install =
+        install::submit(root.clone(), first_install_request(), "Secret123").unwrap();
+    cancel(&legacy_install.id).unwrap();
+    legacy_install.status = Status::Cancelled;
+    legacy_install.cancellable = false;
+    legacy_install.stage = Stage::Finished;
+    legacy_install.install.as_mut().unwrap().network = Some(overlapping_plan.clone());
+    save(&legacy_install).unwrap();
+
+    let mut legacy_zero_host_install =
+        install::submit(root.clone(), first_install_request(), "Secret123").unwrap();
+    cancel(&legacy_zero_host_install.id).unwrap();
+    legacy_zero_host_install.status = Status::Cancelled;
+    legacy_zero_host_install.cancellable = false;
+    legacy_zero_host_install.stage = Stage::Finished;
+    legacy_zero_host_install.install.as_mut().unwrap().network = Some(zero_host_wan_plan.clone());
+    save(&legacy_zero_host_install).unwrap();
+
+    let mut legacy_reinit = reinit::submit(root.clone(), reinit_request(&f), "Secret123").unwrap();
+    cancel(&legacy_reinit.id).unwrap();
+    legacy_reinit.status = Status::Cancelled;
+    legacy_reinit.cancellable = false;
+    legacy_reinit.stage = Stage::Finished;
+    legacy_reinit.reinit.as_mut().unwrap().network = overlapping_plan.clone();
+    save(&legacy_reinit).unwrap();
+
+    // Queue scanning/listing and unrelated operations must remain unblocked.
+    let (scanned, _) = scan_queue().unwrap();
+    assert_eq!(scanned.len(), 3);
+    assert_eq!(list().unwrap().len(), 3);
+
+    let unrelated = f.submit();
+    let mut executed = Vec::new();
+    assert!(
+        execute_next(|record| {
+            executed.push(record.id.clone());
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert_eq!(executed, vec![unrelated.id.clone()]);
+    assert_eq!(read(&unrelated.id).unwrap().status, Status::Succeeded);
+
+    // Pre-upgrade queued records with overlapping subnets or zero-host static WAN
+    // stay readable in the queue, fail individually during execution (cleaning up
+    // their password input), and never wedge subsequent operations.
+    let mut queued_install =
+        install::submit(root.clone(), first_install_request(), "Secret123").unwrap();
+    queued_install.install.as_mut().unwrap().network = Some(overlapping_plan.clone());
+    save(&queued_install).unwrap();
+    let install_secret = reinit::input_path(&queued_install.id).unwrap();
+    assert!(install_secret.exists());
+
+    let mut queued_zero_host =
+        install::submit(root.clone(), first_install_request(), "Secret123").unwrap();
+    queued_zero_host.install.as_mut().unwrap().network = Some(zero_host_wan_plan);
+    save(&queued_zero_host).unwrap();
+    let zero_host_secret = reinit::input_path(&queued_zero_host.id).unwrap();
+    assert!(zero_host_secret.exists());
+
+    let mut queued_reinit = reinit::submit(root.clone(), reinit_request(&f), "Secret123").unwrap();
+    queued_reinit.reinit.as_mut().unwrap().network = overlapping_plan;
+    save(&queued_reinit).unwrap();
+    let reinit_secret = reinit::input_path(&queued_reinit.id).unwrap();
+    assert!(reinit_secret.exists());
+
+    let after = f.submit();
+    let euid = unsafe { libc::geteuid() };
+    assert!(execute_next(|record| reinit::take_password(record, euid).map(|_| ())).unwrap());
+    assert_eq!(read(&queued_install.id).unwrap().status, Status::Failed);
+    assert!(!install_secret.exists());
+
+    assert!(execute_next(|record| reinit::take_password(record, euid).map(|_| ())).unwrap());
+    assert_eq!(read(&queued_zero_host.id).unwrap().status, Status::Failed);
+    assert!(!zero_host_secret.exists());
+
+    assert!(execute_next(|record| reinit::take_password(record, euid).map(|_| ())).unwrap());
+    assert_eq!(read(&queued_reinit.id).unwrap().status, Status::Failed);
+    assert!(!reinit_secret.exists());
+
+    assert!(execute_next(|_| Ok(())).unwrap());
+    assert_eq!(read(&after.id).unwrap().status, Status::Succeeded);
+
+    // Structurally invalid persisted CIDRs are still rejected without panicking.
+    let mut corrupt = legacy_install;
+    corrupt.install.as_mut().unwrap().network = Some(NetworkPlan {
+        mode: NetworkMode::WanOnly {
+            wan: "ens3".into(),
+            address: Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 1),
+                prefix: 0,
+            },
+            gateway: Ipv4Addr::new(192, 168, 10, 2),
+        },
+        selected_macs: vec![SelectedInterface {
+            name: "ens3".into(),
+            mac: "02:00:00:00:00:03".into(),
+        }],
+    });
+    save(&corrupt).unwrap();
+    assert!(read(&corrupt.id).is_err());
+}

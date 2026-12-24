@@ -201,7 +201,7 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
                 ));
             }
             if let Some(network) = &transaction.network_takeover {
-                network.plan.validate()?;
+                network.plan.validate_persisted()?;
                 if transaction.schema_version < 3 {
                     return Err(corrupted(
                         "network takeover install requires transaction schema version 3".into(),
@@ -477,7 +477,7 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
                 ));
             }
             if let Some(network) = &transaction.network_takeover {
-                network.plan.validate()?;
+                network.plan.validate_persisted()?;
                 if transaction.schema_version < 3 {
                     return Err(corrupted(
                         "reinit network confirmation requires transaction schema version 3".into(),
@@ -785,6 +785,232 @@ mod tests {
             TransactionFile::new_uninstall(&root, &semver::Version::new(1, 2, 3)).unwrap();
         invalid.target_version = Some("1.3.0".into());
         assert!(validate_transaction(&invalid).is_err());
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn persisted_legacy_network_plans_remain_valid_while_invalid_cidrs_are_rejected() {
+        use std::net::Ipv4Addr;
+
+        use crate::deployment::transaction::NetworkTakeoverTransaction;
+        use crate::network::config::{
+            Ipv4Cidr, MANAGEMENT_BRIDGE, NetworkMode, NetworkPlan, SelectedInterface, WanIpv4Config,
+        };
+
+        let temp = temp_root("legacy-network-plan");
+        let root = new_root(&temp);
+
+        let takeover = |tx_id: &str, plan: NetworkPlan| NetworkTakeoverTransaction {
+            boot_id: Some(uuid::Uuid::now_v7().to_string()),
+            plan,
+            host_services: Vec::new(),
+            network_manager: Some(Vec::new()),
+            management_bridge_was_absent: false,
+            preserve_startup_links: true,
+            confirmation_deadline: chrono::Utc::now(),
+            rollback_service: "lkit-network-tx-rollback.service".into(),
+            rollback_timer: "lkit-network-tx-rollback.timer".into(),
+            boot_rollback_service: "lkit-network-tx-boot-rollback.service".into(),
+            recovery_binary: "service/lkit-network-recovery".into(),
+            pending_state: format!("transactions/{tx_id}/pending-install-state.json"),
+        };
+
+        let legacy_zero_host = Ipv4Cidr {
+            address: Ipv4Addr::new(192, 168, 10, 0),
+            prefix: 24,
+        };
+        let legacy_plans = [
+            NetworkPlan {
+                mode: NetworkMode::RoutedLan {
+                    wan: "ens3".into(),
+                    wan_ipv4: Some(WanIpv4Config::Static {
+                        address: "192.168.10.2/24".parse().unwrap(),
+                        gateway: Ipv4Addr::new(192, 168, 10, 254),
+                    }),
+                    lan: vec!["ens4".into()],
+                    management: "192.168.10.1/24".parse().unwrap(),
+                    dhcp_start: Ipv4Addr::new(192, 168, 10, 100),
+                    dhcp_end: Ipv4Addr::new(192, 168, 10, 250),
+                },
+                selected_macs: vec![
+                    SelectedInterface {
+                        name: "ens3".into(),
+                        mac: "02:00:00:00:00:03".into(),
+                    },
+                    SelectedInterface {
+                        name: "ens4".into(),
+                        mac: "02:00:00:00:00:04".into(),
+                    },
+                ],
+            },
+            NetworkPlan {
+                mode: NetworkMode::RoutedLan {
+                    wan: "lo".into(),
+                    wan_ipv4: None,
+                    lan: vec![MANAGEMENT_BRIDGE.into()],
+                    management: "192.168.10.1/24".parse().unwrap(),
+                    dhcp_start: Ipv4Addr::new(192, 168, 10, 100),
+                    dhcp_end: Ipv4Addr::new(192, 168, 10, 254),
+                },
+                selected_macs: vec![
+                    SelectedInterface {
+                        name: "lo".into(),
+                        mac: "02:00:00:00:00:03".into(),
+                    },
+                    SelectedInterface {
+                        name: MANAGEMENT_BRIDGE.into(),
+                        mac: "02:00:00:00:00:04".into(),
+                    },
+                ],
+            },
+            NetworkPlan {
+                mode: NetworkMode::WanOnly {
+                    wan: "ens3".into(),
+                    address: legacy_zero_host,
+                    gateway: Ipv4Addr::new(192, 168, 10, 1),
+                },
+                selected_macs: vec![SelectedInterface {
+                    name: "ens3".into(),
+                    mac: "02:00:00:00:00:03".into(),
+                }],
+            },
+            NetworkPlan {
+                mode: NetworkMode::RoutedLan {
+                    wan: "ens3".into(),
+                    wan_ipv4: Some(WanIpv4Config::Static {
+                        address: legacy_zero_host,
+                        gateway: Ipv4Addr::new(192, 168, 10, 1),
+                    }),
+                    lan: vec!["ens4".into()],
+                    management: "10.0.0.1/24".parse().unwrap(),
+                    dhcp_start: Ipv4Addr::new(10, 0, 0, 100),
+                    dhcp_end: Ipv4Addr::new(10, 0, 0, 254),
+                },
+                selected_macs: vec![
+                    SelectedInterface {
+                        name: "ens3".into(),
+                        mac: "02:00:00:00:00:03".into(),
+                    },
+                    SelectedInterface {
+                        name: "ens4".into(),
+                        mac: "02:00:00:00:00:04".into(),
+                    },
+                ],
+            },
+        ];
+
+        for plan in &legacy_plans {
+            for phase in [
+                Phase::AwaitingNetworkConfirmation,
+                Phase::RolledBack,
+                Phase::Committed,
+            ] {
+                let mut install_tx = install_transaction(&root);
+                install_tx.phase = phase;
+                install_tx.network_takeover =
+                    Some(takeover(&install_tx.transaction_id, plan.clone()));
+                assert!(
+                    validate_transaction(&install_tx).is_ok(),
+                    "legacy install tx in {phase:?} must validate"
+                );
+
+                let mut reinit_tx =
+                    TransactionFile::new_reinit(&root, &semver::Version::new(1, 2, 3)).unwrap();
+                reinit_tx.phase = phase;
+                reinit_tx.no_backup = true;
+                reinit_tx.network_takeover =
+                    Some(takeover(&reinit_tx.transaction_id, plan.clone()));
+                assert!(
+                    validate_transaction(&reinit_tx).is_ok(),
+                    "legacy reinit tx in {phase:?} must validate"
+                );
+            }
+        }
+
+        // Persisted rolled-back transaction with legacy 192.168.10.0/24 static WAN must
+        // pass startup_check_at() cleanly.
+        let territory = temp.join("territory");
+        std::fs::create_dir_all(territory.join("transactions")).unwrap();
+        let _guard = crate::deployment::layout::test_territory(&territory);
+        let mut rolled_back_legacy = install_transaction(&root);
+        rolled_back_legacy.phase = Phase::RolledBack;
+        rolled_back_legacy.network_takeover = Some(takeover(
+            &rolled_back_legacy.transaction_id,
+            legacy_plans[2].clone(),
+        ));
+        std::fs::write(
+            territory
+                .join("transactions")
+                .join(format!("{}.json", rolled_back_legacy.transaction_id)),
+            serde_json::to_vec(&rolled_back_legacy).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            crate::network::recovery::startup_check_at(
+                &uuid::Uuid::now_v7().to_string(),
+                chrono::Utc::now()
+            )
+            .is_ok()
+        );
+
+        for invalid_cidr in [
+            Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 1),
+                prefix: 0,
+            },
+            Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 1),
+                prefix: 31,
+            },
+            Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 1),
+                prefix: 32,
+            },
+            Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 1),
+                prefix: 255,
+            },
+        ] {
+            let bad_plan = NetworkPlan {
+                mode: NetworkMode::RoutedLan {
+                    wan: "ens3".into(),
+                    wan_ipv4: None,
+                    lan: vec!["ens4".into()],
+                    management: invalid_cidr,
+                    dhcp_start: Ipv4Addr::new(192, 168, 10, 100),
+                    dhcp_end: Ipv4Addr::new(192, 168, 10, 254),
+                },
+                selected_macs: vec![
+                    SelectedInterface {
+                        name: "ens3".into(),
+                        mac: "02:00:00:00:00:03".into(),
+                    },
+                    SelectedInterface {
+                        name: "ens4".into(),
+                        mac: "02:00:00:00:00:04".into(),
+                    },
+                ],
+            };
+            let mut install_tx = install_transaction(&root);
+            install_tx.phase = Phase::AwaitingNetworkConfirmation;
+            install_tx.network_takeover =
+                Some(takeover(&install_tx.transaction_id, bad_plan.clone()));
+            assert!(
+                validate_transaction(&install_tx).is_err(),
+                "invalid install CIDR {invalid_cidr} must be rejected"
+            );
+
+            let mut reinit_tx =
+                TransactionFile::new_reinit(&root, &semver::Version::new(1, 2, 3)).unwrap();
+            reinit_tx.phase = Phase::AwaitingNetworkConfirmation;
+            reinit_tx.no_backup = true;
+            reinit_tx.network_takeover = Some(takeover(&reinit_tx.transaction_id, bad_plan));
+            assert!(
+                validate_transaction(&reinit_tx).is_err(),
+                "invalid reinit CIDR {invalid_cidr} must be rejected"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&temp);
     }
 }

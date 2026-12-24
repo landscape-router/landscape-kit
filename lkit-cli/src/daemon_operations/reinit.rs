@@ -9,7 +9,7 @@ pub(crate) struct ReinitRequest {
     pub network: crate::network::config::NetworkPlan,
     pub allow_no_backup: bool,
 }
-fn validate(args: &ReinitRequest) -> Result<(), InstallError> {
+fn validate_common(args: &ReinitRequest) -> Result<(), InstallError> {
     crate::workflows::install::parse_stable_version(&args.from_version)
         .map_err(|e| error(e.to_string()))?;
     if args.state_identity.len() != 64
@@ -20,7 +20,15 @@ fn validate(args: &ReinitRequest) -> Result<(), InstallError> {
     if args.admin_user.is_empty() || args.admin_user.chars().any(char::is_control) {
         return Err(error("invalid admin username"));
     }
+    Ok(())
+}
+fn validate(args: &ReinitRequest) -> Result<(), InstallError> {
+    validate_common(args)?;
     args.network.validate()
+}
+fn validate_persisted(args: &ReinitRequest) -> Result<(), InstallError> {
+    validate_common(args)?;
+    args.network.validate_persisted()
 }
 pub(super) fn validate_record(record: &Record) -> Result<(), InstallError> {
     if record.schema_version != 7
@@ -33,7 +41,7 @@ pub(super) fn validate_record(record: &Record) -> Result<(), InstallError> {
     {
         return Err(error("invalid reinit operation schema"));
     }
-    validate(
+    validate_persisted(
         record
             .reinit
             .as_ref()
@@ -59,6 +67,12 @@ pub(super) fn remove_input(record: &Record) -> Result<(), InstallError> {
 pub(crate) fn take_password(record: &Record, uid: u32) -> Result<String, InstallError> {
     let result = crate::interaction::credentials::read_password_file(&input_path(&record.id)?, uid);
     remove_input(record)?;
+    if let Some(args) = &record.install {
+        super::install::validate(args)?;
+    }
+    if let Some(args) = &record.reinit {
+        validate(args)?;
+    }
     let password = result?;
     crate::interaction::credentials::validate_password(&password)?;
     Ok(password)

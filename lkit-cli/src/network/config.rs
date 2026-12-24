@@ -17,6 +17,23 @@ pub(crate) struct Ipv4Cidr {
 }
 
 impl Ipv4Cidr {
+    pub(crate) fn validate_prefix(self) -> Result<(), InstallError> {
+        if !(1..=30).contains(&self.prefix) {
+            return Err(network_error("IPv4 prefix must be between 1 and 30"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(self) -> Result<(), InstallError> {
+        self.validate_prefix()?;
+        if !self.contains_usable(self.address) {
+            return Err(network_error(
+                "IPv4 address must be a usable host address in its subnet",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn network(self) -> u32 {
         u32::from(self.address) & prefix_mask(self.prefix)
     }
@@ -30,7 +47,12 @@ impl Ipv4Cidr {
         value > self.network() && value < self.broadcast()
     }
 
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        self.network() <= other.broadcast() && other.network() <= self.broadcast()
+    }
+
     pub(crate) fn default_pool(self) -> Result<(Ipv4Addr, Ipv4Addr), InstallError> {
+        self.validate()?;
         let first = self.network() + 1;
         let last = self.broadcast().saturating_sub(1);
         let preferred = self.network().saturating_add(100);
@@ -77,15 +99,8 @@ impl FromStr for Ipv4Cidr {
         let prefix = prefix
             .parse::<u8>()
             .map_err(|_| network_error("invalid IPv4 prefix"))?;
-        if !(1..=30).contains(&prefix) {
-            return Err(network_error("IPv4 prefix must be between 1 and 30"));
-        }
         let cidr = Self { address, prefix };
-        if !cidr.contains_usable(address) {
-            return Err(network_error(
-                "IPv4 address must be a usable host address in its subnet",
-            ));
-        }
+        cidr.validate()?;
         Ok(cidr)
     }
 }
@@ -159,14 +174,51 @@ impl NetworkPlan {
         }
     }
 
+    /// Strict validation for new network plans, submissions, and execution.
     pub(crate) fn validate(&self) -> Result<(), InstallError> {
+        self.validate_persisted()?;
+        validate_plan_iface_name(self.wan())?;
+        match &self.mode {
+            NetworkMode::WanOnly {
+                address, gateway, ..
+            } => {
+                validate_static_wan(*address, *gateway)?;
+            }
+            NetworkMode::WanDhcp { .. } => {}
+            NetworkMode::RoutedLan {
+                wan_ipv4,
+                lan,
+                management,
+                ..
+            } => {
+                management.validate()?;
+                if let Some(WanIpv4Config::Static { address, gateway }) = wan_ipv4 {
+                    validate_static_wan(*address, *gateway)?;
+                    if address.overlaps(*management) {
+                        return Err(network_error("WAN and LAN subnets must not overlap"));
+                    }
+                }
+                for iface in lan {
+                    validate_plan_iface_name(iface)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Structural validation for persisted transaction and operation records.
+    /// Enforces prefix-range, interface-syntax, MAC, gateway, and DHCP
+    /// invariants without rejecting existing records that use non-host CIDR
+    /// addresses, reserved interface names, or overlapping static WAN/LAN
+    /// subnets.
+    pub(crate) fn validate_persisted(&self) -> Result<(), InstallError> {
         validate_iface_name(self.wan())?;
         let mut expected_interfaces = vec![self.wan().as_bytes()];
         match &self.mode {
             NetworkMode::WanOnly {
                 address, gateway, ..
             } => {
-                validate_static_wan(*address, *gateway)?;
+                validate_persisted_static_wan(*address, *gateway)?;
             }
             NetworkMode::WanDhcp { .. } => {}
             NetworkMode::RoutedLan {
@@ -177,8 +229,9 @@ impl NetworkPlan {
                 dhcp_start,
                 dhcp_end,
             } => {
+                management.validate_prefix()?;
                 if let Some(WanIpv4Config::Static { address, gateway }) = wan_ipv4 {
-                    validate_static_wan(*address, *gateway)?;
+                    validate_persisted_static_wan(*address, *gateway)?;
                 }
                 if lan.is_empty() {
                     return Err(network_error("at least one LAN interface is required"));
@@ -543,11 +596,22 @@ fn physical_iface<'a>(
 pub(crate) fn validate_iface_name(value: &str) -> Result<(), InstallError> {
     if value.is_empty()
         || value.len() > 15
+        || matches!(value, "." | "..")
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
     {
         return Err(network_error(format!("invalid interface name {value:?}")));
+    }
+    Ok(())
+}
+
+fn validate_plan_iface_name(value: &str) -> Result<(), InstallError> {
+    validate_iface_name(value)?;
+    if value == "lo" || value == MANAGEMENT_BRIDGE {
+        return Err(network_error(format!(
+            "interface name {value:?} is reserved and cannot be used as WAN or LAN"
+        )));
     }
     Ok(())
 }
@@ -566,7 +630,8 @@ fn validate_mac(value: &str) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn validate_static_wan(address: Ipv4Cidr, gateway: Ipv4Addr) -> Result<(), InstallError> {
+fn validate_persisted_static_wan(address: Ipv4Cidr, gateway: Ipv4Addr) -> Result<(), InstallError> {
+    address.validate_prefix()?;
     if !address.contains_usable(gateway) {
         return Err(network_error("default gateway must be in the WAN subnet"));
     }
@@ -576,8 +641,19 @@ fn validate_static_wan(address: Ipv4Cidr, gateway: Ipv4Addr) -> Result<(), Insta
     Ok(())
 }
 
+fn validate_static_wan(address: Ipv4Cidr, gateway: Ipv4Addr) -> Result<(), InstallError> {
+    address.validate()?;
+    validate_persisted_static_wan(address, gateway)
+}
+
 fn prefix_mask(prefix: u8) -> u32 {
-    u32::MAX << (32 - prefix)
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    }
 }
 
 fn network_error(reason: impl Into<String>) -> InstallError {
@@ -771,5 +847,427 @@ mod tests {
             ],
         };
         assert!(plan.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_ipv4_cidr_without_panicking() {
+        let invalid_cidrs = [
+            Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 1),
+                prefix: 0,
+            },
+            Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 1),
+                prefix: 31,
+            },
+            Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 1),
+                prefix: 32,
+            },
+            Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 1),
+                prefix: 255,
+            },
+            Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 0),
+                prefix: 24,
+            },
+            Ipv4Cidr {
+                address: Ipv4Addr::new(192, 168, 10, 255),
+                prefix: 24,
+            },
+        ];
+        for cidr in invalid_cidrs {
+            assert!(cidr.validate().is_err(), "expected invalid CIDR: {cidr}");
+            assert!(
+                cidr.default_pool().is_err(),
+                "expected default_pool error: {cidr}"
+            );
+            let _ = cidr.network();
+            let _ = cidr.broadcast();
+            let _ = cidr.contains_usable(cidr.address);
+
+            let wan_only: NetworkPlan = serde_json::from_value(serde_json::json!({
+                "mode": {
+                    "mode": "wan_only",
+                    "wan": "ens3",
+                    "address": { "address": cidr.address.to_string(), "prefix": cidr.prefix },
+                    "gateway": "192.168.10.2"
+                },
+                "selected_macs": [
+                    { "name": "ens3", "mac": "02:00:00:00:00:03" }
+                ]
+            }))
+            .unwrap();
+            assert!(
+                wan_only.validate().is_err(),
+                "expected WanOnly validation error for {cidr}"
+            );
+
+            let routed_mgmt: NetworkPlan = serde_json::from_value(serde_json::json!({
+                "mode": {
+                    "mode": "routed_lan",
+                    "wan": "ens3",
+                    "wan_ipv4": { "mode": "dhcp" },
+                    "lan": ["ens4"],
+                    "management": { "address": cidr.address.to_string(), "prefix": cidr.prefix },
+                    "dhcp_start": "192.168.10.100",
+                    "dhcp_end": "192.168.10.254"
+                },
+                "selected_macs": [
+                    { "name": "ens3", "mac": "02:00:00:00:00:03" },
+                    { "name": "ens4", "mac": "02:00:00:00:00:04" }
+                ]
+            }))
+            .unwrap();
+            assert!(
+                routed_mgmt.validate().is_err(),
+                "expected RoutedLan management validation error for {cidr}"
+            );
+
+            let routed_wan: NetworkPlan = serde_json::from_value(serde_json::json!({
+                "mode": {
+                    "mode": "routed_lan",
+                    "wan": "ens3",
+                    "wan_ipv4": {
+                        "mode": "static",
+                        "address": { "address": cidr.address.to_string(), "prefix": cidr.prefix },
+                        "gateway": "192.168.10.2"
+                    },
+                    "lan": ["ens4"],
+                    "management": { "address": "10.20.30.1", "prefix": 24 },
+                    "dhcp_start": "10.20.30.100",
+                    "dhcp_end": "10.20.30.254"
+                },
+                "selected_macs": [
+                    { "name": "ens3", "mac": "02:00:00:00:00:03" },
+                    { "name": "ens4", "mac": "02:00:00:00:00:04" }
+                ]
+            }))
+            .unwrap();
+            assert!(
+                routed_wan.validate().is_err(),
+                "expected RoutedLan static WAN validation error for {cidr}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_overlapping_static_wan_and_lan_subnets_in_routed_lan() {
+        let make_plan = |wan_cidr: &str,
+                         wan_gw: Ipv4Addr,
+                         lan_cidr: &str,
+                         dhcp_start: Ipv4Addr,
+                         dhcp_end: Ipv4Addr| NetworkPlan {
+            mode: NetworkMode::RoutedLan {
+                wan: "ens3".into(),
+                wan_ipv4: Some(WanIpv4Config::Static {
+                    address: wan_cidr.parse().unwrap(),
+                    gateway: wan_gw,
+                }),
+                lan: vec!["ens4".into()],
+                management: lan_cidr.parse().unwrap(),
+                dhcp_start,
+                dhcp_end,
+            },
+            selected_macs: vec![
+                SelectedInterface {
+                    name: "ens3".into(),
+                    mac: "02:00:00:00:00:03".into(),
+                },
+                SelectedInterface {
+                    name: "ens4".into(),
+                    mac: "02:00:00:00:00:04".into(),
+                },
+            ],
+        };
+
+        // Identical /24 subnet
+        let err = make_plan(
+            "192.168.10.2/24",
+            Ipv4Addr::new(192, 168, 10, 254),
+            "192.168.10.1/24",
+            Ipv4Addr::new(192, 168, 10, 100),
+            Ipv4Addr::new(192, 168, 10, 250),
+        )
+        .validate()
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("WAN and LAN subnets must not overlap"),
+            "{err}"
+        );
+
+        // WAN /16 contains LAN /24
+        let err = make_plan(
+            "10.0.0.2/16",
+            Ipv4Addr::new(10, 0, 0, 1),
+            "10.0.1.1/24",
+            Ipv4Addr::new(10, 0, 1, 100),
+            Ipv4Addr::new(10, 0, 1, 254),
+        )
+        .validate()
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("WAN and LAN subnets must not overlap"),
+            "{err}"
+        );
+
+        // LAN /16 contains WAN /24
+        let err = make_plan(
+            "10.0.1.2/24",
+            Ipv4Addr::new(10, 0, 1, 1),
+            "10.0.0.1/16",
+            Ipv4Addr::new(10, 0, 0, 100),
+            Ipv4Addr::new(10, 0, 255, 254),
+        )
+        .validate()
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("WAN and LAN subnets must not overlap"),
+            "{err}"
+        );
+
+        // Adjacent non-overlapping /24 subnets are accepted in either order
+        make_plan(
+            "192.168.10.2/24",
+            Ipv4Addr::new(192, 168, 10, 1),
+            "192.168.11.1/24",
+            Ipv4Addr::new(192, 168, 11, 100),
+            Ipv4Addr::new(192, 168, 11, 254),
+        )
+        .validate()
+        .unwrap();
+        make_plan(
+            "192.168.11.2/24",
+            Ipv4Addr::new(192, 168, 11, 1),
+            "192.168.10.1/24",
+            Ipv4Addr::new(192, 168, 10, 100),
+            Ipv4Addr::new(192, 168, 10, 254),
+        )
+        .validate()
+        .unwrap();
+
+        let a: Ipv4Cidr = "192.168.10.1/24".parse().unwrap();
+        let b: Ipv4Cidr = "192.168.11.1/24".parse().unwrap();
+        let supernet: Ipv4Cidr = "192.168.0.1/16".parse().unwrap();
+        assert!(!a.overlaps(b));
+        assert!(!b.overlaps(a));
+        assert!(a.overlaps(supernet));
+        assert!(supernet.overlaps(a));
+    }
+
+    #[test]
+    fn rejects_reserved_interface_names_in_wan_and_lan() {
+        assert!(validate_iface_name(MANAGEMENT_BRIDGE).is_ok());
+        assert!(validate_iface_name(".").is_err());
+        assert!(validate_iface_name("..").is_err());
+
+        for reserved in ["lo", MANAGEMENT_BRIDGE] {
+            let wan_dhcp = NetworkPlan {
+                mode: NetworkMode::WanDhcp {
+                    wan: reserved.into(),
+                },
+                selected_macs: vec![SelectedInterface {
+                    name: reserved.into(),
+                    mac: "02:00:00:00:00:03".into(),
+                }],
+            };
+            assert!(
+                wan_dhcp.validate().is_err(),
+                "expected WanDhcp to reject {reserved}"
+            );
+
+            let wan_only = NetworkPlan {
+                mode: NetworkMode::WanOnly {
+                    wan: reserved.into(),
+                    address: "198.51.100.10/24".parse().unwrap(),
+                    gateway: Ipv4Addr::new(198, 51, 100, 1),
+                },
+                selected_macs: vec![SelectedInterface {
+                    name: reserved.into(),
+                    mac: "02:00:00:00:00:03".into(),
+                }],
+            };
+            assert!(
+                wan_only.validate().is_err(),
+                "expected WanOnly to reject {reserved}"
+            );
+
+            let routed_wan = NetworkPlan {
+                mode: NetworkMode::RoutedLan {
+                    wan: reserved.into(),
+                    wan_ipv4: None,
+                    lan: vec!["ens4".into()],
+                    management: DEFAULT_MANAGEMENT_CIDR.parse().unwrap(),
+                    dhcp_start: Ipv4Addr::new(192, 168, 10, 100),
+                    dhcp_end: Ipv4Addr::new(192, 168, 10, 254),
+                },
+                selected_macs: vec![
+                    SelectedInterface {
+                        name: reserved.into(),
+                        mac: "02:00:00:00:00:03".into(),
+                    },
+                    SelectedInterface {
+                        name: "ens4".into(),
+                        mac: "02:00:00:00:00:04".into(),
+                    },
+                ],
+            };
+            assert!(
+                routed_wan.validate().is_err(),
+                "expected RoutedLan WAN to reject {reserved}"
+            );
+
+            let routed_lan = NetworkPlan {
+                mode: NetworkMode::RoutedLan {
+                    wan: "ens3".into(),
+                    wan_ipv4: None,
+                    lan: vec![reserved.into()],
+                    management: DEFAULT_MANAGEMENT_CIDR.parse().unwrap(),
+                    dhcp_start: Ipv4Addr::new(192, 168, 10, 100),
+                    dhcp_end: Ipv4Addr::new(192, 168, 10, 254),
+                },
+                selected_macs: vec![
+                    SelectedInterface {
+                        name: "ens3".into(),
+                        mac: "02:00:00:00:00:03".into(),
+                    },
+                    SelectedInterface {
+                        name: reserved.into(),
+                        mac: "02:00:00:00:00:04".into(),
+                    },
+                ],
+            };
+            assert!(
+                routed_lan.validate().is_err(),
+                "expected RoutedLan LAN to reject {reserved}"
+            );
+            assert!(
+                wan_dhcp.validate_persisted().is_ok(),
+                "persisted WanDhcp with {reserved} must remain readable"
+            );
+            assert!(
+                wan_only.validate_persisted().is_ok(),
+                "persisted WanOnly with {reserved} must remain readable"
+            );
+            assert!(
+                routed_wan.validate_persisted().is_ok(),
+                "persisted RoutedLan WAN with {reserved} must remain readable"
+            );
+            assert!(
+                routed_lan.validate_persisted().is_ok(),
+                "persisted RoutedLan LAN with {reserved} must remain readable"
+            );
+        }
+    }
+
+    #[test]
+    fn persisted_validation_accepts_legacy_overlap_but_rejects_structural_errors() {
+        let overlapping = NetworkPlan {
+            mode: NetworkMode::RoutedLan {
+                wan: "ens3".into(),
+                wan_ipv4: Some(WanIpv4Config::Static {
+                    address: "192.168.10.2/24".parse().unwrap(),
+                    gateway: Ipv4Addr::new(192, 168, 10, 254),
+                }),
+                lan: vec!["ens4".into()],
+                management: "192.168.10.1/24".parse().unwrap(),
+                dhcp_start: Ipv4Addr::new(192, 168, 10, 100),
+                dhcp_end: Ipv4Addr::new(192, 168, 10, 250),
+            },
+            selected_macs: vec![
+                SelectedInterface {
+                    name: "ens3".into(),
+                    mac: "02:00:00:00:00:03".into(),
+                },
+                SelectedInterface {
+                    name: "ens4".into(),
+                    mac: "02:00:00:00:00:04".into(),
+                },
+            ],
+        };
+        assert!(overlapping.validate().is_err());
+        assert!(overlapping.validate_persisted().is_ok());
+
+        let legacy_zero_host = Ipv4Cidr {
+            address: Ipv4Addr::new(192, 168, 10, 0),
+            prefix: 24,
+        };
+        let legacy_wan_only = NetworkPlan {
+            mode: NetworkMode::WanOnly {
+                wan: "ens3".into(),
+                address: legacy_zero_host,
+                gateway: Ipv4Addr::new(192, 168, 10, 1),
+            },
+            selected_macs: vec![SelectedInterface {
+                name: "ens3".into(),
+                mac: "02:00:00:00:00:03".into(),
+            }],
+        };
+        assert!(legacy_wan_only.validate().is_err());
+        assert!(legacy_wan_only.validate_persisted().is_ok());
+
+        let legacy_routed_wan = NetworkPlan {
+            mode: NetworkMode::RoutedLan {
+                wan: "ens3".into(),
+                wan_ipv4: Some(WanIpv4Config::Static {
+                    address: legacy_zero_host,
+                    gateway: Ipv4Addr::new(192, 168, 10, 1),
+                }),
+                lan: vec!["ens4".into()],
+                management: "10.0.0.1/24".parse().unwrap(),
+                dhcp_start: Ipv4Addr::new(10, 0, 0, 100),
+                dhcp_end: Ipv4Addr::new(10, 0, 0, 254),
+            },
+            selected_macs: vec![
+                SelectedInterface {
+                    name: "ens3".into(),
+                    mac: "02:00:00:00:00:03".into(),
+                },
+                SelectedInterface {
+                    name: "ens4".into(),
+                    mac: "02:00:00:00:00:04".into(),
+                },
+            ],
+        };
+        assert!(legacy_routed_wan.validate().is_err());
+        assert!(legacy_routed_wan.validate_persisted().is_ok());
+
+        for bad_prefix in [0, 31, 32, 255] {
+            let bad = NetworkPlan {
+                mode: NetworkMode::WanOnly {
+                    wan: "ens3".into(),
+                    address: Ipv4Cidr {
+                        address: Ipv4Addr::new(192, 168, 10, 1),
+                        prefix: bad_prefix,
+                    },
+                    gateway: Ipv4Addr::new(192, 168, 10, 2),
+                },
+                selected_macs: vec![SelectedInterface {
+                    name: "ens3".into(),
+                    mac: "02:00:00:00:00:03".into(),
+                }],
+            };
+            assert!(
+                bad.validate_persisted().is_err(),
+                "expected invalid prefix /{bad_prefix} to be rejected"
+            );
+        }
+
+        let out_of_subnet_gw = NetworkPlan {
+            mode: NetworkMode::WanOnly {
+                wan: "ens3".into(),
+                address: legacy_zero_host,
+                gateway: Ipv4Addr::new(192, 168, 11, 1),
+            },
+            selected_macs: vec![SelectedInterface {
+                name: "ens3".into(),
+                mac: "02:00:00:00:00:03".into(),
+            }],
+        };
+        assert!(out_of_subnet_gw.validate_persisted().is_err());
     }
 }
