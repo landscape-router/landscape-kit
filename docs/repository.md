@@ -230,6 +230,13 @@ JSON 数值必须能无损转换为 `u64` 正整数。实际下载大小或 SHA-
 
 官方 provider 只使用 GitHub REST API，不解析 GitHub HTML 页面。默认仓库固定为 `ThisSeanZhang/landscape`。
 
+GitHub 仓库位置接受 `owner/repo`、`https://github.com/owner/repo`，以及在其前面添加
+HTTPS 反代前缀的形式，例如 `https://gh-proxy.org/https://github.com/owner/repo`。
+反代前缀必须是不含凭据、query 和 fragment 的 HTTPS URL；请求元数据时前缀置于
+`https://api.github.com/...` 之前，下载资产与校验清单时前缀置于 `https://github.com/...`
+之前。使用反代前缀的请求不携带 `GITHUB_TOKEN`，避免将凭据发送给第三方反代主机。
+不合法或不安全的 URL 在网络请求前拒绝。
+
 请求规则：
 
 - 解析 `latest` 时调用 `GET https://api.github.com/repos/{owner}/{repo}/releases/latest`；

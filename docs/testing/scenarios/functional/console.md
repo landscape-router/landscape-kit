@@ -152,7 +152,9 @@
 - 说明：[PTY fixture](../../../../lkit-cli/tests/install_fixture_e2e/console.rs) 的 `console_update_submits_once_and_obeys_detach_and_cancellation_boundaries` 验证真实控制台单次提交、断开观察与下载取消边界；确认上下文和观察页按键另有隔离单元覆盖。
 - 说明：已安装时 Update 菜单可选，未安装/非 root/状态不可读时置灰且导航跳过。面板顶部
   显示当前版本，字段为目标版本（默认 latest，`TargetVersion` 校验）、仓库来源（config.toml
-  有效时首项为“当前来源”，损坏时显示错误且只留显式选项）与自定义 URL。激活“开始更新”后
+  有效时首项为“当前来源”，损坏时显示错误且只留显式选项）与仓库 URL（对所有来源可见且
+  可编辑，切换来源时更新为该来源的默认 URL；GitHub URL 可带 HTTPS 反代前缀并用于元数据
+  与资产请求）。激活“开始更新”后
   在后台线程解析目标版本：解析中忽略按键；已是最新与降级在面板内提示且不退出；解析失败
   显示错误；升级才显示确认层（`当前 <X> → 目标 <Y>`，Y 为解析出的真实版本），Enter 构建
   携带精确版本、具体来源、原活动版本和状态摘要的已确认请求，Esc 取消。

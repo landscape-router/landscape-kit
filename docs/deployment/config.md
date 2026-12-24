@@ -52,8 +52,10 @@ location = "https://repo.example.com/landscape/"
 
 - `schema_version` 固定为整数 `1`；
 - `repository.kind` 只允许 `github` 或 `http`；
-- `repository.location` 是仓库位置：GitHub 为 `owner/repo`，HTTP 为 protocol v1 base URL
-  （读取时按与 CLI 相同的规则校验并规范化，例如补全尾部 `/`）；
+- `repository.location` 是仓库位置：GitHub 为 `owner/repo`、`https://github.com/owner/repo`
+  或带 HTTPS 反代前缀的 GitHub URL（如 `https://gh-proxy.org/https://github.com/owner/repo`），
+  HTTP 为 protocol v1 base URL（读取时按与 CLI 相同的规则校验并规范化，例如补全尾部
+  `/`）；
 - `repository.location` 不保存预签名 URL，不得包含凭据或敏感 query；
 - `ui.language` 可选，只允许 `en` 或 `zh`；缺失、值不受支持（如 `fr`）或类型错误时
   忽略，语言解析回落到系统 locale（见[语言预设](#语言预设)）；

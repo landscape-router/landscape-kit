@@ -36,18 +36,18 @@ fn update_menu_without_installation_shows_requirements() {
 }
 
 #[test]
-fn update_panel_navigation_edits_version_and_reaches_url_when_custom() {
+fn update_panel_navigation_edits_version_and_repository_url_for_all_sources() {
     let mut app = update_ready_app();
     assert_eq!(app.update.selected, UpdateField::Version);
 
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(app.update.selected, UpdateField::Repository);
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    assert_eq!(
-        app.update.selected,
-        UpdateField::Start,
-        "the hidden URL row must be skipped for non-custom repositories"
-    );
+    assert_eq!(app.update.selected, UpdateField::RepositoryUrl);
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.update.selected, UpdateField::Start);
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.update.selected, UpdateField::RepositoryUrl);
     app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     assert_eq!(app.update.selected, UpdateField::Repository);
     app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
@@ -64,12 +64,68 @@ fn update_panel_navigation_edits_version_and_reaches_url_when_custom() {
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(!app.update.editing);
 
-    app.update.repository = UpdateRepositoryMode::Custom;
-    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    assert_eq!(app.update.selected, UpdateField::Repository);
-    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    assert_eq!(app.update.selected, UpdateField::RepositoryUrl);
+    app.update.selected = UpdateField::RepositoryUrl;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.update.editing);
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert!(app.update.repository_url.is_empty());
+    app.handle_paste("https://gh-proxy.org/https://github.com/owner/repo");
+    assert_eq!(
+        app.update.repository_url,
+        "https://gh-proxy.org/https://github.com/owner/repo"
+    );
     assert_eq!(app.exit_state, ExitState::Idle);
+}
+
+#[test]
+fn update_repository_switch_prefills_and_validates_each_url() {
+    let mut app = update_ready_app();
+    app.update.selected = UpdateField::Repository;
+
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.update.repository, UpdateRepositoryMode::Github);
+    assert_eq!(
+        app.update.repository_url,
+        crate::release::repository::github::web_url(
+            crate::release::repository::github::DEFAULT_REPOSITORY
+        )
+    );
+
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.update.repository, UpdateRepositoryMode::Mirror);
+    assert_eq!(
+        app.update.repository_url,
+        crate::deployment::plan::DEFAULT_HTTP_MIRROR
+    );
+
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.update.repository, UpdateRepositoryMode::Custom);
+    assert_eq!(
+        app.update.repository_url,
+        crate::deployment::plan::DEFAULT_HTTP_MIRROR
+    );
+
+    let proxied = "https://gh-proxy.org/https://github.com/owner/repo";
+    app.update.repository = UpdateRepositoryMode::Github;
+    app.update.repository_url = proxied.into();
+    assert_eq!(
+        app.update.repository_choice().unwrap(),
+        crate::deployment::plan::RepositoryChoice::Github(proxied.into())
+    );
+
+    app.update.repository_url = "https://gh-proxy.org/http://github.com/owner/repo".into();
+    assert!(app.update.repository_choice().is_err());
+
+    app.update.repository = UpdateRepositoryMode::Mirror;
+    app.update.repository_url = "not a url".into();
+    assert!(app.update.repository_choice().is_err());
+
+    app.update.repository = UpdateRepositoryMode::Custom;
+    app.update.repository_url = "https://mirror.example/releases/".into();
+    assert_eq!(
+        app.update.repository_choice().unwrap(),
+        crate::deployment::plan::RepositoryChoice::Http("https://mirror.example/releases/".into())
+    );
 }
 
 #[test]
@@ -237,6 +293,12 @@ fn update_load_config_offers_current_source_and_reports_corruption() {
     assert!(app.update.current_source.is_none());
     assert!(app.update.config_error.is_none());
     assert_eq!(app.update.repository, UpdateRepositoryMode::Github);
+    assert_eq!(
+        app.update.repository_url,
+        crate::release::repository::github::web_url(
+            crate::release::repository::github::DEFAULT_REPOSITORY
+        )
+    );
 
     let preset = "schema_version = 1\n\n[repository]\nkind = \"http\"\nlocation = \"https://example.com/releases/\"\n";
     std::fs::write(dir.join("config.toml"), preset).unwrap();
@@ -249,6 +311,7 @@ fn update_load_config_offers_current_source_and_reports_corruption() {
     let source = app.update.current_source.as_ref().unwrap();
     assert_eq!(source.kind, RepositorySourceKind::Http);
     assert_eq!(source.location, "https://example.com/releases/");
+    assert_eq!(app.update.repository_url, "https://example.com/releases/");
     assert!(app.update.config_error.is_none());
 
     std::fs::write(dir.join("config.toml"), "not a config").unwrap();
@@ -256,6 +319,12 @@ fn update_load_config_offers_current_source_and_reports_corruption() {
     assert!(app.update.current_source.is_none());
     assert!(app.update.config_error.is_some());
     assert_eq!(app.update.repository, UpdateRepositoryMode::Github);
+    assert_eq!(
+        app.update.repository_url,
+        crate::release::repository::github::web_url(
+            crate::release::repository::github::DEFAULT_REPOSITORY
+        )
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

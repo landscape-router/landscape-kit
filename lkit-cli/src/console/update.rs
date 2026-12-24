@@ -17,6 +17,7 @@ use crate::commands::Commands;
 use crate::commands::update::{ResolvedUpdate, resolve_update_target};
 use crate::deployment::config::{RepositorySource, RepositorySourceKind};
 use crate::deployment::{plan, state};
+use crate::release::repository::github;
 
 /// Update 面板后台解析：与命令模式 `lkit update` 相同的状态发现、
 /// 来源解析与目标版本解析/比较（复用 `resolve_update_target`），网络只读，零副作用。
@@ -70,23 +71,6 @@ impl UpdateField {
         Self::RepositoryUrl,
         Self::Start,
     ];
-
-    /// 该字段是否在表单中可见(仓库 URL 仅在 Custom 模式下显示)。
-    fn visible(self, repository: UpdateRepositoryMode) -> bool {
-        match self {
-            Self::RepositoryUrl => repository == UpdateRepositoryMode::Custom,
-            _ => true,
-        }
-    }
-
-    /// 当前模式下可见字段的有序列表(与渲染次序一致)。
-    fn visible_fields(repository: UpdateRepositoryMode) -> Vec<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .filter(|field| field.visible(repository))
-            .collect()
-    }
 
     fn label(self) -> String {
         match self {
@@ -241,7 +225,7 @@ impl Default for UpdatePanel {
             ops: default_update_ops(),
             version: "latest".into(),
             repository: UpdateRepositoryMode::Github,
-            repository_url: plan::DEFAULT_HTTP_MIRROR.into(),
+            repository_url: github::web_url(github::DEFAULT_REPOSITORY),
             selected: UpdateField::Version,
             editing: false,
             current_source: None,
@@ -257,6 +241,8 @@ impl UpdatePanel {
     /// “当前来源”选项并默认选中,文件缺失时只留显式选项,损坏时显示错误提示。
     /// 每次进入 Update 菜单时重新读取,不缓存旧配置。
     pub(crate) fn load_config(&mut self) {
+        let previous_mode = self.repository;
+        let previous_default = self.default_repository_url(previous_mode);
         let loaded =
             crate::deployment::config::load_repository().map_err(|error| error.to_string());
         match loaded {
@@ -282,6 +268,60 @@ impl UpdatePanel {
                 self.config_error = Some(error);
             }
         }
+        if self.repository != previous_mode || self.repository_url == previous_default {
+            self.repository_url = self.default_repository_url(self.repository);
+        }
+    }
+
+    pub(crate) fn default_repository_url(&self, mode: UpdateRepositoryMode) -> String {
+        match mode {
+            UpdateRepositoryMode::Current => match &self.current_source {
+                Some(source) => match source.kind {
+                    RepositorySourceKind::Github => github::web_url(&source.location),
+                    RepositorySourceKind::Http => source.location.clone(),
+                },
+                None => String::new(),
+            },
+            UpdateRepositoryMode::Github => github::web_url(github::DEFAULT_REPOSITORY),
+            UpdateRepositoryMode::Mirror | UpdateRepositoryMode::Custom => {
+                plan::DEFAULT_HTTP_MIRROR.into()
+            }
+        }
+    }
+
+    /// 按当前来源与 URL 字段构造并校验仓库选择；所有模式都使用同一可见 URL 字段。
+    pub(crate) fn repository_choice(&self) -> Result<plan::RepositoryChoice, String> {
+        if self.repository == UpdateRepositoryMode::Current && self.current_source.is_none() {
+            return Err(crate::tr!(
+                crate::keys::CONSOLE_UPDATE_REPOSITORY_UNAVAILABLE
+            ));
+        }
+        let url = self.repository_url.trim().to_string();
+        let choice = match self.repository {
+            UpdateRepositoryMode::Current => {
+                match self
+                    .current_source
+                    .as_ref()
+                    .expect("the current source is selected without a config source")
+                    .kind
+                {
+                    RepositorySourceKind::Github => plan::RepositoryChoice::Github(url),
+                    RepositorySourceKind::Http => plan::RepositoryChoice::Http(url),
+                }
+            }
+            UpdateRepositoryMode::Github => plan::RepositoryChoice::Github(url),
+            UpdateRepositoryMode::Mirror if url == plan::DEFAULT_HTTP_MIRROR => {
+                plan::RepositoryChoice::Mirror
+            }
+            UpdateRepositoryMode::Mirror | UpdateRepositoryMode::Custom => {
+                plan::RepositoryChoice::Http(url)
+            }
+        };
+        choice
+            .clone()
+            .resolve()
+            .map_err(|error| error.to_string())?;
+        Ok(choice)
     }
 
     pub(crate) fn repository_options(&self) -> Vec<UpdateRepositoryMode> {
@@ -318,16 +358,16 @@ impl UpdatePanel {
                 }
             }
         };
-        self.repository = options[next];
+        let next_mode = options[next];
+        self.repository = next_mode;
+        self.repository_url = self.default_repository_url(next_mode);
     }
 
     pub(crate) fn editable_value_mut(&mut self) -> Option<&mut String> {
         self.confirming = None;
         match self.selected {
             UpdateField::Version => Some(&mut self.version),
-            UpdateField::RepositoryUrl if self.repository == UpdateRepositoryMode::Custom => {
-                Some(&mut self.repository_url)
-            }
+            UpdateField::RepositoryUrl => Some(&mut self.repository_url),
             _ => None,
         }
     }
@@ -405,6 +445,11 @@ impl ConsoleApp {
                 KeyCode::Backspace => {
                     self.update.editable_value_mut().map(String::pop);
                 }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(value) = self.update.editable_value_mut() {
+                        value.clear();
+                    }
+                }
                 KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     if let Some(value) = self.update.editable_value_mut()
                         && value.chars().count() < 1024
@@ -424,7 +469,7 @@ impl ConsoleApp {
         }
         match key.code {
             KeyCode::Up => {
-                let fields = UpdateField::visible_fields(self.update.repository);
+                let fields = UpdateField::ALL;
                 let index = fields
                     .iter()
                     .position(|field| *field == self.update.selected)
@@ -434,7 +479,7 @@ impl ConsoleApp {
                 }
             }
             KeyCode::Down => {
-                let fields = UpdateField::visible_fields(self.update.repository);
+                let fields = UpdateField::ALL;
                 let index = fields
                     .iter()
                     .position(|field| *field == self.update.selected)
@@ -472,33 +517,7 @@ impl ConsoleApp {
         self.update.confirming = None;
         plan::TargetVersion::parse(self.update.version.trim())
             .map_err(|error| error.to_string())?;
-        if self.update.repository == UpdateRepositoryMode::Custom {
-            plan::RepositoryChoice::Http(self.update.repository_url.trim().to_string())
-                .resolve()
-                .map_err(|error| error.to_string())?;
-        }
-        if self.update.repository == UpdateRepositoryMode::Current
-            && self.update.current_source.is_none()
-        {
-            return Err(crate::tr!(
-                crate::keys::CONSOLE_UPDATE_REPOSITORY_UNAVAILABLE
-            ));
-        }
-        let repository = match self.update.repository {
-            UpdateRepositoryMode::Current => self
-                .update
-                .current_source
-                .as_ref()
-                .expect("the current source is selected without a config source")
-                .to_choice(),
-            UpdateRepositoryMode::Github => plan::RepositoryChoice::Github(
-                crate::release::repository::github::DEFAULT_REPOSITORY.into(),
-            ),
-            UpdateRepositoryMode::Mirror => plan::RepositoryChoice::Mirror,
-            UpdateRepositoryMode::Custom => {
-                plan::RepositoryChoice::Http(self.update.repository_url.trim().to_string())
-            }
-        };
+        let repository = self.update.repository_choice()?;
         let version = self.update.version.trim().to_string();
         self.update.resolving = Some(self.update.ops.resolve(repository, version));
         Ok(())
@@ -627,9 +646,6 @@ pub(crate) fn render_update(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: R
         lines.push(Line::raw(""));
     }
     for field in UpdateField::ALL {
-        if !field.visible(app.update.repository) {
-            continue;
-        }
         let (label, value) = (field.label(), field.value(&app.update));
         let editable = field.editable();
         let selected = focused && app.update.selected == field;
