@@ -6,16 +6,22 @@
 //! this platform.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread::JoinHandle;
 
-use pcap::{Capture, Device};
+use pcap::{Capture, Device, Linktype};
 use tokio::sync::mpsc;
 
+use super::capture_reader::{
+    NextPacketOutcome, PacketSource, parse_captured_frame, spawn_capture_reader,
+};
 use super::{Frame, Interface};
 
 const CAPTURE_TIMEOUT_MS: i32 = 500;
 const MULTI_TIMEOUT_MS: i32 = 100;
+const CAPTURE_SNAPLEN: i32 = 65535;
+const FRAME_CHANNEL_CAPACITY: usize = 1024;
 
 /// Non-loopback interfaces available on this host (used by the TUI picker).
 pub fn list_interface_details() -> Result<Vec<Interface>, Box<dyn std::error::Error>> {
@@ -29,10 +35,82 @@ pub fn list_interface_details() -> Result<Vec<Interface>, Box<dyn std::error::Er
         .collect())
 }
 
+enum OpenCaptureError {
+    NonEthernet(Linktype),
+    Pcap(pcap::Error),
+}
+
+impl From<pcap::Error> for OpenCaptureError {
+    fn from(err: pcap::Error) -> Self {
+        Self::Pcap(err)
+    }
+}
+
+fn open_ethernet_capture(
+    dev: Device,
+    timeout: i32,
+    ethertype: u16,
+) -> Result<Capture<pcap::Active>, OpenCaptureError> {
+    let cap = Capture::from_device(dev)?
+        .snaplen(CAPTURE_SNAPLEN)
+        .promisc(true)
+        .timeout(timeout)
+        .immediate_mode(true)
+        .open()?;
+    let datalink = cap.get_datalink();
+    if datalink != Linktype::ETHERNET {
+        return Err(OpenCaptureError::NonEthernet(datalink));
+    }
+    // Non-blocking captures: `next_packet` never blocks. On Windows a
+    // blocking `pcap_next_ex` in immediate mode can wait forever, and
+    // doing that while holding the capture lock deadlocks the send
+    // path, which needs the same lock.
+    let mut cap = cap.setnonblock()?;
+    cap.filter(&format!("ether proto {:#x}", ethertype), true)?;
+    Ok(cap)
+}
+
+fn lookup_local_mac(primary_dev: &str) -> Result<Option<[u8; 6]>, mac_address::MacAddressError> {
+    if let Some(mac) = mac_address::mac_address_by_name(primary_dev)?
+        .map(|m| m.bytes())
+        .filter(|b| *b != [0; 6])
+    {
+        return Ok(Some(mac));
+    }
+    if let Some(guid) = primary_dev.strip_prefix(r"\Device\NPF_")
+        && let Some(mac) = mac_address::mac_address_by_name(guid)?
+            .map(|m| m.bytes())
+            .filter(|b| *b != [0; 6])
+    {
+        return Ok(Some(mac));
+    }
+    Ok(mac_address::get_mac_address()?
+        .map(|m| m.bytes())
+        .filter(|b| *b != [0; 6]))
+}
+
+impl PacketSource for Capture<pcap::Active> {
+    fn next_frame(&mut self, local_mac: Option<[u8; 6]>, ethertype: u16) -> NextPacketOutcome {
+        match self.next_packet() {
+            Ok(pkt) => NextPacketOutcome::Packet(parse_captured_frame(
+                pkt.data,
+                pkt.header.caplen,
+                pkt.header.len,
+                local_mac,
+                ethertype,
+            )),
+            Err(pcap::Error::TimeoutExpired) => NextPacketOutcome::Empty,
+            Err(_) => NextPacketOutcome::AdapterFailed,
+        }
+    }
+}
+
 pub struct Link {
     caps: Arc<Mutex<Vec<Capture<pcap::Active>>>>,
     names: Vec<String>,
     local_mac: Option<[u8; 6]>,
+    stop: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
     rx: mpsc::Receiver<(Frame, i32)>,
 }
 
@@ -49,62 +127,93 @@ impl Link {
             )
             .into());
         }
-        let names: Vec<String> = if devs.is_empty() {
-            let list = Device::list()?;
-            let name = Device::lookup()?
-                .map(|d| d.name)
-                .or_else(|| {
-                    list.into_iter()
-                        .find(|d| !d.flags.is_loopback())
-                        .map(|d| d.name)
-                })
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no non-loopback device"))?;
-            vec![name]
-        } else {
-            devs.to_vec()
-        };
-        let timeout = if names.len() == 1 {
-            CAPTURE_TIMEOUT_MS
-        } else {
-            MULTI_TIMEOUT_MS
-        };
+
         let list = Device::list()?;
-        let mut caps = Vec::new();
-        for name in &names {
-            let dev = list
-                .iter()
-                .find(|d| d.name == *name)
-                .cloned()
-                .ok_or_else(|| {
-                    io::Error::new(
+        let (names, caps) = if devs.is_empty() {
+            let mut first_pcap_err: Option<pcap::Error> = None;
+            let mut selected: Option<(String, Capture<pcap::Active>)> = None;
+            for dev in list.into_iter().filter(|d| !d.flags.is_loopback()) {
+                let name = dev.name.clone();
+                match open_ethernet_capture(dev, CAPTURE_TIMEOUT_MS, ethertype) {
+                    Ok(cap) => {
+                        selected = Some((name, cap));
+                        break;
+                    }
+                    Err(OpenCaptureError::NonEthernet(_)) => continue,
+                    Err(OpenCaptureError::Pcap(err)) => {
+                        if first_pcap_err.is_none() {
+                            first_pcap_err = Some(err);
+                        }
+                    }
+                }
+            }
+            match selected {
+                Some((name, cap)) => (vec![name], vec![cap]),
+                None => {
+                    if let Some(err) = first_pcap_err {
+                        return Err(err.into());
+                    }
+                    return Err(io::Error::new(
                         io::ErrorKind::NotFound,
-                        format!("device not found: {name} (run --list to see available devices)"),
+                        "no non-loopback Ethernet device",
                     )
-                })?;
-            let cap = Capture::from_device(dev)?
-                .promisc(true)
-                .timeout(timeout)
-                .immediate_mode(true)
-                .open()?;
-            // Non-blocking captures: `next_packet` never blocks. On Windows a
-            // blocking `pcap_next_ex` in immediate mode can wait forever, and
-            // doing that while holding the capture lock deadlocks the send
-            // path, which needs the same lock.
-            let mut cap = cap.setnonblock()?;
-            cap.filter(&format!("ether proto {:#x}", ethertype), true)?;
-            caps.push(cap);
-        }
+                    .into());
+                }
+            }
+        } else {
+            let names = devs.to_vec();
+            let timeout = if names.len() == 1 {
+                CAPTURE_TIMEOUT_MS
+            } else {
+                MULTI_TIMEOUT_MS
+            };
+            let mut caps = Vec::with_capacity(names.len());
+            for name in &names {
+                let dev = list
+                    .iter()
+                    .find(|d| d.name == *name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "device not found: {name} (run --list to see available devices)"
+                            ),
+                        )
+                    })?;
+                let cap = match open_ethernet_capture(dev, timeout, ethertype) {
+                    Ok(cap) => cap,
+                    Err(OpenCaptureError::NonEthernet(datalink)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "device {name} uses non-Ethernet datalink ({datalink:?}); select an Ethernet adapter"
+                            ),
+                        )
+                        .into());
+                    }
+                    Err(OpenCaptureError::Pcap(err)) => return Err(err.into()),
+                };
+                caps.push(cap);
+            }
+            (names, caps)
+        };
+
         let local_mac = match mac_override {
             Some(m) => Some(m),
-            None => mac_address::get_mac_address()?.map(|m| m.bytes()),
+            None => lookup_local_mac(&names[0])?,
         };
         let caps = Arc::new(Mutex::new(caps));
-        let (frame_tx, frame_rx) = mpsc::channel(1024);
-        spawn_reader(caps.clone(), local_mac, ethertype, frame_tx);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (frame_tx, frame_rx) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
+        let reader =
+            spawn_capture_reader(caps.clone(), local_mac, ethertype, frame_tx, stop.clone());
         Ok(Self {
             caps,
             names,
             local_mac,
+            stop,
+            reader: Some(reader),
             rx: frame_rx,
         })
     }
@@ -188,44 +297,15 @@ impl Link {
     }
 }
 
-/// Background thread: round-robin poll the captures and push matching frames
-/// into the channel. Exits when a capture fails (e.g. closed) or the channel
-/// is gone.
-fn spawn_reader(
-    caps: Arc<Mutex<Vec<Capture<pcap::Active>>>>,
-    local_mac: Option<[u8; 6]>,
-    ethertype: u16,
-    tx: mpsc::Sender<(Frame, i32)>,
-) {
-    // Non-blocking poll loop (the captures were opened with `setnonblock`).
-    // The lock is held only for the (never-blocking) `next_packet` calls, so
-    // the sender can always acquire it. A short sleep on an empty round
-    // bounds CPU use; `idle` skips the sleep while frames are flowing.
-    const POLL_INTERVAL: Duration = Duration::from_millis(2);
-    crate::concurrency::spawn_thread(crate::task_names::TRANSPORT_RX, move || {
-        loop {
-            let mut caps = caps.lock().unwrap();
-            let mut idle = true;
-            for (i, cap) in caps.iter_mut().enumerate() {
-                match cap.next_packet() {
-                    Ok(pkt) => {
-                        idle = false;
-                        if let Some(f) = Frame::from_raw(&pkt.data) {
-                            if f.ethertype == ethertype && local_mac.is_none_or(|m| f.src != m) {
-                                if tx.blocking_send((f, i as i32)).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Err(pcap::Error::TimeoutExpired) => {}
-                    Err(_) => return,
-                }
-            }
-            drop(caps);
-            if idle {
-                std::thread::sleep(POLL_INTERVAL);
-            }
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.rx.close();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
         }
-    });
+        if let Ok(mut caps) = self.caps.lock() {
+            caps.clear();
+        }
+    }
 }

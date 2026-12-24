@@ -15,7 +15,7 @@ use super::AssetEncoding;
 pub(crate) use super::archive::{MAX_DECOMPRESSED_BYTES, decompress_zstd, extract_static_archive};
 use super::{Asset, RepositoryError};
 use crate::interaction::presentation::DownloadProgress;
-use crate::proxy::is_loopback_host;
+use crate::proxy::{is_loopback_host, is_unspecified_host, is_valid_host};
 
 use self::body::{read_body_limited, write_asset_response};
 pub(crate) use self::retry::is_retryable_request_error;
@@ -38,28 +38,53 @@ struct ClientPair {
     /// 见 [`is_loopback_host`])时使用,否则用户 shell 里的代理变量会把本机
     /// 请求也劫持进代理,本地 http 仓库与健康探测随之误报失败。
     loopback: Client,
+    #[cfg(test)]
+    resolve_override: Option<(String, std::net::SocketAddr)>,
 }
 
 impl ClientPair {
     fn new() -> Result<Self, RepositoryError> {
         Ok(Self {
             external: tokio::sync::OnceCell::new(),
-            loopback: build_client(true)?,
+            loopback: build_client(
+                true,
+                #[cfg(test)]
+                None,
+            )?,
+            #[cfg(test)]
+            resolve_override: None,
         })
     }
 
     async fn pick(&self, url: &Url) -> Result<&Client, RepositoryError> {
+        if !is_valid_host(url.host_str()) {
+            return Err(RepositoryError::UnsafeUrl("URL host is invalid".into()));
+        }
+        if is_unspecified_host(url.host_str()) {
+            return Err(RepositoryError::UnsafeUrl(
+                "URL host must not be an unspecified address".into(),
+            ));
+        }
         if is_loopback_host(url.host_str()) {
             Ok(&self.loopback)
         } else {
             self.external
-                .get_or_try_init(|| async { build_client(false) })
+                .get_or_try_init(|| async {
+                    build_client(
+                        false,
+                        #[cfg(test)]
+                        self.resolve_override.as_ref(),
+                    )
+                })
                 .await
         }
     }
 }
 
-fn build_client(direct: bool) -> Result<Client, RepositoryError> {
+fn build_client(
+    direct: bool,
+    #[cfg(test)] resolve_override: Option<&(String, std::net::SocketAddr)>,
+) -> Result<Client, RepositoryError> {
     let mut builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(Policy::custom(move |attempt| {
@@ -86,6 +111,10 @@ fn build_client(direct: bool) -> Result<Client, RepositoryError> {
         for rule in rules {
             builder = builder.proxy(rule);
         }
+    }
+    #[cfg(test)]
+    if let Some((domain, addr)) = resolve_override {
+        builder = builder.resolve(domain, *addr);
     }
     builder.build().map_err(RepositoryError::BuildClient)
 }
@@ -281,6 +310,14 @@ pub(crate) fn validate_network_url(url: &Url) -> Result<(), RepositoryError> {
             "URL must not contain a username or password".into(),
         ));
     }
+    if !is_valid_host(url.host_str()) {
+        return Err(RepositoryError::UnsafeUrl("URL host is invalid".into()));
+    }
+    if is_unspecified_host(url.host_str()) {
+        return Err(RepositoryError::UnsafeUrl(
+            "URL host must not be an unspecified address".into(),
+        ));
+    }
 
     match url.scheme() {
         "https" => Ok(()),
@@ -309,6 +346,27 @@ mod tests {
 
     use super::super::AssetEncoding;
     use super::*;
+
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("lkit-download-{label}-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&dir).expect("创建临时测试目录");
+            Self(dir)
+        }
+
+        fn join(&self, name: &str) -> std::path::PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn head(status: u16, reason: &str, body_len: usize) -> String {
         format!(
@@ -358,18 +416,111 @@ mod tests {
             )
     }
 
+    fn fast_client_resolving(domain: &str, addr: std::net::SocketAddr) -> DownloadClient {
+        let resolve_override = Some((domain.to_owned(), addr));
+        DownloadClient {
+            clients: ClientPair {
+                external: tokio::sync::OnceCell::new(),
+                loopback: build_client(true, resolve_override.as_ref()).expect("构建回环客户端"),
+                resolve_override,
+            },
+            retry_delays: [Duration::from_millis(10), Duration::from_millis(10)],
+            jitter_max: Duration::from_millis(1),
+        }
+    }
+
+    fn start_trap() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 陷阱监听器");
+        let addr = listener.local_addr().expect("读取陷阱地址");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        (addr, hits)
+    }
+
+    #[test]
+    fn validates_loopback_and_rejects_unspecified_network_urls() {
+        for allowed in [
+            "http://127.0.0.1:9000/repository.json",
+            "http://127.0.0.2:9000/repository.json",
+            "http://[::1]:9000/repository.json",
+            "http://[0:0:0:0:0:0:0:1]:9000/repository.json",
+            "http://[::ffff:127.0.0.1]:9000/repository.json",
+            "http://localhost:9000/repository.json",
+            "http://LOCALHOST.:9000/repository.json",
+            "http://api.localhost:9000/repository.json",
+            "https://example.com/repository.json",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert!(
+                validate_network_url(&url).is_ok(),
+                "{allowed} 应通过 URL 安全校验"
+            );
+        }
+
+        for rejected in [
+            "http://0.0.0.0:9000/repository.json",
+            "https://0.0.0.0:6443/repository.json",
+            "http://[::]:9000/repository.json",
+            "https://[::]:6443/repository.json",
+            "http://[::ffff:0.0.0.0]:9000/repository.json",
+            "https://[::ffff:0.0.0.0]:6443/repository.json",
+            "http://.localhost:9000/repository.json",
+            "https://.localhost:6443/repository.json",
+            "http://foo..localhost:9000/repository.json",
+            "https://foo..localhost:6443/repository.json",
+            "https://localhost..:6443/repository.json",
+            "https://foo~bar.localhost:6443/repository.json",
+        ] {
+            let url = Url::parse(rejected).unwrap();
+            assert!(
+                matches!(
+                    validate_network_url(&url),
+                    Err(RepositoryError::UnsafeUrl(_))
+                ),
+                "{rejected} 应被 URL 安全校验拒绝"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn routes_loopback_targets_to_the_direct_client() {
         let pair = ClientPair::new().expect("构建双通道客户端");
         let loopback_urls = [
             Url::parse("http://127.0.0.1:9000/repository/file.txt").unwrap(),
+            Url::parse("http://127.0.0.2:9000/repository/file.txt").unwrap(),
             Url::parse("http://localhost:9000/file.txt").unwrap(),
+            Url::parse("http://LOCALHOST.:9000/file.txt").unwrap(),
+            Url::parse("http://api.localhost:9000/file.txt").unwrap(),
             Url::parse("http://[::1]:9000/file.txt").unwrap(),
+            Url::parse("http://[0:0:0:0:0:0:0:1]:9000/file.txt").unwrap(),
+            Url::parse("https://[::ffff:127.0.0.1]:6443/file.txt").unwrap(),
         ];
         for url in &loopback_urls {
             assert!(
                 std::ptr::eq(pair.pick(url).await.unwrap(), &pair.loopback),
                 "{url} 应走回环直连通道"
+            );
+        }
+        for unspecified in [
+            "https://0.0.0.0:6443/file.txt",
+            "https://[::]:6443/file.txt",
+            "https://[::ffff:0.0.0.0]:6443/file.txt",
+        ] {
+            let url = Url::parse(unspecified).unwrap();
+            assert!(
+                matches!(pair.pick(&url).await, Err(RepositoryError::UnsafeUrl(_))),
+                "{unspecified} 不应进入任一出站通道"
             );
         }
         assert!(pair.external.get().is_none());
@@ -386,9 +537,16 @@ mod tests {
     #[tokio::test]
     async fn follows_redirects_within_the_same_boundary() {
         let (target, _) = start_server(|_| (head(200, "OK", 2), b"ok".to_vec()));
+        let target_port: std::net::SocketAddr =
+            target.strip_prefix("http://").unwrap().parse().unwrap();
+        let redirect_target = if TcpListener::bind("[::1]:0").is_ok() {
+            format!("http://[::ffff:127.0.0.1]:{}/file", target_port.port())
+        } else {
+            format!("{target}/file")
+        };
         let (base, _) = start_server(move |_| {
             (
-                head_with(302, "Found", 0, &format!("Location: {target}/file\r\n")),
+                head_with(302, "Found", 0, &format!("Location: {redirect_target}\r\n")),
                 Vec::new(),
             )
         });
@@ -406,26 +564,83 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_redirects_crossing_the_loopback_boundary() {
-        // 127.0.0.2 不在回环字面量集合内:若重定向被错误跟随,对它的连接会被
-        // 立刻拒绝,得到 Request 错误而非 UnexpectedStatus,断言得以区分。
-        let (base, requests) = start_server(|_| {
-            (
-                head_with(302, "Found", 0, "Location: http://127.0.0.2:1/file\r\n"),
-                Vec::new(),
-            )
-        });
-        let client = fast_client();
-        let url = Url::parse(&format!("{base}/start")).unwrap();
-        let error = client
-            .get_metadata(url, HeaderMap::new(), false)
-            .await
-            .expect_err("跨界重定向应被拒绝");
-        assert!(
-            matches!(error, RepositoryError::UnexpectedStatus(status) if status == StatusCode::FOUND),
-            "跨界重定向应按 3xx 原样返回,实际: {error:?}"
-        );
-        // 只有起始请求,重定向未被跟随。
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let (trap_addr, trap_hits) = start_trap();
+        for target in [
+            format!("https://external.example:{}/file", trap_addr.port()),
+            format!("http://0.0.0.0:{}/file", trap_addr.port()),
+            format!("https://0.0.0.0:{}/file", trap_addr.port()),
+        ] {
+            let location = format!("Location: {target}\r\n");
+            let (base, requests) =
+                start_server(move |_| (head_with(302, "Found", 0, &location), Vec::new()));
+            let client = fast_client_resolving("external.example", trap_addr);
+            let url = Url::parse(&format!("{base}/start")).unwrap();
+            let error = client
+                .get_metadata(url, HeaderMap::new(), false)
+                .await
+                .expect_err("回环向外部或未指定地址的重定向应被拒绝");
+            assert!(
+                matches!(error, RepositoryError::UnexpectedStatus(status) if status == StatusCode::FOUND),
+                "{target} 跨界重定向应按 3xx 原样返回,实际: {error:?}"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(trap_hits.load(Ordering::SeqCst), 0, "{target} 不应被连接");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_external_redirects_to_loopback_and_unspecified_hosts() {
+        use crate::deployment::{config, layout};
+        use crate::proxy::{ProxyMode, ProxySection};
+
+        let dir = std::env::temp_dir().join(format!("lkit-redir-{}", uuid::Uuid::now_v7()));
+        let _guard = layout::test_territory(&dir);
+        config::save_proxy(&ProxySection {
+            mode: ProxyMode::Direct,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (trap_addr, trap_hits) = start_trap();
+        let port = trap_addr.port();
+        for target in [
+            format!("https://127.0.0.1:{port}/secret"),
+            "https://127.0.0.2:1/secret".to_owned(),
+            format!("https://[::ffff:127.0.0.1]:{port}/secret"),
+            "https://[0:0:0:0:0:0:0:1]:1/secret".to_owned(),
+            "https://localhost.:1/secret".to_owned(),
+            "https://api.localhost:1/secret".to_owned(),
+            "https://.localhost:1/secret".to_owned(),
+            "https://foo..localhost:1/secret".to_owned(),
+            "https://localhost..:1/secret".to_owned(),
+            "https://foo~bar.localhost:1/secret".to_owned(),
+            format!("https://0.0.0.0:{port}/secret"),
+            "https://[::]:1/secret".to_owned(),
+            "https://[::ffff:0.0.0.0]:1/secret".to_owned(),
+        ] {
+            let location = format!("Location: {target}\r\n");
+            let (base, requests) =
+                start_server(move |_| (head_with(302, "Found", 0, &location), Vec::new()));
+            let origin_addr: std::net::SocketAddr =
+                base.strip_prefix("http://").unwrap().parse().unwrap();
+            let client = fast_client_resolving("origin.example", origin_addr);
+            let url = Url::parse(&format!(
+                "http://origin.example:{}/start",
+                origin_addr.port()
+            ))
+            .unwrap();
+            let error = client
+                .get_metadata(url, HeaderMap::new(), false)
+                .await
+                .expect_err("外部向回环或未指定地址的重定向应被拒绝");
+            assert!(
+                matches!(error, RepositoryError::UnexpectedStatus(status) if status == StatusCode::FOUND),
+                "{target} 应按 3xx 原样终止而非跟随连接,实际: {error:?}"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{target}");
+            assert_eq!(trap_hits.load(Ordering::SeqCst), 0, "{target} 不应触发连接");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -581,14 +796,14 @@ mod tests {
         )
         .unwrap();
         let version = Version::parse("0.19.2").unwrap();
-        let temp = std::env::temp_dir().join("lkit-download-test.zst");
+        let temp_dir = TestTempDir::new("verify");
+        let temp = temp_dir.join("lkit-download-test.zst");
         client
             .download_asset(&version, &asset, "test asset", &temp)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&temp).unwrap(), payload);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
-        let _ = std::fs::remove_file(&temp);
     }
 
     #[tokio::test]
@@ -610,7 +825,8 @@ mod tests {
         )
         .unwrap();
         let version = Version::parse("0.19.2").unwrap();
-        let temp = std::env::temp_dir().join("lkit-download-size.bin");
+        let temp_dir = TestTempDir::new("size");
+        let temp = temp_dir.join("lkit-download-size.bin");
         let error = client
             .download_asset(&version, &asset, "test asset", &temp)
             .await
@@ -638,7 +854,8 @@ mod tests {
         )
         .unwrap();
         let version = Version::parse("0.19.2").unwrap();
-        let temp = std::env::temp_dir().join("lkit-download-test.bin");
+        let temp_dir = TestTempDir::new("sha256");
+        let temp = temp_dir.join("lkit-download-test.bin");
         let error = client
             .download_asset(&version, &asset, "test asset", &temp)
             .await
@@ -659,13 +876,14 @@ mod tests {
         let _guard = layout::test_territory(&dir);
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = origin.local_addr().unwrap().port();
-        let url = Url::parse(&format!("https://[::ffff:127.0.0.1]:{port}/")).unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let port = origin_addr.port();
+        let url = Url::parse(&format!("https://origin.example:{port}/")).unwrap();
         let http_proxy = format!("http://{}", proxy.local_addr().unwrap());
         let socks_proxy = format!("socks5h://{}", proxy.local_addr().unwrap());
         for (mode, bypass, override_https, expected) in [
             (ProxyMode::Manual, "", true, b"CONNECT ".as_slice()),
-            (ProxyMode::Manual, "::ffff:127.0.0.1", true, &[0x16]),
+            (ProxyMode::Manual, "origin.example", true, &[0x16]),
             (ProxyMode::Manual, "*", true, &[0x16]),
             (ProxyMode::Direct, "", true, &[0x16]),
             (ProxyMode::Manual, "", false, &[5, 1, 0]),
@@ -674,7 +892,7 @@ mod tests {
                 mode,
                 https: override_https.then(|| http_proxy.clone()),
                 all: Some(if override_https {
-                    format!("http://{}", origin.local_addr().unwrap())
+                    format!("http://{origin_addr}")
                 } else {
                     socks_proxy.clone()
                 }),
@@ -685,7 +903,7 @@ mod tests {
                 ..Default::default()
             };
             config::save_proxy(&section).unwrap();
-            let client = fast_client();
+            let client = fast_client_resolving("origin.example", origin_addr);
             let request = client.send_once(url.clone(), HeaderMap::new(), Duration::from_secs(2));
             // Direct TLS starts with a handshake record (0x16), HTTP tunnels
             // start with CONNECT and SOCKS5 offers unauthenticated mode.
@@ -711,6 +929,11 @@ mod tests {
         ));
         assert!(
             pair.pick(&Url::parse("http://localhost/").unwrap())
+                .await
+                .is_ok()
+        );
+        assert!(
+            pair.pick(&Url::parse("https://[::ffff:127.0.0.1]/").unwrap())
                 .await
                 .is_ok()
         );

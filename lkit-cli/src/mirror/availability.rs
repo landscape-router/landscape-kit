@@ -16,7 +16,7 @@ use url::Url;
 
 use super::apt::parse::{is_ports_arch, runtime_arch};
 use super::{Family, Host, MirrorName, mirror_host, paths};
-use crate::proxy::is_loopback_host;
+use crate::proxy::{is_loopback_host, is_unspecified_host, is_valid_host};
 
 /// 单镜像的可用性状态。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,33 +44,62 @@ struct ProbeClientPair {
 impl ProbeClientPair {
     fn new() -> Option<Self> {
         Some(Self {
-            external: build_client(false)?,
-            loopback: build_client(true)?,
+            external: build_client(
+                false,
+                #[cfg(test)]
+                None,
+            )?,
+            loopback: build_client(
+                true,
+                #[cfg(test)]
+                None,
+            )?,
         })
     }
 
-    fn pick(&self, url: &str) -> &Client {
-        let host = Url::parse(url)
-            .ok()
-            .and_then(|parsed| parsed.host_str().map(str::to_owned));
-        if is_loopback_host(host.as_deref()) {
-            &self.loopback
+    #[cfg(test)]
+    fn with_resolve_override(domain: &str, addr: std::net::SocketAddr) -> Option<Self> {
+        Some(Self {
+            external: build_client(false, Some((domain, addr)))?,
+            loopback: build_client(true, Some((domain, addr)))?,
+        })
+    }
+
+    fn pick(&self, url: &str) -> Option<&Client> {
+        let parsed = Url::parse(url).ok()?;
+        if !valid_probe_url(&parsed) {
+            return None;
+        }
+        if is_loopback_host(parsed.host_str()) {
+            Some(&self.loopback)
         } else {
-            &self.external
+            Some(&self.external)
         }
     }
 }
 
-fn build_client(direct: bool) -> Option<Client> {
+fn valid_probe_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && is_valid_host(url.host_str())
+        && !is_unspecified_host(url.host_str())
+}
+
+fn build_client(
+    direct: bool,
+    #[cfg(test)] resolve_override: Option<(&str, std::net::SocketAddr)>,
+) -> Option<Client> {
     let mut builder = Client::builder()
         .timeout(PROBE_TIMEOUT)
         .redirect(Policy::custom(move |attempt| {
             if attempt.previous().len() >= 5 {
                 return attempt.stop();
             }
-            // 与下载通道一致:重定向不跨回环边界(docs/network/proxy.md)。
-            if is_loopback_host(attempt.url().host_str()) != direct {
-                return attempt.stop();
+            // 与下载通道一致:重定向仅允许合法 HTTP(S) 无凭据目标,且不指向未指定地址或跨回环边界(docs/network/proxy.md)。
+            let url = attempt.url();
+            if !valid_probe_url(url) || is_loopback_host(url.host_str()) != direct {
+                return attempt.error("blocked redirect");
             }
             attempt.follow()
         }))
@@ -85,6 +114,10 @@ fn build_client(direct: bool) -> Option<Client> {
         for rule in rules {
             builder = builder.proxy(rule);
         }
+    }
+    #[cfg(test)]
+    if let Some((domain, addr)) = resolve_override {
+        builder = builder.resolve(domain, addr);
     }
     builder.build().ok()
 }
@@ -104,7 +137,7 @@ pub(crate) fn probe(host: &Host, mirror: MirrorName) -> MirrorStatus {
     let mut any_available = false;
     let mut any_unknown = false;
     for url in &urls {
-        match check(pair.pick(url), url) {
+        match check(&pair, url) {
             MirrorStatus::Available => any_available = true,
             MirrorStatus::Unavailable => {}
             MirrorStatus::Unknown => any_unknown = true,
@@ -145,7 +178,10 @@ pub(crate) fn probe_all(host: &Host) -> HashMap<MirrorName, MirrorStatus> {
 
 /// 对单个 URL 做 HEAD 探测：404 → 不可用；其他 4xx/5xx 或网络错误 → 未知；
 /// 2xx/3xx（重定向已跟随）→ 可用。
-fn check(client: &Client, url: &str) -> MirrorStatus {
+fn check(pair: &ProbeClientPair, url: &str) -> MirrorStatus {
+    let Some(client) = pair.pick(url) else {
+        return MirrorStatus::Unknown;
+    };
     match client.head(url).send() {
         Ok(response) => match response.status() {
             StatusCode::NOT_FOUND => MirrorStatus::Unavailable,
@@ -461,15 +497,146 @@ mod tests {
         let pair = ProbeClientPair::new().expect("构建双通道客户端");
         for url in [
             "http://127.0.0.1:9000/debian/dists/trixie/Release",
+            "http://127.0.0.2:9000/debian/dists/trixie/Release",
             "http://localhost:9000/Release",
+            "http://LOCALHOST.:9000/Release",
+            "http://api.localhost:9000/Release",
             "http://[::1]:9000/Release",
+            "http://[0:0:0:0:0:0:0:1]:9000/Release",
+            "https://[::ffff:127.0.0.1]:9000/Release",
         ] {
             assert!(
-                std::ptr::eq(pair.pick(url), &pair.loopback),
+                std::ptr::eq(
+                    pair.pick(url).expect("回环 URL 应可选择通道"),
+                    &pair.loopback
+                ),
                 "{url} 应走回环直连通道"
             );
         }
+        for rejected in [
+            "http://0.0.0.0:9000/Release",
+            "https://0.0.0.0/Release",
+            "https://[::]/Release",
+            "https://[::ffff:0.0.0.0]/Release",
+            "not-a-url",
+        ] {
+            assert!(pair.pick(rejected).is_none(), "{rejected} 应被拒绝");
+        }
         let external = "https://mirror.nju.edu.cn/debian/dists/trixie/Release";
-        assert!(std::ptr::eq(pair.pick(external), &pair.external));
+        assert!(std::ptr::eq(pair.pick(external).unwrap(), &pair.external));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn blocks_unspecified_initial_urls_and_cross_boundary_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::deployment::{config, layout};
+        use crate::proxy::{ProxyMode, ProxySection};
+
+        let dir = std::env::temp_dir().join(format!("lkit-probe-redir-{}", uuid::Uuid::now_v7()));
+        let _guard = layout::test_territory(&dir);
+        config::save_proxy(&ProxySection {
+            mode: ProxyMode::Direct,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let trap = TcpListener::bind("127.0.0.1:0").expect("bind 陷阱监听器");
+        let trap_addr = trap.local_addr().expect("读取陷阱地址");
+        let trap_hits = Arc::new(AtomicUsize::new(0));
+        let trap_counter = trap_hits.clone();
+        std::thread::spawn(move || {
+            for stream in trap.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                trap_counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let pair = ProbeClientPair::new().expect("构建双通道客户端");
+        for unsafe_initial in [
+            format!("http://0.0.0.0:{}/Release", trap_addr.port()),
+            format!("https://0.0.0.0:{}/Release", trap_addr.port()),
+            "https://[::]:1/Release".to_owned(),
+            "https://[::ffff:0.0.0.0]:1/Release".to_owned(),
+            "ftp://example.com/Release".to_owned(),
+            "http://user:pass@example.com/Release".to_owned(),
+            "http://.localhost:1/Release".to_owned(),
+            "https://foo..localhost:1/Release".to_owned(),
+            "https://foo~bar.localhost:1/Release".to_owned(),
+            "not-a-url".to_owned(),
+        ] {
+            assert_eq!(
+                check(&pair, &unsafe_initial),
+                MirrorStatus::Unknown,
+                "{unsafe_initial} 应直接判为未知"
+            );
+            assert_eq!(
+                trap_hits.load(Ordering::SeqCst),
+                0,
+                "{unsafe_initial} 不应发起连接"
+            );
+        }
+
+        let port = trap_addr.port();
+        for target in [
+            format!("http://127.0.0.1:{port}/Release"),
+            "https://127.0.0.2:1/Release".to_owned(),
+            format!("http://[::ffff:127.0.0.1]:{port}/Release"),
+            format!("https://[::ffff:127.0.0.1]:{port}/Release"),
+            "https://[0:0:0:0:0:0:0:1]:1/Release".to_owned(),
+            "https://localhost.:1/Release".to_owned(),
+            "https://api.localhost:1/Release".to_owned(),
+            format!("http://.localhost:{port}/Release"),
+            "https://foo..localhost:1/Release".to_owned(),
+            "https://localhost..:1/Release".to_owned(),
+            "https://foo~bar.localhost:1/Release".to_owned(),
+            "ftp://example.com/Release".to_owned(),
+            "http://user:pass@example.com/Release".to_owned(),
+            format!("http://0.0.0.0:{port}/Release"),
+            format!("https://0.0.0.0:{port}/Release"),
+            "https://[::]:1/Release".to_owned(),
+            "https://[::ffff:0.0.0.0]:1/Release".to_owned(),
+        ] {
+            let origin = TcpListener::bind("127.0.0.1:0").expect("bind 起始服务器");
+            let origin_addr = origin.local_addr().expect("读取起始地址");
+            let location = target.clone();
+            std::thread::spawn(move || {
+                if let Some(Ok(mut stream)) = origin.incoming().next() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let response = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            let pair = ProbeClientPair::with_resolve_override("mirror.example", origin_addr)
+                .expect("构建探测客户端");
+            let status = check(
+                &pair,
+                &format!("http://mirror.example:{}/Release", origin_addr.port()),
+            );
+            assert_eq!(
+                trap_hits.load(Ordering::SeqCst),
+                0,
+                "重定向到 {target} 不应跨边界连接"
+            );
+            assert_eq!(
+                status,
+                MirrorStatus::Unknown,
+                "被拦截的重定向 {target} 应判为未知而非可用"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -24,8 +24,16 @@ Terrain v6 使用 EtherType `0x88b6`（可配置）。Linux 上的 `lkit daemon`
 
 ## 隧道与端口转发
 
-- Linux 传输层使用 AF_PACKET 原始套接字（无 libpcap 运行时依赖）；Windows/macOS
-  客户端使用 libpcap。服务端 Linux only。
+- Linux 传输层使用 AF_PACKET 原始套接字（无 libpcap 运行时依赖），仅枚举和接收非回环
+  以太网接口与帧（`ARPHRD_ETHER`、6 字节硬件地址），跳过回环及三层隧道接口
+  （`wg0`/`tun0`/`ppp0` 等）；Windows/macOS 客户端使用 libpcap，仅接受
+  `Linktype::ETHERNET` 适配器并丢弃被截断的捕获帧（`caplen < len`）。以太网帧解析
+  最多剥离 2 层堆叠 VLAN 标签（802.1Q / QinQ）。关闭 `Link` 时先停止并 join 读取线程
+  再释放套接字或捕获句柄；多网卡监听隔离单网卡错误，对瞬态故障仅按套接字单独退避
+  （退避期内仅将该套接字移出当前 `poll` 集合，不阻塞其余健康网卡），并通过 `getsockname`
+  检查显式绑定套接字是否已与已删除网卡解绑（`sll_ifindex < 0` 或 `ENODEV`/`ENXIO`，`any`
+  模式跳过），及时摘除失效套接字并在全部网卡失效后结束 `Link`。
+  服务端 Linux only。
 - 每客户端会话内有一个 smoltcp 用户态 IP/TCP 栈（`127.0.0.1` 内部地址）；`lflare cli
   --forward 2222:6443` 在客户端监听 `127.0.0.1:2222`，隧道内连接到服务端
   `127.0.0.1:6443`。服务端仅允许转发白名单端口（默认 `22,6443`）。
