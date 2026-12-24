@@ -5,6 +5,13 @@ use super::state::InstallState;
 use crate::check::model::Status;
 use crate::deployment::runtime::{InstallRuntime, PreflightPolicy};
 
+pub(crate) fn is_network_takeover_exempt(check_id: &str) -> bool {
+    matches!(
+        check_id,
+        "service.network_manager" | "service.systemd_resolved" | "service.firewalld" | "port.dns"
+    )
+}
+
 /// 部署前检查:直接复用 `check` 的结构化检查函数,不解析终端文本。
 /// - `error`/`unknown` 停止(端口检查例外:占用者全部被识别为当前受管进程时放行,
 ///   因为受管 Landscape 会在激活阶段停止并重启);
@@ -34,15 +41,7 @@ pub(crate) fn run_preflight(
                 }
                 _ => result,
             };
-            if network_takeover
-                && matches!(
-                    result.id,
-                    "service.network_manager"
-                        | "service.systemd_resolved"
-                        | "service.firewalld"
-                        | "port.dns"
-                )
-            {
+            if network_takeover && is_network_takeover_exempt(result.id) {
                 continue;
             }
             match result.status {
@@ -135,5 +134,32 @@ mod tests {
             result_message(&result),
             "dependency.pppd: pppd command not found; suggestion: run `apt install ppp`"
         );
+    }
+
+    #[test]
+    fn network_takeover_exemption_matches_only_takeover_managed_checks() {
+        for check_id in [
+            "service.network_manager",
+            "service.systemd_resolved",
+            "service.firewalld",
+            "port.dns",
+        ] {
+            assert!(
+                is_network_takeover_exempt(check_id),
+                "{check_id} must be exempt during network takeover"
+            );
+        }
+        for check_id in [
+            "port.http",
+            "port.https",
+            "service.lkit_daemon",
+            "kernel.cgroup",
+            "openrc.cgroup_boot",
+        ] {
+            assert!(
+                !is_network_takeover_exempt(check_id),
+                "{check_id} must not be exempt during network takeover"
+            );
+        }
     }
 }

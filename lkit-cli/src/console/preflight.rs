@@ -11,7 +11,7 @@ use super::ConsoleApp;
 use super::render::panel_block;
 use super::widgets::{Focus, block_row_of};
 use crate::check;
-use crate::check::model::{CheckReport, Status};
+use crate::check::model::{CheckReport, CheckResult, Status};
 
 pub(crate) enum PreflightState {
     NotRun,
@@ -223,6 +223,7 @@ impl Preflight {
         self.scroll = self.scroll.saturating_add(amount).min(max);
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GateState {
     None,
     Waiting,
@@ -234,10 +235,13 @@ impl ConsoleApp {
         match &self.preflight.state {
             PreflightState::NotRun | PreflightState::Running(_) => GateState::Waiting,
             PreflightState::Failed(_) => GateState::Dialog,
-            PreflightState::Complete(report) => match report.summary {
-                Status::Pass | Status::Warning => GateState::None,
-                Status::Error | Status::Unknown => GateState::Dialog,
-            },
+            PreflightState::Complete(report) => {
+                if has_blocking_checks(report, self.install.takeover_network) {
+                    GateState::Dialog
+                } else {
+                    GateState::None
+                }
+            }
         }
     }
 
@@ -266,7 +270,7 @@ pub(crate) fn render_preflight_dialog(frame: &mut Frame<'_>, app: &mut ConsoleAp
         ],
         PreflightState::Complete(report) => {
             let mut lines = Vec::new();
-            let items = blocking_items(report);
+            let items = blocking_items(report, app.install.takeover_network);
             if items.is_empty() {
                 lines.push(Line::raw(crate::tr!(
                     crate::keys::CONSOLE_CHECKS_DID_NOT_PASS
@@ -335,12 +339,36 @@ pub(crate) fn render_preflight_dialog(frame: &mut Frame<'_>, app: &mut ConsoleAp
     );
 }
 
-fn blocking_items(report: &CheckReport) -> Vec<String> {
+fn is_blocking_result(result: &CheckResult, takeover_network: bool) -> bool {
+    matches!(result.status, Status::Error | Status::Unknown)
+        && !(takeover_network && crate::service::preflight::is_network_takeover_exempt(result.id))
+}
+
+fn has_blocking_checks(report: &CheckReport, takeover_network: bool) -> bool {
+    if !takeover_network {
+        return matches!(report.summary, Status::Error | Status::Unknown)
+            || report
+                .groups
+                .iter()
+                .flat_map(|group| group.results.iter())
+                .any(|result| is_blocking_result(result, false));
+    }
+    if report.groups.is_empty() {
+        return matches!(report.summary, Status::Error | Status::Unknown);
+    }
     report
         .groups
         .iter()
         .flat_map(|group| group.results.iter())
-        .filter(|result| matches!(result.status, Status::Error | Status::Unknown))
+        .any(|result| is_blocking_result(result, true))
+}
+
+pub(crate) fn blocking_items(report: &CheckReport, takeover_network: bool) -> Vec<String> {
+    report
+        .groups
+        .iter()
+        .flat_map(|group| group.results.iter())
+        .filter(|result| is_blocking_result(result, takeover_network))
         .take(4)
         .map(|result| {
             if result.suggestion.is_empty() {

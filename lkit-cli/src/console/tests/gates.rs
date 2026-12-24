@@ -132,3 +132,152 @@ fn overview_dialogs_inert_when_root_required() {
     );
     assert!(app.notice.contains("Root privileges are required"));
 }
+
+fn takeover_conflicts_only_report() -> crate::check::model::CheckReport {
+    use crate::check::model::{CheckGroup, CheckReport, CheckResult, Status, StatusCounts};
+    CheckReport {
+        groups: vec![
+            CheckGroup {
+                title: "Host platform".into(),
+                results: vec![CheckResult::new("platform.linux", "Operating system").set(
+                    Status::Pass,
+                    "linux",
+                    "Linux detected",
+                )],
+            },
+            CheckGroup {
+                title: "Port conflicts".into(),
+                results: vec![
+                    CheckResult::new("port.dns", "DNS port 53")
+                        .set(Status::Error, "53", "systemd-resolve listening")
+                        .suggestion("release DNS port 53"),
+                ],
+            },
+            CheckGroup {
+                title: "System services".into(),
+                results: vec![
+                    CheckResult::new("service.network_manager", "NetworkManager")
+                        .set(Status::Error, "running", "NetworkManager is active")
+                        .suggestion("stop and disable NetworkManager"),
+                    CheckResult::new("service.systemd_resolved", "systemd-resolved")
+                        .set(Status::Error, "running", "systemd-resolved is active")
+                        .suggestion("release DNS port 53"),
+                    CheckResult::new("service.firewalld", "firewalld")
+                        .set(Status::Error, "running", "firewalld is active")
+                        .suggestion("confirm Landscape ports are allowed"),
+                ],
+            },
+        ],
+        summary: Status::Error,
+        counts: StatusCounts {
+            pass: 1,
+            warning: 0,
+            error: 4,
+            unknown: 0,
+        },
+    }
+}
+
+fn dns_and_daemon_error_report() -> crate::check::model::CheckReport {
+    use crate::check::model::{CheckGroup, CheckReport, CheckResult, Status, StatusCounts};
+    CheckReport {
+        groups: vec![
+            CheckGroup {
+                title: "Port conflicts".into(),
+                results: vec![
+                    CheckResult::new("port.dns", "DNS port 53")
+                        .set(Status::Error, "53", "systemd-resolve listening")
+                        .suggestion("release DNS port 53"),
+                ],
+            },
+            CheckGroup {
+                title: "lkit resident service".into(),
+                results: vec![
+                    CheckResult::new("service.lkit_daemon", "lkit daemon")
+                        .set(Status::Error, "not running", "daemon is down")
+                        .suggestion("run `lkit self install`"),
+                ],
+            },
+        ],
+        summary: Status::Error,
+        counts: StatusCounts {
+            pass: 0,
+            warning: 0,
+            error: 2,
+            unknown: 0,
+        },
+    }
+}
+
+#[test]
+fn preflight_gate_exempts_network_takeover_conflicts_only_when_takeover_enabled() {
+    use super::super::preflight::{GateState, PreflightState, blocking_items};
+    let _language = LanguageGuard::set(crate::i18n::Language::En);
+    let _territory = DaemonTerritory::new("gate-preflight-takeover", true);
+    let report = takeover_conflicts_only_report();
+    assert_eq!(report.summary, crate::check::model::Status::Error);
+
+    let mut app = ConsoleApp::new();
+    app.menu_index = 1;
+    app.focus = Focus::Panel;
+    app.preflight.state = PreflightState::Complete(report.clone());
+    app.install.takeover_network = true;
+
+    assert_eq!(
+        app.preflight_gate(),
+        GateState::None,
+        "network-takeover exempt checks must not block installation when takeover_network is true"
+    );
+    assert!(
+        blocking_items(&report, true).is_empty(),
+        "exempt checks must not appear in blocking_items when takeover_network is true"
+    );
+    app.handle_key(key(KeyCode::Down));
+    assert!(
+        !app.install.checks_selected && !app.preflight_dialog,
+        "Down must enter the install form without opening the blocking dialog"
+    );
+
+    app.install.checks_selected = true;
+    app.install.takeover_network = false;
+    assert_eq!(
+        app.preflight_gate(),
+        GateState::Dialog,
+        "without network takeover, host network service and DNS port conflicts must block"
+    );
+    assert_eq!(blocking_items(&report, false).len(), 4);
+    app.handle_key(key(KeyCode::Down));
+    assert!(app.install.checks_selected && app.preflight_dialog);
+}
+
+#[test]
+fn preflight_gate_blocks_on_daemon_while_omitting_exempt_dns_conflict() {
+    use super::super::preflight::{GateState, PreflightState, blocking_items};
+    let _language = LanguageGuard::set(crate::i18n::Language::En);
+    let _territory = DaemonTerritory::new("gate-preflight-daemon-dns", false);
+    let report = dns_and_daemon_error_report();
+
+    let mut app = ConsoleApp::new();
+    app.menu_index = 1;
+    app.focus = Focus::Panel;
+    app.preflight.state = PreflightState::Complete(report.clone());
+    app.install.takeover_network = true;
+
+    assert_eq!(app.preflight_gate(), GateState::Dialog);
+    assert_eq!(
+        blocking_items(&report, true),
+        vec!["lkit daemon - run `lkit self install`"]
+    );
+    app.handle_key(key(KeyCode::Down));
+    assert!(app.preflight_dialog);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("Install blocked"));
+    assert!(content.contains("lkit daemon"));
+    assert!(
+        !content.contains("DNS port 53"),
+        "exempt port.dns conflict must not be listed as a blocker when takeover_network is true"
+    );
+}
