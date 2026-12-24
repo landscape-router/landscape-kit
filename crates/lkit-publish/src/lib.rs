@@ -386,7 +386,9 @@ fn validate_static_archive(path: &Path, version: &Version) -> Result<(), Publish
     let limit = std::cmp::min(compressed_size.saturating_mul(20), MAX_DECOMPRESSED_BYTES);
     let mut total_read = 0_u64;
     let mut has_index = false;
-    let mut output_paths = HashSet::new();
+    let mut files = HashSet::new();
+    let mut directories = HashSet::new();
+    let mut explicit_directories = HashSet::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|error| {
             PublishError::InvalidAsset(format!("version {version} invalid zip entry: {error}"))
@@ -427,17 +429,43 @@ fn validate_static_archive(path: &Path, version: &Version) -> Result<(), Publish
             )));
         }
         let normalized = parts.join("/");
-        if !output_paths.insert(normalized.clone()) {
+        for depth in 1..parts.len() {
+            let ancestor = parts[..depth].join("/");
+            if files.contains(&ancestor) {
+                return Err(PublishError::InvalidAsset(format!(
+                    "version {version} zip path {normalized} conflicts with file: {ancestor}"
+                )));
+            }
+            directories.insert(ancestor);
+        }
+        if entry.is_dir() {
+            if files.contains(&normalized) {
+                return Err(PublishError::InvalidAsset(format!(
+                    "version {version} zip directory conflicts with file: {normalized}"
+                )));
+            }
+            if !explicit_directories.insert(normalized.clone()) {
+                return Err(PublishError::InvalidAsset(format!(
+                    "version {version} zip contains duplicate path: {normalized}"
+                )));
+            }
+            directories.insert(normalized);
+            continue;
+        }
+        if files.contains(&normalized) {
             return Err(PublishError::InvalidAsset(format!(
                 "version {version} zip contains duplicate path: {normalized}"
             )));
         }
-        if entry.is_dir() {
-            continue;
+        if directories.contains(&normalized) {
+            return Err(PublishError::InvalidAsset(format!(
+                "version {version} zip file conflicts with directory: {normalized}"
+            )));
         }
         if normalized == "index.html" {
             has_index = true;
         }
+        files.insert(normalized);
         if entry.size() > limit.saturating_sub(total_read) {
             return Err(PublishError::InvalidAsset(format!(
                 "version {version} zip exceeds the decompressed size limit"
@@ -554,10 +582,14 @@ fn is_head_missing(error: &SdkError<HeadObjectError>) -> bool {
         .is_some_and(|response| response.status().as_u16() == 404)
 }
 
+fn is_conditional_write_conflict_status(status: u16) -> bool {
+    matches!(status, 409 | 412)
+}
+
 fn is_precondition_failed(error: &SdkError<PutObjectError>) -> bool {
     error
         .raw_response()
-        .is_some_and(|response| response.status().as_u16() == 412)
+        .is_some_and(|response| is_conditional_write_conflict_status(response.status().as_u16()))
 }
 
 fn s3_error<E: std::fmt::Debug>(operation: &str, error: E) -> PublishError {
@@ -635,40 +667,250 @@ pub enum PublishError {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aws_sdk_s3::config::http::HttpResponse;
+    use aws_sdk_s3::primitives::SdkBody;
 
     use super::*;
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "lkit-publish-test-{}-{}-{label}",
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
+        let archive = File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(archive);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, content) in entries {
+            match content {
+                Some(bytes) => {
+                    zip.start_file(*name, options).unwrap();
+                    zip.write_all(bytes).unwrap();
+                }
+                None => {
+                    zip.add_directory(*name, options).unwrap();
+                }
+            }
+        }
+        zip.finish().unwrap();
+    }
+
+    fn put_object_error_with_status(status: u16) -> SdkError<PutObjectError> {
+        let response = HttpResponse::new(status.try_into().unwrap(), SdkBody::empty());
+        SdkError::service_error(PutObjectError::unhandled("test response"), response)
+    }
+
     #[test]
     fn validates_publish_assets() {
-        let temp = std::env::temp_dir().join(format!("lkit-publish-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp);
-        std::fs::create_dir_all(temp.join("static")).unwrap();
+        let temp = TestDir::new("assets");
 
         for name in [WEBSERVER_X86_64, WEBSERVER_AARCH64] {
-            let file = File::create(temp.join(name)).unwrap();
+            let file = File::create(temp.path().join(name)).unwrap();
             let mut encoder = zstd::stream::write::Encoder::new(file, 1).unwrap();
             encoder.write_all(b"webserver").unwrap();
             encoder.finish().unwrap();
         }
 
-        let archive = File::create(temp.join(STATIC_ARCHIVE)).unwrap();
-        let mut zip = zip::ZipWriter::new(archive);
-        zip.start_file(
-            "static/index.html",
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        zip.write_all(b"index").unwrap();
-        zip.finish().unwrap();
+        write_test_zip(
+            &temp.path().join(STATIC_ARCHIVE),
+            &[("static/index.html", Some(b"index"))],
+        );
 
-        let assets = collect_assets(&temp, &Version::new(1, 2, 3)).unwrap();
+        let assets = collect_assets(temp.path(), &Version::new(1, 2, 3)).unwrap();
         assert_eq!(assets.iter().count(), 3);
-        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
     fn normalizes_public_repository_url() {
         let url = normalize_public_base_url("https://example.com/releases".into()).unwrap();
         assert_eq!(url.as_str(), "https://example.com/releases/");
+    }
+
+    #[test]
+    fn recognizes_conditional_write_conflict_statuses() {
+        assert!(is_conditional_write_conflict_status(409));
+        assert!(is_conditional_write_conflict_status(412));
+        assert!(!is_conditional_write_conflict_status(200));
+        assert!(!is_conditional_write_conflict_status(404));
+        assert!(!is_conditional_write_conflict_status(500));
+
+        assert!(is_precondition_failed(&put_object_error_with_status(409)));
+        assert!(is_precondition_failed(&put_object_error_with_status(412)));
+        assert!(!is_precondition_failed(&put_object_error_with_status(200)));
+        assert!(!is_precondition_failed(&put_object_error_with_status(404)));
+        assert!(!is_precondition_failed(&put_object_error_with_status(500)));
+    }
+
+    #[test]
+    fn accepts_static_archive_with_explicit_directory_and_child_file() {
+        let temp = TestDir::new("valid-dir-and-child");
+        let zip_path = temp.path().join(STATIC_ARCHIVE);
+        write_test_zip(
+            &zip_path,
+            &[
+                ("static/", None),
+                ("static/assets/", None),
+                ("static/assets/chunks/", None),
+                ("static/assets/app.js", Some(b"console.log(1);")),
+                ("static/assets/chunks/vendor.js", Some(b"console.log(2);")),
+                ("static/index.html", Some(b"<html></html>")),
+            ],
+        );
+
+        validate_static_archive(&zip_path, &Version::new(1, 2, 3)).unwrap();
+    }
+
+    #[test]
+    fn rejects_static_archive_file_then_child_collision() {
+        let temp = TestDir::new("file-then-child");
+        let zip_path = temp.path().join(STATIC_ARCHIVE);
+        write_test_zip(
+            &zip_path,
+            &[
+                ("static/index.html", Some(b"<html></html>")),
+                ("static/assets", Some(b"not a directory")),
+                ("static/assets/app.js", Some(b"console.log(1);")),
+            ],
+        );
+
+        let error = validate_static_archive(&zip_path, &Version::new(1, 2, 3)).unwrap_err();
+        assert!(
+            matches!(&error, PublishError::InvalidAsset(message) if !message.contains("missing static/index.html")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_static_archive_child_then_file_collision() {
+        let temp = TestDir::new("child-then-file");
+        let zip_path = temp.path().join(STATIC_ARCHIVE);
+        write_test_zip(
+            &zip_path,
+            &[
+                ("static/index.html", Some(b"<html></html>")),
+                ("static/assets/app.js", Some(b"console.log(1);")),
+                ("static/assets", Some(b"not a directory")),
+            ],
+        );
+
+        let error = validate_static_archive(&zip_path, &Version::new(1, 2, 3)).unwrap_err();
+        assert!(
+            matches!(&error, PublishError::InvalidAsset(message) if !message.contains("missing static/index.html")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_static_archive_file_and_directory_same_path_collisions() {
+        let temp = TestDir::new("file-dir-same-path");
+
+        let file_then_dir = temp.path().join("file-then-dir.zip");
+        write_test_zip(
+            &file_then_dir,
+            &[
+                ("static/index.html", Some(b"<html></html>")),
+                ("static/assets", Some(b"file")),
+                ("static/assets/", None),
+            ],
+        );
+        let error = validate_static_archive(&file_then_dir, &Version::new(1, 2, 3)).unwrap_err();
+        assert!(matches!(error, PublishError::InvalidAsset(_)));
+
+        let dir_then_file = temp.path().join("dir-then-file.zip");
+        write_test_zip(
+            &dir_then_file,
+            &[
+                ("static/index.html", Some(b"<html></html>")),
+                ("static/assets/", None),
+                ("static/assets", Some(b"file")),
+            ],
+        );
+        let error = validate_static_archive(&dir_then_file, &Version::new(1, 2, 3)).unwrap_err();
+        assert!(matches!(error, PublishError::InvalidAsset(_)));
+
+        let duplicate_dir = temp.path().join("duplicate-dir.zip");
+        write_test_zip(
+            &duplicate_dir,
+            &[
+                ("static/index.html", Some(b"<html></html>")),
+                ("static/assets/", None),
+                ("static/assets//", None),
+            ],
+        );
+        let error = validate_static_archive(&duplicate_dir, &Version::new(1, 2, 3)).unwrap_err();
+        assert!(matches!(error, PublishError::InvalidAsset(_)));
+
+        let duplicate_file = temp.path().join("duplicate-file.zip");
+        write_test_zip(
+            &duplicate_file,
+            &[
+                ("static/index.html", Some(b"<html></html>")),
+                ("static/assets/app.js", Some(b"first")),
+                ("static/assets//app.js", Some(b"second")),
+            ],
+        );
+        let error = validate_static_archive(&duplicate_file, &Version::new(1, 2, 3)).unwrap_err();
+        assert!(matches!(error, PublishError::InvalidAsset(_)));
+    }
+
+    #[test]
+    fn rejects_static_archive_file_and_child_directory_collisions() {
+        let temp = TestDir::new("file-child-dir");
+
+        let file_then_child_dir = temp.path().join("file-then-child-dir.zip");
+        write_test_zip(
+            &file_then_child_dir,
+            &[
+                ("static/index.html", Some(b"<html></html>")),
+                ("static/assets", Some(b"not a directory")),
+                ("static/assets/sub/", None),
+            ],
+        );
+        let error =
+            validate_static_archive(&file_then_child_dir, &Version::new(1, 2, 3)).unwrap_err();
+        assert!(
+            matches!(&error, PublishError::InvalidAsset(message) if !message.contains("missing static/index.html")),
+            "unexpected error: {error:?}"
+        );
+
+        let child_dir_then_file = temp.path().join("child-dir-then-file.zip");
+        write_test_zip(
+            &child_dir_then_file,
+            &[
+                ("static/index.html", Some(b"<html></html>")),
+                ("static/assets/sub/", None),
+                ("static/assets", Some(b"not a directory")),
+            ],
+        );
+        let error =
+            validate_static_archive(&child_dir_then_file, &Version::new(1, 2, 3)).unwrap_err();
+        assert!(
+            matches!(&error, PublishError::InvalidAsset(message) if !message.contains("missing static/index.html")),
+            "unexpected error: {error:?}"
+        );
     }
 }
