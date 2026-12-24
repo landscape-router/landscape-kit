@@ -84,20 +84,32 @@ Alpine 只接受 `--source official`，表示从当前配置的 apk 仓库安装
 
 | 家族 | 软件包管理器 | 安装方式 |
 | --- | --- | --- |
-| Debian、Ubuntu | apt | 写入 GPG key 到 `/etc/apt/keyrings/docker.gpg`、写 `/etc/apt/sources.list.d/docker.list`，`apt-get update` 后安装 `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin` |
-| Fedora、Rocky、AlmaLinux | dnf | 写 `/etc/yum.repos.d/docker-ce.repo`（baseurl 按家族与主版本号生成），安装同套 `docker-ce` 软件包 |
+| Debian、Ubuntu | apt | 先校验发行版代号与 CPU 架构，确保 `/etc/apt/keyrings` 为精确 `0755`（不篡改已有 `/etc/apt/sources.list.d` 权限），原子写入 `0644` GPG key 到 `/etc/apt/keyrings/docker.gpg` 与 `/etc/apt/sources.list.d/docker.list`，以 `DEBIAN_FRONTEND=noninteractive` 执行 `apt-get update` 后安装 `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin` |
+| Fedora、Rocky、AlmaLinux | dnf | 先校验主版本号，确保 `/etc/yum.repos.d` 存在（新建时 `0755`，已有目录保持原权限），原子写入 `0644` `/etc/yum.repos.d/docker-ce.repo`（Fedora 使用 `fedora` 路径；Rocky 与 AlmaLinux 在 `official` 官方源下分别使用 `rocky` 与 `alma` 专用路径，在第三方公共镜像下统一使用 `centos` 路径及主版本号），安装同套 `docker-ce` 软件包 |
 | Arch | pacman | 官方仓库直接安装 `docker docker-buildx docker-compose` |
 | Alpine | apk | 当前系统仓库安装 `docker docker-openrc docker-cli-buildx docker-cli-compose`，使用 OpenRC 启用并启动 Docker |
 
 不支持的其他发行版由发行版检测直接报错阻断；缺少 apt 代号或 dnf 主版本
-号、不支持的 CPU 架构（apt 家族）同样报错。
+号、不支持的 CPU 架构（apt 家族）在写入任何 keyring 或仓库文件前即报错阻断。写入
+`docker.gpg`、`docker.list` 或 `docker-ce.repo` 前以 `O_NOFOLLOW | O_NONBLOCK` 拒绝符号
+链接与 FIFO 等特殊文件，并将既有普通文件的完整内容与 `0o7777` 权限位落盘暂存备份；实际发布前
+再次核验各目标自快照后未被外部创建、替换或修改，新内容在临时文件描述符上设好 `0644` 权限与
+`fsync` 后再原子 `rename`（即使 `rename` 后的父目录同步失败也纳入回滚记录）。若发布中途出错、
+取消或随后的软件包刷新与安装失败，仅在磁盘当前文件仍与本次发布字节一致时移除新建文件或
+原子恢复暂存备份（若运行期间被管理员外部修改则保留外部修改并上报恢复失败；若恢复自身因
+`ENOSPC` 等错误失败则保留同目录暂存备份文件并将回滚错误一并附上）。后台捕获模式将子进程
+置于独立进程组（`setpgid(0, 0)`），为 APT 命令注入 `DEBIAN_FRONTEND=noninteractive` 与
+`-o Dpkg::Use-Pty=0`（防止 `dpkg` 分配独立伪终端而脱离进程组），关闭标准输入（`/dev/null`）
+并按有界批次并发排空标准输出与错误管道（错误输出保留上限 64 KiB）；取消安装时先向整个子进程组
+发送 `SIGTERM` 等待包管理器及 `dpkg` 等子辅助进程释放锁文件，超时后再向进程组升级发送 `SIGKILL`。
 
-Alpine 安装完成后执行 `rc-update add docker default` 与 `rc-service docker start`，
-随后最多探测 30 次 `docker info`（失败后间隔 500ms），等待 OpenRC 后台启动的 daemon
-就绪；等待支持取消，不把服务启动命令返回视为 daemon 已就绪。
-其他家族通过 `systemctl enable --now docker` 启用并启动服务（找不到 systemctl 时回退
-`service docker start`）。最后以 `docker info` 做最终验证：daemon 未就绪时报
-"服务未运行"错误，安装视为失败。包管理器、OpenRC 启用或启动失败时立即停止，不报告成功。
+安装完成后按当前主机运行的 init 系统启用并启动服务：`systemd` 执行
+`systemctl enable --now docker`，`SysVinit` 执行 `service docker start`，`OpenRC`
+（含 Alpine）执行 `rc-update add docker default` 与 `rc-service docker start`（未识别到
+运行态 init 的容器环境尝试 `systemctl`，缺失时回退 `service docker start`）。随后最多探测
+30 次 `docker info`（失败后间隔 500ms，轮询期间响应取消），等待后台启动的 daemon 就绪；
+超时仍未就绪时报"服务未运行"错误，安装视为失败。包管理器或服务启动命令失败时立即停止，
+不报告成功。
 
 ## 权限与确认
 

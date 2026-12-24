@@ -17,24 +17,67 @@ fn normalized_parent(path: &Path) -> Option<&Path> {
     }
 }
 
+/// 原子写入的失败阶段：区分 `rename()` 替换目标路径前后的错误，供回滚逻辑判断目标文件是否已被改写。
+#[derive(Debug)]
+pub(crate) enum AtomicWriteError {
+    /// `rename()` 尚未执行或执行失败：目标路径仍保持调用前状态。
+    BeforeReplace(MirrorError),
+    /// `rename()` 已成功替换目标路径，但随后的父目录 `sync_all()` 失败。
+    AfterReplaceSync(std::io::Error),
+}
+
+impl AtomicWriteError {
+    pub(crate) fn into_mirror_error(self) -> MirrorError {
+        match self {
+            Self::BeforeReplace(error) => error,
+            Self::AfterReplaceSync(error) => MirrorError::Io(error),
+        }
+    }
+}
+
 /// 原子写入：同目录唯一临时文件 + 显式权限设置 + fsync + rename + 父目录 fsync。
 pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), MirrorError> {
+    write_atomic_with_stage(path, content).map_err(AtomicWriteError::into_mirror_error)
+}
+
+/// 同 [`write_atomic`]，保留替换前（`BeforeReplace`）与替换后目录同步（`AfterReplaceSync`）错误阶段。
+pub(crate) fn write_atomic_with_stage(path: &Path, content: &str) -> Result<(), AtomicWriteError> {
     #[cfg(all(test, feature = "test-support"))]
+    check_test_write_blocker(path)?;
+    let mode = fs::metadata(path)
+        .map(|metadata| metadata.permissions().mode() & 0o7777)
+        .unwrap_or(0o644);
+    write_atomic_bytes_with_stage(path, content.as_bytes(), mode)
+}
+
+/// 仅在目标路径尚不存在时以 `0644` 原子发布新文件（使用 `RENAME_NOREPLACE`，不支持时回退 `hard_link`）：
+/// 若目标已被外部并发创建（含普通文件、存活/悬空符号链接、FIFO、目录），以 `BeforeReplace(AlreadyExists)`
+/// 失败并清理临时文件，绝不覆盖外部既有条目。
+pub(crate) fn write_atomic_new_with_stage(
+    path: &Path,
+    content: &str,
+) -> Result<(), AtomicWriteError> {
+    #[cfg(all(test, feature = "test-support"))]
+    check_test_write_blocker(path)?;
+    write_atomic_bytes_core(path, content.as_bytes(), 0o644, false, None)
+}
+
+#[cfg(all(test, feature = "test-support"))]
+fn check_test_write_blocker(path: &Path) -> Result<(), AtomicWriteError> {
     if let Some(parent) = normalized_parent(path)
         && parent
             .join(format!(".lkit-mirror-{}.tmp", std::process::id()))
             .exists()
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "test write blocker present",
-        )
-        .into());
+        return Err(AtomicWriteError::BeforeReplace(
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "test write blocker present",
+            )
+            .into(),
+        ));
     }
-    let mode = fs::metadata(path)
-        .map(|metadata| metadata.permissions().mode() & 0o7777)
-        .unwrap_or(0o644);
-    write_atomic_bytes(path, content.as_bytes(), mode)
+    Ok(())
 }
 
 /// 按指定权限位原子写入字节内容；任何失败都会清理刚创建的临时文件。
@@ -43,12 +86,134 @@ pub(crate) fn write_atomic_bytes(
     content: &[u8],
     mode: u32,
 ) -> Result<(), MirrorError> {
+    write_atomic_bytes_with_stage(path, content, mode).map_err(AtomicWriteError::into_mirror_error)
+}
+
+/// 按指定权限位原子写入字节内容，区分 `rename()` 前后的错误阶段。
+pub(crate) fn write_atomic_bytes_with_stage(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+) -> Result<(), AtomicWriteError> {
+    write_atomic_bytes_with_stage_and_fault(path, content, mode, None)
+}
+
+fn sync_opened_parent_dir(
+    #[allow(unused_variables)] parent: &Path,
+    parent_dir: &fs::File,
+) -> std::io::Result<()> {
+    #[cfg(all(test, feature = "test-support"))]
+    {
+        let post_rename_sentinel = parent.join(format!(
+            ".lkit-mirror-post-rename-fail-once-{}.tmp",
+            std::process::id()
+        ));
+        if post_rename_sentinel.exists() {
+            let _ = fs::remove_file(&post_rename_sentinel);
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+        let persistent_sync_sentinel = parent.join(format!(
+            ".lkit-mirror-dir-sync-fail-{}.tmp",
+            std::process::id()
+        ));
+        if persistent_sync_sentinel.exists() {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+    }
+    parent_dir.sync_all()
+}
+
+/// 打开并同步 `path` 所在父目录，用于文件删除（unlink）等目录项变更后的持久化确认。
+pub(crate) fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let parent = normalized_parent(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("no parent directory for {}", path.display()),
+        )
+    })?;
+    let parent_dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent)?;
+    sync_opened_parent_dir(parent, &parent_dir)
+}
+
+#[cfg(target_os = "linux")]
+fn path_to_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path contains interior NUL byte: {}", path.display()),
+        )
+    })
+}
+
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        const RENAME_NOREPLACE: libc::c_uint = 1;
+        let from_c = path_to_cstring(from)?;
+        let to_c = path_to_cstring(to)?;
+        // SAFETY: `from_c` 与 `to_c` 为有效 NUL 结尾路径字符串，在系统调用期间保持借用有效。
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                libc::AT_FDCWD,
+                to_c.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        ) {
+            return Err(err);
+        }
+    }
+    // 文件系统不支持 `RENAME_NOREPLACE` 时回退到 POSIX `hard_link` + `remove_file`：
+    // 目标路径上已存在任何目录项（含悬空符号链接、FIFO、目录）都会原子返回 `AlreadyExists`。
+    fs::hard_link(from, to)?;
+    let _ = fs::remove_file(from);
+    Ok(())
+}
+
+pub(crate) fn write_atomic_bytes_with_stage_and_fault(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    post_rename_sync_errno: Option<i32>,
+) -> Result<(), AtomicWriteError> {
+    write_atomic_bytes_core(path, content, mode, true, post_rename_sync_errno)
+}
+
+fn write_atomic_bytes_core(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    replace_existing: bool,
+    post_rename_sync_errno: Option<i32>,
+) -> Result<(), AtomicWriteError> {
     use std::io::Write;
 
     let mode = mode & 0o7777;
     let parent = normalized_parent(path).ok_or_else(|| {
-        MirrorError::Message(format!("no parent directory for {}", path.display()))
+        AtomicWriteError::BeforeReplace(MirrorError::Message(format!(
+            "no parent directory for {}",
+            path.display()
+        )))
     })?;
+    let parent_dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent)
+        .map_err(|error| AtomicWriteError::BeforeReplace(error.into()))?;
     let temp = parent.join(format!(
         ".lkit-mirror-{}-{}.tmp",
         std::process::id(),
@@ -56,26 +221,49 @@ pub(crate) fn write_atomic_bytes(
     ));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true).mode(0o600);
-    let mut file = options.open(&temp)?;
-    let write_and_rename = (|| -> Result<(), MirrorError> {
+    let mut file = options
+        .open(&temp)
+        .map_err(|error| AtomicWriteError::BeforeReplace(error.into()))?;
+    let write_and_publish = (|| -> Result<(), MirrorError> {
         file.write_all(content)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)?;
+        if replace_existing {
+            fs::rename(&temp, path)?;
+        } else {
+            rename_noreplace(&temp, path)?;
+        }
         Ok(())
     })();
-    if let Err(error) = write_and_rename {
+    if let Err(error) = write_and_publish {
         let _ = fs::remove_file(&temp);
-        return Err(error);
+        return Err(AtomicWriteError::BeforeReplace(error));
     }
-    fs::File::open(parent)?.sync_all()?;
+    if let Some(errno) = post_rename_sync_errno {
+        return Err(AtomicWriteError::AfterReplaceSync(
+            std::io::Error::from_raw_os_error(errno),
+        ));
+    }
+    sync_opened_parent_dir(parent, &parent_dir).map_err(AtomicWriteError::AfterReplaceSync)?;
     Ok(())
 }
 
 /// 把备份目录中的文件按相对路径原子写回 `target_root`，保留原文件权限位与存活符号链接。
 pub(crate) fn restore_files(dir: &Path, target_root: &Path) -> Result<(), MirrorError> {
+    restore_files_excluding(dir, target_root, None)
+}
+
+/// 同 [`restore_files`]，可跳过指定的单个备份条目（用于保留尚未完成目录同步确认的新建文件占位记录）。
+pub(crate) fn restore_files_excluding(
+    dir: &Path,
+    target_root: &Path,
+    exclude_backup_entry: Option<&Path>,
+) -> Result<(), MirrorError> {
     for entry in walk_files(dir)? {
+        if exclude_backup_entry.is_some_and(|excluded| entry == excluded) {
+            continue;
+        }
         let relative = entry.strip_prefix(dir).unwrap_or(&entry);
         let target = target_root.join(relative);
         if let Some(parent) = target.parent() {
@@ -387,5 +575,53 @@ mod tests {
         let _ = fs::remove_dir_all(&backup);
         let _ = fs::remove_dir_all(&target);
         let _ = fs::remove_dir_all(&external);
+    }
+
+    #[test]
+    fn write_atomic_new_creates_missing_file_and_refuses_existing_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("write-atomic-new");
+        let created = dir.join("lkit-mirror.list");
+        write_atomic_new_with_stage(&created, "synthesized\n").unwrap();
+        assert_eq!(fs::read_to_string(&created).unwrap(), "synthesized\n");
+        assert_eq!(
+            fs::metadata(&created).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+
+        // Existing regular file must fail with BeforeReplace(AlreadyExists) without overwriting.
+        fs::set_permissions(&created, fs::Permissions::from_mode(0o640)).unwrap();
+        match write_atomic_new_with_stage(&created, "overwrite-attempt\n") {
+            Err(AtomicWriteError::BeforeReplace(MirrorError::Io(err))) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            }
+            other => panic!("expected BeforeReplace(AlreadyExists), got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&created).unwrap(), "synthesized\n");
+        assert_eq!(
+            fs::metadata(&created).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+
+        // Dangling symlink at destination must also fail with BeforeReplace(AlreadyExists).
+        let dangling = dir.join("dangling.list");
+        symlink(dir.join("missing-target"), &dangling).unwrap();
+        match write_atomic_new_with_stage(&dangling, "overwrite-dangling\n") {
+            Err(AtomicWriteError::BeforeReplace(MirrorError::Io(err))) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            }
+            other => {
+                panic!("expected BeforeReplace(AlreadyExists) on dangling symlink, got {other:?}")
+            }
+        }
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!has_mirror_temp_files(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

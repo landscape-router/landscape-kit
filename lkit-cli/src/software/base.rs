@@ -2,11 +2,9 @@
 mod alpine_tests;
 
 use std::fs::Metadata;
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
 
 use clap::ValueEnum;
 
@@ -355,103 +353,14 @@ pub(crate) fn install(
     // apt 基础镜像可能没有包列表:先刷新一次,否则 `apt-get install` 会报
     // "Unable to locate package"。dnf/yum/zypper 安装时会自动刷新元数据。
     if manager == PackageManager::Apt {
-        run_command("apt-get", &["update", "-y"], stream, cancel)?;
+        super::run_command("apt-get", &["update", "-y"], stream, cancel)?;
     }
-    run_command(
+    super::run_command(
         manager.command(),
         &install_args(&missing, manager),
         stream,
         cancel,
     )
-}
-
-/// 运行包管理器命令。`stream` 为 true 时继承 stdio 并透出原始输出;
-/// 否则捕获输出,仅在失败时把 stderr 并入错误信息。
-/// `cancel` 置位时正在运行的命令会被 SIGTERM 终止并返回取消错误;
-/// 子进程设置 PDEATHSIG,父进程(lkit)退出时自动终止,避免 Ctrl+C 后残留。
-fn run_command(
-    program: &str,
-    args: &[&str],
-    stream: bool,
-    cancel: &AtomicBool,
-) -> Result<(), SoftwareError> {
-    let mut command = std::process::Command::new(program);
-    command.args(args);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: pre_exec 在 fork 后 exec 前运行;仅设置 PDEATHSIG,
-        // 不触碰进程状态,不调用异步不安全函数。
-        unsafe {
-            command.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
-        }
-    }
-    if stream {
-        let status = command.status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(SoftwareError::Message(format!(
-                "{program} exited with status {status}"
-            )))
-        }
-    } else {
-        run_captured(command, program, cancel)
-    }
-}
-
-/// 捕获输出运行命令,轮询取消标志;取消时终止子进程并返回取消错误。
-fn run_captured(
-    mut command: std::process::Command,
-    program: &str,
-    cancel: &AtomicBool,
-) -> Result<(), SoftwareError> {
-    use std::os::unix::process::ExitStatusExt;
-    let mut child = command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SoftwareError::Message(crate::tr!(
-                crate::keys::SOFTWARE_CANCELLED
-            )));
-        }
-        match child.try_wait()? {
-            Some(status) => {
-                let mut out = Vec::new();
-                let mut err = Vec::new();
-                if let Some(pipe) = stdout.as_mut() {
-                    let _ = pipe.read_to_end(&mut out);
-                }
-                if let Some(pipe) = stderr.as_mut() {
-                    let _ = pipe.read_to_end(&mut err);
-                }
-                if status.success() {
-                    return Ok(());
-                }
-                let stderr = String::from_utf8_lossy(&err);
-                let stderr = stderr.trim();
-                let _ = out;
-                return Err(SoftwareError::Message(if stderr.is_empty() {
-                    format!(
-                        "{program} exited with status {}",
-                        status.signal().unwrap_or(0)
-                    )
-                } else {
-                    format!("{program}: {stderr}")
-                }));
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
 }
 
 #[cfg(test)]
