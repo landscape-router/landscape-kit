@@ -1,10 +1,12 @@
 use crate::daemon_operations::timeline::Step;
 use crate::workflows::operation_control as control;
+use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use super::plan::InstallError;
 use super::repository::download::{
@@ -19,6 +21,28 @@ pub(crate) const STATIC_DIR: &str = "static";
 pub(crate) struct BuiltRelease {
     pub webserver_sha256: String,
     pub webserver_size: u64,
+}
+
+struct StagingDirCleanup {
+    path: Option<PathBuf>,
+}
+
+impl StagingDirCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagingDirCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
 }
 
 pub(crate) async fn build_release(
@@ -36,33 +60,84 @@ pub(crate) async fn build_release(
         crate::frontend::apply_frontend(version, &final_path).await?;
         return Ok(built);
     }
-    let tmp = releases_dir.join(format!(".install-{version}.tmp"));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let built = match build_release_inner(release, &tmp).await {
-        Ok(built) => built,
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return Err(error);
-        }
-    };
+    let tmp = releases_dir.join(format!(
+        ".install-{version}-{}-{}.tmp",
+        std::process::id(),
+        Uuid::now_v7()
+    ));
+    std::fs::create_dir(&tmp).map_err(InstallError::Io)?;
+    let mut tmp_cleanup = StagingDirCleanup::new(tmp.clone());
+    let built = build_release_inner(release, &tmp).await?;
     control::step(Step::PreparingFrontend);
-    if let Err(error) = crate::frontend::apply_frontend(version, &tmp).await {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(error);
-    }
-    std::fs::rename(&tmp, &final_path).map_err(|error| {
-        let _ = std::fs::remove_dir_all(&tmp);
-        InstallError::Io(error)
-    })?;
+    crate::frontend::apply_frontend(version, &tmp).await?;
+    std::fs::rename(&tmp, &final_path).map_err(InstallError::Io)?;
+    tmp_cleanup.disarm();
     Ok(built)
+}
+
+fn is_missing_or_not_dir(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || error.kind() == std::io::ErrorKind::NotADirectory
+        || error.raw_os_error() == Some(libc::ENOTDIR)
+}
+
+fn require_real_dir(path: &Path, version: &semver::Version) -> Result<(), InstallError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(InstallError::ReleaseExists(version.to_string())),
+        Err(error) if is_missing_or_not_dir(&error) => {
+            Err(InstallError::ReleaseExists(version.to_string()))
+        }
+        Err(error) => Err(InstallError::Io(error)),
+    }
+}
+
+fn require_real_file(path: &Path, version: &semver::Version) -> Result<(), InstallError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(()),
+        Ok(_) => Err(InstallError::ReleaseExists(version.to_string())),
+        Err(error) if is_missing_or_not_dir(&error) => {
+            Err(InstallError::ReleaseExists(version.to_string()))
+        }
+        Err(error) => Err(InstallError::Io(error)),
+    }
+}
+
+fn hash_regular_file(
+    path: &Path,
+    version: &semver::Version,
+) -> Result<(String, u64), InstallError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| {
+            if is_missing_or_not_dir(&error)
+                || error.kind() == std::io::ErrorKind::IsADirectory
+                || error.raw_os_error() == Some(libc::ELOOP)
+            {
+                InstallError::ReleaseExists(version.to_string())
+            } else {
+                InstallError::Io(error)
+            }
+        })?;
+    if !file
+        .metadata()
+        .map_err(InstallError::Io)?
+        .file_type()
+        .is_file()
+    {
+        return Err(InstallError::ReleaseExists(version.to_string()));
+    }
+    hash_reader(file)
 }
 
 /// 目标版本目录已存在时,校验其内容与 manifest 一致,可信则直接复用、跳过下载。
 /// 校验规则与 `docs/repository.md` 的“下载与发布目录”一致:
 /// 目录必须是真实目录(非符号链接);后端二进制、`static.zip` 与 `static/index.html`
-/// 齐全;`static.zip` 大小和摘要必须与 manifest 一致;后端为 Identity 编码时
-/// 二进制摘要也必须与 manifest 一致(Zstd 传输编码的 manifest 摘要是压缩产物,
-/// 无法从解压后的二进制反推,只做存在性校验)。不可信或残缺目录返回
+/// 齐全且均为真实文件/目录;`static.zip` 大小和摘要必须与 manifest 一致;后端为
+/// Identity 编码时二进制摘要也必须与 manifest 一致(Zstd 传输编码的 manifest 摘要
+/// 是压缩产物,无法从解压后的二进制反推,只做存在性校验)。不可信或残缺目录返回
 /// `ReleaseExists`,不删除、不隔离、不覆盖。
 pub(crate) fn reuse_existing_release(
     final_path: &Path,
@@ -79,18 +154,17 @@ pub(crate) fn reuse_existing_release(
     let binary = final_path.join(WEBSERVER_BINARY);
     let static_dir = final_path.join(STATIC_DIR);
     let static_zip = final_path.join("static.zip");
-    if !binary.is_file() || !static_dir.is_dir() || !static_dir.join("index.html").is_file() {
-        return Err(InstallError::ReleaseExists(release.version.to_string()));
-    }
-    if !static_zip.is_file() {
-        return Err(InstallError::ReleaseExists(release.version.to_string()));
-    }
-    let (static_sha, static_size) = hash_file(&static_zip)?;
+    require_real_file(&binary, &release.version)?;
+    require_real_dir(&static_dir, &release.version)?;
+    require_real_file(&static_dir.join("index.html"), &release.version)?;
+    require_real_file(&static_zip, &release.version)?;
+
+    let (static_sha, static_size) = hash_regular_file(&static_zip, &release.version)?;
     let archive = &release.assets.static_archive;
     if static_sha != archive.sha256 || static_size != archive.size {
         return Err(InstallError::ReleaseExists(release.version.to_string()));
     }
-    let (webserver_sha256, webserver_size) = hash_file(&binary)?;
+    let (webserver_sha256, webserver_size) = hash_regular_file(&binary, &release.version)?;
     let webserver = &release.assets.webserver;
     if webserver.encoding == AssetEncoding::Identity
         && (webserver_sha256 != webserver.sha256 || webserver_size != webserver.size)
@@ -104,7 +178,6 @@ pub(crate) fn reuse_existing_release(
 }
 
 async fn build_release_inner(release: &Release, tmp: &Path) -> Result<BuiltRelease, InstallError> {
-    std::fs::create_dir_all(tmp).map_err(InstallError::Io)?;
     let built = fetch_webserver_asset(release, tmp).await?;
     fetch_static_asset(release, tmp).await?;
     Ok(built)
@@ -132,12 +205,16 @@ pub(crate) async fn fetch_webserver_asset(
     let webserver_binary = target_dir.join(WEBSERVER_BINARY);
     match webserver.encoding {
         AssetEncoding::Zstd => {
-            decompress_zstd(
+            if let Err(error) = decompress_zstd(
                 &release.version,
                 &webserver_raw,
                 &webserver_binary,
                 MAX_DECOMPRESSED_BYTES,
-            )?;
+            ) {
+                let _ = std::fs::remove_file(&webserver_raw);
+                return Err(error.into());
+            }
+            std::fs::remove_file(&webserver_raw).map_err(InstallError::Io)?;
         }
         AssetEncoding::Identity => {
             std::fs::rename(&webserver_raw, &webserver_binary).map_err(InstallError::Io)?;
@@ -184,6 +261,10 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), InstallError> {
 
 pub(crate) fn hash_file(path: &Path) -> Result<(String, u64), InstallError> {
     let file = std::fs::File::open(path).map_err(InstallError::Io)?;
+    hash_reader(file)
+}
+
+fn hash_reader(file: std::fs::File) -> Result<(String, u64), InstallError> {
     let mut reader = std::io::BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -226,9 +307,11 @@ mod tests {
     }
 
     fn temp_root(name: &str) -> (InstallRoot, crate::deployment::layout::TerritoryOverride) {
-        let root =
-            std::env::temp_dir().join(format!("lkit-artifacts-test-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = std::env::temp_dir().join(format!(
+            "lkit-artifacts-test-{name}-{}-{}",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         let territory = root.join("territory");
         std::fs::create_dir_all(&territory).unwrap();
@@ -271,6 +354,13 @@ mod tests {
         std::fs::write(static_dir.join("index.html"), b"<html></html>").unwrap();
     }
 
+    fn has_install_staging_dirs(releases_dir: &Path) -> bool {
+        std::fs::read_dir(releases_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".install-"))
+    }
+
     #[tokio::test]
     async fn reuses_trusted_existing_release_without_downloading() {
         let (root, _guard) = temp_root("reuse-trusted");
@@ -296,7 +386,7 @@ mod tests {
             std::fs::read(final_dir.join(WEBSERVER_BINARY)).unwrap(),
             BINARY
         );
-        assert!(!root.canonical.join("releases/.install-1.2.3.tmp").exists());
+        assert!(!has_install_staging_dirs(&root.canonical.join("releases")));
         let _ = std::fs::remove_dir_all(&root.install_root);
     }
 
@@ -373,6 +463,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root.install_root);
     }
 
+    #[test]
+    fn reuse_existing_release_rejects_symlinked_required_entries() {
+        let rel = release(
+            asset("https://example.com/landscape-webserver", BINARY),
+            asset("https://example.com/static.zip", STATIC_ZIP),
+        );
+
+        // 1. Symlinked landscape-webserver
+        {
+            let (root, _guard) = temp_root("reuse-symlink-binary");
+            let final_dir = root.canonical.join("releases/1.2.3");
+            write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+            let outside = root.canonical.join("outside-binary");
+            std::fs::write(&outside, BINARY).unwrap();
+            std::fs::remove_file(final_dir.join(WEBSERVER_BINARY)).unwrap();
+            std::os::unix::fs::symlink(&outside, final_dir.join(WEBSERVER_BINARY)).unwrap();
+            assert!(matches!(
+                reuse_existing_release(&final_dir, &rel),
+                Err(InstallError::ReleaseExists(_))
+            ));
+            let _ = std::fs::remove_dir_all(&root.install_root);
+        }
+
+        // 2. Symlinked static directory
+        {
+            let (root, _guard) = temp_root("reuse-symlink-static-dir");
+            let final_dir = root.canonical.join("releases/1.2.3");
+            write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+            let outside_static = root.canonical.join("outside-static");
+            std::fs::create_dir_all(&outside_static).unwrap();
+            std::fs::write(outside_static.join("index.html"), b"<html></html>").unwrap();
+            std::fs::remove_dir_all(final_dir.join(STATIC_DIR)).unwrap();
+            std::os::unix::fs::symlink(&outside_static, final_dir.join(STATIC_DIR)).unwrap();
+            assert!(matches!(
+                reuse_existing_release(&final_dir, &rel),
+                Err(InstallError::ReleaseExists(_))
+            ));
+            let _ = std::fs::remove_dir_all(&root.install_root);
+        }
+
+        // 3. Symlinked static/index.html
+        {
+            let (root, _guard) = temp_root("reuse-symlink-index");
+            let final_dir = root.canonical.join("releases/1.2.3");
+            write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+            let outside_index = root.canonical.join("outside-index.html");
+            std::fs::write(&outside_index, b"<html></html>").unwrap();
+            std::fs::remove_file(final_dir.join(STATIC_DIR).join("index.html")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside_index,
+                final_dir.join(STATIC_DIR).join("index.html"),
+            )
+            .unwrap();
+            assert!(matches!(
+                reuse_existing_release(&final_dir, &rel),
+                Err(InstallError::ReleaseExists(_))
+            ));
+            let _ = std::fs::remove_dir_all(&root.install_root);
+        }
+
+        // 4. Symlinked static.zip
+        {
+            let (root, _guard) = temp_root("reuse-symlink-static-zip");
+            let final_dir = root.canonical.join("releases/1.2.3");
+            write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+            let outside_zip = root.canonical.join("outside-static.zip");
+            std::fs::write(&outside_zip, STATIC_ZIP).unwrap();
+            std::fs::remove_file(final_dir.join("static.zip")).unwrap();
+            std::os::unix::fs::symlink(&outside_zip, final_dir.join("static.zip")).unwrap();
+            assert!(matches!(
+                reuse_existing_release(&final_dir, &rel),
+                Err(InstallError::ReleaseExists(_))
+            ));
+            let _ = std::fs::remove_dir_all(&root.install_root);
+        }
+    }
+
     #[tokio::test]
     async fn blocks_incomplete_existing_release_directory() {
         let (root, _guard) = temp_root("reuse-incomplete");
@@ -442,7 +609,155 @@ mod tests {
                 .join("releases/1.2.3/static/index.html")
                 .is_file()
         );
-        assert!(!root.canonical.join("releases/.install-1.2.3.tmp").exists());
+        assert!(!has_install_staging_dirs(&root.canonical.join("releases")));
+        let _ = std::fs::remove_dir_all(&root.install_root);
+    }
+
+    #[tokio::test]
+    async fn build_release_zstd_removes_download_artifact_and_staging_dirs() {
+        use std::collections::HashMap;
+        use std::io::Write;
+
+        use crate::release::repository::test_server::{TestResponse, TestServer};
+
+        let compressed_binary = zstd::stream::encode_all(std::io::Cursor::new(BINARY), 1).unwrap();
+        let static_zip = {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("static/index.html", options).unwrap();
+            writer.write_all(b"<h1>hello</h1>").unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+        let files = HashMap::from([
+            (
+                "/landscape-webserver.zst".to_string(),
+                compressed_binary.clone(),
+            ),
+            ("/static.zip".to_string(), static_zip.clone()),
+        ]);
+        let server = TestServer::start(move |path| match files.get(path) {
+            Some(body) => TestResponse::ok(body.clone()),
+            None => TestResponse::status(404, "Not Found", Vec::new()),
+        });
+        let (compressed_sha, compressed_size) = sha256_bytes(&compressed_binary);
+        let (binary_sha, binary_size) = sha256_bytes(BINARY);
+        let (static_sha, static_size) = sha256_bytes(&static_zip);
+        let release = release(
+            Asset::checked(
+                Url::parse(&format!("{}/landscape-webserver.zst", server.base)).unwrap(),
+                compressed_sha,
+                compressed_size,
+                AssetEncoding::Zstd,
+            )
+            .unwrap(),
+            Asset::checked(
+                Url::parse(&format!("{}/static.zip", server.base)).unwrap(),
+                static_sha,
+                static_size,
+                AssetEncoding::Identity,
+            )
+            .unwrap(),
+        );
+        let (root, _guard) = temp_root("zstd-cleanup");
+        let built = build_release(&root, &release).await.unwrap();
+        assert_eq!(built.webserver_sha256, binary_sha);
+        assert_eq!(built.webserver_size, binary_size);
+        let final_dir = root.canonical.join("releases/1.2.3");
+        assert_eq!(
+            std::fs::read(final_dir.join(WEBSERVER_BINARY)).unwrap(),
+            BINARY
+        );
+        assert!(
+            !final_dir.join("webserver.download").exists(),
+            "zstd download artifact must not remain in final release directory"
+        );
+        assert!(!has_install_staging_dirs(&root.canonical.join("releases")));
+        let _ = std::fs::remove_dir_all(&root.install_root);
+    }
+
+    #[tokio::test]
+    async fn fetch_webserver_asset_cleans_up_raw_download_on_decompress_failure() {
+        use std::collections::HashMap;
+
+        use crate::release::repository::RepositoryError;
+        use crate::release::repository::test_server::{TestResponse, TestServer};
+
+        let corrupt_zstd = b"not-a-valid-zstd-frame".to_vec();
+        let files = HashMap::from([("/landscape-webserver.zst".to_string(), corrupt_zstd.clone())]);
+        let server = TestServer::start(move |path| match files.get(path) {
+            Some(body) => TestResponse::ok(body.clone()),
+            None => TestResponse::status(404, "Not Found", Vec::new()),
+        });
+        let (corrupt_sha, corrupt_size) = sha256_bytes(&corrupt_zstd);
+        let release = release(
+            Asset::checked(
+                Url::parse(&format!("{}/landscape-webserver.zst", server.base)).unwrap(),
+                corrupt_sha,
+                corrupt_size,
+                AssetEncoding::Zstd,
+            )
+            .unwrap(),
+            asset("https://example.com/static.zip", STATIC_ZIP),
+        );
+        let (root, _guard) = temp_root("zstd-fail-cleanup");
+        let target_dir = root.canonical.join("stage");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let error = fetch_webserver_asset(&release, &target_dir)
+            .await
+            .err()
+            .expect("corrupt zstd download must fail decompression");
+        assert!(matches!(
+            error,
+            InstallError::Repository(RepositoryError::Decompress { .. })
+        ));
+        assert!(!target_dir.join("webserver.download").exists());
+        assert!(!target_dir.join(WEBSERVER_BINARY).exists());
+        let _ = std::fs::remove_dir_all(&root.install_root);
+    }
+
+    #[tokio::test]
+    async fn build_release_cleans_up_staging_dir_on_download_failure() {
+        use std::collections::HashMap;
+
+        use crate::release::repository::test_server::{TestResponse, TestServer};
+
+        // Webserver download succeeds into the staging dir, then static.zip returns 404.
+        let files = HashMap::from([("/landscape-webserver".to_string(), BINARY.to_vec())]);
+        let server = TestServer::start(move |path| match files.get(path) {
+            Some(body) => TestResponse::ok(body.clone()),
+            None => TestResponse::status(404, "Not Found", Vec::new()),
+        });
+        let (binary_sha, binary_size) = sha256_bytes(BINARY);
+        let (static_sha, static_size) = sha256_bytes(STATIC_ZIP);
+        let release = release(
+            Asset::checked(
+                Url::parse(&format!("{}/landscape-webserver", server.base)).unwrap(),
+                binary_sha,
+                binary_size,
+                AssetEncoding::Identity,
+            )
+            .unwrap(),
+            Asset::checked(
+                Url::parse(&format!("{}/static.zip", server.base)).unwrap(),
+                static_sha,
+                static_size,
+                AssetEncoding::Identity,
+            )
+            .unwrap(),
+        );
+        let (root, _guard) = temp_root("staging-fail-cleanup");
+        let error = build_release(&root, &release)
+            .await
+            .err()
+            .expect("missing static.zip must fail build_release");
+        assert!(matches!(error, InstallError::Repository(_)));
+        let releases_dir = root.canonical.join("releases");
+        assert!(!releases_dir.join("1.2.3").exists());
+        assert!(
+            !has_install_staging_dirs(&releases_dir),
+            "failed build_release must remove randomized .install-* staging directories"
+        );
         let _ = std::fs::remove_dir_all(&root.install_root);
     }
 }
