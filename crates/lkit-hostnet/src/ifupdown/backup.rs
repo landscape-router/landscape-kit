@@ -142,35 +142,54 @@ pub(crate) fn restore_if_unchanged(
     }
 
     let mut pending = Vec::new();
-    let mut conflict = None;
+    let mut first_error = None;
     for ((file, original), edit) in restore_files.iter().zip(&plan.edits) {
-        let metadata = edit::capture_metadata(&edit.path)?;
-        let current = std::fs::read(&edit.path).map_err(|source| HostNetError::UnreadableFile {
-            path: edit.path.clone(),
-            source,
-        })?;
+        let metadata = match edit::capture_metadata(&edit.path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+        };
+        let current = match std::fs::read(&edit.path) {
+            Ok(current) => current,
+            Err(source) => {
+                if first_error.is_none() {
+                    first_error = Some(HostNetError::UnreadableFile {
+                        path: edit.path.clone(),
+                        source,
+                    });
+                }
+                continue;
+            }
+        };
         if metadata == edit.metadata && current == edit.original_content {
             continue;
         }
         if metadata == edit.metadata && current == edit.content.as_bytes() {
             pending.push((file.original.clone(), original.clone(), edit.clone()));
-        } else if conflict.is_none() {
-            conflict = Some(HostNetError::ConcurrentModification {
+        } else if first_error.is_none() {
+            first_error = Some(HostNetError::ConcurrentModification {
                 path: edit.path.clone(),
             });
         }
     }
 
     for (path, original, edit) in pending {
-        edit::write_atomic_checked(
+        if let Err(error) = edit::write_atomic_checked(
             &path,
             &original,
             Some(&edit.metadata),
             Some((edit.content.as_bytes(), &edit.metadata)),
-        )?;
+        ) && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
     }
 
-    match conflict {
+    match first_error {
         Some(error) => Err(error),
         None => Ok(()),
     }
@@ -396,21 +415,202 @@ mod tests {
 
     #[test]
     fn guarded_restore_reverts_safe_files_and_preserves_conflicts() {
-        let dir = temp_dir("guarded-partial");
-        let first = dir.join("interfaces");
-        let second = dir.join("fragment");
+        for (name, first_is_conflict) in [
+            ("guarded-partial-a-conflict", true),
+            ("guarded-partial-b-conflict", false),
+        ] {
+            let dir = temp_dir(name);
+            let first = dir.join("interfaces");
+            let second = dir.join("fragment");
+            std::fs::write(&first, b"first original\n").unwrap();
+            std::fs::write(&second, b"second original\n").unwrap();
+            let mut plan = plan_for(&first, "first edited\n");
+            plan.edits
+                .extend(plan_for(&second, "second edited\n").edits);
+            let manifest = backup(&plan, &dir.join("backup")).unwrap();
+
+            if first_is_conflict {
+                std::fs::write(&first, b"first external\n").unwrap();
+                std::fs::write(&second, b"second edited\n").unwrap();
+            } else {
+                std::fs::write(&first, b"first edited\n").unwrap();
+                std::fs::write(&second, b"second external\n").unwrap();
+            }
+            let error = restore_if_unchanged(&manifest, &plan).unwrap_err();
+            let expected_conflict = if first_is_conflict { &first } else { &second };
+            assert!(matches!(
+                error,
+                HostNetError::ConcurrentModification { ref path } if path == expected_conflict
+            ));
+            if first_is_conflict {
+                assert_eq!(std::fs::read(&first).unwrap(), b"first external\n");
+                assert_eq!(std::fs::read(&second).unwrap(), b"second original\n");
+            } else {
+                assert_eq!(std::fs::read(&first).unwrap(), b"first original\n");
+                assert_eq!(std::fs::read(&second).unwrap(), b"second external\n");
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_restore_continues_when_another_file_is_deleted_or_symlinked() {
+        let dir_deleted = temp_dir("guarded-deleted-first");
+        let first = dir_deleted.join("interfaces");
+        let second = dir_deleted.join("fragment");
         std::fs::write(&first, b"first original\n").unwrap();
         std::fs::write(&second, b"second original\n").unwrap();
         let mut plan = plan_for(&first, "first edited\n");
         plan.edits
             .extend(plan_for(&second, "second edited\n").edits);
-        let manifest = backup(&plan, &dir.join("backup")).unwrap();
+        let manifest = backup(&plan, &dir_deleted.join("backup")).unwrap();
 
-        std::fs::write(&first, b"first edited\n").unwrap();
-        std::fs::write(&second, b"second external\n").unwrap();
+        std::fs::remove_file(&first).unwrap();
+        std::fs::write(&second, b"second edited\n").unwrap();
         let error = restore_if_unchanged(&manifest, &plan).unwrap_err();
-        assert!(matches!(error, HostNetError::ConcurrentModification { .. }));
-        assert_eq!(std::fs::read(&first).unwrap(), b"first original\n");
-        assert_eq!(std::fs::read(&second).unwrap(), b"second external\n");
+        assert!(matches!(
+            error,
+            HostNetError::UnreadableFile { ref path, .. } if path == &first
+        ));
+        assert!(!first.exists());
+        assert_eq!(std::fs::read(&second).unwrap(), b"second original\n");
+
+        let dir_symlink = temp_dir("guarded-symlink-first");
+        let first = dir_symlink.join("interfaces");
+        let second = dir_symlink.join("fragment");
+        let outside = dir_symlink.join("outside");
+        std::fs::write(&first, b"first original\n").unwrap();
+        std::fs::write(&second, b"second original\n").unwrap();
+        std::fs::write(&outside, b"outside target\n").unwrap();
+        let mut plan = plan_for(&first, "first edited\n");
+        plan.edits
+            .extend(plan_for(&second, "second edited\n").edits);
+        let manifest = backup(&plan, &dir_symlink.join("backup")).unwrap();
+
+        std::fs::remove_file(&first).unwrap();
+        std::os::unix::fs::symlink(&outside, &first).unwrap();
+        std::fs::write(&second, b"second edited\n").unwrap();
+        let error = restore_if_unchanged(&manifest, &plan).unwrap_err();
+        assert!(matches!(
+            error,
+            HostNetError::PathSafety { ref path, .. } if path == &first
+        ));
+        assert!(
+            std::fs::symlink_metadata(&first)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside target\n");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second original\n");
+    }
+
+    #[test]
+    fn execute_unmanage_recovers_first_file_when_second_file_fails_mid_apply() {
+        use crate::adapter::HostNetworkAdapter;
+        use crate::ifupdown::IfupdownAdapter;
+        use crate::model::{EditOutcome, FileSet, FileSources, ToolPaths, Validation};
+
+        enum SecondFailure {
+            Deleted,
+            Drifted,
+        }
+
+        struct PartialApplyAdapter {
+            inner: IfupdownAdapter,
+            failure: SecondFailure,
+        }
+
+        impl HostNetworkAdapter for PartialApplyAdapter {
+            fn collect(&self, sources: &FileSources) -> Result<FileSet, HostNetError> {
+                self.inner.collect(sources)
+            }
+
+            fn plan_unmanage(
+                &self,
+                file_set: &FileSet,
+                selected: &[String],
+            ) -> Result<EditPlan, HostNetError> {
+                self.inner.plan_unmanage(file_set, selected)
+            }
+
+            fn apply(&self, plan: &EditPlan) -> Result<EditOutcome, HostNetError> {
+                assert_eq!(plan.edits.len(), 2);
+                edit::apply(&EditPlan {
+                    edits: vec![plan.edits[0].clone()],
+                })?;
+                let second = &plan.edits[1];
+                match self.failure {
+                    SecondFailure::Deleted => {
+                        std::fs::remove_file(&second.path).unwrap();
+                    }
+                    SecondFailure::Drifted => {
+                        std::fs::write(&second.path, b"external drift\n").unwrap();
+                    }
+                }
+                edit::apply(&EditPlan {
+                    edits: vec![second.clone()],
+                })
+            }
+
+            fn backup(&self, plan: &EditPlan, dest: &Path) -> Result<Manifest, HostNetError> {
+                self.inner.backup(plan, dest)
+            }
+
+            fn restore(&self, manifest: &Manifest) -> Result<(), HostNetError> {
+                self.inner.restore(manifest)
+            }
+
+            fn restore_if_unchanged(
+                &self,
+                manifest: &Manifest,
+                plan: &EditPlan,
+            ) -> Result<(), HostNetError> {
+                self.inner.restore_if_unchanged(manifest, plan)
+            }
+
+            fn validate(
+                &self,
+                file_set: &FileSet,
+                tools: &ToolPaths,
+            ) -> Result<Validation, HostNetError> {
+                self.inner.validate(file_set, tools)
+            }
+        }
+
+        for (name, failure) in [
+            ("partial-apply-deleted", SecondFailure::Deleted),
+            ("partial-apply-drifted", SecondFailure::Drifted),
+        ] {
+            let dir = temp_dir(name);
+            let fragments = dir.join("interfaces.d");
+            std::fs::create_dir_all(&fragments).unwrap();
+            let main = dir.join("interfaces");
+            let fragment = fragments.join("lan.conf");
+            let main_original = b"auto eth0\niface eth0 inet dhcp\nsource interfaces.d/*\n";
+            let fragment_original = b"auto eth1\niface eth1 inet dhcp\n";
+            std::fs::write(&main, main_original).unwrap();
+            std::fs::write(&fragment, fragment_original).unwrap();
+
+            let adapter = PartialApplyAdapter {
+                inner: IfupdownAdapter::new(),
+                failure,
+            };
+            let error = adapter
+                .execute_unmanage(
+                    &FileSources::new(main.clone()),
+                    &["eth0".into(), "eth1".into()],
+                    &dir.join("backup"),
+                    &ToolPaths::default(),
+                )
+                .unwrap_err();
+            assert!(matches!(error, HostNetError::RecoveryFailed { .. }));
+            assert_eq!(std::fs::read(&main).unwrap(), main_original);
+            match adapter.failure {
+                SecondFailure::Deleted => assert!(!fragment.exists()),
+                SecondFailure::Drifted => {
+                    assert_eq!(std::fs::read(&fragment).unwrap(), b"external drift\n");
+                }
+            }
+        }
     }
 }

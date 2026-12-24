@@ -223,7 +223,8 @@ fn logical_lines(path: &Path, lines: &[String]) -> Result<Vec<LogicalLine>, Host
         let mut text = strip_carriage_return(&lines[index]).to_string();
         let mut physical = vec![index];
         let indented = text.starts_with(' ') || text.starts_with('\t');
-        while text.ends_with('\\') {
+        let is_comment = text.trim_start_matches([' ', '\t']).starts_with('#');
+        while !is_comment && text.ends_with('\\') {
             text.pop();
             index += 1;
             if index >= lines.len() {
@@ -529,5 +530,30 @@ mod tests {
             error,
             HostNetError::UnsupportedSyntax { line: 1, .. }
         ));
+    }
+
+    #[test]
+    fn comment_ending_with_backslash_does_not_continue_next_line() {
+        let parsed = parse_ok(
+            "# backup path C:\\\nauto eth0\niface eth0 inet dhcp\n  # indented note \\\n    hostname router\n",
+        );
+        assert_eq!(parsed.selections.len(), 1);
+        assert_eq!(parsed.selections[0].interfaces, vec!["eth0"]);
+        assert_eq!(parsed.blocks.len(), 1);
+        assert_eq!(parsed.blocks[0].iface, "eth0");
+        assert_eq!(parsed.blocks[0].method, "dhcp");
+        assert_eq!(parsed.blocks[0].option_lines, vec![4]);
+        assert_eq!(parsed.blocks[0].options[0].key, "hostname");
+        assert_eq!(parsed.blocks[0].options[0].values, vec!["router"]);
+    }
+
+    #[test]
+    fn comment_ending_with_backslash_at_eof_is_accepted() {
+        let parsed = parse_ok("iface eth0 inet manual\n# trailing comment \\");
+        assert_eq!(parsed.blocks.len(), 1);
+        assert_eq!(parsed.blocks[0].iface, "eth0");
+
+        let parsed_indented = parse_ok("  # only comment \\\r\n");
+        assert!(parsed_indented.blocks.is_empty());
     }
 }

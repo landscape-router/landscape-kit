@@ -178,8 +178,31 @@ fn expand_directory_pattern(
             {
                 continue;
             }
-            validate_regular_file(&entry.path())?;
-            files.push(entry.path());
+            let entry_path = entry.path();
+            let entry_metadata =
+                std::fs::symlink_metadata(&entry_path).map_err(|source_error| {
+                    HostNetError::UnreadableFile {
+                        path: entry_path.clone(),
+                        source: source_error,
+                    }
+                })?;
+            if entry_metadata.file_type().is_symlink() {
+                return Err(HostNetError::PathSafety {
+                    path: entry_path,
+                    reason: "symbolic links are not supported for host network configuration"
+                        .into(),
+                });
+            }
+            if entry_metadata.file_type().is_dir() {
+                continue;
+            }
+            if !entry_metadata.file_type().is_file() {
+                return Err(HostNetError::PathSafety {
+                    path: entry_path,
+                    reason: "host network configuration must be a regular file".into(),
+                });
+            }
+            files.push(entry_path);
         }
     }
     files.sort();
@@ -323,6 +346,40 @@ mod tests {
         assert_eq!(file_set.files.len(), 3);
         assert!(file_set.files.contains(&fragments.join("eth0")));
         assert!(file_set.files.contains(&fragments.join("lan_cfg")));
+    }
+
+    #[test]
+    fn source_directory_skips_regular_subdirectories_and_rejects_symlinks() {
+        let dir = temp_dir("source-directory-subdirs");
+        let fragments = dir.join("interfaces.d");
+        let subdir = fragments.join("backup");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("old"), b"iface eth9 inet dhcp\n").unwrap();
+        std::fs::write(fragments.join("eth0"), b"iface eth0 inet dhcp\n").unwrap();
+        std::fs::write(dir.join("interfaces"), b"source-directory interfaces.d\n").unwrap();
+
+        let file_set = collect(&FileSources::new(dir.join("interfaces"))).unwrap();
+        assert_eq!(
+            file_set.files,
+            vec![dir.join("interfaces"), fragments.join("eth0")]
+        );
+
+        let target_file = dir.join("target-file");
+        std::fs::write(&target_file, b"iface eth1 inet dhcp\n").unwrap();
+        std::os::unix::fs::symlink(&target_file, fragments.join("eth1")).unwrap();
+        assert!(matches!(
+            collect(&FileSources::new(dir.join("interfaces"))),
+            Err(HostNetError::PathSafety { .. })
+        ));
+        std::fs::remove_file(fragments.join("eth1")).unwrap();
+
+        let target_dir = dir.join("target-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::os::unix::fs::symlink(&target_dir, fragments.join("disabled")).unwrap();
+        assert!(matches!(
+            collect(&FileSources::new(dir.join("interfaces"))),
+            Err(HostNetError::PathSafety { .. })
+        ));
     }
 
     #[test]
