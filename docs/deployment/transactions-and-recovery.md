@@ -228,7 +228,7 @@ v1 的 `prepared` 可能来自旧实现中“已经 stop 但尚未写 activating
 
 ### 生命周期
 
-- 每次阶段变化都原子更新事务文件；
+- 每次阶段变化与事务落盘都原子更新事务文件；`updated_at` 取当前系统时间、已有 `updated_at` 与 `started_at` 的最大值，系统时钟回退（如无 RTC 设备断电重启或 NTP 回拨）时不倒退时间戳，磁盘上 `started_at > updated_at` 的记录按损坏事务拒绝；
 - 同一台主机只能存在一个未结束事务（lkit 地盘全局唯一）；
 - `committed` 和 `rolled_back` 是正常终态；
 - `failed` 是异常终态，阻断新事务；

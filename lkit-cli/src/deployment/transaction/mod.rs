@@ -226,6 +226,14 @@ impl TransactionFile {
         self.operation == Operation::Restore && matches!(self.schema_version, 9 | 14)
     }
 
+    fn next_updated_at(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        now.max(self.updated_at).max(self.started_at)
+    }
+
+    pub(crate) fn touch_updated_at(&mut self, now: DateTime<Utc>) {
+        self.updated_at = self.next_updated_at(now);
+    }
+
     pub(crate) fn new_install(
         root: &InstallRoot,
         version: &semver::Version,
@@ -536,6 +544,17 @@ pub(crate) fn begin(root: &InstallRoot, transaction: &TransactionFile) -> Result
     write_transaction(root, transaction)
 }
 
+fn persisted_updated_at(transaction_id: &str) -> Option<DateTime<Utc>> {
+    let path = layout::territory_transactions_dir().join(format!("{transaction_id}.json"));
+    let bytes = std::fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value
+        .get("updated_at")?
+        .as_str()?
+        .parse::<DateTime<Utc>>()
+        .ok()
+}
+
 pub(crate) fn mark_phase(
     root: &InstallRoot,
     transaction: &TransactionFile,
@@ -544,7 +563,10 @@ pub(crate) fn mark_phase(
     append_log(root, transaction, &format!("phase: {}", phase.key()))?;
     let mut updated = transaction.clone();
     updated.phase = phase;
-    updated.updated_at = Utc::now();
+    if let Some(previous_updated_at) = persisted_updated_at(&transaction.transaction_id) {
+        updated.touch_updated_at(previous_updated_at);
+    }
+    updated.touch_updated_at(Utc::now());
     write_transaction(root, &updated)
 }
 
@@ -553,7 +575,11 @@ pub(crate) fn persist(
     transaction: &TransactionFile,
 ) -> Result<(), InstallError> {
     validate_transaction(transaction)?;
-    write_transaction(root, transaction)
+    let mut updated = transaction.clone();
+    if let Some(previous_updated_at) = persisted_updated_at(&transaction.transaction_id) {
+        updated.touch_updated_at(previous_updated_at);
+    }
+    write_transaction(root, &updated)
 }
 
 /// 卸载完成后清理本安装根的历史事务与日志(含卸载事务自身)。事务记录只属于
@@ -843,6 +869,104 @@ mod tests {
                 .is_none()
         );
         assert!(find_unfinished(&foreign_root).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+    }
+
+    #[test]
+    fn mark_phase_clamps_backward_wall_clock_and_preserves_monotonicity() {
+        let (_guard, territory, root_dir) = setup("backward-clock");
+        let root = new_root(&root_dir);
+        let mut transaction = install_transaction(&root);
+        let future_start = Utc::now() + chrono::Duration::hours(24);
+        let first_update = future_start + chrono::Duration::minutes(5);
+        let second_update = future_start + chrono::Duration::minutes(10);
+        transaction.started_at = future_start;
+        transaction.updated_at = first_update;
+
+        begin(&root, &transaction).unwrap();
+        mark_phase(&root, &transaction, Phase::RollingBack).unwrap();
+
+        let rolling_back = find_unfinished(&root).unwrap().unwrap();
+        assert_eq!(rolling_back.phase, Phase::RollingBack);
+        assert!(rolling_back.updated_at >= transaction.started_at);
+        assert_eq!(rolling_back.updated_at, first_update);
+
+        let mut advanced_on_disk = rolling_back.clone();
+        advanced_on_disk.updated_at = second_update;
+        persist(&root, &advanced_on_disk).unwrap();
+
+        // Persisting the older in-memory `&transaction` handle must not rewind on-disk `updated_at`.
+        persist(&root, &transaction).unwrap();
+        let after_stale_persist = find_unfinished(&root).unwrap().unwrap();
+        assert_eq!(after_stale_persist.updated_at, second_update);
+
+        // Reuse the older in-memory `&transaction` handle (as workflows do) while
+        // `Utc::now()` is behind both `started_at` and the on-disk `updated_at`.
+        mark_phase(&root, &transaction, Phase::RolledBack).unwrap();
+        assert!(find_unfinished(&root).unwrap().is_none());
+
+        let tx_path = territory
+            .join("transactions")
+            .join(format!("{}.json", transaction.transaction_id));
+        let finished = load_transaction_file(&root, &tx_path).unwrap();
+        assert_eq!(finished.phase, Phase::RolledBack);
+        assert!(finished.updated_at >= finished.started_at);
+        assert!(finished.updated_at >= advanced_on_disk.updated_at);
+        assert_eq!(finished.updated_at, second_update);
+
+        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+    }
+
+    #[test]
+    fn touch_updated_at_handles_backward_and_forward_clocks() {
+        let (_guard, territory, root_dir) = setup("touch-updated-at");
+        let root = new_root(&root_dir);
+        let mut transaction = install_transaction(&root);
+        let started = DateTime::parse_from_rfc3339("2026-08-01T16:20:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let current_updated = started + chrono::Duration::minutes(10);
+        transaction.started_at = started;
+        transaction.updated_at = started;
+
+        // now < started_at when updated_at == started_at clamps to started_at.
+        let before_start = started - chrono::Duration::hours(24);
+        assert_eq!(transaction.next_updated_at(before_start), started);
+        transaction.touch_updated_at(before_start);
+        assert_eq!(transaction.updated_at, started);
+
+        // Advance updated_at ahead of started_at, then test all three clock positions.
+        transaction.touch_updated_at(current_updated);
+        assert_eq!(transaction.updated_at, current_updated);
+
+        // 1. now < started_at
+        assert_eq!(transaction.next_updated_at(before_start), current_updated);
+        transaction.touch_updated_at(before_start);
+        assert_eq!(transaction.updated_at, current_updated);
+
+        // 2. started_at <= now < updated_at (both boundary == started_at and interior)
+        assert_eq!(transaction.next_updated_at(started), current_updated);
+        transaction.touch_updated_at(started);
+        assert_eq!(transaction.updated_at, current_updated);
+        let between = started + chrono::Duration::minutes(5);
+        assert_eq!(transaction.next_updated_at(between), current_updated);
+        transaction.touch_updated_at(between);
+        assert_eq!(transaction.updated_at, current_updated);
+
+        // 3. now > updated_at
+        let later = current_updated + chrono::Duration::minutes(5);
+        assert_eq!(transaction.next_updated_at(later), later);
+        transaction.touch_updated_at(later);
+        assert_eq!(transaction.updated_at, later);
+
+        // Corrupted on-disk / tampered state with started_at > updated_at is still rejected.
+        let mut corrupted = transaction.clone();
+        corrupted.updated_at = started - chrono::Duration::seconds(1);
+        assert!(matches!(
+            validate_transaction(&corrupted),
+            Err(InstallError::CorruptedTransaction(_))
+        ));
+
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 }
