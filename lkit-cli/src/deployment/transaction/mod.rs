@@ -226,6 +226,14 @@ impl TransactionFile {
         self.operation == Operation::Restore && matches!(self.schema_version, 9 | 14)
     }
 
+    fn next_updated_at(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        now.max(self.updated_at).max(self.started_at)
+    }
+
+    pub(crate) fn touch_updated_at(&mut self, now: DateTime<Utc>) {
+        self.updated_at = self.next_updated_at(now);
+    }
+
     pub(crate) fn new_install(
         root: &InstallRoot,
         version: &semver::Version,
@@ -536,15 +544,54 @@ pub(crate) fn begin(root: &InstallRoot, transaction: &TransactionFile) -> Result
     write_transaction(root, transaction)
 }
 
+fn persisted_updated_at(
+    root: &InstallRoot,
+    transaction_id: &str,
+) -> Result<Option<DateTime<Utc>>, InstallError> {
+    let path = layout::territory_transactions_dir().join(format!("{transaction_id}.json"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(meta) if meta.file_type().is_dir() => {
+            return Err(InstallError::Io(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                format!("transaction file {} is a directory", path.display()),
+            )));
+        }
+        Ok(_) => {
+            return Err(InstallError::CorruptedTransaction(format!(
+                "{} is not a regular transaction file",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(InstallError::Io(error)),
+    }
+    let existing = load_transaction_file(root, &path)?;
+    if existing.transaction_id != transaction_id {
+        return Err(InstallError::CorruptedTransaction(format!(
+            "{} records transaction_id {} which does not match expected {}",
+            path.display(),
+            existing.transaction_id,
+            transaction_id
+        )));
+    }
+    Ok(Some(existing.updated_at))
+}
+
 pub(crate) fn mark_phase(
     root: &InstallRoot,
     transaction: &TransactionFile,
     phase: Phase,
 ) -> Result<(), InstallError> {
-    append_log(root, transaction, &format!("phase: {}", phase.key()))?;
+    validate_transaction(transaction)?;
     let mut updated = transaction.clone();
     updated.phase = phase;
-    updated.updated_at = Utc::now();
+    if let Some(previous_updated_at) = persisted_updated_at(root, &transaction.transaction_id)? {
+        updated.touch_updated_at(previous_updated_at);
+    }
+    updated.touch_updated_at(Utc::now());
+    validate_transaction(&updated)?;
+    append_log(root, transaction, &format!("phase: {}", phase.key()))?;
     write_transaction(root, &updated)
 }
 
@@ -553,7 +600,12 @@ pub(crate) fn persist(
     transaction: &TransactionFile,
 ) -> Result<(), InstallError> {
     validate_transaction(transaction)?;
-    write_transaction(root, transaction)
+    let mut updated = transaction.clone();
+    if let Some(previous_updated_at) = persisted_updated_at(root, &transaction.transaction_id)? {
+        updated.touch_updated_at(previous_updated_at);
+    }
+    updated.touch_updated_at(Utc::now());
+    write_transaction(root, &updated)
 }
 
 /// 卸载完成后清理本安装根的历史事务与日志(含卸载事务自身)。事务记录只属于
@@ -843,6 +895,217 @@ mod tests {
                 .is_none()
         );
         assert!(find_unfinished(&foreign_root).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+    }
+
+    #[test]
+    fn mark_phase_and_persist_clamp_backward_clock_and_advance_forward_clock() {
+        let (_guard, territory, root_dir) = setup("backward-clock");
+        let root = new_root(&root_dir);
+        let mut transaction = install_transaction(&root);
+        let future_start = Utc::now() + chrono::Duration::hours(24);
+        let first_update = future_start + chrono::Duration::minutes(5);
+        let second_update = future_start + chrono::Duration::minutes(10);
+        transaction.started_at = future_start;
+        transaction.updated_at = first_update;
+
+        begin(&root, &transaction).unwrap();
+        mark_phase(&root, &transaction, Phase::RollingBack).unwrap();
+
+        let rolling_back = find_unfinished(&root).unwrap().unwrap();
+        assert_eq!(rolling_back.phase, Phase::RollingBack);
+        assert!(rolling_back.updated_at >= transaction.started_at);
+        assert_eq!(rolling_back.updated_at, first_update);
+
+        let mut advanced_on_disk = rolling_back.clone();
+        advanced_on_disk.updated_at = second_update;
+        persist(&root, &advanced_on_disk).unwrap();
+
+        // Persisting a handle in the current phase with an older in-memory `updated_at`
+        // must not rewind on-disk `updated_at` or `phase`.
+        persist(&root, &rolling_back).unwrap();
+        let after_stale_persist = find_unfinished(&root).unwrap().unwrap();
+        assert_eq!(after_stale_persist.phase, Phase::RollingBack);
+        assert_eq!(after_stale_persist.updated_at, second_update);
+
+        // Advancing phase while `Utc::now()` is behind both `started_at` and on-disk `updated_at`
+        // preserves monotonic `updated_at` and commits the terminal phase.
+        mark_phase(&root, &transaction, Phase::RolledBack).unwrap();
+        assert!(find_unfinished(&root).unwrap().is_none());
+
+        let tx_path = territory
+            .join("transactions")
+            .join(format!("{}.json", transaction.transaction_id));
+        let finished = load_transaction_file(&root, &tx_path).unwrap();
+        assert_eq!(finished.phase, Phase::RolledBack);
+        assert!(finished.updated_at >= finished.started_at);
+        assert!(finished.updated_at >= advanced_on_disk.updated_at);
+        assert_eq!(finished.updated_at, second_update);
+
+        // Forward clock: `persist()` must also include `Utc::now()` in the monotonic max.
+        let mut past_tx = install_transaction(&root);
+        let past_time = Utc::now() - chrono::Duration::hours(2);
+        past_tx.started_at = past_time;
+        past_tx.updated_at = past_time;
+        begin(&root, &past_tx).unwrap();
+        let before_persist = Utc::now();
+        persist(&root, &past_tx).unwrap();
+        let after_forward_persist = find_unfinished(&root).unwrap().unwrap();
+        assert_eq!(after_forward_persist.phase, Phase::Preparing);
+        assert!(
+            after_forward_persist.updated_at >= before_persist,
+            "persist() must advance updated_at with Utc::now() when wall clock is ahead"
+        );
+
+        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+    }
+
+    #[test]
+    fn touch_updated_at_handles_backward_and_forward_clocks() {
+        let (_guard, territory, root_dir) = setup("touch-updated-at");
+        let root = new_root(&root_dir);
+        let mut transaction = install_transaction(&root);
+        let started = DateTime::parse_from_rfc3339("2026-08-01T16:20:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let current_updated = started + chrono::Duration::minutes(10);
+        transaction.started_at = started;
+        transaction.updated_at = started;
+
+        // now < started_at when updated_at == started_at clamps to started_at.
+        let before_start = started - chrono::Duration::hours(24);
+        assert_eq!(transaction.next_updated_at(before_start), started);
+        transaction.touch_updated_at(before_start);
+        assert_eq!(transaction.updated_at, started);
+
+        // Advance updated_at ahead of started_at, then test all three clock positions.
+        transaction.touch_updated_at(current_updated);
+        assert_eq!(transaction.updated_at, current_updated);
+
+        // 1. now < started_at
+        assert_eq!(transaction.next_updated_at(before_start), current_updated);
+        transaction.touch_updated_at(before_start);
+        assert_eq!(transaction.updated_at, current_updated);
+
+        // 2. started_at <= now < updated_at (both boundary == started_at and interior)
+        assert_eq!(transaction.next_updated_at(started), current_updated);
+        transaction.touch_updated_at(started);
+        assert_eq!(transaction.updated_at, current_updated);
+        let between = started + chrono::Duration::minutes(5);
+        assert_eq!(transaction.next_updated_at(between), current_updated);
+        transaction.touch_updated_at(between);
+        assert_eq!(transaction.updated_at, current_updated);
+
+        // 3. now > updated_at
+        let later = current_updated + chrono::Duration::minutes(5);
+        assert_eq!(transaction.next_updated_at(later), later);
+        transaction.touch_updated_at(later);
+        assert_eq!(transaction.updated_at, later);
+
+        // Corrupted on-disk / tampered state with started_at > updated_at is still rejected.
+        let mut corrupted = transaction.clone();
+        corrupted.updated_at = started - chrono::Duration::seconds(1);
+        assert!(matches!(
+            validate_transaction(&corrupted),
+            Err(InstallError::CorruptedTransaction(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+    }
+
+    #[test]
+    fn persist_and_mark_phase_reject_corrupted_unreadable_and_mismatched_existing_transaction() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_guard, territory, root_dir) = setup("existing-tx-errors");
+        let root = new_root(&root_dir);
+        let transaction = install_transaction(&root);
+        begin(&root, &transaction).unwrap();
+        let tx_path = territory
+            .join("transactions")
+            .join(format!("{}.json", transaction.transaction_id));
+        let log_path = territory.join(&transaction.log_path);
+        let initial_log = std::fs::read_to_string(&log_path).unwrap();
+
+        // 1. Corrupted JSON on disk must be propagated, not silently ignored.
+        std::fs::write(&tx_path, b"{not-json").unwrap();
+        assert!(matches!(
+            persist(&root, &transaction),
+            Err(InstallError::CorruptedTransaction(_))
+        ));
+        assert!(matches!(
+            mark_phase(&root, &transaction, Phase::Prepared),
+            Err(InstallError::CorruptedTransaction(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            initial_log,
+            "failed mark_phase must not append to the transaction log"
+        );
+
+        // 2. Invalid transaction on disk (started_at > updated_at) must be propagated.
+        let mut inverted = transaction.clone();
+        inverted.updated_at = inverted.started_at - chrono::Duration::seconds(10);
+        std::fs::write(&tx_path, serde_json::to_vec(&inverted).unwrap()).unwrap();
+        assert!(matches!(
+            persist(&root, &transaction),
+            Err(InstallError::CorruptedTransaction(_))
+        ));
+        assert!(matches!(
+            mark_phase(&root, &transaction, Phase::Prepared),
+            Err(InstallError::CorruptedTransaction(_))
+        ));
+
+        // 3. Mismatched transaction_id inside the existing file must be rejected.
+        let other = install_transaction(&root);
+        assert_ne!(other.transaction_id, transaction.transaction_id);
+        std::fs::write(&tx_path, serde_json::to_vec(&other).unwrap()).unwrap();
+        assert!(matches!(
+            persist(&root, &transaction),
+            Err(InstallError::CorruptedTransaction(_))
+        ));
+        assert!(matches!(
+            mark_phase(&root, &transaction, Phase::Prepared),
+            Err(InstallError::CorruptedTransaction(_))
+        ));
+
+        // 4. Unreadable existing transaction (directory at file path, symlink, and chmod 000
+        //    when non-root) must propagate an error instead of falling back to None.
+        std::fs::remove_file(&tx_path).unwrap();
+        std::fs::create_dir(&tx_path).unwrap();
+        assert!(matches!(
+            persist(&root, &transaction),
+            Err(InstallError::Io(_))
+        ));
+        assert!(matches!(
+            mark_phase(&root, &transaction, Phase::Prepared),
+            Err(InstallError::Io(_))
+        ));
+        std::fs::remove_dir(&tx_path).unwrap();
+
+        let outside = territory.join("outside.json");
+        std::fs::write(&outside, serde_json::to_vec(&transaction).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &tx_path).unwrap();
+        assert!(matches!(
+            persist(&root, &transaction),
+            Err(InstallError::CorruptedTransaction(_))
+        ));
+        assert!(matches!(
+            mark_phase(&root, &transaction, Phase::Prepared),
+            Err(InstallError::CorruptedTransaction(_))
+        ));
+        std::fs::remove_file(&tx_path).unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::write(&tx_path, serde_json::to_vec(&transaction).unwrap()).unwrap();
+            std::fs::set_permissions(&tx_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let persist_err = persist(&root, &transaction);
+            let mark_err = mark_phase(&root, &transaction, Phase::Prepared);
+            std::fs::set_permissions(&tx_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(matches!(persist_err, Err(InstallError::Io(_))));
+            assert!(matches!(mark_err, Err(InstallError::Io(_))));
+        }
+
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 }

@@ -44,8 +44,10 @@ workflows::install::init_config::activation_tests
 interaction::presentation::screens::install::tests
 commands::reinit::tests
 commands::reinit::native::tests
+workflows::reinit::tests
 console::tests::reinit
 interaction::presentation::screens::reinit::tests
+deployment::transaction::tests
 deployment::transaction::validation::tests
 deployment::transaction::workspace::tests
 network::takeover::eligibility_tests

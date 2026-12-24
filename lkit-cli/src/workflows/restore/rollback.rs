@@ -30,10 +30,41 @@ pub(crate) async fn rollback_restore<P: DocsProbe>(
     manager: &dyn ServiceManager,
     health: &HealthOptions<P>,
 ) -> Result<(), InstallError> {
+    rollback_restore_with_boot_id(
+        root,
+        transaction,
+        manager,
+        health,
+        crate::network::takeover::current_boot_id,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(super) async fn rollback_restore_in_boot<P: DocsProbe>(
+    root: &InstallRoot,
+    transaction: &TransactionFile,
+    manager: &dyn ServiceManager,
+    health: &HealthOptions<P>,
+    boot_id: &str,
+) -> Result<(), InstallError> {
+    let boot = boot_id.to_string();
+    rollback_restore_with_boot_id(root, transaction, manager, health, move || Ok(boot.clone()))
+        .await
+}
+
+async fn rollback_restore_with_boot_id<P: DocsProbe>(
+    root: &InstallRoot,
+    transaction: &TransactionFile,
+    manager: &dyn ServiceManager,
+    health: &HealthOptions<P>,
+    boot_id: impl Fn() -> Result<String, InstallError>,
+) -> Result<(), InstallError> {
+    rollback_util::validate_transaction_dir(&transaction.transaction_id)?;
     super::confirmation::prepare_legacy_data_recovery(root, transaction)?;
     mark_phase(root, transaction, Phase::RollingBack)?;
     super::confirmation::revoke_restored_start(transaction)?;
-    let result = rollback_restore_inner(root, transaction, manager, health).await;
+    let result = rollback_restore_inner(root, transaction, manager, health, boot_id).await;
     if result.is_err() && !transaction.is_native_restore() {
         let _ = mark_phase(root, transaction, Phase::Failed);
     }
@@ -45,8 +76,18 @@ async fn rollback_restore_inner<P: DocsProbe>(
     transaction: &TransactionFile,
     manager: &dyn ServiceManager,
     health: &HealthOptions<P>,
+    boot_id: impl Fn() -> Result<String, InstallError>,
 ) -> Result<(), InstallError> {
     let snapshot = rollback_util::read_state_snapshot(root, &transaction.transaction_id)?;
+    let from_version = transaction.from_version.as_deref().ok_or_else(|| {
+        InstallError::CorruptedTransaction("restore transaction is missing from_version".into())
+    })?;
+    if snapshot.active_version != from_version {
+        return Err(InstallError::CorruptedTransaction(format!(
+            "restore state snapshot active_version {} does not match from_version {from_version}",
+            snapshot.active_version
+        )));
+    }
     let native = transaction.is_native_restore();
     if native && snapshot.service.manager != manager.kind() {
         return Err(InstallError::Preflight(
@@ -77,10 +118,13 @@ async fn rollback_restore_inner<P: DocsProbe>(
     let tx_dir = super::super::transaction::workspace::directory(root, transaction)?;
     let data = root.canonical.join("data");
     let previous_data = tx_dir.join("previous-data");
-    restore_replaced_release_if_same_version(root, transaction)?;
+    restore_replaced_target_release(root, transaction)?;
+    let protection_in_progress = rollback_util::has_pending_protection_rollback(&tx_dir)?;
     let has_previous = super::confirmation::directory_exists(&previous_data)?;
     super::confirmation::directory_exists(&data)?;
-    if has_previous || super::confirmation::data_was_original(root, transaction)? {
+    if !protection_in_progress
+        && (has_previous || super::confirmation::data_was_original(root, transaction)?)
+    {
         // The transaction layout and recorded move progress distinguish original
         // data from the provisional target; no device or inode identity is required.
         let previous_current = transaction.previous_current.as_deref().ok_or_else(|| {
@@ -96,7 +140,7 @@ async fn rollback_restore_inner<P: DocsProbe>(
         if transaction.restore_confirmation.is_some() {
             super::confirmation::sync_data_directories(root, transaction)?;
         }
-        super::confirmation::permit_restored_start(transaction)?;
+        super::confirmation::permit_restored_start_with_boot_id(transaction, &boot_id)?;
         let was_active = transaction
             .systemd_before
             .as_ref()
@@ -124,7 +168,13 @@ async fn rollback_restore_inner<P: DocsProbe>(
         }
         let mut restored = snapshot.clone();
         if let Some(before) = &transaction.systemd_before {
-            restored.service.enabled = before.enabled_now()?;
+            restored.service.enabled = if before.systemd_links.is_some() {
+                before.validate()?;
+                before.enablement().enabled_for_boot(&boot_id()?)
+            } else {
+                before.validate()?;
+                before.enabled
+            };
         }
         restored.last_transaction_id = Some(transaction.transaction_id.clone());
         restored.committed_at = Some(Utc::now());
@@ -132,9 +182,26 @@ async fn rollback_restore_inner<P: DocsProbe>(
         mark_phase(root, transaction, Phase::RolledBack)?;
         Ok(())
     } else {
-        // 原数据缺失或进度不足以确认已恢复:只能使用保护快照或报告缺少恢复依据。
+        // 原数据缺失、进度不足以确认已恢复，或保护快照回滚已经启动（含旧版 v9 重试）：
+        // 只能继续保护快照回滚或报告缺少恢复依据，不得把保护回滚创建的空 data 误判为原数据。
         if transaction.backup.is_some() {
-            rollback_util::rollback_switch(root, transaction, &snapshot, manager, health).await
+            let workspace = super::super::transaction::workspace::prepare(root, transaction)?;
+            rollback_util::record_protection_rollback_intent(&workspace)?;
+            rollback_util::rollback_switch_with_boot_id(
+                root,
+                transaction,
+                &snapshot,
+                manager,
+                health,
+                &boot_id,
+            )
+            .await?;
+            rollback_util::clear_protection_rollback_intent(&workspace)?;
+            Ok(())
+        } else if protection_in_progress {
+            Err(InstallError::CorruptedTransaction(
+                "protection rollback was interrupted but transaction is missing its .lkb backup reference".into(),
+            ))
         } else if transaction.restore_confirmation.is_some() {
             Err(InstallError::CorruptedTransaction("original restore data is missing and no protection backup exists; refusing to treat target data as recovered".into()))
         } else {
@@ -143,31 +210,24 @@ async fn rollback_restore_inner<P: DocsProbe>(
     }
 }
 
-/// 同版本 restore(`previous_current` 与 `target_release` 相同)回滚时,
-/// 把被 `rebuild_release_from_backup` 移入事务目录 `replaced-release` 的原 release
-/// 移回 `releases/<版本>`,确保回滚后的 release 内容与回滚前完全一致。
-/// 必须在 `restore_current` 之前调用。
-fn restore_replaced_release_if_same_version(
+/// restore 回滚时（无论同版本还是跨版本覆盖既有目标版本），先协调上次中断遗留的
+/// `release-rebuild.json` 替换标记（`RENAME_EXCHANGE` 或降级移位），再把 `replaced-release`
+/// 移回 `releases/<目标版本>`，确保被替换的原 release 完整恢复且不残留在 `.rebuild-*.tmp`
+/// 中被后续清理误删。必须在 `restore_current` 之前调用。
+fn restore_replaced_target_release(
     root: &InstallRoot,
     transaction: &TransactionFile,
 ) -> Result<(), InstallError> {
-    if transaction.previous_current.as_deref() != transaction.target_release.as_deref() {
-        return Ok(());
-    }
     let tx_dir = super::super::transaction::workspace::directory(root, transaction)?;
-    let replaced = tx_dir.join("replaced-release");
-    if !replaced.is_dir() {
-        return Ok(());
-    }
     let target = transaction.target_release.as_deref().ok_or_else(|| {
         InstallError::CorruptedTransaction("restore transaction is missing target_release".into())
     })?;
-    let release_dir = root.canonical.join(target);
-    if release_dir.exists() {
-        std::fs::remove_dir_all(&release_dir).map_err(InstallError::Io)?;
-    }
-    std::fs::rename(&replaced, &release_dir).map_err(InstallError::Io)?;
-    Ok(())
+    let version = target.strip_prefix("releases/").ok_or_else(|| {
+        InstallError::CorruptedTransaction(format!(
+            "restore transaction target_release {target} must be under releases/"
+        ))
+    })?;
+    rollback_util::restore_replaced_release_dir(root, &tx_dir, version)
 }
 
 /// 将事务目录中的旧 data 恢复为当前 data。幂等:
@@ -191,21 +251,7 @@ pub(crate) fn restore_previous_data(data: &Path, previous_data: &Path) -> Result
 }
 
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), InstallError> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(&tmp)
-        .map_err(InstallError::Io)?;
-    file.write_all(bytes).map_err(InstallError::Io)?;
-    file.sync_all().map_err(InstallError::Io)?;
-    std::fs::rename(&tmp, path).map_err(InstallError::Io)?;
-    Ok(())
+    rollback_util::write_file_atomic(path, bytes, mode)
 }
 
 #[cfg(test)]
