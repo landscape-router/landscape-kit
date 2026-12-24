@@ -1,7 +1,9 @@
 use std::collections::HashMap;
-use std::path::Path;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+use flate2::read::GzDecoder;
 
 use super::model::{CheckResult, Status};
 
@@ -430,27 +432,54 @@ fn config_map() -> &'static Option<HashMap<String, char>> {
     CACHE.get_or_init(|| load_config().map(|raw| parse_config(&raw)))
 }
 
+const MAX_KERNEL_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+
 fn load_config() -> Option<String> {
-    if Path::new("/proc/config.gz").exists()
-        && let Ok(output) = Command::new("zcat").arg("/proc/config.gz").output()
-        && output.status.success()
-        && let Ok(raw) = String::from_utf8(output.stdout)
-    {
+    let fallbacks = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|raw| {
+            let osrelease = raw.trim();
+            vec![
+                PathBuf::from(format!("/boot/config-{osrelease}")),
+                PathBuf::from(format!("/lib/modules/{osrelease}/config")),
+            ]
+        })
+        .unwrap_or_default();
+    load_config_from(Path::new("/proc/config.gz"), &fallbacks)
+}
+
+fn load_config_from(proc_config_gz: &Path, fallbacks: &[PathBuf]) -> Option<String> {
+    if let Some(raw) = read_gzip_capped(proc_config_gz, MAX_KERNEL_CONFIG_BYTES) {
         return Some(raw);
     }
-    let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .ok()?
-        .trim()
-        .to_string();
-    for path in [
-        format!("/boot/config-{osrelease}"),
-        format!("/lib/modules/{osrelease}/config"),
-    ] {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+    for path in fallbacks {
+        if let Some(raw) = read_plain_capped(path, MAX_KERNEL_CONFIG_BYTES) {
             return Some(raw);
         }
     }
     None
+}
+
+fn read_gzip_capped(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    read_utf8_capped(GzDecoder::new(file), max_bytes)
+}
+
+fn read_plain_capped(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    read_utf8_capped(file, max_bytes)
+}
+
+fn read_utf8_capped(reader: impl Read, max_bytes: usize) -> Option<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn parse_config(raw: &str) -> HashMap<String, char> {
@@ -515,5 +544,84 @@ mod tests {
         assert_eq!(map.get("CONFIG_BPF_EVENTS"), Some(&'n'));
         assert_eq!(map.get("CONFIG_BPF_SYSCALL"), Some(&'n'));
         assert_eq!(map.len(), 4);
+    }
+
+    fn write_gzip(path: &Path, content: &[u8]) {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = GzEncoder::new(file, Compression::fast());
+        encoder.write_all(content).unwrap();
+        encoder.finish().unwrap();
+    }
+
+    #[test]
+    fn loads_gzipped_kernel_config_in_process_and_falls_back_cleanly() {
+        let dir = std::env::temp_dir().join(format!("lkit-kernel-config-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let proc_gz = dir.join("config.gz");
+        let boot_cfg = dir.join("boot-config");
+        let modules_cfg = dir.join("modules-config");
+        let fallbacks = vec![boot_cfg.clone(), modules_cfg.clone()];
+
+        // All missing -> None.
+        assert_eq!(load_config_from(&proc_gz, &fallbacks), None);
+
+        // Modules fallback works when proc/boot are absent.
+        std::fs::write(&modules_cfg, "CONFIG_BPF_JIT=m\n").unwrap();
+        assert_eq!(
+            load_config_from(&proc_gz, &fallbacks).as_deref(),
+            Some("CONFIG_BPF_JIT=m\n")
+        );
+
+        // Boot fallback takes precedence over modules fallback.
+        std::fs::write(&boot_cfg, "CONFIG_BPF_JIT=y\n").unwrap();
+        assert_eq!(
+            load_config_from(&proc_gz, &fallbacks).as_deref(),
+            Some("CONFIG_BPF_JIT=y\n")
+        );
+
+        // Corrupt config.gz falls back cleanly to boot config.
+        std::fs::write(&proc_gz, b"not-valid-gzip").unwrap();
+        assert_eq!(
+            load_config_from(&proc_gz, &fallbacks).as_deref(),
+            Some("CONFIG_BPF_JIT=y\n")
+        );
+
+        // Valid config.gz takes precedence over fallbacks.
+        write_gzip(&proc_gz, b"CONFIG_CGROUP_BPF=y\n");
+        assert_eq!(
+            load_config_from(&proc_gz, &fallbacks).as_deref(),
+            Some("CONFIG_CGROUP_BPF=y\n")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_gzip_kernel_config_is_capped_and_falls_back() {
+        let dir =
+            std::env::temp_dir().join(format!("lkit-kernel-config-cap-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let proc_gz = dir.join("config.gz");
+        let boot_cfg = dir.join("boot-config");
+        std::fs::write(&boot_cfg, "CONFIG_BPF_EVENTS=y\n").unwrap();
+
+        let oversized = vec![b'#'; 16 * 1024 * 1024 + 1];
+        write_gzip(&proc_gz, &oversized);
+
+        let loaded = load_config_from(&proc_gz, std::slice::from_ref(&boot_cfg));
+        assert_eq!(
+            loaded.as_ref().map(String::len),
+            Some("CONFIG_BPF_EVENTS=y\n".len())
+        );
+        assert_eq!(loaded.as_deref(), Some("CONFIG_BPF_EVENTS=y\n"));
+        assert!(load_config_from(&proc_gz, &[]).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

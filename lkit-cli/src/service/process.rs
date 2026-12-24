@@ -24,41 +24,52 @@ fn net_sockets(kind: Protocol) -> Vec<(String, u16, u64)> {
         let Ok(content) = std::fs::read_to_string(path) else {
             continue;
         };
-        for line in content.lines().skip(1) {
-            let mut fields = line.split_whitespace();
-            let Some(_sl) = fields.next() else { continue };
-            let Some(local) = fields.next() else { continue };
-            let Some(_remote) = fields.next() else {
-                continue;
-            };
-            let Some(_state) = fields.next() else {
-                continue;
-            };
-            let Some(_tx_rx) = fields.next() else {
-                continue;
-            };
-            let Some(_tm_when) = fields.next() else {
-                continue;
-            };
-            let Some(_retrnsmt) = fields.next() else {
-                continue;
-            };
-            let Some(_uid) = fields.next() else { continue };
-            let Some(_timeout) = fields.next() else {
-                continue;
-            };
-            let Some(inode) = fields.next() else { continue };
-            let Ok(inode) = inode.parse::<u64>() else {
-                continue;
-            };
-            let Some((address, port)) = local.rsplit_once(':') else {
-                continue;
-            };
-            let Ok(port) = u16::from_str_radix(port, 16) else {
-                continue;
-            };
-            sockets.push((address.to_string(), port, inode));
+        sockets.extend(parse_proc_net_sockets(&content, kind));
+    }
+    sockets
+}
+
+const LISTEN_STATE_TCP: &str = "0A";
+
+fn parse_proc_net_sockets(content: &str, kind: Protocol) -> Vec<(String, u16, u64)> {
+    let mut sockets = Vec::new();
+    for line in content.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let Some(_sl) = fields.next() else { continue };
+        let Some(local) = fields.next() else { continue };
+        let Some(_remote) = fields.next() else {
+            continue;
+        };
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        if kind == Protocol::Tcp && state != LISTEN_STATE_TCP {
+            continue;
         }
+        let Some(_tx_rx) = fields.next() else {
+            continue;
+        };
+        let Some(_tm_when) = fields.next() else {
+            continue;
+        };
+        let Some(_retrnsmt) = fields.next() else {
+            continue;
+        };
+        let Some(_uid) = fields.next() else { continue };
+        let Some(_timeout) = fields.next() else {
+            continue;
+        };
+        let Some(inode) = fields.next() else { continue };
+        let Ok(inode) = inode.parse::<u64>() else {
+            continue;
+        };
+        let Some((address, port)) = local.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = u16::from_str_radix(port, 16) else {
+            continue;
+        };
+        sockets.push((address.to_string(), port, inode));
     }
     sockets
 }
@@ -101,23 +112,29 @@ fn matching_inodes(port: u16, sockets: &[(String, u16, u64)]) -> HashSet<u64> {
 }
 
 fn fd_inodes(pid: u32) -> Option<Vec<u64>> {
+    fd_inodes_at(Path::new(&format!("/proc/{pid}/fd")))
+}
+
+fn fd_inodes_at(fd_dir: &Path) -> Option<Vec<u64>> {
     let mut inodes = Vec::new();
-    for entry in std::fs::read_dir(format!("/proc/{pid}/fd")).ok()? {
+    for entry in std::fs::read_dir(fd_dir).ok()? {
         let entry = entry.ok()?;
         let Ok(link) = std::fs::read_link(entry.path()) else {
             continue;
         };
-        let Ok(inode) = link
-            .to_string_lossy()
-            .trim_start_matches("socket:[")
-            .trim_end_matches(']')
-            .parse::<u64>()
-        else {
+        let Some(inode) = parse_socket_inode(&link.to_string_lossy()) else {
             continue;
         };
         inodes.push(inode);
     }
     Some(inodes)
+}
+
+fn parse_socket_inode(target: &str) -> Option<u64> {
+    target
+        .strip_prefix("socket:[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|inode| inode.parse::<u64>().ok())
 }
 
 /// `/proc/<pid>` 的 Landscape 进程观察。
@@ -202,31 +219,21 @@ pub(crate) fn path_args(args: &[String]) -> (Option<PathBuf>, Option<PathBuf>) {
 /// - 执行路径位于真实安装根目录的 `releases/<active-version>`;
 /// - 参数中的 data 目录等于 `canonical/data`,静态目录等于 `canonical/current/static`。
 pub(crate) fn is_managed(process: &Process, canonical_root: &Path, state: &InstallState) -> bool {
-    let expected = format!(
-        "{}/releases/{}",
-        canonical_root.display(),
-        state.active_version
-    );
     let Some(sha256) = &process.exe_sha256 else {
         return false;
     };
     if sha256 != &state.assets.webserver.sha256 {
         return false;
     }
-    if !is_under(&process.exe_link, canonical_root) || !process.exe_link.starts_with(&expected) {
-        return false;
-    }
-    let (config_dir, web) = path_args(&process.args);
-    let expected_data = canonical_root.join("data");
-    let expected_static = canonical_root.join("current/static");
-    if config_dir.as_deref() != Some(expected_data.as_path()) {
-        return false;
-    }
-    web.as_deref() == Some(expected_static.as_path())
+    is_managed_relaxed(process, canonical_root, state)
+}
+
+fn exe_path(exe_link: &str) -> &Path {
+    Path::new(exe_link.strip_suffix(" (deleted)").unwrap_or(exe_link))
 }
 
 fn is_under(path: &str, root: &Path) -> bool {
-    Path::new(path).starts_with(root)
+    exe_path(path).starts_with(root)
 }
 
 /// 判定进程是否为指向指定 config 目录的外部 Landscape(非 lkit 受管部署)。
@@ -303,12 +310,9 @@ pub(crate) fn is_managed_relaxed(
     canonical_root: &Path,
     state: &InstallState,
 ) -> bool {
-    let expected = format!(
-        "{}/releases/{}",
-        canonical_root.display(),
-        state.active_version
-    );
-    if !is_under(&process.exe_link, canonical_root) || !process.exe_link.starts_with(&expected) {
+    let expected = canonical_root.join("releases").join(&state.active_version);
+    let exe = exe_path(&process.exe_link);
+    if !exe.starts_with(canonical_root) || !exe.starts_with(&expected) || exe == expected {
         return false;
     }
     let (config_dir, web) = path_args(&process.args);
@@ -603,6 +607,86 @@ mod tests {
         let mut wrong_web = good.clone();
         wrong_web.args[4] = "/elsewhere/static".into();
         assert!(!is_managed(&wrong_web, &canonical, &state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_only_listening_tcp_sockets_and_keeps_udp_sockets() {
+        let tcp_table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:189C 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1001 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:189C 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 1002 1 0000000000000000 20 4 30 10 -1
+   2: 0100007F:189C 0100007F:C351 06 00000000:00000000 03:0000012C 00000000     0        0 1003 1 0000000000000000
+   3: 0100007F:189C 0100007F:C352 08 00000000:00000000 00:00000000 00000000     0        0 1004 1 0000000000000000 20 4 30 10 -1";
+        assert_eq!(
+            parse_proc_net_sockets(tcp_table, Protocol::Tcp),
+            vec![("00000000".into(), 6300, 1001)]
+        );
+
+        let udp_table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 2001 2 0000000000000000 0";
+        assert_eq!(
+            parse_proc_net_sockets(udp_table, Protocol::Udp),
+            vec![("00000000".into(), 53, 2001)]
+        );
+    }
+
+    #[test]
+    fn managed_process_uses_component_aware_release_prefix_and_handles_deleted_exe() {
+        let dir = temp_dir("managed-prefix");
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let mut state = empty_state(&canonical);
+        state.active_version = "1.0".into();
+        let sha = "a".repeat(64);
+
+        let sibling_version = Process {
+            pid: 10,
+            exe_link: format!("{}/releases/1.0.1/landscape-webserver", canonical.display()),
+            exe_sha256: Some(sha.clone()),
+            args: vec![
+                "landscape-webserver".into(),
+                "--config-dir".into(),
+                canonical.join("data").display().to_string(),
+                "--web".into(),
+                canonical.join("current/static").display().to_string(),
+            ],
+        };
+        assert!(!is_managed(&sibling_version, &canonical, &state));
+        assert!(!is_managed_relaxed(&sibling_version, &canonical, &state));
+
+        let mut deleted_managed = sibling_version.clone();
+        deleted_managed.exe_link = format!(
+            "{}/releases/1.0/landscape-webserver (deleted)",
+            canonical.display()
+        );
+        assert!(is_managed(&deleted_managed, &canonical, &state));
+        assert!(is_managed_relaxed(&deleted_managed, &canonical, &state));
+
+        let mut bare_release_dir = sibling_version;
+        bare_release_dir.exe_link = format!("{}/releases/1.0 (deleted)", canonical.display());
+        assert!(!is_managed(&bare_release_dir, &canonical, &state));
+        assert!(!is_managed_relaxed(&bare_release_dir, &canonical, &state));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fd_socket_inode_requires_exact_single_socket_prefix_and_suffix() {
+        assert_eq!(parse_socket_inode("socket:[20683]"), Some(20683));
+        assert_eq!(parse_socket_inode("20683"), None);
+        assert_eq!(parse_socket_inode("pipe:[20683]"), None);
+        assert_eq!(parse_socket_inode("socket:[socket:[20683]]"), None);
+        assert_eq!(parse_socket_inode("socket:[20683]]"), None);
+
+        let dir = temp_dir("fd-inodes");
+        std::os::unix::fs::symlink("socket:[20683]", dir.join("3")).unwrap();
+        std::os::unix::fs::symlink("20684", dir.join("4")).unwrap();
+        std::os::unix::fs::symlink("pipe:[20685]", dir.join("5")).unwrap();
+        std::os::unix::fs::symlink("socket:[socket:[20686]]", dir.join("6")).unwrap();
+        std::os::unix::fs::symlink("socket:[20687]]", dir.join("7")).unwrap();
+
+        assert_eq!(fd_inodes_at(&dir), Some(vec![20683]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

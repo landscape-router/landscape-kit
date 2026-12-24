@@ -20,8 +20,10 @@ console::tests::daemon
 console::tests::gates
 console::tests::install
 deployment::cgroup::tests
+check::ports::tests
 check::service::tests
 check::kernel::tests
+service::process::tests
 commands::lkit_self::upgrade_tests
 network::discovery::tests
 network::recovery::tests

@@ -63,34 +63,74 @@ fn port_check(
     // 状态感知:区分"lkit 受管实例"与"非 lkit 的外部实例"需要读取安装状态;
     // 未安装或状态不可读时退化为无状态判定(所有 webserver 按外部实例处理)。
     let state = crate::deployment::state::read_state().ok().flatten();
-    let mut listeners = Vec::new();
-    let mut read_errors = Vec::new();
-    let mut files: Vec<(&str, &'static str, bool)> = vec![
-        ("/proc/net/tcp", "tcp", true),
-        ("/proc/net/tcp6", "tcp6", true),
-    ];
-    if include_udp {
-        files.push(("/proc/net/udp", "udp", false));
-        files.push(("/proc/net/udp6", "udp6", false));
-    }
-    for (path, protocol, is_tcp) in files {
-        let raw = match std::fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(err) => {
-                read_errors.push(format!("{path}: {err}"));
-                continue;
-            }
-        };
-        for (address, inode) in parse_proc_net(&raw, port, is_tcp) {
+    port_check_from_tables(
+        id,
+        title,
+        port,
+        include_udp,
+        |path| std::fs::read_to_string(path),
+        |inode| {
             let process = find_process(inode);
             let owner = classify_listener(process.as_ref(), state.as_ref());
-            listeners.push(Listener {
-                protocol,
-                address,
-                port,
-                process,
-                owner,
-            });
+            (process, owner)
+        },
+    )
+}
+
+fn port_check_from_tables(
+    id: &'static str,
+    title: impl Into<String>,
+    port: u16,
+    include_udp: bool,
+    read_table: impl Fn(&str) -> std::io::Result<String>,
+    mut resolve_inode: impl FnMut(u64) -> (Option<(String, String)>, ListenerOwner),
+) -> CheckResult {
+    let mut listeners = Vec::new();
+    let mut read_errors = Vec::new();
+    let mut families = vec![(("/proc/net/tcp", "tcp"), ("/proc/net/tcp6", "tcp6"), true)];
+    if include_udp {
+        families.push((("/proc/net/udp", "udp"), ("/proc/net/udp6", "udp6"), false));
+    }
+    for ((v4_path, v4_protocol), (v6_path, v6_protocol), is_tcp) in families {
+        let v4_raw = read_table(v4_path);
+        let v4_readable = v4_raw.is_ok();
+        match v4_raw {
+            Ok(raw) => {
+                for (address, inode) in parse_proc_net(&raw, port, is_tcp) {
+                    let (process, owner) = resolve_inode(inode);
+                    listeners.push(Listener {
+                        protocol: v4_protocol,
+                        address,
+                        port,
+                        process,
+                        owner,
+                    });
+                }
+            }
+            Err(err) => {
+                read_errors.push(format!("{v4_path}: {err}"));
+            }
+        }
+        match read_table(v6_path) {
+            Ok(raw) => {
+                for (address, inode) in parse_proc_net(&raw, port, is_tcp) {
+                    let (process, owner) = resolve_inode(inode);
+                    listeners.push(Listener {
+                        protocol: v6_protocol,
+                        address,
+                        port,
+                        process,
+                        owner,
+                    });
+                }
+            }
+            Err(err) if v4_readable && err.kind() == std::io::ErrorKind::NotFound => {
+                // `ipv6.disable=1` 或未编译 IPv6 的内核不存在 `/proc/net/{tcp6,udp6}`;
+                // 只要对应 IPv4 表可读,按无 IPv6 监听处理而不阻塞安装。
+            }
+            Err(err) => {
+                read_errors.push(format!("{v6_path}: {err}"));
+            }
         }
     }
     let mut result = build_port_result(id, title, port, listeners.clone());
@@ -643,5 +683,137 @@ mod tests {
             classify_process(&process, "landscape-webse", Some(&loaded)),
             ListenerOwner::Managed
         );
+    }
+
+    const EMPTY_PROC_NET_HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+
+    fn read_table_in(dir: &Path, proc_path: &str) -> std::io::Result<String> {
+        let name = Path::new(proc_path).file_name().unwrap();
+        std::fs::read_to_string(dir.join(name))
+    }
+
+    #[test]
+    fn ipv6_disabled_missing_tcp6_and_udp6_passes_when_ipv4_tables_are_readable() {
+        let dir = temp_dir("ipv6-disabled-free");
+        std::fs::write(dir.join("tcp"), EMPTY_PROC_NET_HEADER).unwrap();
+        std::fs::write(dir.join("udp"), EMPTY_PROC_NET_HEADER).unwrap();
+
+        let dns = port_check_from_tables(
+            "port.dns",
+            "DNS",
+            53,
+            true,
+            |path| read_table_in(&dir, path),
+            |_| panic!("no listeners expected"),
+        );
+        assert_eq!(dns.status, Status::Pass);
+        assert!(
+            dns.details.is_empty(),
+            "unexpected details: {:?}",
+            dns.details
+        );
+
+        let http = port_check_from_tables(
+            "port.http",
+            "HTTP",
+            6300,
+            false,
+            |path| read_table_in(&dir, path),
+            |_| panic!("no listeners expected"),
+        );
+        assert_eq!(http.status, Status::Pass);
+        assert!(
+            http.details.is_empty(),
+            "unexpected details: {:?}",
+            http.details
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipv6_disabled_reports_ipv4_listener_without_spurious_read_error() {
+        let dir = temp_dir("ipv6-disabled-occupied");
+        std::fs::write(dir.join("tcp"), TCP_SAMPLE).unwrap();
+        std::fs::write(dir.join("udp"), EMPTY_PROC_NET_HEADER).unwrap();
+
+        let dns = port_check_from_tables(
+            "port.dns",
+            "DNS",
+            53,
+            true,
+            |path| read_table_in(&dir, path),
+            |inode| {
+                assert_eq!(inode, 20683);
+                (
+                    Some(("dnsmasq".into(), "99".into())),
+                    ListenerOwner::Foreign,
+                )
+            },
+        );
+        assert_eq!(dns.status, Status::Error);
+        assert_eq!(
+            dns.details.len(),
+            1,
+            "unexpected details: {:?}",
+            dns.details
+        );
+        assert!(dns.details[0].contains("dnsmasq"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipv6_permission_error_or_missing_ipv4_table_reports_unknown() {
+        // IPv4 readable, but tcp6 fails with PermissionDenied (not NotFound) -> Unknown.
+        let perm_denied = port_check_from_tables(
+            "port.http",
+            "HTTP",
+            6300,
+            false,
+            |path| {
+                if path == "/proc/net/tcp" {
+                    Ok(EMPTY_PROC_NET_HEADER.into())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "access denied",
+                    ))
+                }
+            },
+            |_| panic!("no listeners expected"),
+        );
+        assert_eq!(perm_denied.status, Status::Unknown);
+        assert!(!perm_denied.details.is_empty());
+
+        // TCP IPv4 readable (tcp6 NotFound), but UDP IPv4 unreadable (udp6 NotFound) -> Unknown.
+        let udp_missing = port_check_from_tables(
+            "port.dns",
+            "DNS",
+            53,
+            true,
+            |path| {
+                if path == "/proc/net/tcp" {
+                    Ok(EMPTY_PROC_NET_HEADER.into())
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+                }
+            },
+            |_| panic!("no listeners expected"),
+        );
+        assert_eq!(udp_missing.status, Status::Unknown);
+
+        // Both tcp and tcp6 missing (/proc not mounted) -> Unknown.
+        let empty_dir = temp_dir("proc-unmounted");
+        let both_missing = port_check_from_tables(
+            "port.https",
+            "HTTPS",
+            6443,
+            false,
+            |path| read_table_in(&empty_dir, path),
+            |_| panic!("no listeners expected"),
+        );
+        assert_eq!(both_missing.status, Status::Unknown);
+        let _ = std::fs::remove_dir_all(&empty_dir);
     }
 }
