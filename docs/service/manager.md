@@ -179,9 +179,13 @@ daemon 额外要求 `KillMode=process`),且不含凭据内容。
 - 生命周期:`rc-service <name> {start|stop|restart|status}`;`status` 退出码
   3 表示停止,其他非零视为错误;
 - 启用:`rc-update add|del <name> default`,`rc-update show` 解析启用表;
-- 定义:`#!/sbin/openrc-run` 可执行脚本,`command=`/`command_args=` 指向受管可执行文件,
-  校验 command 与 `command_user="root"` 且不含凭据；daemon 使用 pidfile 与有界停止等待，
-  stdout/stderr 写入 `0600` 的 `/var/log/lkit.log`；
+- 定义:`#!/sbin/openrc-run` 可执行脚本,`command=`/`command_args=` 以 POSIX 单引号安全转义
+  指向受管可执行文件与参数,校验 `command=` 与 `command_user="root"` 且不含凭据；`stop` 先校验
+  pidfile 对应进程的 `/proc/<pid>/exe`(lkit daemon 同时校验 `/proc/<pid>/cmdline` 含
+  `daemon`),清理陈旧、损坏或已被其他进程复用的 pidfile,再通过 `start-stop-daemon --stop`
+  配合 `--pidfile` 与退出重试等待(Landscape 为有界 `TERM/30/KILL/5`,daemon 为
+  `TERM/forever/1`)幂等停止进程并清理 pidfile,daemon 的 stdout/stderr 写入 `0600` 的
+  `/var/log/lkit.log`；
 - `main_pid`:扫描 `/proc/*/cmdline`(OpenRC 无 MainPID 概念),轮询等待
   服务进程出现;
 - `refresh` 为 no-op。
@@ -205,8 +209,13 @@ Landscape 脚本通过 `use lkit.service` 与 `after lkit.service` 声明对 dae
   (定义原件是受管文本文件,不要求可执行位);
 - 启用:`update-rc.d enable|disable <name>`,`is_enabled` 扫描 `/etc/rc?.d`
   各运行级目录的 `S*<name>` 链接;
-- 定义:`#!/bin/sh` LSB 脚本,内含 `start-stop-daemon` 调用；Landscape 通过
-  `Should-Start: lkit` / `Should-Stop: lkit` 声明相对 daemon 的可选启动/停止顺序；
+- 定义:`#!/bin/sh` LSB 脚本,路径参数经 POSIX 单引号转义后传给 `start-stop-daemon`,在非注释行
+  校验受管可执行文件路径(Landscape 安装根或传入的 daemon 二进制路径)且不含凭据；`stop` 先校验
+  pidfile 对应进程的 `/proc/<pid>/exe`(lkit daemon 同时校验 `/proc/<pid>/cmdline` 含
+  `daemon`),清理陈旧、损坏或已被复用的 pidfile,再通过 `start-stop-daemon --stop --oknodo`
+  结合 `--pidfile` 与退出重试等待并在成功后清理 pidfile,`restart` 在 `stop` 失败时直接传播
+  退出码而不继续 `start`；Landscape 通过 `Should-Start: lkit` / `Should-Stop: lkit` 声明
+  相对 daemon 的可选启动/停止顺序；
 - `main_pid` 同 OpenRC 的 `/proc` 扫描。
 
 ## 后端接入清单

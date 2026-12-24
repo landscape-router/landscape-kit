@@ -205,26 +205,156 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn render_router_script(canonical_root: &Path) -> String {
+    let root = canonical_root.display();
+    let quoted_root = shell_quote(&root.to_string());
+    let exec = shell_quote(&format!("{root}/current/landscape-webserver"));
+    let data_dir = shell_quote(&format!("{root}/data"));
+    let web_dir = shell_quote(&format!("{root}/current/static"));
     format!(
-        "#!/bin/sh\n### BEGIN INIT INFO\n# Provides:          landscape-router\n# Required-Start:    $network\n# Required-Stop:     $network\n# Should-Start:      lkit\n# Should-Stop:       lkit\n# Default-Start:     2 3 4 5\n# Default-Stop:      0 1 6\n# Description:       Landscape webserver reverse proxy\n### END INIT INFO\n\ncase \"$1\" in\n  start)\n    /usr/local/bin/lkit network startup-check || exit 1\n    start-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background \\\n      --exec {}/current/landscape-webserver -- --config-dir {}/data --web {}/current/static\n    ;;\n  stop)\n    start-stop-daemon --stop --pidfile /run/landscape-router.pid\n    ;;\n  restart)\n    sh \"$0\" stop\n    sh \"$0\" start\n    ;;\n  *)\n    echo \"Usage: $0 {{start|stop|restart}}\" >&2\n    exit 1\n    ;;\nesac\n",
-        shell_quote(&canonical_root.display().to_string()),
-        shell_quote(&canonical_root.display().to_string()),
-        shell_quote(&canonical_root.display().to_string()),
+        r#"#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          landscape-router
+# Required-Start:    $network
+# Required-Stop:     $network
+# Should-Start:      lkit
+# Should-Stop:       lkit
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Description:       Landscape webserver reverse proxy
+### END INIT INFO
+
+case "$1" in
+  start)
+    /usr/local/bin/lkit network startup-check || exit 1
+    start-stop-daemon --start --make-pidfile --pidfile /run/landscape-router.pid --background \
+      --exec {exec} -- --config-dir {data_dir} --web {web_dir}
+    ;;
+  stop)
+    if [ -f /run/landscape-router.pid ] || [ -L /run/landscape-router.pid ]; then
+      _pid=''
+      read -r _pid 2>/dev/null < /run/landscape-router.pid || true
+      _ok=0
+      case "${{_pid}}" in
+        ''|0*|*[!0-9]*) ;;
+        *)
+          _exe=$(readlink "/proc/${{_pid}}/exe" 2>/dev/null) || _exe=''
+          _exe=${{_exe%' (deleted)'}}
+          _cmd={exec}
+          _root={quoted_root}
+          _real=$(readlink -f "${{_cmd}}" 2>/dev/null) || _real=''
+          _real_root=$(readlink -f "${{_root}}" 2>/dev/null) || _real_root=''
+          _real_releases=$(readlink -f "${{_root}}/releases" 2>/dev/null) || _real_releases=''
+          if [ -n "${{_exe}}" ]; then
+            if [ "${{_exe}}" = "${{_cmd}}" ]; then
+              _ok=1
+            elif [ -n "${{_real}}" ] && [ "${{_exe}}" = "${{_real}}" ]; then
+              _ok=1
+            else
+              for _r in "${{_root}}/releases" "${{_real_root:+${{_real_root}}/releases}}" "${{_real_releases}}"; do
+                [ -n "${{_r}}" ] || continue
+                _prefix="${{_r}}/"
+                _rel=${{_exe#"${{_prefix}}"}}
+                if [ "${{_rel}}" != "${{_exe}}" ]; then
+                  _ver=${{_rel%"/landscape-webserver"}}
+                  if [ "${{_ver}}" != "${{_rel}}" ]; then
+                    case "${{_ver}}" in
+                      ''|.|..|*/*) ;;
+                      *) _ok=1 ;;
+                    esac
+                  fi
+                fi
+              done
+            fi
+          fi
+          ;;
+      esac
+      [ "${{_ok}}" = 1 ] || rm -f /run/landscape-router.pid
+    fi
+    start-stop-daemon --stop --oknodo --retry TERM/30/KILL/5 --pidfile /run/landscape-router.pid && rm -f /run/landscape-router.pid
+    ;;
+  restart)
+    sh "$0" stop || exit $?
+    sh "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {{start|stop|restart}}" >&2
+    exit 1
+    ;;
+esac
+"#
     )
 }
 
 fn render_lkit_script(binary: &Path) -> String {
+    let exec = shell_quote(&binary.display().to_string());
     format!(
-        "#!/bin/sh\n### BEGIN INIT INFO\n# Provides:          lkit\n# Required-Start:    $local_fs\n# Required-Stop:     $network\n# Default-Start:     2 3 4 5\n# Default-Stop:      0 1 6\n# Description:       lkit resident daemon\n### END INIT INFO\n\ncase \"$1\" in\n  start)\n    start-stop-daemon --start --make-pidfile --pidfile /run/lkit.pid --background \\\n      --exec {} -- daemon --supervise\n    ;;\n  stop)\n    start-stop-daemon --stop --pidfile /run/lkit.pid --retry TERM/forever/1\n    ;;\n  restart)\n    sh \"$0\" stop\n    sh \"$0\" start\n    ;;\n  *)\n    echo \"Usage: $0 {{start|stop|restart}}\" >&2\n    exit 1\n    ;;\nesac\n",
-        shell_quote(&binary.display().to_string()),
+        r#"#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          lkit
+# Required-Start:    $local_fs
+# Required-Stop:     $network
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Description:       lkit resident daemon
+### END INIT INFO
+
+case "$1" in
+  start)
+    start-stop-daemon --start --make-pidfile --pidfile /run/lkit.pid --background \
+      --exec {exec} -- daemon --supervise
+    ;;
+  stop)
+    if [ -f /run/lkit.pid ] || [ -L /run/lkit.pid ]; then
+      _pid=''
+      read -r _pid 2>/dev/null < /run/lkit.pid || true
+      _ok=0
+      case "${{_pid}}" in
+        ''|0*|*[!0-9]*) ;;
+        *)
+          _exe=$(readlink "/proc/${{_pid}}/exe" 2>/dev/null) || _exe=''
+          _exe=${{_exe%' (deleted)'}}
+          _cmd={exec}
+          _real=$(readlink -f "${{_cmd}}" 2>/dev/null) || _real=''
+          _exe_ok=0
+          if [ -n "${{_exe}}" ]; then
+            if [ "${{_exe}}" = "${{_cmd}}" ]; then
+              _exe_ok=1
+            elif [ -n "${{_real}}" ] && [ "${{_exe}}" = "${{_real}}" ]; then
+              _exe_ok=1
+            fi
+          fi
+          if [ "${{_exe_ok}}" = 1 ] && tr '\0' '\n' 2>/dev/null < "/proc/${{_pid}}/cmdline" | grep -Fx -- 'daemon' >/dev/null 2>&1; then
+            _ok=1
+          fi
+          ;;
+      esac
+      [ "${{_ok}}" = 1 ] || rm -f /run/lkit.pid
+    fi
+    start-stop-daemon --stop --oknodo --pidfile /run/lkit.pid --retry TERM/forever/1 && rm -f /run/lkit.pid
+    ;;
+  restart)
+    sh "$0" stop || exit $?
+    sh "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {{start|stop|restart}}" >&2
+    exit 1
+    ;;
+esac
+"#
     )
 }
 
 fn shell_quote(value: &str) -> String {
-    if value.contains([' ', '"', '\'']) {
-        format!("\"{}\"", value.replace('"', "\\\""))
-    } else {
+    if !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'_' | b'/' | b'@' | b':' | b'+' | b'-')
+        })
+    {
         value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 
@@ -234,13 +364,18 @@ fn validate_script(
     canonical_root: &Path,
 ) -> Result<(), InstallError> {
     let expected = match service {
-        ManagedService::LandscapeRouter => format!(
+        ManagedService::LandscapeRouter => shell_quote(&format!(
             "{}/current/landscape-webserver",
-            shell_quote(&canonical_root.display().to_string())
-        ),
-        ManagedService::LkitDaemon => "/usr/local/bin/lkit".to_string(),
+            canonical_root.display()
+        )),
+        ManagedService::LkitDaemon => shell_quote(&canonical_root.display().to_string()),
     };
-    if !content.contains(&expected) {
+    let expected_start_exec = format!("--exec {expected} --");
+    let has_expected_exec = content.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with('#') && trimmed.contains(&expected_start_exec)
+    });
+    if !has_expected_exec {
         return Err(InstallError::Systemd(format!(
             "service definition no longer points at the managed executable: expected {expected}"
         )));
@@ -567,6 +702,31 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn assert_valid_posix_sh_syntax(script: &str) {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new("sh")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "sh -n rejected rendered SysVinit script:\n{}\nstderr:\n{}",
+            script,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn renders_router_script_pointing_at_managed_executable() {
         let root = temp_dir("render");
@@ -577,20 +737,387 @@ mod tests {
         assert!(script.contains("# Should-Start:      lkit\n"));
         assert!(script.contains("# Should-Stop:       lkit\n"));
         assert!(!script.contains("# Required-Start:    $network lkit"));
+        assert!(script.contains(
+            "start-stop-daemon --stop --oknodo --retry TERM/30/KILL/5 --pidfile /run/landscape-router.pid && rm -f /run/landscape-router.pid"
+        ));
+        assert!(
+            !script
+                .split("  stop)\n")
+                .nth(1)
+                .unwrap()
+                .contains("--exec ")
+        );
+        assert!(
+            script.contains("  restart)\n    sh \"$0\" stop || exit $?\n    sh \"$0\" start\n")
+        );
+        assert_valid_posix_sh_syntax(&script);
         validate_script(&script, ManagedService::LandscapeRouter, &root).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn renders_lkit_script_and_validates() {
+    fn renders_lkit_script_and_validates_against_passed_binary_path() {
         let root = temp_dir("render-lkit");
         let binary = Path::new("/usr/local/bin/lkit");
         let script = render_lkit_script(binary);
         assert!(script.contains("/usr/local/bin/lkit"));
         assert!(script.contains("daemon"));
         assert!(!script.contains(&root.display().to_string()));
-        validate_script(&script, ManagedService::LkitDaemon, &root).unwrap();
+        assert!(script.contains(
+            "start-stop-daemon --stop --oknodo --pidfile /run/lkit.pid --retry TERM/forever/1 && rm -f /run/lkit.pid"
+        ));
+        assert!(
+            !script
+                .split("  stop)\n")
+                .nth(1)
+                .unwrap()
+                .contains("--exec ")
+        );
+        assert!(
+            script.contains("  restart)\n    sh \"$0\" stop || exit $?\n    sh \"$0\" start\n")
+        );
+        assert_valid_posix_sh_syntax(&script);
+        validate_script(&script, ManagedService::LkitDaemon, binary).unwrap();
+        assert!(validate_script(&script, ManagedService::LkitDaemon, &root).is_err());
+
+        let custom_binary = Path::new("/opt/custom-lkit/bin/lkit");
+        let custom_script = render_lkit_script(custom_binary);
+        assert_valid_posix_sh_syntax(&custom_script);
+        validate_script(&custom_script, ManagedService::LkitDaemon, custom_binary).unwrap();
+        assert!(validate_script(&custom_script, ManagedService::LkitDaemon, binary).is_err());
+        assert!(
+            validate_script(
+                &render_lkit_script(Path::new("/usr/local/bin/lkit-evil")),
+                ManagedService::LkitDaemon,
+                binary
+            )
+            .is_err()
+        );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_rejects_commented_exec_spoofing() {
+        let root = Path::new("/srv/landscape");
+        let spoofed_router = "#!/bin/sh\n# --exec /srv/landscape/current/landscape-webserver --\nstart-stop-daemon --start --exec /tmp/evil --\n";
+        assert!(validate_script(spoofed_router, ManagedService::LandscapeRouter, root).is_err());
+
+        let spoofed_lkit = "#!/bin/sh\n  # --exec /usr/local/bin/lkit --\nstart-stop-daemon --start --exec /tmp/evil --\n";
+        assert!(
+            validate_script(
+                spoofed_lkit,
+                ManagedService::LkitDaemon,
+                Path::new("/usr/local/bin/lkit")
+            )
+            .is_err()
+        );
+    }
+
+    enum PidfileSeed<'a> {
+        File(&'a str),
+        DanglingSymlink,
+    }
+
+    fn run_stop_harness(
+        script: &str,
+        pidfile_placeholder: &str,
+        dir: &Path,
+        pid_seed: Option<PidfileSeed<'_>>,
+        fake_proc_pid: Option<(&str, &str, Option<&[u8]>)>,
+        ssd_exit_code: i32,
+    ) -> (i32, bool, String) {
+        let bin_dir = dir.join("bin");
+        let proc_dir = dir.join("proc");
+        let pidfile = dir.join("service.pid");
+        let log_file = dir.join("ssd.log");
+        let _ = std::fs::remove_dir_all(&proc_dir);
+        let _ = std::fs::remove_file(&pidfile);
+        let _ = std::fs::remove_file(&log_file);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&proc_dir).unwrap();
+
+        let ssd = bin_dir.join("start-stop-daemon");
+        let ssd_script = format!(
+            "#!/bin/sh\n_pf=''\n_prev=''\nfor _a in \"$@\"; do\n  if [ \"$_prev\" = --pidfile ]; then _pf=\"$_a\"; fi\n  _prev=\"$_a\"\ndone\nif [ -f \"$_pf\" ]; then\n  printf 'HAD_PIDFILE:%s:%s\\n' \"$(cat \"$_pf\")\" \"$*\" >> {}\nelse\n  printf 'NO_PIDFILE:%s\\n' \"$*\" >> {}\nfi\nexit {ssd_exit_code}\n",
+            shell_quote(&log_file.display().to_string()),
+            shell_quote(&log_file.display().to_string()),
+        );
+        std::fs::write(&ssd, ssd_script).unwrap();
+        std::fs::set_permissions(&ssd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        match pid_seed {
+            Some(PidfileSeed::File(content)) => std::fs::write(&pidfile, content).unwrap(),
+            Some(PidfileSeed::DanglingSymlink) => {
+                symlink(dir.join("missing-pidfile-target"), &pidfile).unwrap();
+            }
+            None => {}
+        }
+        if let Some((pid, exe_target, cmdline)) = fake_proc_pid {
+            let entry = proc_dir.join(pid);
+            std::fs::create_dir_all(&entry).unwrap();
+            symlink(exe_target, entry.join("exe")).unwrap();
+            if let Some(bytes) = cmdline {
+                std::fs::write(entry.join("cmdline"), bytes).unwrap();
+            }
+        }
+
+        let rewritten = script
+            .replace(pidfile_placeholder, &pidfile.display().to_string())
+            .replace("\"/proc/", &format!("\"{}/", proc_dir.display()));
+        let script_path = dir.join("init.sh");
+        std::fs::write(&script_path, rewritten).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = Command::new("sh")
+            .arg(&script_path)
+            .arg("stop")
+            .env("PATH", path_env)
+            .output()
+            .unwrap();
+        let code = output.status.code().unwrap_or(-1);
+        assert!(
+            output.stderr.is_empty(),
+            "stop guard leaked stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let pidfile_exists = std::fs::symlink_metadata(&pidfile).is_ok();
+        let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+        (code, pidfile_exists, log)
+    }
+
+    #[test]
+    fn stop_guard_verifies_router_pidfile_and_handles_deleted_or_reused_pids() {
+        let dir = temp_dir("stop-guard-router");
+        let root = Path::new("/opt/my * [dir] 'a' $(id)");
+        let script = render_router_script(root);
+
+        // Matching release binary (even when deleted & current symlink is absent): kept for stop, then unlinked.
+        let (code, exists, log) = run_stop_harness(
+            &script,
+            "/run/landscape-router.pid",
+            &dir,
+            Some(PidfileSeed::File("4242")),
+            Some((
+                "4242",
+                "/opt/my * [dir] 'a' $(id)/releases/v1.2.3/landscape-webserver (deleted)",
+                None,
+            )),
+            0,
+        );
+        assert_eq!(code, 0);
+        assert!(!exists);
+        assert!(log.starts_with("HAD_PIDFILE:4242:"), "{log}");
+
+        // Symlinked <root>/releases -> real-releases when current is absent/moved: still matches.
+        let symlink_root = dir.join("install-root");
+        let real_releases = symlink_root.join("real-releases");
+        std::fs::create_dir_all(real_releases.join("v1.0.0")).unwrap();
+        symlink(&real_releases, symlink_root.join("releases")).unwrap();
+        let symlink_script = render_router_script(&symlink_root);
+        let target_exe = real_releases
+            .join("v1.0.0/landscape-webserver")
+            .display()
+            .to_string();
+        let (code, exists, log) = run_stop_harness(
+            &symlink_script,
+            "/run/landscape-router.pid",
+            &dir,
+            Some(PidfileSeed::File("4242")),
+            Some(("4242", &target_exe, None)),
+            0,
+        );
+        assert_eq!(code, 0);
+        assert!(!exists);
+        assert!(log.starts_with("HAD_PIDFILE:4242:"), "{log}");
+
+        // Dangling symlink pidfile: removed cleanly with empty stderr.
+        let (code, exists, log) = run_stop_harness(
+            &symlink_script,
+            "/run/landscape-router.pid",
+            &dir,
+            Some(PidfileSeed::DanglingSymlink),
+            None,
+            0,
+        );
+        assert_eq!(code, 0);
+        assert!(!exists);
+        assert!(log.starts_with("NO_PIDFILE:"), "{log}");
+
+        // Glob look-alike must NOT match literal root with metacharacters.
+        let (code, exists, log) = run_stop_harness(
+            &script,
+            "/run/landscape-router.pid",
+            &dir,
+            Some(PidfileSeed::File("4242")),
+            Some((
+                "4242",
+                "/opt/my X d 'a' $(id)/releases/v1.2.3/landscape-webserver",
+                None,
+            )),
+            0,
+        );
+        assert_eq!(code, 0);
+        assert!(!exists);
+        assert!(log.starts_with("NO_PIDFILE:"), "{log}");
+
+        // Foreign reused PID: pidfile removed BEFORE start-stop-daemon runs.
+        let (code, exists, log) = run_stop_harness(
+            &script,
+            "/run/landscape-router.pid",
+            &dir,
+            Some(PidfileSeed::File("4242")),
+            Some(("4242", "/usr/sbin/sshd", None)),
+            0,
+        );
+        assert_eq!(code, 0);
+        assert!(!exists);
+        assert!(log.starts_with("NO_PIDFILE:"), "{log}");
+
+        // Dead PID & corrupt pidfile: pidfile removed BEFORE start-stop-daemon runs.
+        for bad_pid in ["999999\n", "", "0", "-1", "abc"] {
+            let (code, exists, log) = run_stop_harness(
+                &script,
+                "/run/landscape-router.pid",
+                &dir,
+                Some(PidfileSeed::File(bad_pid)),
+                None,
+                0,
+            );
+            assert_eq!(code, 0, "bad_pid={bad_pid:?}");
+            assert!(!exists, "bad_pid={bad_pid:?}");
+            assert!(log.starts_with("NO_PIDFILE:"), "bad_pid={bad_pid:?}: {log}");
+        }
+
+        // Unkillable managed process: non-zero exit preserved and pidfile retained.
+        let (code, exists, log) = run_stop_harness(
+            &script,
+            "/run/landscape-router.pid",
+            &dir,
+            Some(PidfileSeed::File("4242\n")),
+            Some((
+                "4242",
+                "/opt/my * [dir] 'a' $(id)/current/landscape-webserver",
+                None,
+            )),
+            1,
+        );
+        assert_eq!(code, 1);
+        assert!(exists);
+        assert!(log.starts_with("HAD_PIDFILE:4242:"), "{log}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stop_guard_verifies_lkit_pidfile_and_requires_daemon_cmdline() {
+        let dir = temp_dir("stop-guard-lkit");
+        let binary = Path::new("/usr/local/bin/lkit");
+        let script = render_lkit_script(binary);
+
+        // Running daemon after binary rename(2): "(deleted)" exe + "daemon" arg matches.
+        let (code, exists, log) = run_stop_harness(
+            &script,
+            "/run/lkit.pid",
+            &dir,
+            Some(PidfileSeed::File("5151\n")),
+            Some((
+                "5151",
+                "/usr/local/bin/lkit (deleted)",
+                Some(b"/usr/local/bin/lkit\0daemon\0--supervise\0"),
+            )),
+            0,
+        );
+        assert_eq!(code, 0);
+        assert!(!exists);
+        assert!(log.starts_with("HAD_PIDFILE:5151:"), "{log}");
+
+        // Same binary running as CLI (not daemon): PID reused by `lkit self remove` must NOT be killed.
+        let (code, exists, log) = run_stop_harness(
+            &script,
+            "/run/lkit.pid",
+            &dir,
+            Some(PidfileSeed::File("5151\n")),
+            Some((
+                "5151",
+                "/usr/local/bin/lkit",
+                Some(b"/usr/local/bin/lkit\0self\0remove\0"),
+            )),
+            0,
+        );
+        assert_eq!(code, 0);
+        assert!(!exists);
+        assert!(log.starts_with("NO_PIDFILE:"), "{log}");
+
+        // Disappeared /proc/<pid>/cmdline (TOCTOU race): removed cleanly with empty stderr.
+        let (code, exists, log) = run_stop_harness(
+            &script,
+            "/run/lkit.pid",
+            &dir,
+            Some(PidfileSeed::File("5151\n")),
+            Some(("5151", "/usr/local/bin/lkit", None)),
+            0,
+        );
+        assert_eq!(code, 0);
+        assert!(!exists);
+        assert!(log.starts_with("NO_PIDFILE:"), "{log}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quotes_spaces_and_shell_metacharacters_safely_in_sysvinit_scripts() {
+        let root = Path::new("/opt/my 'dir' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end");
+        let router_script = render_router_script(root);
+        assert!(router_script.contains(
+            "--exec '/opt/my '\\''dir'\\'' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end/current/landscape-webserver' -- --config-dir '/opt/my '\\''dir'\\'' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end/data' --web '/opt/my '\\''dir'\\'' \"quoted\" $(touch /tmp/pwn);id|cat&`uname`\\end/current/static'"
+        ));
+        assert_valid_posix_sh_syntax(&router_script);
+        validate_script(&router_script, ManagedService::LandscapeRouter, root).unwrap();
+
+        let binary = Path::new("/opt/custom 'bin' $(id);rm/lkit");
+        let lkit_script = render_lkit_script(binary);
+        assert!(
+            lkit_script
+                .contains("--exec '/opt/custom '\\''bin'\\'' $(id);rm/lkit' -- daemon --supervise")
+        );
+        assert_valid_posix_sh_syntax(&lkit_script);
+        validate_script(&lkit_script, ManagedService::LkitDaemon, binary).unwrap();
+    }
+
+    #[test]
+    fn restart_aborts_before_start_when_stop_exits_nonzero() {
+        let dir = temp_dir("restart-abort");
+        let log = dir.join("actions.log");
+        let wrapper = dir.join("init-script");
+        // Wrap the rendered restart branch logic so stop returns non-zero without
+        // invoking system start-stop-daemon or spawning background daemons.
+        let router = render_router_script(Path::new("/srv/landscape"));
+        let restart_start = router.find("  restart)\n").expect("restart branch");
+        let restart_end = router[restart_start..]
+            .find("    ;;\n")
+            .expect("restart branch terminator")
+            + restart_start
+            + "    ;;\n".len();
+        let restart_branch = &router[restart_start..restart_end];
+        let harness = format!(
+            "#!/bin/sh\ncase \"$1\" in\n  stop)\n    printf 'stop\\n' >> {}\n    exit 7\n    ;;\n  start)\n    printf 'start\\n' >> {}\n    exit 0\n    ;;\n{}esac\n",
+            shell_quote(&log.display().to_string()),
+            shell_quote(&log.display().to_string()),
+            restart_branch
+        );
+        std::fs::write(&wrapper, harness).unwrap();
+        let status = Command::new("sh")
+            .arg(&wrapper)
+            .arg("restart")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "stop\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

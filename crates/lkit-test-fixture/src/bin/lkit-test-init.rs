@@ -112,27 +112,97 @@ fn rc_service(config: &InitFixtureConfig, args: &[String]) -> Result<ExitCode> {
 fn parse_command(script: &Path) -> Result<(PathBuf, Vec<String>)> {
     let content = std::fs::read_to_string(script)
         .with_context(|| format!("read init script {}", script.display()))?;
+    parse_command_content(&content)
+}
+
+pub fn parse_command_content(content: &str) -> Result<(PathBuf, Vec<String>)> {
     let command =
-        extract_quoted(&content, "command=").context("init script must declare command=")?;
-    let command_args = extract_quoted(&content, "command_args=")
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+        extract_assignment(content, "command=")?.context("init script must declare command=")?;
+    let command_args = match extract_assignment(content, "command_args=")? {
+        Some(raw) => parse_shell_words(&raw)?,
+        None => Vec::new(),
+    };
     Ok((PathBuf::from(command), command_args))
 }
 
-fn extract_quoted(content: &str, key: &str) -> Option<String> {
-    let line = content
+fn extract_assignment(content: &str, key: &str) -> Result<Option<String>> {
+    let Some(rest) = content
         .lines()
-        .find(|line| line.trim_start().starts_with(key))?;
-    let value = line.trim_start().trim_start_matches(key);
-    let value = value.trim();
-    if let Some(inner) = value.strip_prefix('"') {
-        inner.strip_suffix('"').map(str::to_string)
-    } else {
-        Some(value.to_string())
+        .find_map(|line| line.trim_start().strip_prefix(key))
+    else {
+        return Ok(None);
+    };
+    let value = rest.trim();
+    if value.is_empty() {
+        return Ok(Some(String::new()));
     }
+    let mut words = parse_shell_words(value)?;
+    anyhow::ensure!(
+        words.len() == 1,
+        "expected a single shell word in {key} assignment, got {value}"
+    );
+    Ok(words.pop())
+}
+
+fn parse_shell_words(input: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_ascii_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => current.push(c),
+                        None => anyhow::bail!("unterminated single quote in {input}"),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => {
+                            let escaped = chars
+                                .next()
+                                .context("unterminated escape in double quotes")?;
+                            if matches!(escaped, '$' | '`' | '"' | '\\' | '\n') {
+                                current.push(escaped);
+                            } else {
+                                current.push('\\');
+                                current.push(escaped);
+                            }
+                        }
+                        Some(c) => current.push(c),
+                        None => anyhow::bail!("unterminated double quote in {input}"),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                let escaped = chars.next().context("dangling backslash")?;
+                current.push(escaped);
+            }
+            c => {
+                in_word = true;
+                current.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    Ok(words)
 }
 
 fn spawn_background(command: &Path, command_args: &[String]) -> Result<u32> {
