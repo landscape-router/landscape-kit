@@ -3,13 +3,15 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use super::artifacts::{hash_file, hash_str};
+use sha2::{Digest, Sha256};
+
+use super::artifacts::{hash_file, hash_str, hex};
 use super::backup::{self, BackupMetadata};
 use super::health::{self, DocsProbe, HealthOptions, StartupOptions};
 use super::plan::InstallError;
 use super::root::InstallRoot;
 use super::state::{self, InstallState, StateServiceManager};
-use super::transaction::{Phase, TransactionFile};
+use super::transaction::{BackupRef, Phase, TransactionFile};
 use crate::deployment::layout;
 use crate::service::manager::{ManagedService, ServiceManager};
 use crate::service::resolv;
@@ -52,11 +54,15 @@ pub(crate) fn read_state_snapshot(
 }
 
 /// `.lkb` 配置级回滚(规格 `.lkb` 回滚流程):
-/// 1. 标记 `rolling_back`;2. 停止失败版本;3. `data` 移入事务目录 `failed-data`;
-///    4. 创建新空 `data`;5. 校验并解包 `.lkb`;6. 用备份重建 `releases/<from_version>`
-///    (已存在则先移入 `replaced-release`);7. 恢复 `geo_tmp`;8. 写入导出的初始化配置;
-///    9. 原子恢复 `current`;10. systemd 启动并完整健康检查;11. 重新提交旧版本状态;
-///    12. 标记 `rolled_back`。任一步失败时标记 `failed` 并返回错误。
+/// 1. 标记 `rolling_back`(必要时撤销旧启动放行凭据);2. 停止失败版本;
+///    3. 校验 `.lkb` 引用(普通文件、SHA-256、`backup_id`、版本、架构)并解包;
+///    4. `data` 移入事务工作目录 `failed-data` 并创建新空 `data`;
+///    5. 恢复或用备份重建 `releases/<from_version>`(已存在残缺目录先移入 `replaced-release`);
+///    6. 恢复 `geo_tmp` 与导出的初始化配置;7. 原子恢复 `current`;
+///    8. 恢复服务注册与启用状态,事务前服务活跃时启动并做完整健康检查;
+///    9. 重新提交旧版本状态并标记 `rolled_back`。
+///
+/// 兼容事务任一步失败时标记 `failed`,daemon 托管事务保留 `rolling_back`。
 pub(crate) async fn rollback_switch<P: DocsProbe>(
     root: &InstallRoot,
     transaction: &TransactionFile,
@@ -70,6 +76,26 @@ pub(crate) async fn rollback_switch<P: DocsProbe>(
     let native_switch = transaction.schema_version == 8
         && transaction.operation == super::transaction::Operation::Switch;
     let managed = asset_repair || native_switch || transaction.is_native_restore();
+    let result = rollback_switch_inner(root, transaction, snapshot, systemd, health, managed).await;
+    if result.is_err() && !managed {
+        let _ = super::transaction::mark_phase(root, transaction, Phase::Failed);
+    }
+    result
+}
+
+async fn rollback_switch_inner<P: DocsProbe>(
+    root: &InstallRoot,
+    transaction: &TransactionFile,
+    snapshot: &InstallState,
+    systemd: &dyn ServiceManager,
+    health: &HealthOptions<P>,
+    managed: bool,
+) -> Result<(), InstallError> {
+    let tx_dir = layout::territory_transactions_dir().join(&transaction.transaction_id);
+    validate_existing_tx_dir(&tx_dir)?;
+    if transaction.restore_confirmation.is_some() {
+        revoke_restored_start(&tx_dir)?;
+    }
     let is_systemd = managed || snapshot.service.manager == StateServiceManager::Systemd;
     let workspace = super::transaction::workspace::prepare(root, transaction)?;
     if is_systemd {
@@ -83,39 +109,43 @@ pub(crate) async fn rollback_switch<P: DocsProbe>(
             }),
         )?;
     }
-    let tx_dir = layout::territory_transactions_dir().join(&transaction.transaction_id);
-    std::fs::create_dir_all(&tx_dir).map_err(InstallError::Io)?;
-    move_data_aside(&root.canonical.join("data"), &workspace.join("failed-data"))?;
-    let data = root.canonical.join("data");
 
+    let from_version = transaction.from_version.as_deref().ok_or_else(|| {
+        InstallError::CorruptedTransaction("switch transaction is missing from_version".into())
+    })?;
     let backup_ref = transaction.backup.as_ref().ok_or_else(|| {
         InstallError::CorruptedTransaction(
             "switch transaction is missing its .lkb backup reference".into(),
         )
     })?;
-    let lkb_bytes =
-        std::fs::read(layout::territory_relative(&backup_ref.path)).map_err(InstallError::Io)?;
-    let restore_dir = tx_dir.join("restore");
-    let _ = std::fs::remove_dir_all(&restore_dir);
-    let metadata = backup::extract_lkb(&lkb_bytes, &restore_dir)?;
+    let before = if is_systemd && managed {
+        Some(transaction.systemd_before.as_ref().ok_or_else(|| {
+            InstallError::CorruptedTransaction("missing repair service snapshot".into())
+        })?)
+    } else {
+        None
+    };
 
-    let from_version = transaction.from_version.as_deref().ok_or_else(|| {
-        InstallError::CorruptedTransaction("switch transaction is missing from_version".into())
-    })?;
-    if managed {
-        // Durable operations preserve the previous static assets. Repair only replaces the binary. Preserve the original static directory
-        // and its exact archive bytes instead of rebuilding the entire release.
+    ensure_tx_dir(&tx_dir)?;
+    let restore_dir = tx_dir.join("restore");
+    let metadata = verify_and_extract_rollback_lkb(
+        backup_ref,
+        from_version,
+        snapshot.assets.webserver.architecture,
+        &restore_dir,
+    )?;
+
+    move_data_aside(&root.canonical.join("data"), &workspace.join("failed-data"))?;
+    let data = root.canonical.join("data");
+
+    let from_release = root.canonical.join("releases").join(from_version);
+    if managed && has_intact_static_release(&from_release) {
+        // Durable operations preserve an intact previous static directory and its archive
+        // bytes, atomically replacing only the webserver binary; when the release or its
+        // static assets are missing or non-regular, rebuild the full release from the .lkb.
         let binary =
             std::fs::read(restore_dir.join("landscape-webserver")).map_err(InstallError::Io)?;
-        write_file_atomic(
-            &root
-                .canonical
-                .join("releases")
-                .join(from_version)
-                .join("landscape-webserver"),
-            &binary,
-            0o755,
-        )?;
+        write_file_atomic(&from_release.join("landscape-webserver"), &binary, 0o755)?;
     } else {
         rebuild_release_from_backup(root, &workspace, from_version, &restore_dir)?;
     }
@@ -135,55 +165,58 @@ pub(crate) async fn rollback_switch<P: DocsProbe>(
         build_restored_state(root, transaction, snapshot, &metadata, &restore_dir)?
     };
     if is_systemd {
-        if managed {
-            let before = transaction.systemd_before.as_ref().ok_or_else(|| {
-                InstallError::CorruptedTransaction("missing repair service snapshot".into())
-            })?;
+        let unit_origin = root
+            .canonical
+            .join("service")
+            .join(systemd.service_name(ManagedService::LandscapeRouter));
+        let was_active = if let Some(before) = before {
             if let Some(backup) = &transaction.resolv_conf_backup {
                 resolv::restore(systemd.resolv_conf(), &layout::territory_relative(backup))?;
             }
-            crate::workflows::restore::confirmation::permit_restored_start(transaction)?;
-            systemd.restore_before(
-                ManagedService::LandscapeRouter,
-                before,
-                &root.canonical.join("service/landscape-router.service"),
-            )?;
+            systemd.restore_registration(ManagedService::LandscapeRouter, before, &unit_origin)?;
+            if before.active {
+                crate::workflows::restore::confirmation::permit_restored_start(transaction)?;
+                systemd.start(ManagedService::LandscapeRouter)?;
+            }
+            before.active
         } else {
-            systemd.register(
-                ManagedService::LandscapeRouter,
-                &root.canonical.join("service/landscape-router.service"),
-            )?;
+            systemd.register(ManagedService::LandscapeRouter, &unit_origin)?;
             systemd.enable(ManagedService::LandscapeRouter)?;
             crate::workflows::restore::confirmation::permit_restored_start(transaction)?;
             systemd.start(ManagedService::LandscapeRouter)?;
-        }
-        let pid = systemd.main_pid(ManagedService::LandscapeRouter)?;
-        if pid == 0 {
-            return Err(InstallError::Systemd(
-                "restored service did not produce a main pid".into(),
-            ));
-        }
-        let options = StartupOptions {
-            ports: &health.ports,
-            expected_pid: pid,
-            docs: &health.docs,
-            unit_state: Some(&(|| systemd.active_state(ManagedService::LandscapeRouter).ok())),
-            init_required: true,
-            data_dir: &data,
-            startup_timeout: health.startup_timeout,
-            stable_duration: health.stable_duration,
+            true
         };
-        if let Err(error) = health::wait_for_startup(&options).await {
-            if !managed {
-                let _ = super::transaction::mark_phase(root, transaction, Phase::Failed);
+        if was_active {
+            let pid = systemd.main_pid(ManagedService::LandscapeRouter)?;
+            if pid == 0 {
+                return Err(InstallError::Systemd(
+                    "restored service did not produce a main pid".into(),
+                ));
             }
-            return Err(error);
-        }
-        if let Err(error) = health::observe_stable(&options).await {
-            if !managed {
-                let _ = super::transaction::mark_phase(root, transaction, Phase::Failed);
+            let options = StartupOptions {
+                ports: &health.ports,
+                expected_pid: pid,
+                docs: &health.docs,
+                unit_state: Some(&(|| systemd.active_state(ManagedService::LandscapeRouter).ok())),
+                init_required: true,
+                data_dir: &data,
+                startup_timeout: health.startup_timeout,
+                stable_duration: health.stable_duration,
+            };
+            health::wait_for_startup(&options).await?;
+            health::observe_stable(&options).await?;
+        } else {
+            if systemd.is_active(ManagedService::LandscapeRouter)? {
+                return Err(InstallError::HealthCheck(
+                    "restored service must remain stopped".into(),
+                ));
             }
-            return Err(error);
+            state.initialization = state::InitializationState {
+                status: state::InitStatus::Pending,
+                lock_present: false,
+                initialized_at: None,
+            };
+            state.service.verified = false;
         }
     }
     if managed && let Some(before) = &transaction.systemd_before {
@@ -192,6 +225,176 @@ pub(crate) async fn rollback_switch<P: DocsProbe>(
     super::state::write_state(root, &state)?;
     super::transaction::mark_phase(root, transaction, Phase::RolledBack)?;
     Ok(())
+}
+
+fn validate_existing_tx_dir(tx_dir: &Path) -> Result<(), InstallError> {
+    match std::fs::symlink_metadata(tx_dir) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(InstallError::CorruptedTransaction(format!(
+            "transaction directory {} is not a real directory",
+            tx_dir.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(InstallError::Io(error)),
+    }
+}
+
+fn ensure_tx_dir(tx_dir: &Path) -> Result<(), InstallError> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    match std::fs::symlink_metadata(tx_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            if (meta.permissions().mode() & 0o777) != 0o700 {
+                std::fs::set_permissions(tx_dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(InstallError::Io)?;
+            }
+            return Ok(());
+        }
+        Ok(_) => {
+            return Err(InstallError::CorruptedTransaction(format!(
+                "transaction directory {} is not a real directory",
+                tx_dir.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(InstallError::Io(error)),
+    }
+    if let Some(parent) = tx_dir.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(InstallError::Io)?;
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(tx_dir)
+        .map_err(InstallError::Io)?;
+    std::fs::set_permissions(tx_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(InstallError::Io)?;
+    if let Some(parent) = tx_dir.parent() {
+        let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
+}
+
+fn revoke_restored_start(tx_dir: &Path) -> Result<(), InstallError> {
+    match std::fs::symlink_metadata(tx_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(InstallError::CorruptedTransaction(format!(
+                "transaction directory {} is not a real directory",
+                tx_dir.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(InstallError::Io(error)),
+    }
+    match std::fs::remove_file(tx_dir.join("restored-boot-id")) {
+        Ok(()) => std::fs::File::open(tx_dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(InstallError::Io),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(InstallError::Io(error)),
+    }
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
+fn is_real_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn has_intact_static_release(release_dir: &Path) -> bool {
+    let static_dir = release_dir.join(super::pipeline::STATIC_DIR);
+    is_real_dir(release_dir)
+        && is_real_dir(&static_dir)
+        && is_real_file(&static_dir.join("index.html"))
+        && is_real_file(&release_dir.join("static.zip"))
+}
+
+fn state_architecture(architecture: backup::BackupArchitecture) -> state::StateArchitecture {
+    match architecture {
+        backup::BackupArchitecture::X86_64 => state::StateArchitecture::X86_64,
+        backup::BackupArchitecture::Aarch64 => state::StateArchitecture::Aarch64,
+        backup::BackupArchitecture::Riscv64 => state::StateArchitecture::Riscv64,
+        backup::BackupArchitecture::Loongarch64 => state::StateArchitecture::Loongarch64,
+    }
+}
+
+fn verify_and_extract_rollback_lkb(
+    backup_ref: &BackupRef,
+    from_version: &str,
+    expected_arch: state::StateArchitecture,
+    restore_dir: &Path,
+) -> Result<BackupMetadata, InstallError> {
+    let lkb_path = layout::territory_relative(&backup_ref.path);
+    let file_meta = std::fs::symlink_metadata(&lkb_path).map_err(InstallError::Io)?;
+    if !file_meta.file_type().is_file() {
+        return Err(InstallError::InvalidBackup(format!(
+            "rollback backup {} is not a regular file",
+            lkb_path.display()
+        )));
+    }
+    let canonical_territory =
+        std::fs::canonicalize(layout::lkit_territory()).map_err(InstallError::Io)?;
+    let canonical_lkb = std::fs::canonicalize(&lkb_path).map_err(InstallError::Io)?;
+    if !canonical_lkb.starts_with(&canonical_territory) {
+        return Err(InstallError::InvalidBackup(format!(
+            "rollback backup {} escapes the lkit territory",
+            backup_ref.path
+        )));
+    }
+    let lkb_bytes = std::fs::read(&lkb_path).map_err(InstallError::Io)?;
+    let actual_sha256 = hex(&Sha256::digest(&lkb_bytes));
+    if actual_sha256 != backup_ref.sha256 {
+        return Err(InstallError::InvalidBackup(format!(
+            "rollback backup {} sha256 mismatch: expected {}, got {actual_sha256}",
+            backup_ref.path, backup_ref.sha256
+        )));
+    }
+    let metadata = backup::verify_lkb(&lkb_bytes)?;
+    if metadata.backup_id != backup_ref.backup_id {
+        return Err(InstallError::InvalidBackup(format!(
+            "rollback backup_id mismatch: expected {}, got {}",
+            backup_ref.backup_id, metadata.backup_id
+        )));
+    }
+    if metadata.landscape_version != from_version {
+        return Err(InstallError::InvalidBackup(format!(
+            "rollback backup version {} does not match from_version {from_version}",
+            metadata.landscape_version
+        )));
+    }
+    let backup_arch = state_architecture(metadata.architecture);
+    if backup_arch != expected_arch {
+        return Err(InstallError::InvalidBackup(format!(
+            "rollback backup architecture {:?} does not match installation {:?}",
+            backup_arch, expected_arch
+        )));
+    }
+    match std::fs::symlink_metadata(restore_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            std::fs::remove_dir_all(restore_dir).map_err(InstallError::Io)?;
+        }
+        Ok(_) => {
+            return Err(InstallError::CorruptedTransaction(format!(
+                "rollback restore directory {} is not a real directory",
+                restore_dir.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(InstallError::Io(error)),
+    }
+    match backup::extract_lkb(&lkb_bytes, restore_dir) {
+        Ok(metadata) => Ok(metadata),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(restore_dir);
+            Err(error)
+        }
+    }
 }
 
 /// 无 `.lkb` 切换失败回滚(`--allow-no-backup`):目标版本启动失败时,
@@ -306,40 +509,76 @@ pub(crate) fn rebuild_release_from_backup(
     restore_dir: &Path,
 ) -> Result<(), InstallError> {
     let releases = root.canonical.join("releases");
+    std::fs::create_dir_all(&releases).map_err(InstallError::Io)?;
     let from_rel = releases.join(from_version);
     let replaced = tx_dir.join("replaced-release");
-    if from_rel.exists() {
-        let _ = std::fs::remove_dir_all(&replaced);
-        std::fs::rename(&from_rel, &replaced).map_err(InstallError::Io)?;
-    }
-    std::fs::create_dir_all(&from_rel).map_err(InstallError::Io)?;
-    let binary = restore_dir.join("landscape-webserver");
-    if !binary.is_file() {
-        return Err(InstallError::InvalidBackup(
-            "backup is missing landscape-webserver".into(),
-        ));
-    }
-    std::fs::copy(&binary, from_rel.join(super::pipeline::WEBSERVER_BINARY))
+    let staged = releases.join(format!(
+        ".rebuild-{from_version}-{}.tmp",
+        uuid::Uuid::now_v7()
+    ));
+
+    let stage_result = (|| -> Result<(), InstallError> {
+        std::fs::create_dir_all(&staged).map_err(InstallError::Io)?;
+        let binary = restore_dir.join("landscape-webserver");
+        if !binary.is_file() {
+            return Err(InstallError::InvalidBackup(
+                "backup is missing landscape-webserver".into(),
+            ));
+        }
+        std::fs::copy(&binary, staged.join(super::pipeline::WEBSERVER_BINARY))
+            .map_err(InstallError::Io)?;
+        std::fs::set_permissions(
+            staged.join(super::pipeline::WEBSERVER_BINARY),
+            std::fs::Permissions::from_mode(0o755),
+        )
         .map_err(InstallError::Io)?;
-    std::fs::set_permissions(
-        from_rel.join(super::pipeline::WEBSERVER_BINARY),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .map_err(InstallError::Io)?;
-    let static_source = restore_dir.join(super::pipeline::STATIC_DIR);
-    if !static_source.is_dir() {
-        return Err(InstallError::InvalidBackup(
-            "backup is missing the static directory".into(),
-        ));
+        let static_source = restore_dir.join(super::pipeline::STATIC_DIR);
+        if !static_source.is_dir() {
+            return Err(InstallError::InvalidBackup(
+                "backup is missing the static directory".into(),
+            ));
+        }
+        copy_tree(&static_source, &staged.join(super::pipeline::STATIC_DIR))?;
+        let static_archive = restore_dir.join("static.zip");
+        if !static_archive.is_file() {
+            return Err(InstallError::InvalidBackup(
+                "backup is missing static.zip".into(),
+            ));
+        }
+        std::fs::copy(&static_archive, staged.join("static.zip")).map_err(InstallError::Io)?;
+        Ok(())
+    })();
+    if let Err(error) = stage_result {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(error);
     }
-    copy_tree(&static_source, &from_rel.join(super::pipeline::STATIC_DIR))?;
-    let static_archive = restore_dir.join("static.zip");
-    if !static_archive.is_file() {
-        return Err(InstallError::InvalidBackup(
-            "backup is missing static.zip".into(),
-        ));
+
+    if let Ok(meta) = std::fs::symlink_metadata(&from_rel) {
+        if std::fs::symlink_metadata(&replaced).is_err() {
+            if let Some(parent) = replaced.parent() {
+                std::fs::create_dir_all(parent).map_err(InstallError::Io)?;
+            }
+            if let Err(error) = std::fs::rename(&from_rel, &replaced) {
+                let _ = std::fs::remove_dir_all(&staged);
+                return Err(InstallError::Io(error));
+            }
+        } else {
+            let remove_result = if meta.file_type().is_dir() {
+                std::fs::remove_dir_all(&from_rel)
+            } else {
+                std::fs::remove_file(&from_rel)
+            };
+            if let Err(error) = remove_result {
+                let _ = std::fs::remove_dir_all(&staged);
+                return Err(InstallError::Io(error));
+            }
+        }
     }
-    std::fs::copy(&static_archive, from_rel.join("static.zip")).map_err(InstallError::Io)?;
+    if let Err(error) = std::fs::rename(&staged, &from_rel) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(InstallError::Io(error));
+    }
+    let _ = std::fs::File::open(&releases).and_then(|dir| dir.sync_all());
     Ok(())
 }
 
@@ -385,14 +624,7 @@ fn build_restored_state(
         active_version: from_version.to_string(),
         assets: state::Assets {
             webserver: state::WebserverAsset {
-                architecture: match architecture {
-                    backup::BackupArchitecture::X86_64 => state::StateArchitecture::X86_64,
-                    backup::BackupArchitecture::Aarch64 => state::StateArchitecture::Aarch64,
-                    backup::BackupArchitecture::Riscv64 => state::StateArchitecture::Riscv64,
-                    backup::BackupArchitecture::Loongarch64 => {
-                        state::StateArchitecture::Loongarch64
-                    }
-                },
+                architecture: state_architecture(architecture),
                 sha256: webserver_sha256,
                 size: webserver_size,
             },
@@ -470,9 +702,11 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), InstallError
 
 #[cfg(test)]
 mod tests {
+    use super::super::transaction::{BackupRef, RestoreConfirmation};
     use super::*;
     use crate::service::manager::{
-        Availability, ServiceBefore, ServiceManagerKind, SystemRegistration,
+        Availability, Registration, RegistrationKind, ServiceBefore, ServiceManagerKind,
+        SystemRegistration,
     };
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -480,10 +714,24 @@ mod tests {
 
     struct MemoryService {
         root: PathBuf,
+        resolv: PathBuf,
         registration: Mutex<Option<PathBuf>>,
         enabled: AtomicBool,
         active: AtomicBool,
         calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl MemoryService {
+        fn new(dir: &Path, enabled: bool, active: bool) -> Self {
+            Self {
+                root: dir.to_path_buf(),
+                resolv: dir.join("etc/resolv.conf"),
+                registration: Mutex::new(Some(dir.join("service/landscape-router.service"))),
+                enabled: AtomicBool::new(enabled),
+                active: AtomicBool::new(active),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     macro_rules! unexpected_manager_call {
@@ -525,7 +773,12 @@ mod tests {
             self.calls.lock().unwrap().push("register");
             Ok(())
         }
-        unexpected_manager_call!(unregister(service: ManagedService, origin: &Path) -> Result<(), InstallError>);
+        fn unregister(&self, service: ManagedService, _origin: &Path) -> Result<(), InstallError> {
+            assert_eq!(service, ManagedService::LandscapeRouter);
+            *self.registration.lock().unwrap() = None;
+            self.calls.lock().unwrap().push("unregister");
+            Ok(())
+        }
         fn is_enabled(&self, service: ManagedService) -> Result<bool, InstallError> {
             assert_eq!(service, ManagedService::LandscapeRouter);
             Ok(self.enabled.load(Ordering::SeqCst))
@@ -536,7 +789,12 @@ mod tests {
             self.calls.lock().unwrap().push("enable");
             Ok(())
         }
-        unexpected_manager_call!(disable(service: ManagedService) -> Result<(), InstallError>);
+        fn disable(&self, service: ManagedService) -> Result<(), InstallError> {
+            assert_eq!(service, ManagedService::LandscapeRouter);
+            self.enabled.store(false, Ordering::SeqCst);
+            self.calls.lock().unwrap().push("disable");
+            Ok(())
+        }
         fn is_active(&self, service: ManagedService) -> Result<bool, InstallError> {
             assert_eq!(service, ManagedService::LandscapeRouter);
             Ok(self.active.load(Ordering::SeqCst))
@@ -552,7 +810,6 @@ mod tests {
         fn start(&self, service: ManagedService) -> Result<(), InstallError> {
             assert_eq!(service, ManagedService::LandscapeRouter);
             assert!(self.registration.lock().unwrap().is_some());
-            assert!(self.is_enabled(service)?);
             let data = self.root.join("data");
             assert!(data.join("landscape_init.toml").is_file());
             // Simulate initialization only inside the isolated installation.
@@ -570,11 +827,33 @@ mod tests {
         }
         unexpected_manager_call!(restart(service: ManagedService) -> Result<(), InstallError>);
         fn main_pid(&self, service: ManagedService) -> Result<u32, InstallError> {
-            assert!(self.is_active(service)?);
-            Ok(std::process::id())
+            if self.is_active(service)? {
+                Ok(std::process::id())
+            } else {
+                Ok(0)
+            }
         }
-        unexpected_manager_call!(restore_registration(service: ManagedService, before: &ServiceBefore, origin: &Path) -> Result<(), InstallError>);
-        unexpected_manager_call!(resolv_conf() -> &Path);
+        fn restore_registration(
+            &self,
+            service: ManagedService,
+            before: &ServiceBefore,
+            origin: &Path,
+        ) -> Result<(), InstallError> {
+            assert_eq!(service, ManagedService::LandscapeRouter);
+            assert_eq!(origin, self.root.join("service/landscape-router.service"));
+            *self.registration.lock().unwrap() = match before.registration.kind {
+                RegistrationKind::Missing => None,
+                RegistrationKind::Symlink => {
+                    Some(PathBuf::from(before.registration.target.as_ref().unwrap()))
+                }
+            };
+            self.enabled.store(before.enabled, Ordering::SeqCst);
+            self.calls.lock().unwrap().push("restore_registration");
+            Ok(())
+        }
+        fn resolv_conf(&self) -> &Path {
+            &self.resolv
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -585,6 +864,14 @@ mod tests {
     impl DocsProbe for AlwaysHealthy {
         async fn docs_ok(&self) -> bool {
             true
+        }
+    }
+
+    struct NeverHealthy;
+
+    impl DocsProbe for NeverHealthy {
+        async fn docs_ok(&self) -> bool {
+            false
         }
     }
 
@@ -675,13 +962,7 @@ mod tests {
         let from_version = semver::Version::new(1, 2, 3);
         let target_version = semver::Version::new(2, 0, 0);
 
-        let manager = MemoryService {
-            root: dir.clone(),
-            registration: Mutex::new(Some(dir.join("service/landscape-router.service"))),
-            enabled: AtomicBool::new(true),
-            active: AtomicBool::new(true),
-            calls: Mutex::new(Vec::new()),
-        };
+        let manager = MemoryService::new(&dir, true, true);
 
         let backup_source = dir.join("backup-source");
         let backup_binary = backup_source.join("landscape-webserver");
@@ -851,5 +1132,806 @@ mod tests {
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct RollbackFixture {
+        dir: PathBuf,
+        territory: PathBuf,
+        _guard: layout::TerritoryOverride,
+        root: InstallRoot,
+        snapshot: state::InstallState,
+    }
+
+    impl RollbackFixture {
+        fn new(name: &str) -> Self {
+            let dir = temp_dir(name);
+            let territory = dir.join("territory");
+            std::fs::create_dir_all(&territory).unwrap();
+            let guard = layout::test_territory(&territory);
+            let root = InstallRoot {
+                install_root: dir.clone(),
+                canonical: dir.clone(),
+            };
+            std::fs::create_dir_all(dir.join("releases/1.2.3/static")).unwrap();
+            std::fs::write(
+                dir.join("releases/1.2.3/landscape-webserver"),
+                b"live-1.2.3-binary",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("releases/1.2.3/static/index.html"),
+                b"live-1.2.3-static",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("releases/1.2.3/static.zip"),
+                b"original-static-zip-bytes",
+            )
+            .unwrap();
+            std::fs::create_dir_all(dir.join("releases/2.0.0")).unwrap();
+            std::os::unix::fs::symlink("releases/2.0.0", dir.join("current")).unwrap();
+            std::fs::create_dir_all(dir.join("service")).unwrap();
+            std::fs::write(dir.join("service/landscape-router.service"), b"[Unit]\n").unwrap();
+            std::fs::create_dir_all(dir.join("data")).unwrap();
+            std::fs::write(dir.join("data/live-marker"), b"keep-live-data").unwrap();
+
+            let snapshot = state::InstallState {
+                schema_version: state::STATE_SCHEMA_VERSION,
+                layout_version: state::STATE_LAYOUT_VERSION,
+                install_root: dir.display().to_string(),
+                canonical_install_root: dir.display().to_string(),
+                active_version: "1.2.3".into(),
+                assets: state::Assets {
+                    webserver: state::WebserverAsset {
+                        architecture: state::StateArchitecture::X86_64,
+                        sha256: "b".repeat(64),
+                        size: 16,
+                    },
+                    static_archive: state::ArchiveAsset {
+                        sha256: "a".repeat(64),
+                        size: 25,
+                    },
+                },
+                initialization: state::InitializationState {
+                    status: state::InitStatus::Complete,
+                    lock_present: true,
+                    initialized_at: Some(chrono::Utc::now()),
+                },
+                service: state::ServiceState {
+                    manager: StateServiceManager::Systemd,
+                    registered: true,
+                    enabled: true,
+                    verified: true,
+                    definition_path: Some("service/landscape-router.service".into()),
+                    definition_sha256: Some("c".repeat(64)),
+                },
+                last_transaction_id: None,
+                committed_at: Some(chrono::Utc::now()),
+            };
+            Self {
+                dir,
+                territory,
+                _guard: guard,
+                root,
+                snapshot,
+            }
+        }
+
+        fn create_lkb(
+            &self,
+            label: &str,
+            version: &semver::Version,
+            binary_bytes: &[u8],
+            init_toml: &str,
+        ) -> BackupRef {
+            let source = self.dir.join(format!("backup-source-{label}"));
+            let binary = source.join("landscape-webserver");
+            let static_dir = source.join("static");
+            let geo_dir = source.join("geo_tmp");
+            std::fs::create_dir_all(static_dir.join("assets")).unwrap();
+            std::fs::create_dir_all(geo_dir.join("ip")).unwrap();
+            std::fs::write(&binary, binary_bytes).unwrap();
+            std::fs::write(static_dir.join("index.html"), b"lkb-static-index").unwrap();
+            std::fs::write(static_dir.join("assets/app.js"), b"lkb-static-app").unwrap();
+            std::fs::write(geo_dir.join("ip/geo.dat"), b"lkb-geo-data").unwrap();
+            backup::create_backup(
+                &self.territory.join("backups"),
+                version,
+                "x86_64",
+                &binary,
+                init_toml,
+                &static_dir,
+                &geo_dir,
+                "",
+                true,
+                None,
+            )
+            .unwrap()
+        }
+
+        fn service_before(&self, enabled: bool, active: bool) -> ServiceBefore {
+            ServiceBefore {
+                registration: Registration {
+                    kind: RegistrationKind::Symlink,
+                    target: Some(
+                        self.dir
+                            .join("service/landscape-router.service")
+                            .display()
+                            .to_string(),
+                    ),
+                },
+                enabled,
+                active,
+                systemd_links: None,
+            }
+        }
+
+        fn assert_live_state_untouched(&self, workspace: &Path) {
+            assert_eq!(
+                std::fs::read(self.dir.join("data/live-marker")).unwrap(),
+                b"keep-live-data",
+                "live data must not be moved aside or wiped when .lkb verification fails"
+            );
+            assert!(
+                !workspace.join("failed-data").exists(),
+                "failed-data must not be created when .lkb verification fails"
+            );
+            assert_eq!(
+                std::fs::read(self.dir.join("releases/1.2.3/landscape-webserver")).unwrap(),
+                b"live-1.2.3-binary"
+            );
+            assert_eq!(
+                std::fs::read(self.dir.join("releases/1.2.3/static/index.html")).unwrap(),
+                b"live-1.2.3-static"
+            );
+            assert_eq!(
+                std::fs::read_link(self.dir.join("current")).unwrap(),
+                PathBuf::from("releases/2.0.0")
+            );
+        }
+    }
+
+    impl Drop for RollbackFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn fast_health() -> HealthOptions<AlwaysHealthy> {
+        HealthOptions {
+            docs: AlwaysHealthy,
+            ports: Vec::new(),
+            startup_timeout: std::time::Duration::from_secs(5),
+            stable_duration: std::time::Duration::from_millis(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_tampered_lkb_sha256_before_mutating_live_state() {
+        let fixture = RollbackFixture::new("tampered-sha256");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let expected = fixture.create_lkb(
+            "expected",
+            &semver::Version::new(1, 2, 3),
+            b"expected-binary",
+            "version = \"1.2.3\"\n",
+        );
+        let substituted = fixture.create_lkb(
+            "substituted",
+            &semver::Version::new(1, 2, 3),
+            b"substituted-binary",
+            "version = \"1.2.3\"\ntampered = true\n",
+        );
+        std::fs::copy(
+            fixture.territory.join(&substituted.path),
+            fixture.territory.join(&expected.path),
+        )
+        .unwrap();
+
+        let mut tx = TransactionFile::new_switch(
+            &fixture.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        tx.schema_version = 8;
+        super::super::transaction::workspace::select(&mut tx);
+        tx.backup = Some(expected);
+        tx.systemd_before = Some(fixture.service_before(true, true));
+        super::super::transaction::begin(&fixture.root, &tx).unwrap();
+        let workspace =
+            super::super::transaction::workspace::directory(&fixture.root, &tx).unwrap();
+
+        let err = rollback_switch(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, InstallError::InvalidBackup(_)),
+            "expected InvalidBackup, got {err:?}"
+        );
+        fixture.assert_live_state_untouched(&workspace);
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_lkb_backup_id_before_mutating_live_state() {
+        let fixture = RollbackFixture::new("mismatched-id");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let mut backup_ref = fixture.create_lkb(
+            "valid",
+            &semver::Version::new(1, 2, 3),
+            b"expected-binary",
+            "version = \"1.2.3\"\n",
+        );
+        backup_ref.backup_id = "20260101-000000-deadbeef".into();
+
+        let mut tx = TransactionFile::new_switch(
+            &fixture.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        tx.schema_version = 8;
+        super::super::transaction::workspace::select(&mut tx);
+        tx.backup = Some(backup_ref);
+        tx.systemd_before = Some(fixture.service_before(true, true));
+        super::super::transaction::begin(&fixture.root, &tx).unwrap();
+        let workspace =
+            super::super::transaction::workspace::directory(&fixture.root, &tx).unwrap();
+
+        let err = rollback_switch(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, InstallError::InvalidBackup(_)),
+            "expected InvalidBackup, got {err:?}"
+        );
+        fixture.assert_live_state_untouched(&workspace);
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_lkb_version_before_mutating_live_state() {
+        let fixture = RollbackFixture::new("mismatched-version");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let wrong_version_backup = fixture.create_lkb(
+            "wrong-ver",
+            &semver::Version::new(1, 1, 0),
+            b"binary-1.1.0",
+            "version = \"1.1.0\"\n",
+        );
+
+        let mut tx = TransactionFile::new_switch(
+            &fixture.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        tx.schema_version = 8;
+        super::super::transaction::workspace::select(&mut tx);
+        tx.backup = Some(wrong_version_backup);
+        tx.systemd_before = Some(fixture.service_before(true, true));
+        super::super::transaction::begin(&fixture.root, &tx).unwrap();
+        let workspace =
+            super::super::transaction::workspace::directory(&fixture.root, &tx).unwrap();
+
+        let err = rollback_switch(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, InstallError::InvalidBackup(_)),
+            "expected InvalidBackup, got {err:?}"
+        );
+        fixture.assert_live_state_untouched(&workspace);
+    }
+
+    #[tokio::test]
+    async fn rejects_symlinked_lkb_backup_path_before_mutating_live_state() {
+        let fixture = RollbackFixture::new("symlinked-lkb");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let real_backup = fixture.create_lkb(
+            "real",
+            &semver::Version::new(1, 2, 3),
+            b"expected-binary",
+            "version = \"1.2.3\"\n",
+        );
+        let real_path = fixture.territory.join(&real_backup.path);
+        let relocated = fixture.dir.join("outside.lkb");
+        std::fs::rename(&real_path, &relocated).unwrap();
+        std::os::unix::fs::symlink(&relocated, &real_path).unwrap();
+
+        let mut tx = TransactionFile::new_switch(
+            &fixture.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        tx.schema_version = 8;
+        super::super::transaction::workspace::select(&mut tx);
+        tx.backup = Some(real_backup);
+        tx.systemd_before = Some(fixture.service_before(true, true));
+        super::super::transaction::begin(&fixture.root, &tx).unwrap();
+        let workspace =
+            super::super::transaction::workspace::directory(&fixture.root, &tx).unwrap();
+
+        let err = rollback_switch(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, InstallError::InvalidBackup(_)),
+            "expected InvalidBackup, got {err:?}"
+        );
+        fixture.assert_live_state_untouched(&workspace);
+    }
+
+    #[tokio::test]
+    async fn managed_rollback_keeps_inactive_service_stopped_without_probe_or_permit() {
+        let fixture = RollbackFixture::new("managed-inactive");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let protection_backup = fixture.create_lkb(
+            "protection",
+            &semver::Version::new(1, 2, 3),
+            b"restored-1.2.3-binary",
+            "version = \"1.2.3\"\nrestored = true\n",
+        );
+        let target_backup = fixture.create_lkb(
+            "target",
+            &semver::Version::new(2, 0, 0),
+            b"target-2.0.0-binary",
+            "version = \"2.0.0\"\n",
+        );
+
+        let mut tx = TransactionFile::new_restore(
+            &fixture.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        tx.schema_version = 14;
+        super::super::transaction::workspace::select(&mut tx);
+        tx.backup = Some(protection_backup);
+        tx.restore_backup = Some(target_backup);
+        tx.systemd_before = Some(fixture.service_before(false, false));
+        tx.restore_confirmation = Some(RestoreConfirmation {
+            boot_id: "11111111-1111-4111-8111-111111111111".into(),
+            confirmation_deadline: chrono::Utc::now() + chrono::Duration::minutes(10),
+            pending_state: format!(
+                "transactions/{}/pending-restore-state.json",
+                tx.transaction_id
+            ),
+        });
+        super::super::transaction::begin(&fixture.root, &tx).unwrap();
+        let tx_dir = fixture
+            .territory
+            .join("transactions")
+            .join(&tx.transaction_id);
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        // Pre-seed a stale startup permit from an interrupted attempt; inactive rollback
+        // must revoke it and must not write a new permit.
+        std::fs::write(
+            tx_dir.join("restored-boot-id"),
+            "11111111-1111-4111-8111-111111111111",
+        )
+        .unwrap();
+
+        let failing_health = HealthOptions {
+            docs: NeverHealthy,
+            ports: Vec::new(),
+            startup_timeout: std::time::Duration::from_millis(20),
+            stable_duration: std::time::Duration::from_millis(1),
+        };
+
+        rollback_switch(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &failing_health,
+        )
+        .await
+        .unwrap();
+
+        assert!(!manager.is_active(ManagedService::LandscapeRouter).unwrap());
+        assert!(!manager.is_enabled(ManagedService::LandscapeRouter).unwrap());
+        assert_eq!(
+            *manager.calls.lock().unwrap(),
+            ["stop", "restore_registration"]
+        );
+        assert!(
+            !tx_dir.join("restored-boot-id").exists(),
+            "inactive rollback must not leave or issue restored-boot-id"
+        );
+        assert_eq!(
+            std::fs::read(fixture.dir.join("releases/1.2.3/landscape-webserver")).unwrap(),
+            b"restored-1.2.3-binary"
+        );
+        assert_eq!(
+            std::fs::read(fixture.dir.join("releases/1.2.3/static.zip")).unwrap(),
+            b"original-static-zip-bytes",
+            "intact release static assets must be preserved during managed rollback"
+        );
+        assert_eq!(
+            std::fs::read(fixture.dir.join("data/landscape_init.toml")).unwrap(),
+            b"version = \"1.2.3\"\nrestored = true\n"
+        );
+        assert_eq!(
+            std::fs::read_link(fixture.dir.join("current")).unwrap(),
+            PathBuf::from("releases/1.2.3")
+        );
+        let restored_state = state::load_state(&fixture.root).unwrap().unwrap();
+        assert!(!restored_state.service.enabled);
+        assert!(!restored_state.service.verified);
+        assert_eq!(
+            restored_state.initialization.status,
+            state::InitStatus::Pending
+        );
+        assert!(!restored_state.initialization.lock_present);
+        assert!(restored_state.initialization.initialized_at.is_none());
+        crate::workflows::install::check_initialization(&fixture.root, &restored_state)
+            .expect("inactive rollback state must pass check_initialization");
+        assert!(
+            super::super::transaction::find_unfinished(&fixture.root)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_rollback_rebuilds_missing_previous_release_from_lkb() {
+        let fixture = RollbackFixture::new("managed-missing-release");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let backup_ref = fixture.create_lkb(
+            "full",
+            &semver::Version::new(1, 2, 3),
+            b"rebuilt-1.2.3-binary",
+            "version = \"1.2.3\"\n",
+        );
+        std::fs::remove_dir_all(fixture.dir.join("releases/1.2.3")).unwrap();
+
+        let mut tx = TransactionFile::new_switch(
+            &fixture.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        tx.schema_version = 8;
+        super::super::transaction::workspace::select(&mut tx);
+        tx.backup = Some(backup_ref);
+        tx.systemd_before = Some(fixture.service_before(true, true));
+        super::super::transaction::begin(&fixture.root, &tx).unwrap();
+
+        rollback_switch(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap();
+
+        let rebuilt = fixture.dir.join("releases/1.2.3");
+        assert_eq!(
+            std::fs::read(rebuilt.join("landscape-webserver")).unwrap(),
+            b"rebuilt-1.2.3-binary"
+        );
+        assert_eq!(
+            std::fs::metadata(rebuilt.join("landscape-webserver"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::read(rebuilt.join("static/index.html")).unwrap(),
+            b"lkb-static-index"
+        );
+        assert!(rebuilt.join("static.zip").is_file());
+        assert_eq!(
+            std::fs::read_link(fixture.dir.join("current")).unwrap(),
+            PathBuf::from("releases/1.2.3")
+        );
+        assert!(
+            super::super::transaction::find_unfinished(&fixture.root)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_rollback_rebuilds_release_when_previous_static_dir_is_missing() {
+        let fixture = RollbackFixture::new("managed-missing-static");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let backup_ref = fixture.create_lkb(
+            "repair",
+            &semver::Version::new(1, 2, 3),
+            b"rebuilt-1.2.3-binary",
+            "version = \"1.2.3\"\n",
+        );
+        std::fs::remove_dir_all(fixture.dir.join("releases/1.2.3/static")).unwrap();
+
+        let mut tx =
+            TransactionFile::new_repair_binary(&fixture.root, &semver::Version::new(1, 2, 3))
+                .unwrap();
+        tx.schema_version = 7;
+        super::super::transaction::workspace::select(&mut tx);
+        tx.backup = Some(backup_ref);
+        tx.systemd_before = Some(fixture.service_before(true, true));
+        super::super::transaction::begin(&fixture.root, &tx).unwrap();
+        let workspace =
+            super::super::transaction::workspace::directory(&fixture.root, &tx).unwrap();
+
+        rollback_switch(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap();
+
+        let rebuilt = fixture.dir.join("releases/1.2.3");
+        assert_eq!(
+            std::fs::read(rebuilt.join("landscape-webserver")).unwrap(),
+            b"rebuilt-1.2.3-binary"
+        );
+        assert_eq!(
+            std::fs::read(rebuilt.join("static/index.html")).unwrap(),
+            b"lkb-static-index"
+        );
+        assert!(rebuilt.join("static.zip").is_file());
+        assert!(
+            workspace.join("replaced-release").is_dir(),
+            "incomplete previous release must be moved aside into replaced-release"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_lkb_architecture_and_sets_expected_phase_for_managed_and_legacy() {
+        let fixture = RollbackFixture::new("mismatched-arch");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let backup_ref = fixture.create_lkb(
+            "x86",
+            &semver::Version::new(1, 2, 3),
+            b"binary",
+            "version = \"1.2.3\"\n",
+        );
+        let mut wrong_arch_snapshot = fixture.snapshot.clone();
+        wrong_arch_snapshot.assets.webserver.architecture = state::StateArchitecture::Aarch64;
+
+        // Managed transaction remains in RollingBack on failure.
+        let mut managed_tx = TransactionFile::new_switch(
+            &fixture.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        managed_tx.schema_version = 8;
+        super::super::transaction::workspace::select(&mut managed_tx);
+        managed_tx.backup = Some(backup_ref.clone());
+        managed_tx.systemd_before = Some(fixture.service_before(true, true));
+        super::super::transaction::begin(&fixture.root, &managed_tx).unwrap();
+        let err = rollback_switch(
+            &fixture.root,
+            &managed_tx,
+            &wrong_arch_snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, InstallError::InvalidBackup(_)), "{err:?}");
+        let on_disk = super::super::transaction::find_unfinished(&fixture.root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(on_disk.phase, Phase::RollingBack);
+        drop(fixture);
+
+        // Legacy non-managed transaction marks Failed on verification failure.
+        let legacy_fixture = RollbackFixture::new("mismatched-arch-legacy");
+        let legacy_manager = MemoryService::new(&legacy_fixture.dir, true, true);
+        let legacy_backup_ref = legacy_fixture.create_lkb(
+            "x86",
+            &semver::Version::new(1, 2, 3),
+            b"binary",
+            "version = \"1.2.3\"\n",
+        );
+        let mut legacy_wrong_arch = legacy_fixture.snapshot.clone();
+        legacy_wrong_arch.assets.webserver.architecture = state::StateArchitecture::Aarch64;
+        let mut legacy_tx = TransactionFile::new_switch(
+            &legacy_fixture.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        legacy_tx.schema_version = 6;
+        super::super::transaction::workspace::select(&mut legacy_tx);
+        legacy_tx.backup = Some(legacy_backup_ref);
+        super::super::transaction::begin(&legacy_fixture.root, &legacy_tx).unwrap();
+        let err = rollback_switch(
+            &legacy_fixture.root,
+            &legacy_tx,
+            &legacy_wrong_arch,
+            &legacy_manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, InstallError::InvalidBackup(_)), "{err:?}");
+        let legacy_path =
+            layout::territory_transactions_dir().join(format!("{}.json", legacy_tx.transaction_id));
+        let legacy_disk: TransactionFile =
+            serde_json::from_slice(&std::fs::read(&legacy_path).unwrap()).unwrap();
+        assert_eq!(legacy_disk.phase, Phase::Failed);
+    }
+
+    #[tokio::test]
+    async fn rejects_symlinked_tx_dir_and_restore_dir_without_following() {
+        // 1. Symlinked tx_dir must not unlink outside restored-boot-id.
+        let fixture = RollbackFixture::new("symlink-tx-dir");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let backup_ref = fixture.create_lkb(
+            "ok",
+            &semver::Version::new(1, 2, 3),
+            b"binary",
+            "version = \"1.2.3\"\n",
+        );
+        let mut tx = TransactionFile::new_restore(
+            &fixture.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        tx.schema_version = 14;
+        super::super::transaction::workspace::select(&mut tx);
+        tx.backup = Some(backup_ref.clone());
+        tx.restore_backup = Some(backup_ref.clone());
+        tx.systemd_before = Some(fixture.service_before(true, true));
+        tx.restore_confirmation = Some(RestoreConfirmation {
+            boot_id: "11111111-1111-4111-8111-111111111111".into(),
+            confirmation_deadline: chrono::Utc::now() + chrono::Duration::minutes(10),
+            pending_state: format!(
+                "transactions/{}/pending-restore-state.json",
+                tx.transaction_id
+            ),
+        });
+        super::super::transaction::begin(&fixture.root, &tx).unwrap();
+
+        let outside = fixture.dir.join("outside-tx");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_permit = outside.join("restored-boot-id");
+        std::fs::write(&outside_permit, "keep-me").unwrap();
+        let tx_dir = fixture
+            .territory
+            .join("transactions")
+            .join(&tx.transaction_id);
+        std::os::unix::fs::symlink(&outside, &tx_dir).unwrap();
+
+        let err = rollback_switch(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, InstallError::CorruptedTransaction(_)),
+            "symlinked tx_dir must fail with CorruptedTransaction, got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&outside_permit).unwrap(), "keep-me");
+
+        // 2. Symlinked restore_dir inside real tx_dir must fail without extracting outside.
+        std::fs::remove_file(&tx_dir).unwrap();
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        let outside_restore = fixture.dir.join("outside-restore");
+        std::fs::create_dir_all(&outside_restore).unwrap();
+        std::os::unix::fs::symlink(&outside_restore, tx_dir.join("restore")).unwrap();
+
+        let err = rollback_switch(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, InstallError::CorruptedTransaction(_)),
+            "symlinked restore_dir must fail with CorruptedTransaction, got {err:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside_restore)
+                .unwrap()
+                .next()
+                .is_none(),
+            "symlinked restore_dir target must remain untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_rollback_rebuilds_when_static_assets_incomplete_or_symlinked_and_preserves_replaced_release()
+     {
+        let fixture = RollbackFixture::new("incomplete-static-and-retry");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let backup_ref = fixture.create_lkb(
+            "repair",
+            &semver::Version::new(1, 2, 3),
+            b"rebuilt-1.2.3-binary",
+            "version = \"1.2.3\"\n",
+        );
+
+        // Missing static/index.html + existing replaced-release evidence from prior attempt.
+        std::fs::remove_file(fixture.dir.join("releases/1.2.3/static/index.html")).unwrap();
+        let mut tx =
+            TransactionFile::new_repair_binary(&fixture.root, &semver::Version::new(1, 2, 3))
+                .unwrap();
+        tx.schema_version = 7;
+        super::super::transaction::workspace::select(&mut tx);
+        tx.backup = Some(backup_ref.clone());
+        tx.systemd_before = Some(fixture.service_before(true, true));
+        super::super::transaction::begin(&fixture.root, &tx).unwrap();
+        let workspace =
+            super::super::transaction::workspace::directory(&fixture.root, &tx).unwrap();
+        let prior_replaced = workspace.join("replaced-release");
+        std::fs::create_dir_all(&prior_replaced).unwrap();
+        std::fs::write(prior_replaced.join("sentinel"), b"original-evidence").unwrap();
+
+        rollback_switch(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(fixture.dir.join("releases/1.2.3/static/index.html")).unwrap(),
+            b"lkb-static-index"
+        );
+        assert_eq!(
+            std::fs::read(prior_replaced.join("sentinel")).unwrap(),
+            b"original-evidence",
+            "retry rebuild must preserve existing replaced-release evidence"
+        );
+
+        // Symlinked static directory must also trigger full rebuild rather than preservation.
+        let external_static = fixture.dir.join("external-static");
+        std::fs::create_dir_all(&external_static).unwrap();
+        std::fs::write(external_static.join("index.html"), b"external").unwrap();
+        std::fs::remove_dir_all(fixture.dir.join("releases/1.2.3/static")).unwrap();
+        std::os::unix::fs::symlink(&external_static, fixture.dir.join("releases/1.2.3/static"))
+            .unwrap();
+        assert!(!has_intact_static_release(
+            &fixture.dir.join("releases/1.2.3")
+        ));
     }
 }
