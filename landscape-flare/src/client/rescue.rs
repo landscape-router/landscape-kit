@@ -1,7 +1,7 @@
 use super::{ClientConfig, ClientEvent, LogLevel, SessionEnd, emit_event, session_loop};
 use landscape_terrain_proto::{
     protocol::{frame, v6},
-    transport::{Link, fmt_mac},
+    transport::{Frame, Link, fmt_mac},
 };
 use std::{collections::BTreeMap, io, time::Duration};
 use zeroize::Zeroizing;
@@ -84,6 +84,117 @@ pub struct Connection {
     channel: v6::Transport,
 }
 
+const HANDSHAKE_TIMEOUT_RETRIES: usize = 3;
+const MAX_REJECTED_WELCOMES: usize = 5;
+const MAX_HANDSHAKE_SENDS: usize = HANDSHAKE_TIMEOUT_RETRIES + MAX_REJECTED_WELCOMES;
+const HANDSHAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+const HANDSHAKE_OVERALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+trait HandshakeLink {
+    fn send_frame(&mut self, dst: &[u8; 6], payload: &[u8]) -> Result<()>;
+    async fn recv_frame(&mut self) -> Result<Frame>;
+}
+
+struct EthHandshakeLink<'a> {
+    link: &'a mut Link,
+    eth: u16,
+}
+
+impl HandshakeLink for EthHandshakeLink<'_> {
+    fn send_frame(&mut self, dst: &[u8; 6], payload: &[u8]) -> Result<()> {
+        self.link.send(dst, self.eth, payload)
+    }
+
+    async fn recv_frame(&mut self) -> Result<Frame> {
+        self.link.recv(self.eth).await
+    }
+}
+
+fn next_sid(prev: u32) -> u32 {
+    loop {
+        let sid = rand::random::<u32>().max(1);
+        if sid != prev {
+            return sid;
+        }
+    }
+}
+
+async fn handshake_connect<L: HandshakeLink>(
+    link: &mut L,
+    gate: &v6::Discovery,
+    device: &mut Device,
+    attempt_timeout: Duration,
+    overall_timeout: Duration,
+) -> Result<(u32, v6::Transport)> {
+    let expected_public = device.public;
+    let new_attempt = |prev: u32| -> Result<_> {
+        let sid = next_sid(prev);
+        let mut noise = v6::handshake(sid, None)?;
+        let mut hello = expected_public.to_vec();
+        hello.extend(v6::write_handshake(&mut noise)?);
+        let message = gate.encode(v6::HELLO, sid, &hello)?;
+        Ok((sid, noise, message))
+    };
+
+    let overall_deadline = tokio::time::Instant::now() + overall_timeout;
+    let (mut sid, mut noise, mut message) = new_attempt(0)?;
+    let mut rejected = 0usize;
+    let mut timeout_retries = 0usize;
+    let mut total_sends = 0usize;
+
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= overall_deadline || total_sends >= MAX_HANDSHAKE_SENDS {
+            break;
+        }
+        link.send_frame(&device.mac, &message)?;
+        total_sends += 1;
+
+        let window_deadline = (now + attempt_timeout).min(overall_deadline);
+        let mut timed_out = true;
+        while tokio::time::Instant::now() < window_deadline {
+            let Ok(result) = tokio::time::timeout_at(window_deadline, link.recv_frame()).await
+            else {
+                break;
+            };
+            let reply = result?;
+            let Ok(f) = v6::decode(&reply.payload) else {
+                continue;
+            };
+            if f.session_id != sid || f.msg_type != v6::WELCOME || f.seq != 0 {
+                continue;
+            }
+            // `read_handshake` may mutate `noise` on failure and `for_device`
+            // consumes it by value. On any invalid or wrong-identity WELCOME,
+            // discard the tainted handshake and rotate to a fresh attempt.
+            let candidate = noise;
+            let verified = (|| {
+                let mut hs = candidate;
+                v6::read_handshake(&mut hs, f.payload).ok()?;
+                v6::Transport::for_device(hs, &expected_public).ok()
+            })();
+            if let Some(channel) = verified {
+                device.mac = reply.src;
+                return Ok((sid, channel));
+            }
+            rejected += 1;
+            if rejected >= MAX_REJECTED_WELCOMES || total_sends >= MAX_HANDSHAKE_SENDS {
+                return Err("selected device did not complete the Noise handshake".into());
+            }
+            (sid, noise, message) = new_attempt(sid)?;
+            timed_out = false;
+            break;
+        }
+        if timed_out {
+            timeout_retries += 1;
+            if timeout_retries >= HANDSHAKE_TIMEOUT_RETRIES {
+                break;
+            }
+        }
+    }
+    Err("selected device did not complete the Noise handshake".into())
+}
+
 pub async fn connect(
     devs: &[String],
     eth: u16,
@@ -92,35 +203,27 @@ pub async fn connect(
     mut device: Device,
 ) -> Result<Connection> {
     let mut link = Link::open(devs, eth, mac)?;
-    let sid = rand::random::<u32>().max(1);
-    let mut noise = v6::handshake(sid, None)?;
-    let mut hello = device.public.to_vec();
-    hello.extend(v6::write_handshake(&mut noise)?);
-    let message = gate.encode(v6::HELLO, sid, &hello)?;
-    for _ in 0..3 {
-        link.send(&device.mac, eth, &message)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while let Ok(result) = tokio::time::timeout_at(deadline, link.recv(eth)).await {
-            let reply = result?;
-            let Ok(f) = v6::decode(&reply.payload) else {
-                continue;
-            };
-            if f.session_id != sid || f.msg_type != v6::WELCOME {
-                continue;
-            }
-            v6::read_handshake(&mut noise, f.payload)?;
-            let channel = v6::Transport::for_device(noise, &device.public)?;
-            device.mac = reply.src;
-            return Ok(Connection {
-                link,
-                eth,
-                device,
-                sid,
-                channel,
-            });
-        }
-    }
-    Err("selected device did not complete the Noise handshake".into())
+    let (sid, channel) = {
+        let mut eth_link = EthHandshakeLink {
+            link: &mut link,
+            eth,
+        };
+        handshake_connect(
+            &mut eth_link,
+            gate,
+            &mut device,
+            HANDSHAKE_ATTEMPT_TIMEOUT,
+            HANDSHAKE_OVERALL_TIMEOUT,
+        )
+        .await?
+    };
+    Ok(Connection {
+        link,
+        eth,
+        device,
+        sid,
+        channel,
+    })
 }
 
 impl Connection {
@@ -245,6 +348,86 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+
+    fn frame(src: [u8; 6], payload: Vec<u8>) -> Frame {
+        Frame {
+            dst: [0x02; 6],
+            src,
+            vlan_id: None,
+            ethertype: 0x88b6,
+            payload,
+        }
+    }
+
+    fn responder_welcome(
+        gate: &v6::Discovery,
+        hello_raw: &[u8],
+        responder_private: &[u8; 32],
+    ) -> (u32, Vec<u8>, v6::Transport) {
+        let f = v6::decode(hello_raw).unwrap();
+        assert_eq!(f.msg_type, v6::HELLO);
+        let body = gate.open(&f).unwrap();
+        let mut noise = v6::handshake(f.session_id, Some(responder_private)).unwrap();
+        v6::read_handshake(&mut noise, &body[32..]).unwrap();
+        let welcome = v6::packet(
+            v6::WELCOME,
+            f.session_id,
+            0,
+            &v6::write_handshake(&mut noise).unwrap(),
+        );
+        let transport = v6::Transport::new(noise).unwrap();
+        (f.session_id, welcome, transport)
+    }
+
+    struct ScriptedLink<F> {
+        on_send: F,
+        inbound: VecDeque<Frame>,
+        sent_sids: Vec<u32>,
+    }
+
+    impl<F> ScriptedLink<F>
+    where
+        F: FnMut(usize, &[u8], &mut VecDeque<Frame>),
+    {
+        fn new(on_send: F) -> Self {
+            Self {
+                on_send,
+                inbound: VecDeque::new(),
+                sent_sids: Vec::new(),
+            }
+        }
+    }
+
+    impl<F> HandshakeLink for ScriptedLink<F>
+    where
+        F: FnMut(usize, &[u8], &mut VecDeque<Frame>),
+    {
+        fn send_frame(&mut self, _dst: &[u8; 6], payload: &[u8]) -> Result<()> {
+            let f = v6::decode(payload).unwrap();
+            let attempt = self.sent_sids.len();
+            self.sent_sids.push(f.session_id);
+            (self.on_send)(attempt, payload, &mut self.inbound);
+            Ok(())
+        }
+
+        async fn recv_frame(&mut self) -> Result<Frame> {
+            match self.inbound.pop_front() {
+                Some(f) => Ok(f),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    fn test_device(private: &[u8; 32], mac: [u8; 6]) -> Device {
+        let public = v6::public_key(private);
+        Device {
+            name: "router".into(),
+            fingerprint: v6::fingerprint(&public),
+            mac,
+            public,
+        }
+    }
 
     #[test]
     fn same_names_are_distinct_and_duplicate_paths_are_deduplicated() {
@@ -259,5 +442,148 @@ mod tests {
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[&v6::fingerprint(&[1; 32])].mac, [1; 6]);
         assert_eq!(devices[&v6::fingerprint(&[2; 32])].mac, [3; 6]);
+    }
+
+    #[tokio::test]
+    async fn connect_recovers_from_corrupted_welcome_and_ignores_unrelated_frames() {
+        let gate = v6::Discovery::new(None);
+        let real_key = [7u8; 32];
+        let real_mac = [0xaa; 6];
+        let mut device = test_device(&real_key, [0x11; 6]);
+        let mut server_transport = None;
+
+        let mut link = ScriptedLink::new(|attempt, hello_raw, inbound| {
+            let f = v6::decode(hello_raw).unwrap();
+            if attempt == 0 {
+                // Unrelated frames must not taint the handshake or trigger a retry.
+                inbound.push_back(frame([0xee; 6], b"not a terrain frame".to_vec()));
+                inbound.push_back(frame(
+                    [0xee; 6],
+                    v6::packet(
+                        v6::WELCOME,
+                        f.session_id.wrapping_add(1).max(1),
+                        0,
+                        &[0; 96],
+                    ),
+                ));
+                inbound.push_back(frame(
+                    [0xee; 6],
+                    v6::packet(v6::WELCOME, f.session_id, 1, &[0; 96]),
+                ));
+                // Corrupted WELCOME carrying the active sid forces a clean retry.
+                inbound.push_back(frame(
+                    [0xde; 6],
+                    v6::packet(v6::WELCOME, f.session_id, 0, &[0x55; 96]),
+                ));
+            } else {
+                let (_, welcome, transport) = responder_welcome(&gate, hello_raw, &real_key);
+                server_transport = Some(transport);
+                inbound.push_back(frame(real_mac, welcome));
+            }
+        });
+
+        let (sid, mut client_transport) = handshake_connect(
+            &mut link,
+            &gate,
+            &mut device,
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("handshake should succeed after corrupted WELCOME");
+
+        assert_eq!(link.sent_sids.len(), 2);
+        assert_ne!(link.sent_sids[0], link.sent_sids[1]);
+        assert_eq!(sid, link.sent_sids[1]);
+        assert_eq!(device.mac, real_mac);
+
+        let mut server_transport = server_transport.expect("authentic responder transport");
+        let ping = client_transport
+            .seal(frame::TYPE_DATA, sid, b"ping")
+            .unwrap();
+        assert_eq!(
+            server_transport.open(&v6::decode(&ping).unwrap()).unwrap(),
+            b"ping"
+        );
+        let pong = server_transport
+            .seal(frame::TYPE_DATA, sid, b"pong")
+            .unwrap();
+        assert_eq!(
+            client_transport.open(&v6::decode(&pong).unwrap()).unwrap(),
+            b"pong"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_wrong_responder_key_and_completes_with_authentic_device() {
+        let gate = v6::Discovery::new(None);
+        let real_key = [9u8; 32];
+        let wrong_key = [42u8; 32];
+        let real_mac = [0xbb; 6];
+        let impostor_mac = [0xde; 6];
+        let mut device = test_device(&real_key, [0x22; 6]);
+        let mut server_transport = None;
+
+        let mut link = ScriptedLink::new(|attempt, hello_raw, inbound| {
+            if attempt == 0 {
+                // Valid Noise_NX WELCOME from a different static identity.
+                let (_, impostor_welcome, _) = responder_welcome(&gate, hello_raw, &wrong_key);
+                inbound.push_back(frame(impostor_mac, impostor_welcome));
+            } else {
+                let (_, real_welcome, transport) = responder_welcome(&gate, hello_raw, &real_key);
+                server_transport = Some(transport);
+                inbound.push_back(frame(real_mac, real_welcome));
+            }
+        });
+
+        let (sid, mut client_transport) = handshake_connect(
+            &mut link,
+            &gate,
+            &mut device,
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("handshake should ignore wrong responder identity and retry");
+
+        assert_eq!(link.sent_sids.len(), 2);
+        assert_ne!(link.sent_sids[0], link.sent_sids[1]);
+        assert_eq!(sid, link.sent_sids[1]);
+        assert_eq!(device.mac, real_mac);
+
+        let mut server_transport = server_transport.expect("authentic responder transport");
+        let msg = client_transport
+            .seal(frame::TYPE_DATA, sid, b"authentic")
+            .unwrap();
+        assert_eq!(
+            server_transport.open(&v6::decode(&msg).unwrap()).unwrap(),
+            b"authentic"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_bounds_retries_under_spoofed_welcome_flood() {
+        let gate = v6::Discovery::new(None);
+        let real_key = [13u8; 32];
+        let wrong_key = [99u8; 32];
+        let mut device = test_device(&real_key, [0x33; 6]);
+
+        let mut link = ScriptedLink::new(|_attempt, hello_raw, inbound| {
+            let (_, impostor_welcome, _) = responder_welcome(&gate, hello_raw, &wrong_key);
+            inbound.push_back(frame([0xde; 6], impostor_welcome));
+        });
+
+        let err = handshake_connect(
+            &mut link,
+            &gate,
+            &mut device,
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .expect("continuous spoofed WELCOMEs must fail within bounded attempts");
+        assert!(err.to_string().contains("Noise handshake"));
+        assert_eq!(link.sent_sids.len(), MAX_REJECTED_WELCOMES);
     }
 }
