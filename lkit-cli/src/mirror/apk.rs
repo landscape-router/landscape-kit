@@ -93,37 +93,7 @@ impl SourcesBackend for ApkBackend {
         _replace_security: bool,
         _disable_cdrom: bool,
     ) -> Result<ApplyReport, MirrorError> {
-        let path = &paths().apk_repositories;
-        if !path.is_file() {
-            return Err(MirrorError::Message(crate::tr!(
-                crate::keys::mirror::MIRROR_NO_SOURCE_FILES
-            )));
-        }
-        let original = fs::read_to_string(path)?;
-        let (content, skipped_repositories) = rewrite(&original, mirror);
-        if content == original {
-            return Ok(ApplyReport {
-                skipped_repositories,
-                ..ApplyReport::default()
-            });
-        }
-        let dir = backup_dir(Family::Alpine);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        let backup = dir.join("etc/apk/repositories");
-        fs::create_dir_all(backup.parent().expect("backup has a parent"))?;
-        fs::copy(path, &backup)?;
-        if let Err(error) = common::write_atomic(path, &content) {
-            let _ = common::rollback(&dir);
-            return Err(error);
-        }
-        Ok(ApplyReport {
-            changed_files: 1,
-            skipped_repositories,
-            backup_path: Some(dir),
-            ..ApplyReport::default()
-        })
+        apply_with_writer(mirror, common::write_atomic)
     }
 
     fn restore(&self) -> Result<(), MirrorError> {
@@ -137,6 +107,43 @@ impl SourcesBackend for ApkBackend {
         fs::remove_dir_all(dir)?;
         Ok(())
     }
+}
+
+fn apply_with_writer(
+    mirror: MirrorName,
+    write_file: impl FnOnce(&std::path::Path, &str) -> Result<(), MirrorError>,
+) -> Result<ApplyReport, MirrorError> {
+    let path = &paths().apk_repositories;
+    if !path.is_file() {
+        return Err(MirrorError::Message(crate::tr!(
+            crate::keys::mirror::MIRROR_NO_SOURCE_FILES
+        )));
+    }
+    let original = fs::read_to_string(path)?;
+    let (content, skipped_repositories) = rewrite(&original, mirror);
+    if content == original {
+        return Ok(ApplyReport {
+            skipped_repositories,
+            ..ApplyReport::default()
+        });
+    }
+    let dir = backup_dir(Family::Alpine);
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    let backup = dir.join("etc/apk/repositories");
+    fs::create_dir_all(backup.parent().expect("backup has a parent"))?;
+    fs::copy(path, &backup)?;
+    if let Err(error) = write_file(path, &content) {
+        let _ = common::rollback(&dir);
+        return Err(error);
+    }
+    Ok(ApplyReport {
+        changed_files: 1,
+        skipped_repositories,
+        backup_path: Some(dir),
+        ..ApplyReport::default()
+    })
 }
 
 #[cfg(test)]
@@ -287,17 +294,42 @@ mod apply_tests {
 
     #[test]
     fn write_failure_rolls_back() {
-        let _fixture = Fixture::new();
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
         let path = &paths().apk_repositories;
         let original = "https://dl-cdn.alpinelinux.org/alpine/edge/main\n";
         fs::write(path, original).unwrap();
-        let obstruction = path
-            .parent()
-            .unwrap()
-            .join(format!(".lkit-mirror-{}.tmp", std::process::id()));
-        fs::write(obstruction, "occupied").unwrap();
-        assert!(ApkBackend.apply(MirrorName::Ustc, false, true).is_err());
+        fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let result = apply_with_writer(MirrorName::Ustc, |target, _| {
+            fs::write(target, "corrupted\n")?;
+            fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
+            Err(MirrorError::Io(std::io::Error::other(
+                "injected write failure",
+            )))
+        });
+        assert!(result.is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), original);
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
         assert!(!backup_dir(Family::Alpine).exists());
+
+        // Real common::write_atomic failure paths (missing parent and directory target)
+        // deterministically fail for both root and non-root without leaking temp files.
+        assert!(common::write_atomic(&fixture.root.join("missing/repositories"), "x\n").is_err());
+        let dir_target = fixture.root.join("etc/apk/dir-target");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(common::write_atomic(&dir_target, "x\n").is_err());
+        let leaked_tmp = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(".lkit-mirror-") && name.ends_with(".tmp")
+            });
+        assert!(!leaked_tmp);
     }
 }
