@@ -3,10 +3,12 @@
 //! `static.zip` 官方基线文件保持不变;结构安全校验与来源无关、永远强制。
 //! 源不可达或元数据非法时阻断整个命令(调用方提示逃生路径)。
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use semver::Version;
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::deployment::config::{self, FrontendSource};
 use crate::deployment::plan::InstallError;
@@ -14,30 +16,46 @@ use crate::release::artifacts::STATIC_DIR;
 use crate::release::repository::download::{DownloadClient, extract_static_archive};
 use crate::release::repository::{Asset, ProviderKind, provider_for};
 
+struct DirCleanup(PathBuf);
+
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn parent_dir(path: &Path) -> io::Result<&Path> {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(parent) => Ok(parent),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {} has no parent directory", path.display()),
+        )),
+    }
+}
+
 /// 若配置了激活的自定义前端源,解析其 latest/stable 资产并应用到 `target`:
 /// 下载校验解压后原子替换 `target/static`。`target` 是事务临时目录
-/// (`.install-<version>.tmp`)或已存在的版本目录,均以 `static` 子目录为操作面。
+/// (`.install-<version>-*.tmp`)或已存在的版本目录,均以 `static` 子目录为操作面。
 /// 未配置前端源时不做任何事。
 pub(crate) async fn apply_frontend(
     backend_version: &Version,
     target: &Path,
 ) -> Result<(), InstallError> {
-    // 工作目录放在 target 同级(与 `.install-<version>.tmp` 同区),不依赖地盘。
-    let work = target
-        .parent()
-        .expect("target has a parent")
-        .join(format!(".frontend-{backend_version}.tmp"));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(InstallError::Io)?;
-    let result = async {
-        if !fetch_active_frontend(backend_version, &work).await? {
-            return Ok(());
-        }
-        replace_static_dir(target, &work.join(STATIC_DIR))
+    // 工作目录放在 target 同级(与 `.install-<version>-*.tmp` 同区),不依赖地盘。
+    let parent = parent_dir(target).map_err(InstallError::Io)?;
+    let work = parent.join(format!(
+        ".frontend-{backend_version}-{}-{}.tmp",
+        std::process::id(),
+        Uuid::now_v7()
+    ));
+    std::fs::create_dir(&work).map_err(InstallError::Io)?;
+    let _cleanup = DirCleanup(work.clone());
+    if !fetch_active_frontend(backend_version, &work).await? {
+        return Ok(());
     }
-    .await;
-    let _ = std::fs::remove_dir_all(&work);
-    result
+    replace_static_dir(target, &work.join(STATIC_DIR))
 }
 
 /// 解析激活的自定义前端源并下载校验解压到 `target_dir/static`。
@@ -111,17 +129,34 @@ async fn fetch_frontend_static(
 /// 原子替换 `target/static`:旧目录改名让位,新目录 rename 到位,失败时恢复旧目录。
 fn replace_static_dir(target: &Path, new_static: &Path) -> Result<(), InstallError> {
     let live = target.join(STATIC_DIR);
-    let backup = target.join(".frontend-old-static");
-    let _ = std::fs::remove_dir_all(&backup);
-    if live.exists() {
-        std::fs::rename(&live, &backup).map_err(InstallError::Io)?;
+    match std::fs::symlink_metadata(&live) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::rename(new_static, &live).map_err(InstallError::Io)?;
+            Ok(())
+        }
+        Err(error) => Err(InstallError::Io(error)),
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            let backup = target.join(format!(
+                ".frontend-old-static-{}-{}",
+                std::process::id(),
+                Uuid::now_v7()
+            ));
+            std::fs::rename(&live, &backup).map_err(InstallError::Io)?;
+            if let Err(error) = std::fs::rename(new_static, &live) {
+                let _ = std::fs::rename(&backup, &live);
+                return Err(InstallError::Io(error));
+            }
+            let _ = std::fs::remove_dir_all(&backup);
+            Ok(())
+        }
+        Ok(_) => Err(InstallError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to replace non-directory static path {}",
+                live.display()
+            ),
+        ))),
     }
-    if let Err(error) = std::fs::rename(new_static, &live) {
-        let _ = std::fs::rename(&backup, &live);
-        return Err(InstallError::Io(error));
-    }
-    let _ = std::fs::remove_dir_all(&backup);
-    Ok(())
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -171,10 +206,31 @@ impl FrontendSource {
 mod tests {
     use super::*;
 
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lkit-frontend-{name}-{}-{}",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn has_frontend_temp_entries(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".frontend-")
+            })
+    }
+
     #[test]
     fn replaces_static_dir_atomically() {
-        let temp = std::env::temp_dir().join(format!("lkit-frontend-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp);
+        let temp = unique_temp_dir("replace");
         std::fs::create_dir_all(temp.join("static")).unwrap();
         std::fs::create_dir_all(temp.join("new-static")).unwrap();
         std::fs::write(temp.join("static/index.html"), b"old").unwrap();
@@ -184,15 +240,27 @@ mod tests {
             std::fs::read(temp.join("static/index.html")).unwrap(),
             b"new"
         );
-        assert!(!temp.join(".frontend-old-static").exists());
+        assert!(!has_frontend_temp_entries(&temp));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn replaces_missing_static_dir_directly() {
+        let temp = unique_temp_dir("missing-live");
+        std::fs::create_dir_all(temp.join("new-static")).unwrap();
+        std::fs::write(temp.join("new-static/index.html"), b"fresh").unwrap();
+        replace_static_dir(&temp, &temp.join("new-static")).unwrap();
+        assert_eq!(
+            std::fs::read(temp.join("static/index.html")).unwrap(),
+            b"fresh"
+        );
+        assert!(!has_frontend_temp_entries(&temp));
         let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]
     fn restores_old_static_when_replacement_fails() {
-        let temp =
-            std::env::temp_dir().join(format!("lkit-frontend-test-fail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp);
+        let temp = unique_temp_dir("fail");
         std::fs::create_dir_all(temp.join("static")).unwrap();
         std::fs::write(temp.join("static/index.html"), b"old").unwrap();
         let missing_source = temp.join("missing-new-static");
@@ -203,14 +271,90 @@ mod tests {
             b"old",
             "the old static dir must be restored after a failed swap"
         );
+        assert!(!has_frontend_temp_entries(&temp));
         let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]
-    fn ignores_absent_or_invalid_frontend_metadata() {
-        let temp = std::env::temp_dir().join(format!("lkit-frontend-meta-{}", std::process::id()));
+    fn rejects_symlinked_static_dir_with_valid_target_without_modifying_it() {
+        let temp = unique_temp_dir("symlink-valid");
+        let outside = temp.join("outside-static");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("index.html"), b"outside").unwrap();
+        let live = temp.join("static");
+        std::os::unix::fs::symlink(&outside, &live).unwrap();
+        let new_static = temp.join("new-static");
+        std::fs::create_dir_all(&new_static).unwrap();
+        std::fs::write(new_static.join("index.html"), b"new").unwrap();
+
+        let error = replace_static_dir(&temp, &new_static).unwrap_err();
+        assert!(matches!(error, InstallError::Io(io) if io.kind() == io::ErrorKind::InvalidInput));
+        assert!(
+            std::fs::symlink_metadata(&live)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&live).unwrap(), outside);
+        assert_eq!(
+            std::fs::read(outside.join("index.html")).unwrap(),
+            b"outside"
+        );
+        assert!(new_static.is_dir());
+        assert!(!has_frontend_temp_entries(&temp));
         let _ = std::fs::remove_dir_all(&temp);
-        std::fs::create_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn rejects_dangling_symlinked_static_dir_without_modifying_it() {
+        let temp = unique_temp_dir("symlink-dangling");
+        let dangling_target = temp.join("does-not-exist");
+        let live = temp.join("static");
+        std::os::unix::fs::symlink(&dangling_target, &live).unwrap();
+        let new_static = temp.join("new-static");
+        std::fs::create_dir_all(&new_static).unwrap();
+        std::fs::write(new_static.join("index.html"), b"new").unwrap();
+
+        let error = replace_static_dir(&temp, &new_static).unwrap_err();
+        assert!(matches!(error, InstallError::Io(io) if io.kind() == io::ErrorKind::InvalidInput));
+        assert!(
+            std::fs::symlink_metadata(&live)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&live).unwrap(), dangling_target);
+        assert!(new_static.is_dir());
+        assert!(!has_frontend_temp_entries(&temp));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn rejects_regular_file_static_path_without_modifying_it() {
+        let temp = unique_temp_dir("file-live");
+        let live = temp.join("static");
+        std::fs::write(&live, b"regular-file").unwrap();
+        let new_static = temp.join("new-static");
+        std::fs::create_dir_all(&new_static).unwrap();
+        std::fs::write(new_static.join("index.html"), b"new").unwrap();
+
+        let error = replace_static_dir(&temp, &new_static).unwrap_err();
+        assert!(matches!(error, InstallError::Io(io) if io.kind() == io::ErrorKind::InvalidInput));
+        assert_eq!(std::fs::read(&live).unwrap(), b"regular-file");
+        assert!(new_static.is_dir());
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test]
+    async fn apply_frontend_rejects_target_without_parent() {
+        let backend = Version::new(0, 19, 2);
+        let error = apply_frontend(&backend, Path::new("/")).await.unwrap_err();
+        assert!(matches!(error, InstallError::Io(io) if io.kind() == io::ErrorKind::InvalidInput));
+    }
+
+    #[test]
+    fn ignores_absent_or_invalid_frontend_metadata() {
+        let temp = unique_temp_dir("meta");
         let source = FrontendSource {
             id: "test".into(),
             name: None,
@@ -237,9 +381,7 @@ mod tests {
         use crate::deployment::layout;
         use crate::release::repository::test_server::{TestResponse, TestServer};
 
-        let temp = std::env::temp_dir().join(format!("lkit-frontend-e2e-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp);
-        std::fs::create_dir_all(&temp).unwrap();
+        let temp = unique_temp_dir("e2e");
         let territory = temp.join("territory");
         std::fs::create_dir_all(&territory).unwrap();
         let _guard = layout::test_territory(&territory);
@@ -304,7 +446,8 @@ mod tests {
             std::fs::read(temp.join("target/static/index.html")).unwrap(),
             b"<h1>custom</h1>"
         );
-        assert!(!temp.join("target/.frontend-old-static").exists());
+        assert!(!has_frontend_temp_entries(&temp));
+        assert!(!has_frontend_temp_entries(&temp.join("target")));
         let _ = std::fs::remove_dir_all(&temp);
     }
 
@@ -312,9 +455,7 @@ mod tests {
     async fn apply_frontend_is_a_noop_without_a_configured_source() {
         use crate::deployment::layout;
 
-        let temp = std::env::temp_dir().join(format!("lkit-frontend-noop-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp);
-        std::fs::create_dir_all(&temp).unwrap();
+        let temp = unique_temp_dir("noop");
         let territory = temp.join("territory");
         std::fs::create_dir_all(&territory).unwrap();
         let _guard = layout::test_territory(&territory);
@@ -329,6 +470,7 @@ mod tests {
             b"<h1>official</h1>",
             "no [frontend] section must leave the official pages untouched"
         );
+        assert!(!has_frontend_temp_entries(&temp));
         let _ = std::fs::remove_dir_all(&temp);
     }
 
@@ -336,9 +478,7 @@ mod tests {
     async fn apply_frontend_blocks_on_unreachable_source_with_escape_hint() {
         use crate::deployment::layout;
 
-        let temp = std::env::temp_dir().join(format!("lkit-frontend-block-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp);
-        std::fs::create_dir_all(&temp).unwrap();
+        let temp = unique_temp_dir("block");
         let territory = temp.join("territory");
         std::fs::create_dir_all(&territory).unwrap();
         let _guard = layout::test_territory(&territory);
@@ -363,6 +503,7 @@ mod tests {
             b"<h1>official</h1>",
             "a blocked apply must leave the official pages untouched"
         );
+        assert!(!has_frontend_temp_entries(&temp));
         let _ = std::fs::remove_dir_all(&temp);
     }
 }
