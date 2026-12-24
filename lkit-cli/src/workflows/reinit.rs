@@ -162,7 +162,7 @@ pub(crate) async fn reinit_installation<P: DocsProbe>(
         super::operation_control::phase(crate::daemon_operations::Stage::Activating)?;
 
         activated = true;
-        std::fs::create_dir_all(&tx_dir).map_err(InstallError::Io)?;
+        ensure_tx_dir(&tx_dir)?;
         rollback::move_data_aside(
             &root.canonical.join("data"),
             &workspace.join("previous-data"),
@@ -455,6 +455,8 @@ pub(crate) async fn rollback_reinit_inner<P: DocsProbe>(
     let before = transaction.systemd_before.as_ref().ok_or_else(|| {
         InstallError::CorruptedTransaction("reinit is missing original service state".into())
     })?;
+    let tx_dir = layout::territory_transactions_dir().join(&transaction.transaction_id);
+    revoke_restored_start(&tx_dir)?;
     manager.stop_and_wait(
         ManagedService::LandscapeRouter,
         &(|| {
@@ -468,18 +470,10 @@ pub(crate) async fn rollback_reinit_inner<P: DocsProbe>(
         let backup_dir = layout::territory_relative(backup_path);
         super::resolv::restore(manager.resolv_conf(), &backup_dir)?;
     }
-    let tx_dir = layout::territory_transactions_dir().join(&transaction.transaction_id);
     let data = root.canonical.join("data");
     let previous_data =
         super::transaction::workspace::directory(root, transaction)?.join("previous-data");
     restore_previous_data(&data, &previous_data)?;
-    if transaction.network_takeover.is_some() {
-        std::fs::write(
-            tx_dir.join("restored-boot-id"),
-            crate::network::takeover::current_boot_id()?,
-        )
-        .map_err(InstallError::Io)?;
-    }
     manager.restore_registration(
         ManagedService::LandscapeRouter,
         before,
@@ -503,6 +497,10 @@ pub(crate) async fn rollback_reinit_inner<P: DocsProbe>(
         ));
     }
     if before.active {
+        if transaction.network_takeover.is_some() {
+            let boot_id = crate::network::takeover::current_boot_id()?;
+            permit_restored_start(&tx_dir, &boot_id)?;
+        }
         manager.start(ManagedService::LandscapeRouter)?;
         let pid = manager.main_pid(ManagedService::LandscapeRouter)?;
         if pid == 0 {
@@ -533,4 +531,581 @@ pub(crate) async fn rollback_reinit_inner<P: DocsProbe>(
     restored.committed_at = Some(Utc::now());
     super::state::write_state(root, &restored)?;
     Ok(())
+}
+
+fn sync_directory(path: &std::path::Path) -> Result<(), InstallError> {
+    std::fs::File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(InstallError::Io)
+}
+
+fn ensure_tx_dir(tx_dir: &std::path::Path) -> Result<(), InstallError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    match std::fs::symlink_metadata(tx_dir) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            if metadata.permissions().mode() & 0o7777 != 0o700 {
+                std::fs::set_permissions(tx_dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(InstallError::Io)?;
+            }
+            return Ok(());
+        }
+        Ok(_) => {
+            return Err(InstallError::CorruptedTransaction(format!(
+                "transaction directory {} must be a real directory",
+                tx_dir.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(InstallError::Io(error)),
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(tx_dir)
+        .map_err(InstallError::Io)?;
+    std::fs::set_permissions(tx_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(InstallError::Io)?;
+    if let Some(parent) = tx_dir.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(())
+}
+
+fn revoke_restored_start(tx_dir: &std::path::Path) -> Result<(), InstallError> {
+    match std::fs::symlink_metadata(tx_dir) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(InstallError::CorruptedTransaction(format!(
+                "transaction directory {} must be a real directory",
+                tx_dir.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(InstallError::Io(error)),
+    }
+    match std::fs::remove_file(tx_dir.join("restored-boot-id")) {
+        Ok(()) => sync_directory(tx_dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(InstallError::Io(error)),
+    }
+}
+
+fn permit_restored_start(tx_dir: &std::path::Path, boot_id: &str) -> Result<(), InstallError> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    ensure_tx_dir(tx_dir)?;
+    let permit = tx_dir.join("restored-boot-id");
+    let temporary = tx_dir.join(format!("restored-boot-id.{}.tmp", uuid::Uuid::now_v7()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(InstallError::Io)?;
+        file.write_all(boot_id.as_bytes())
+            .map_err(InstallError::Io)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(InstallError::Io)?;
+        file.sync_all().map_err(InstallError::Io)?;
+        std::fs::rename(&temporary, &permit).map_err(InstallError::Io)?;
+        sync_directory(tx_dir)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+#[allow(clippy::await_holding_lock)]
+mod tests {
+    use super::*;
+    use crate::network::config::{NetworkMode, NetworkPlan, SelectedInterface};
+    use crate::service::manager::{
+        self, Availability, ServiceBefore, ServiceManagerKind, SystemRegistration,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("lkit-reinit-{prefix}-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct AlwaysHealthyDocs;
+
+    impl DocsProbe for AlwaysHealthyDocs {
+        async fn docs_ok(&self) -> bool {
+            true
+        }
+    }
+
+    fn fast_health() -> HealthOptions<AlwaysHealthyDocs> {
+        HealthOptions {
+            docs: AlwaysHealthyDocs,
+            ports: Vec::new(),
+            startup_timeout: Duration::from_secs(1),
+            stable_duration: Duration::ZERO,
+        }
+    }
+
+    struct FakeServiceManager {
+        unit_origin: PathBuf,
+        resolv_conf_path: PathBuf,
+        backend: ServiceManagerKind,
+        running: AtomicBool,
+        enabled: AtomicBool,
+        fail_stop: AtomicBool,
+    }
+
+    impl ServiceManager for FakeServiceManager {
+        fn kind(&self) -> ServiceManagerKind {
+            self.backend
+        }
+
+        fn probe(&self) -> Availability {
+            Availability::Available {
+                version: "fake".into(),
+            }
+        }
+
+        fn service_name(&self, _: ManagedService) -> &str {
+            "landscape-router.service"
+        }
+
+        fn render_definition(&self, _: ManagedService, _: &Path) -> Result<String, InstallError> {
+            Ok("ExecStartPre=/usr/local/bin/lkit network startup-check\n".into())
+        }
+
+        fn validate_definition(
+            &self,
+            _: ManagedService,
+            _: &str,
+            _: &Path,
+        ) -> Result<(), InstallError> {
+            Ok(())
+        }
+
+        fn query_registration(
+            &self,
+            _: ManagedService,
+        ) -> Result<SystemRegistration, InstallError> {
+            Ok(SystemRegistration::Symlink {
+                target: self.unit_origin.clone(),
+            })
+        }
+
+        fn register(&self, _: ManagedService, _: &Path) -> Result<(), InstallError> {
+            Ok(())
+        }
+
+        fn unregister(&self, _: ManagedService, _: &Path) -> Result<(), InstallError> {
+            Ok(())
+        }
+
+        fn is_enabled(&self, _: ManagedService) -> Result<bool, InstallError> {
+            Ok(self.enabled.load(Ordering::SeqCst))
+        }
+
+        fn enable(&self, _: ManagedService) -> Result<(), InstallError> {
+            self.enabled.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn disable(&self, _: ManagedService) -> Result<(), InstallError> {
+            self.enabled.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_active(&self, _: ManagedService) -> Result<bool, InstallError> {
+            Ok(self.running.load(Ordering::SeqCst))
+        }
+
+        fn active_state(&self, _: ManagedService) -> Result<String, InstallError> {
+            Ok(if self.running.load(Ordering::SeqCst) {
+                "active"
+            } else {
+                "inactive"
+            }
+            .into())
+        }
+
+        fn start(&self, _: ManagedService) -> Result<(), InstallError> {
+            crate::network::recovery::startup_check()?;
+            self.running.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn stop(&self, _: ManagedService) -> Result<(), InstallError> {
+            if self.fail_stop.load(Ordering::SeqCst) {
+                return Err(InstallError::Systemd("simulated stop failure".into()));
+            }
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn restart(&self, _: ManagedService) -> Result<(), InstallError> {
+            self.stop(ManagedService::LandscapeRouter)?;
+            self.start(ManagedService::LandscapeRouter)
+        }
+
+        fn main_pid(&self, _: ManagedService) -> Result<u32, InstallError> {
+            Ok(if self.running.load(Ordering::SeqCst) {
+                std::process::id()
+            } else {
+                0
+            })
+        }
+
+        fn restore_registration(
+            &self,
+            _: ManagedService,
+            _: &ServiceBefore,
+            _: &Path,
+        ) -> Result<(), InstallError> {
+            Ok(())
+        }
+
+        fn resolv_conf(&self) -> &Path {
+            &self.resolv_conf_path
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn setup_installation(dir: &Path) -> (InstallRoot, FakeServiceManager, InstallState) {
+        let landscape = dir.join("landscape");
+        std::fs::create_dir_all(landscape.join("service")).unwrap();
+        std::fs::create_dir_all(landscape.join("releases/1.0.0")).unwrap();
+        std::os::unix::fs::symlink("releases/1.0.0", landscape.join("current")).unwrap();
+        std::fs::create_dir_all(landscape.join("data")).unwrap();
+        std::fs::write(landscape.join("data/landscape_init.lock"), b"").unwrap();
+        std::fs::write(landscape.join("data/landscape.toml"), b"").unwrap();
+        std::fs::write(
+            landscape.join("data/landscape_init.toml"),
+            b"original-init-config",
+        )
+        .unwrap();
+        std::fs::write(
+            landscape.join("data/landscape_db.sqlite"),
+            b"original-sqlite-db",
+        )
+        .unwrap();
+
+        let root = crate::deployment::root::normalize_install_root(&landscape).unwrap();
+        let unit_origin = root.canonical.join("service/landscape-router.service");
+        let definition = "ExecStartPre=/usr/local/bin/lkit network startup-check\n";
+        std::fs::write(&unit_origin, definition).unwrap();
+
+        let resolv_conf_path = dir.join("resolv.conf");
+        std::fs::write(&resolv_conf_path, "nameserver 1.1.1.1\n").unwrap();
+
+        let installed: InstallState = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "layout_version": 2,
+            "install_root": root.install_root,
+            "canonical_install_root": root.canonical,
+            "active_version": "1.0.0",
+            "assets": {
+                "webserver": {
+                    "architecture": "x86_64",
+                    "sha256": "a".repeat(64),
+                    "size": 1
+                },
+                "static_archive": {
+                    "sha256": "b".repeat(64),
+                    "size": 1
+                }
+            },
+            "initialization": {
+                "status": "complete",
+                "lock_present": true,
+                "initialized_at": Utc::now()
+            },
+            "service": {
+                "manager": ServiceManagerKind::Systemd,
+                "registered": true,
+                "enabled": true,
+                "verified": true,
+                "definition_path": "service/landscape-router.service",
+                "definition_sha256": hash_str(definition)
+            },
+            "last_transaction_id": null,
+            "committed_at": Utc::now()
+        }))
+        .unwrap();
+        state::write_state(&root, &installed).unwrap();
+
+        let manager = FakeServiceManager {
+            unit_origin,
+            resolv_conf_path,
+            backend: ServiceManagerKind::Systemd,
+            running: AtomicBool::new(true),
+            enabled: AtomicBool::new(true),
+            fail_stop: AtomicBool::new(false),
+        };
+        (root, manager, installed)
+    }
+
+    fn build_network_reinit_tx(
+        root: &InstallRoot,
+        manager: &FakeServiceManager,
+        installed: &InstallState,
+        boot_id: &str,
+    ) -> TransactionFile {
+        let mut tx = TransactionFile::new_reinit(root, &semver::Version::new(1, 0, 0)).unwrap();
+        tx.schema_version = 11;
+        tx.no_backup = true;
+        crate::deployment::transaction::workspace::select(&mut tx);
+        tx.systemd_before =
+            Some(manager::capture_before(manager, ManagedService::LandscapeRouter).unwrap());
+        super::super::transaction::begin(root, &tx).unwrap();
+        rollback::write_state_snapshot(root, &tx.transaction_id, installed).unwrap();
+
+        let resolv_backup_dir = layout::territory_backups_dir()
+            .join(&tx.transaction_id)
+            .join("host/resolv.conf");
+        super::super::resolv::backup(manager.resolv_conf(), &resolv_backup_dir).unwrap();
+        tx.resolv_conf_backup = Some(format!("backups/{}/host/resolv.conf", tx.transaction_id));
+        tx.network_takeover = Some(super::super::transaction::NetworkTakeoverTransaction {
+            boot_id: Some(boot_id.to_string()),
+            plan: NetworkPlan {
+                mode: NetworkMode::WanDhcp { wan: "eth0".into() },
+                selected_macs: vec![SelectedInterface {
+                    name: "eth0".into(),
+                    mac: "02:00:00:00:00:01".into(),
+                }],
+            },
+            host_services: Vec::new(),
+            network_manager: Some(Vec::new()),
+            management_bridge_was_absent: false,
+            preserve_startup_links: true,
+            confirmation_deadline: Utc::now() + chrono::Duration::minutes(10),
+            rollback_service: format!("lkit-network-{}-rollback.service", tx.transaction_id),
+            rollback_timer: format!("lkit-network-{}-rollback.timer", tx.transaction_id),
+            boot_rollback_service: format!(
+                "lkit-network-{}-boot-rollback.service",
+                tx.transaction_id
+            ),
+            recovery_binary: "service/lkit-network-recovery".into(),
+            pending_state: format!(
+                "transactions/{}/pending-install-state.json",
+                tx.transaction_id
+            ),
+        });
+        super::super::transaction::persist(root, &tx).unwrap();
+        tx
+    }
+
+    #[tokio::test]
+    async fn rollback_reinit_succeeds_when_tx_dir_is_missing_before_activating() {
+        let boot_id = crate::network::takeover::current_boot_id().unwrap();
+        for interrupted_phase in [Phase::Prepared, Phase::Stopping] {
+            let temp = TempDir::new("missing-tx-dir");
+            let _territory = layout::test_territory(&temp.0.join("territory"));
+            let (root, manager, installed) = setup_installation(&temp.0);
+            let tx = build_network_reinit_tx(&root, &manager, &installed, &boot_id);
+            super::super::transaction::mark_phase(&root, &tx, interrupted_phase).unwrap();
+            if interrupted_phase == Phase::Stopping {
+                manager.running.store(false, Ordering::SeqCst);
+            }
+            std::fs::write(manager.resolv_conf(), "nameserver 9.9.9.9\n").unwrap();
+
+            let tx_dir = layout::territory_transactions_dir().join(&tx.transaction_id);
+            assert!(
+                !tx_dir.exists(),
+                "pre-activating reinit has not created tx_dir yet"
+            );
+
+            rollback_reinit(&root, &tx, &manager, &fast_health())
+                .await
+                .unwrap();
+
+            let tx_dir_meta = std::fs::symlink_metadata(&tx_dir).unwrap();
+            assert!(tx_dir_meta.file_type().is_dir());
+            assert_eq!(tx_dir_meta.permissions().mode() & 0o777, 0o700);
+
+            let permit_path = tx_dir.join("restored-boot-id");
+            let permit_meta = std::fs::symlink_metadata(&permit_path).unwrap();
+            assert!(permit_meta.file_type().is_file());
+            assert_eq!(permit_meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::read_to_string(&permit_path).unwrap(), boot_id);
+            let entries: Vec<_> = std::fs::read_dir(&tx_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(entries, vec![std::ffi::OsString::from("restored-boot-id")]);
+
+            assert!(manager.is_active(ManagedService::LandscapeRouter).unwrap());
+            assert!(manager.is_enabled(ManagedService::LandscapeRouter).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(manager.resolv_conf()).unwrap(),
+                "nameserver 1.1.1.1\n"
+            );
+            assert_eq!(
+                std::fs::read(root.canonical.join("data/landscape_db.sqlite")).unwrap(),
+                b"original-sqlite-db"
+            );
+
+            let restored_state = state::load_state(&root).unwrap().unwrap();
+            assert_eq!(
+                restored_state.last_transaction_id.as_deref(),
+                Some(tx.transaction_id.as_str())
+            );
+            let persisted: TransactionFile = serde_json::from_slice(
+                &std::fs::read(
+                    layout::territory_transactions_dir()
+                        .join(format!("{}.json", tx.transaction_id)),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(persisted.phase, Phase::RolledBack);
+            assert!(
+                super::super::transaction::find_unfinished(&root)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_reinit_revokes_stale_permit_when_retry_fails_before_data_restore() {
+        let boot_id = crate::network::takeover::current_boot_id().unwrap();
+        let temp = TempDir::new("revoke-stale-permit");
+        let _territory = layout::test_territory(&temp.0.join("territory"));
+        let (root, manager, installed) = setup_installation(&temp.0);
+        let tx = build_network_reinit_tx(&root, &manager, &installed, &boot_id);
+        super::super::transaction::mark_phase(&root, &tx, Phase::RollingBack).unwrap();
+
+        let tx_dir = layout::territory_transactions_dir().join(&tx.transaction_id);
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        std::fs::set_permissions(&tx_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let permit_path = tx_dir.join("restored-boot-id");
+        std::fs::write(&permit_path, &boot_id).unwrap();
+        // With the stale permit present, startup_check would let the service start.
+        crate::network::recovery::startup_check().unwrap();
+
+        // Failing stop_and_wait must still leave the stale permit revoked.
+        manager.fail_stop.store(true, Ordering::SeqCst);
+        let stop_err = rollback_reinit(&root, &tx, &manager, &fast_health())
+            .await
+            .unwrap_err();
+        assert!(matches!(stop_err, InstallError::Systemd(_)));
+        assert!(
+            !permit_path.exists(),
+            "stale restored-boot-id must be revoked before stop_and_wait runs"
+        );
+        assert!(
+            crate::network::recovery::startup_check().is_err(),
+            "startup_check must block startup once the stale permit is revoked"
+        );
+        manager.fail_stop.store(false, Ordering::SeqCst);
+
+        // Re-plant a stale permit and remove both data and previous-data so restore_previous_data fails.
+        std::fs::write(&permit_path, &boot_id).unwrap();
+        std::fs::remove_dir_all(root.canonical.join("data")).unwrap();
+
+        let err = rollback_reinit(&root, &tx, &manager, &fast_health())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, InstallError::CorruptedTransaction(_)),
+            "expected CorruptedTransaction from missing data, got {err:?}"
+        );
+        assert!(
+            !permit_path.exists(),
+            "stale restored-boot-id must be revoked before restore_previous_data runs"
+        );
+        assert!(
+            crate::network::recovery::startup_check().is_err(),
+            "startup_check must block startup once the stale permit is revoked"
+        );
+
+        // Once previous-data is available again, a subsequent retry restores data, tightens tx_dir
+        // permissions to 0700, and re-permits startup.
+        let workspace = crate::deployment::transaction::workspace::prepare(&root, &tx).unwrap();
+        let previous = workspace.join("previous-data");
+        std::fs::create_dir_all(&previous).unwrap();
+        std::fs::write(previous.join("landscape_init.lock"), b"").unwrap();
+        std::fs::write(previous.join("landscape.toml"), b"").unwrap();
+        std::fs::write(previous.join("landscape_db.sqlite"), b"restored-sqlite-db").unwrap();
+
+        rollback_reinit(&root, &tx, &manager, &fast_health())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&tx_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&permit_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&permit_path).unwrap(), boot_id);
+        assert_eq!(
+            std::fs::read(root.canonical.join("data/landscape_db.sqlite")).unwrap(),
+            b"restored-sqlite-db"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_reinit_rejects_symlink_tx_dir_without_unlinking_target_and_skips_permit_when_stopped()
+     {
+        let boot_id = crate::network::takeover::current_boot_id().unwrap();
+        let temp = TempDir::new("symlink-tx-dir-and-stopped");
+        let _territory = layout::test_territory(&temp.0.join("territory"));
+        let (root, manager, installed) = setup_installation(&temp.0);
+        manager.running.store(false, Ordering::SeqCst);
+        let tx = build_network_reinit_tx(&root, &manager, &installed, &boot_id);
+        super::super::transaction::mark_phase(&root, &tx, Phase::Prepared).unwrap();
+
+        // A symlink at tx_dir must be rejected without unlinking files inside its target.
+        let outside = temp.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("restored-boot-id");
+        std::fs::write(&victim, "keep-me").unwrap();
+        let tx_dir = layout::territory_transactions_dir().join(&tx.transaction_id);
+        std::os::unix::fs::symlink(&outside, &tx_dir).unwrap();
+
+        let err = rollback_reinit(&root, &tx, &manager, &fast_health())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, InstallError::CorruptedTransaction(_)));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        // Remove the symlink: when before.active == false, rollback completes without writing
+        // a startup permit.
+        std::fs::remove_file(&tx_dir).unwrap();
+        rollback_reinit(&root, &tx, &manager, &fast_health())
+            .await
+            .unwrap();
+        assert!(!tx_dir.join("restored-boot-id").exists());
+        assert!(!manager.is_active(ManagedService::LandscapeRouter).unwrap());
+    }
 }
