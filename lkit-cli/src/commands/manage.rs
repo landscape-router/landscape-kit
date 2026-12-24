@@ -722,8 +722,46 @@ async fn execute(
 }
 
 /// 检测旧手工部署与固定端口上的冲突进程。
+type PortBinding = (crate::service::process::Protocol, u16);
+
+/// Partition required host-conflict ports into `(dns_ports, other_ports)`.
+/// When port 53 is among the runtime's required ports (production defaults list
+/// `UDP/53`, `TCP/6300`, `TCP/6443`), explicitly inspect BOTH `UDP/53` and `TCP/53`
+/// without duplicate entries so foreign TCP/53 listeners cannot bypass conflict checks.
+fn select_conflict_ports(
+    health_ports: &[crate::service::health::PortCheck],
+    network_takeover: bool,
+) -> (Vec<PortBinding>, Vec<PortBinding>) {
+    let mut ports = Vec::with_capacity(health_ports.len() + 1);
+    let mut has_port_53 = false;
+    for check in health_ports {
+        let entry = (check.protocol, check.port);
+        if check.port == 53 {
+            has_port_53 = true;
+        }
+        if !ports.contains(&entry) {
+            ports.push(entry);
+        }
+    }
+    if has_port_53 {
+        for required_dns in [
+            (crate::service::process::Protocol::Udp, 53),
+            (crate::service::process::Protocol::Tcp, 53),
+        ] {
+            if !ports.contains(&required_dns) {
+                ports.push(required_dns);
+            }
+        }
+    }
+    ports
+        .into_iter()
+        .partition(|(_, port)| network_takeover && *port == 53)
+}
+
+/// 检测旧手工部署与固定端口上的冲突进程。
 /// 已安装环境:受管进程放行,无法确认的占用者阻断;
-/// 首次安装:任何固定端口占用者都阻断。
+/// 首次安装:任何固定端口占用者都阻断;启用网络接管时,TCP/UDP 53 端口仅在全部监听者
+/// 均归属于当前接管后端会停止且正处于运行态的宿主服务(且套接字表完整可读)时放行。
 /// `allow_sha_drift` 用于 `--repair-binary`,允许执行文件摘要漂移的受管进程。
 pub(crate) fn check_host_conflicts(
     presence: plan::StatePresence,
@@ -740,28 +778,162 @@ pub(crate) fn check_host_conflicts(
             crate::tr!(crate::keys::MANAGE_OLD_MANUAL_DEPLOYMENT_WARNING)
         );
     }
-    let ports: Vec<(crate::service::process::Protocol, u16)> = runtime
-        .health_ports
-        .iter()
-        .filter(|check| !network_takeover || check.port != 53)
-        .map(|check| (check.protocol, check.port))
-        .collect();
-    match (presence, loaded) {
-        (plan::StatePresence::Installed, Some(state)) => {
-            if allow_sha_drift {
-                crate::service::process::check_conflicts_relaxed(canonical, state, &ports)?;
-            } else {
-                crate::service::process::check_conflicts(canonical, state, &ports)?;
-            }
+    check_host_conflicts_with(
+        presence,
+        canonical,
+        loaded.as_ref(),
+        &runtime.health_ports,
+        runtime.service_manager.kind(),
+        allow_sha_drift,
+        network_takeover,
+        crate::service::process::inspect_ports,
+        crate::service::process::read_process,
+        |service| {
+            crate::service::host_network::dns_listener_service_active(
+                runtime.service_manager.as_ref(),
+                service,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_host_conflicts_with(
+    presence: plan::StatePresence,
+    canonical: &std::path::Path,
+    loaded: Option<&state::InstallState>,
+    health_ports: &[crate::service::health::PortCheck],
+    backend: crate::service::manager::ServiceManagerKind,
+    allow_sha_drift: bool,
+    network_takeover: bool,
+    inspect: impl Fn(
+        &[(crate::service::process::Protocol, u16)],
+    ) -> Result<crate::service::process::PortSocketOccupancy, String>,
+    read_proc: impl Fn(u32) -> Option<crate::service::process::Process>,
+    dns_service_active: impl Fn(crate::check::model::PortListenerService) -> bool,
+) -> Result<(), plan::InstallError> {
+    let (dns_ports, other_ports) = select_conflict_ports(health_ports, network_takeover);
+    check_ports_conflicts_with(
+        presence,
+        canonical,
+        loaded,
+        &other_ports,
+        allow_sha_drift,
+        None,
+        &inspect,
+        &read_proc,
+        &dns_service_active,
+    )?;
+    if !dns_ports.is_empty() {
+        check_ports_conflicts_with(
+            presence,
+            canonical,
+            loaded,
+            &dns_ports,
+            allow_sha_drift,
+            Some(backend),
+            &inspect,
+            &read_proc,
+            &dns_service_active,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_ports_conflicts_with(
+    presence: plan::StatePresence,
+    canonical: &std::path::Path,
+    loaded: Option<&state::InstallState>,
+    ports: &[(crate::service::process::Protocol, u16)],
+    allow_sha_drift: bool,
+    takeover_dns_backend: Option<crate::service::manager::ServiceManagerKind>,
+    inspect: impl FnOnce(
+        &[(crate::service::process::Protocol, u16)],
+    ) -> Result<crate::service::process::PortSocketOccupancy, String>,
+    read_proc: impl Fn(u32) -> Option<crate::service::process::Process>,
+    dns_service_active: impl Fn(crate::check::model::PortListenerService) -> bool,
+) -> Result<(), plan::InstallError> {
+    if ports.is_empty() {
+        return Ok(());
+    }
+    let occupancy = inspect(ports).map_err(|err| {
+        plan::InstallError::ProcessConflict(format!(
+            "cannot inspect listeners on ports {ports:?}: {err}"
+        ))
+    })?;
+    if occupancy.unresolved_sockets > 0 {
+        return Err(plan::InstallError::ProcessConflict(format!(
+            "ports {:?} have {} listener(s) with unreadable owner information",
+            ports, occupancy.unresolved_sockets
+        )));
+    }
+    if occupancy.pids.is_empty() {
+        return Ok(());
+    }
+
+    let is_installed = matches!(
+        (presence, loaded),
+        (plan::StatePresence::Installed, Some(_))
+    );
+    let mut conflicts = Vec::new();
+    let mut dns_listeners = Vec::new();
+    for pid in occupancy.pids {
+        let process = read_proc(pid);
+        if let (plan::StatePresence::Installed, Some(state)) = (presence, loaded)
+            && process.as_ref().is_some_and(|p| {
+                crate::service::process::is_managed(p, canonical, state)
+                    || (allow_sha_drift
+                        && crate::service::process::is_managed_relaxed(p, canonical, state))
+            })
+        {
+            continue;
         }
-        _ => {
-            let pids = crate::service::process::pids_for_ports(&ports);
-            if !pids.is_empty() {
-                return Err(plan::InstallError::ProcessConflict(format!(
-                    "the fixed ports are occupied by processes {pids:?} that cannot be confirmed as part of a managed install"
-                )));
+        if takeover_dns_backend.is_some() {
+            let kind = match process.as_ref() {
+                Some(p) => crate::service::process::dns_listener_service(p)
+                    .map_or(crate::check::model::PortListenerKind::Foreign, |service| {
+                        crate::check::model::PortListenerKind::HostService(service)
+                    }),
+                None => crate::check::model::PortListenerKind::Unreadable,
+            };
+            dns_listeners.push(kind);
+            if !crate::service::preflight::is_dns_listener_takeover_exempt(
+                kind,
+                takeover_dns_backend,
+                &dns_service_active,
+            ) {
+                conflicts.push(pid);
             }
+            continue;
         }
+        conflicts.push(pid);
+    }
+
+    if takeover_dns_backend.is_some() && !dns_listeners.is_empty() {
+        let inspection = crate::check::model::PortInspection {
+            complete: true,
+            listeners: dns_listeners,
+        };
+        if !crate::service::preflight::is_port_dns_takeover_exempt(
+            &inspection,
+            takeover_dns_backend,
+            &dns_service_active,
+        ) {
+            return Err(plan::InstallError::ProcessConflict(format!(
+                "the fixed ports are occupied by processes {conflicts:?} that cannot be confirmed as part of a managed install"
+            )));
+        }
+    }
+
+    if !conflicts.is_empty() {
+        return Err(plan::InstallError::ProcessConflict(if is_installed {
+            format!("ports {ports:?} are occupied by unidentified processes {conflicts:?}")
+        } else {
+            format!(
+                "the fixed ports are occupied by processes {conflicts:?} that cannot be confirmed as part of a managed install"
+            )
+        }));
     }
     Ok(())
 }
@@ -845,6 +1017,280 @@ mod tests {
             Some(plan::RepositoryChoice::Http(
                 "https://example.com/releases/".into()
             ))
+        );
+    }
+
+    #[test]
+    fn check_host_conflicts_production_ports_inspect_both_udp_and_tcp_53_and_verify_systemd_unit() {
+        use crate::service::health::default_port_checks;
+        use crate::service::manager::ServiceManagerKind;
+        use crate::service::process::{PortSocketOccupancy, Process, Protocol};
+
+        let canonical = std::path::Path::new("/opt/landscape");
+        let prod_ports = default_port_checks();
+        let (takeover_dns, takeover_other) = select_conflict_ports(&prod_ports, true);
+        assert_eq!(takeover_dns, vec![(Protocol::Udp, 53), (Protocol::Tcp, 53)]);
+        assert_eq!(
+            takeover_other,
+            vec![(Protocol::Tcp, 6300), (Protocol::Tcp, 6443)]
+        );
+        let (plain_dns, plain_other) = select_conflict_ports(&prod_ports, false);
+        assert!(plain_dns.is_empty());
+        assert_eq!(
+            plain_other,
+            vec![
+                (Protocol::Udp, 53),
+                (Protocol::Tcp, 6300),
+                (Protocol::Tcp, 6443),
+                (Protocol::Tcp, 53),
+            ]
+        );
+
+        let resolved_in_unit = Process {
+            pid: 100,
+            exe_link: "/usr/lib/systemd/systemd-resolved".into(),
+            exe_sha256: None,
+            args: vec!["/usr/lib/systemd/systemd-resolved".into()],
+            cgroup: Some("0::/system.slice/systemd-resolved.service\n".into()),
+        };
+        let resolved_in_user_slice = Process {
+            pid: 101,
+            exe_link: "/usr/lib/systemd/systemd-resolved".into(),
+            exe_sha256: None,
+            args: vec!["/usr/lib/systemd/systemd-resolved".into()],
+            cgroup: Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
+        };
+        let resolved_missing_cgroup = Process {
+            pid: 102,
+            exe_link: "/usr/lib/systemd/systemd-resolved".into(),
+            exe_sha256: None,
+            args: vec!["/usr/lib/systemd/systemd-resolved".into()],
+            cgroup: None,
+        };
+        let dnsmasq = Process {
+            pid: 200,
+            exe_link: "/usr/sbin/dnsmasq".into(),
+            exe_sha256: None,
+            args: vec!["dnsmasq".into()],
+            cgroup: Some("0::/system.slice/dnsmasq.service\n".into()),
+        };
+
+        // 1. Foreign TCP/53 listener (UDP/53 free) MUST be rejected via production port selection,
+        // both with and without takeover.
+        for takeover in [true, false] {
+            let inspect_tcp53_only = |ports: &[(Protocol, u16)]| {
+                let pids = if ports.contains(&(Protocol::Tcp, 53)) {
+                    vec![200]
+                } else {
+                    Vec::new()
+                };
+                Ok(PortSocketOccupancy {
+                    pids,
+                    unresolved_sockets: 0,
+                })
+            };
+            assert!(
+                check_host_conflicts_with(
+                    plan::StatePresence::FirstInstall,
+                    canonical,
+                    None,
+                    &prod_ports,
+                    ServiceManagerKind::Systemd,
+                    false,
+                    takeover,
+                    inspect_tcp53_only,
+                    |pid| (pid == 200).then(|| dnsmasq.clone()),
+                    |_| true,
+                )
+                .is_err(),
+                "foreign TCP/53 listener must be rejected (takeover={takeover})"
+            );
+        }
+
+        // 2. Active systemd-owned systemd-resolved on UDP/53 + TCP/53:
+        // exempted on systemd takeover, rejected without takeover, rejected when inactive/error,
+        // and rejected on non-systemd backends.
+        let inspect_both_53 = |ports: &[(Protocol, u16)]| {
+            let pids =
+                if ports.contains(&(Protocol::Udp, 53)) || ports.contains(&(Protocol::Tcp, 53)) {
+                    vec![100]
+                } else {
+                    Vec::new()
+                };
+            Ok(PortSocketOccupancy {
+                pids,
+                unresolved_sockets: 0,
+            })
+        };
+        assert!(
+            check_host_conflicts_with(
+                plan::StatePresence::FirstInstall,
+                canonical,
+                None,
+                &prod_ports,
+                ServiceManagerKind::Systemd,
+                false,
+                true,
+                inspect_both_53,
+                |pid| (pid == 100).then(|| resolved_in_unit.clone()),
+                |_| true,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_host_conflicts_with(
+                plan::StatePresence::FirstInstall,
+                canonical,
+                None,
+                &prod_ports,
+                ServiceManagerKind::Systemd,
+                false,
+                false,
+                inspect_both_53,
+                |pid| (pid == 100).then(|| resolved_in_unit.clone()),
+                |_| true,
+            )
+            .is_err()
+        );
+        assert!(
+            check_host_conflicts_with(
+                plan::StatePresence::FirstInstall,
+                canonical,
+                None,
+                &prod_ports,
+                ServiceManagerKind::Systemd,
+                false,
+                true,
+                inspect_both_53,
+                |pid| (pid == 100).then(|| resolved_in_unit.clone()),
+                |_| false,
+            )
+            .is_err(),
+            "inactive or failed systemd-resolved.service lookup must block takeover"
+        );
+        for backend in [ServiceManagerKind::Openrc, ServiceManagerKind::Sysvinit] {
+            assert!(
+                check_host_conflicts_with(
+                    plan::StatePresence::FirstInstall,
+                    canonical,
+                    None,
+                    &prod_ports,
+                    backend,
+                    false,
+                    true,
+                    inspect_both_53,
+                    |pid| (pid == 100).then(|| resolved_in_unit.clone()),
+                    |_| true,
+                )
+                .is_err(),
+                "systemd-resolved must stay blocking on {backend:?}"
+            );
+        }
+
+        // 3. Independently launched systemd-resolved in user.slice (active OR inactive unit)
+        // and missing cgroup MUST be rejected.
+        for (pid, proc_view) in [
+            (101u32, resolved_in_user_slice.clone()),
+            (102u32, resolved_missing_cgroup.clone()),
+        ] {
+            for unit_active in [true, false] {
+                assert!(
+                    check_host_conflicts_with(
+                        plan::StatePresence::FirstInstall,
+                        canonical,
+                        None,
+                        &prod_ports,
+                        ServiceManagerKind::Systemd,
+                        false,
+                        true,
+                        |ports| Ok(PortSocketOccupancy {
+                            pids: if ports.iter().any(|(_, p)| *p == 53) {
+                                vec![pid]
+                            } else {
+                                Vec::new()
+                            },
+                            unresolved_sockets: 0,
+                        }),
+                        |p| (p == pid).then(|| proc_view.clone()),
+                        |_| unit_active,
+                    )
+                    .is_err(),
+                    "pid {pid} (unit_active={unit_active}) must not be exempted"
+                );
+            }
+        }
+
+        // 4. Mixed systemd-resolved + dnsmasq, unreadable process, unresolved socket,
+        // and unreadable /proc/net MUST be rejected.
+        let dns_ports = [(Protocol::Udp, 53), (Protocol::Tcp, 53)];
+        assert!(
+            check_ports_conflicts_with(
+                plan::StatePresence::FirstInstall,
+                canonical,
+                None,
+                &dns_ports,
+                false,
+                Some(ServiceManagerKind::Systemd),
+                |_| Ok(PortSocketOccupancy {
+                    pids: vec![100, 200],
+                    unresolved_sockets: 0,
+                }),
+                |pid| match pid {
+                    100 => Some(resolved_in_unit.clone()),
+                    200 => Some(dnsmasq.clone()),
+                    _ => None,
+                },
+                |_| true,
+            )
+            .is_err()
+        );
+        assert!(
+            check_ports_conflicts_with(
+                plan::StatePresence::FirstInstall,
+                canonical,
+                None,
+                &dns_ports,
+                false,
+                Some(ServiceManagerKind::Systemd),
+                |_| Ok(PortSocketOccupancy {
+                    pids: vec![100],
+                    unresolved_sockets: 0,
+                }),
+                |_| None,
+                |_| true,
+            )
+            .is_err()
+        );
+        assert!(
+            check_ports_conflicts_with(
+                plan::StatePresence::FirstInstall,
+                canonical,
+                None,
+                &dns_ports,
+                false,
+                Some(ServiceManagerKind::Systemd),
+                |_| Ok(PortSocketOccupancy {
+                    pids: vec![100],
+                    unresolved_sockets: 1,
+                }),
+                |pid| (pid == 100).then(|| resolved_in_unit.clone()),
+                |_| true,
+            )
+            .is_err()
+        );
+        assert!(
+            check_ports_conflicts_with(
+                plan::StatePresence::FirstInstall,
+                canonical,
+                None,
+                &dns_ports,
+                false,
+                Some(ServiceManagerKind::Systemd),
+                |_| Err("/proc/net/udp6: permission denied".into()),
+                |_| None,
+                |_| true,
+            )
+            .is_err()
         );
     }
 }

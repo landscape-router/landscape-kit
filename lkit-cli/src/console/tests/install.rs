@@ -341,6 +341,7 @@ fn install_form_builds_cli_and_domain_request() {
         admin_user: "operator".into(),
         password: "Secret123".into(),
         password_confirmation: "Secret123".into(),
+        backend: Some(crate::service::manager::ServiceManagerKind::Systemd),
         takeover_network: false,
         selected: InstallField::StartInstallation,
         checks_selected: false,

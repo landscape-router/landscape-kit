@@ -17,12 +17,22 @@ lkit 不检查桥接是否存在。
 [daemon 网络接管恢复](daemon-recovery.md)。
 
 systemd 支持 systemd-networkd、NetworkManager、Debian ifupdown、firewalld 和 systemd-resolved；
-OpenRC/SysVinit 支持 `networkmanager`／`NetworkManager`、`networking` 和 `firewalld`
-服务脚本。预检查、接管发现与连接快照共用 NetworkManager 服务别名；按实际存在的
-脚本名称分别保存、停止与恢复，不把 Alpine 的小写名称改写成大写。
-不存在的服务不操作。服务状态无法可靠查询时在接管前失败。systemd 使用
-整组先 mask 再 stop，不调用 disable/enable；回滚只移除对应 mask 并保留原启动链接；OpenRC/SysVinit 停止服务并保存、移除其开机链接，回滚恢复原始
-runlevel、链接顺序及运行状态。接管不卸载软件包，不收集 PPPoE 凭据或 MTU。
+OpenRC 支持 `networkmanager`／`NetworkManager`、`networking` 和 `firewalld` 服务脚本；
+SysVinit 支持 `network-manager`／`NetworkManager`／`networkmanager`、`networking` 和 `firewalld`
+服务脚本。预检查、接管发现与连接快照共用按后端区分的 NetworkManager 服务别名；按实际存在的
+脚本名称分别保存、停止与恢复，不改写各发行版的原生脚本名。
+网络接管预检豁免上述宿主网络服务检查项；对 `port.dns`（TCP/UDP 端口 53），仅当 `/proc/net`
+套接字表完整可读、systemd 后端下 `systemd-resolved.service` 处于运行态且全部检测到的 53 端口
+监听者进程均归属于该系统单元（经 `/proc/<pid>/cgroup` 验证）时放行，独立 DNS 进程（如
+`dnsmasq`、`unbound`、`named`）、脱离系统单元独立运行的 `systemd-resolved`、混合监听、
+属主或 cgroup 未知、单元未运行或非 systemd 后端仍阻断安装。
+不存在的服务不操作。服务状态无法可靠查询时在接管前失败（SysVinit 遵循 LSB `status`
+退出码：`0` 为运行中，`1`–`3` 为未运行；OpenRC 仅将 `0` 视为运行中、`3` 视为未运行）。
+systemd 使用整组先 mask 再 stop，不调用 disable/enable；回滚只移除对应 mask 并保留原启动链接；
+OpenRC/SysVinit 停止服务并保存、移除其开机链接（SysVinit 按规范化目标路径匹配
+`/etc/rc[0-6S].d/[SK][0-9][0-9]*` 含别名符号链接，悬空或指向其他目录的链接不移除，
+无法判定的链接错误直接失败），回滚恢复原始 runlevel、链接名、目标与运行状态。
+接管不卸载软件包，不收集 PPPoE 凭据或 MTU。
 
 初始化配置的生成方式按目标 release 版本区分:≥ 0.25.1 时 lkit 调用目标 release 目录下
 `landscape-webserver config` 子命令生成(Landscape 的稳定部署接口,生成文件内嵌目标
@@ -105,7 +115,7 @@ UUID、接口、物理接口永久 MAC，以及当时具备的 IP 地址族和�
 连接被删除或连接尚未恢复时，事务保持 `rolling_back`，daemon 重试，不宣告回滚完成。
 只恢复服务进程的 active 状态不能代替连接校验。Flare 所需的网卡拉起保留，
 NetworkManager 不依赖对提前收到 IPv6 RA 的接口自动选对连接。
-systemd 的 `NetworkManager.service` 与 OpenRC/SysVinit 的两种脚本名称使用相同的
+systemd 的 `NetworkManager.service` 与 OpenRC/SysVinit 的对应脚本别名使用相同的
 连接保存和恢复规则；任何已发现的活动别名都要求连接快照。
 
 旧事务缺少新快照标识时按原启用状态恢复服务；未记录的自定义启动链接无法重建。

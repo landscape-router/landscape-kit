@@ -136,6 +136,7 @@ pub(crate) struct InstallForm {
     pub(crate) admin_user: String,
     pub(crate) password: String,
     pub(crate) password_confirmation: String,
+    pub(crate) backend: Option<ServiceManagerKind>,
     pub(crate) takeover_network: bool,
     pub(crate) selected: InstallField,
     pub(crate) checks_selected: bool,
@@ -163,6 +164,7 @@ impl InstallForm {
             admin_user: "admin".into(),
             password: String::new(),
             password_confirmation: String::new(),
+            backend: kind,
             // Supported backends share daemon-managed network recovery.
             takeover_network: kind.is_some(),
             selected: InstallField::Version,

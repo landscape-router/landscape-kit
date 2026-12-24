@@ -96,7 +96,7 @@ BPF JIT 使用只读方式检查 `/proc/sys/net/core/bpf_jit_enable`：值为 `1
 
 内核配置读取应按可用性尝试以下来源：
 
-1. `/proc/config.gz`；
+1. `/proc/config.gz`（进程内直接解压并施加 `16 MiB` 读取上限，不依赖外部 `zcat` 命令）；
 2. `/boot/config-<running-kernel>`；
 3. `/lib/modules/<running-kernel>/config`。
 
@@ -152,7 +152,7 @@ Docker/Podman 属于软性依赖：
 
 ### 5. 端口冲突
 
-使用只读方式检查本机监听套接字，优先使用系统接口或等效方式；不得通过 bind/close 方式抢占端口。发现监听者时尽可能解析：协议、监听地址、端口、进程名和 PID。
+使用只读方式从 `/proc/net/{tcp,tcp6}`（以及 DNS 端口的 `/proc/net/{udp,udp6}`）解析本机监听套接字（TCP 仅匹配 `LISTEN` 状态），不得通过 bind/close 方式抢占端口。当主机禁用 IPv6（如 `ipv6.disable=1`）导致 `/proc/net/tcp6` 或 `/proc/net/udp6` 不存在、但对应 IPv4 表可读时，按无 IPv6 监听处理而不报告 `unknown`；IPv4 表不可读或 IPv6 表出现权限等其他读取错误时，除非可读表中已确认存在外部/非受管冲突（保持 `error`），否则报告 `unknown`（即使可读表中仅见受管监听者也不返回 `pass` 或 `warning`）。发现监听者时尽可能解析：协议、监听地址、端口、进程名和 PID，并在结构化结果中记录套接字表完整性与监听者归属分类。
 
 | 标识符 | 默认端口 | 检查内容 | 不满足时 |
 | --- | ---: | --- | --- |
@@ -187,9 +187,14 @@ DNS `53` 端口是硬性冲突，Landscape DNS 服务无法在端口被占用时
 | `security.selinux` | SELinux 是否启用及是否为 enforcing | enforcing 为 `warning`，提示需要额外放行 Landscape 权限 |
 
 服务检查需要区分“未安装、已安装未运行、正在运行、已启用”，避免把所有状态都混为一个结果。
-systemd 使用 `systemctl`；OpenRC 使用 init 脚本存在性、`rc-service <服务> status` 与
-`/etc/runlevels/` 注册信息，NetworkManager 兼容 `networkmanager` / `NetworkManager`
-脚本名。OpenRC 下未安装的服务不会因为缺少 systemctl 被报告为未知；实际查询失败或
+systemd 使用 `systemctl`；OpenRC 使用 `/etc/init.d/` 脚本存在性、`rc-service <服务> status`
+与 `/etc/runlevels/` 注册信息（NetworkManager 兼容 `networkmanager` / `NetworkManager`）；
+SysVinit 使用 `/etc/init.d/` 脚本存在性、LSB `status` 退出码（`0` 为运行中，`1`–`3` 为未运行，
+`4` 或其他异常码为未知）与 `/etc/rc[0-6S].d/S[0-9][0-9]*` 启动符号链接的规范化目标比对
+（与 `/etc/init.d/` 已安装脚本规范路径一致方计为已启用，悬空或指向其他目录的链接不计为已启用，
+无法判定的检查错误报 `unknown`；NetworkManager 兼容 `network-manager` / `NetworkManager` /
+`networkmanager`）。OpenRC 与 SysVinit 下
+未安装的服务不会调用外部状态查询，也不会因为缺少 `systemctl` 被报告为未知；实际查询失败或
 异常退出码仍为 `unknown`。这些检查描述跨后端的服务风险，仍使用通用 `service.*` ID。
 
 ### 7. DNS 配置风险

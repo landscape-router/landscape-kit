@@ -254,9 +254,15 @@ v1／混合／只读层级。准备期间防止重复执行和重查，成功后
 持久化成功。systemd、SysVinit 或未知环境不会获得 OpenRC 的修复命令。
 
 检查尚未运行或仍在运行时，用户不能离开检查汇总进入表单，焦点保持在汇总并显示等待状态。
-检查完成后，Pass 和 warning 都允许进入表单；warning 继续显示其风险提示。Error、unknown
-或检查后台线程失败时，任何进入表单、开始安装或进入网络向导的路径都会被阻止，并显示居中
-处理弹窗。弹窗显示阻断项和建议，Enter 查看详情、Esc 关闭、R 重新检查，没有强制跳过入口。
+检查完成后，Pass 和 warning 都允许进入表单；warning 继续显示其风险提示。启用网络接管时，
+激活阶段将停用的宿主网络服务（`service.network_manager`、`service.systemd_resolved`、
+`service.firewalld`）不计入门禁阻断项；`port.dns` 仅在端口 53 套接字表完整可读、
+`systemd-resolved.service` 处于运行态且全部监听者进程均归属于该 systemd 系统单元
+（通过 `/proc/<pid>/cgroup` 验证）时才豁免，独立 DNS 进程（如 `dnsmasq`、`unbound`、
+`named`）、用户会话中独立拉起的 `systemd-resolved`、混合监听、属主或 cgroup 不可读、
+表读不完整或非 systemd 后端均保持阻断。其余 Error、unknown 或检查后台线程失败时，
+任何进入表单、开始安装或进入网络向导的路径都会被阻止，并显示居中处理弹窗。弹窗仅列出
+实际阻断项和建议，Enter 查看详情、Esc 关闭、R 重新检查，没有强制跳过入口。
 进入表单后重新检查若变为阻断状态，“开始安装”和网络向导入口在激活前同样应用该门禁。
 该结果用于部署前诊断，不显示在 Overview：安装完成后 Landscape 自身占用的服务端口不应被
 当作部署前端口冲突。

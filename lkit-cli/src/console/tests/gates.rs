@@ -132,3 +132,372 @@ fn overview_dialogs_inert_when_root_required() {
     );
     assert!(app.notice.contains("Root privileges are required"));
 }
+
+fn dns_port_result(
+    reason: &str,
+    inspection: Option<crate::check::model::PortInspection>,
+) -> crate::check::model::CheckResult {
+    use crate::check::model::{CheckResult, Status};
+    let mut result = CheckResult::new("port.dns", "DNS port 53")
+        .set(Status::Error, "53", reason)
+        .suggestion("release DNS port 53");
+    if let Some(inspection) = inspection {
+        result = result.port_inspection(inspection);
+    }
+    result
+}
+
+fn systemd_resolved_dns_inspection() -> crate::check::model::PortInspection {
+    use crate::check::model::{PortInspection, PortListenerKind, PortListenerService};
+    PortInspection {
+        complete: true,
+        listeners: vec![PortListenerKind::HostService(
+            PortListenerService::SystemdResolved,
+        )],
+    }
+}
+
+fn takeover_conflicts_only_report() -> crate::check::model::CheckReport {
+    use crate::check::model::{CheckGroup, CheckReport, CheckResult, Status, StatusCounts};
+    CheckReport {
+        groups: vec![
+            CheckGroup {
+                title: "Host platform".into(),
+                results: vec![CheckResult::new("platform.linux", "Operating system").set(
+                    Status::Pass,
+                    "linux",
+                    "Linux detected",
+                )],
+            },
+            CheckGroup {
+                title: "Port conflicts".into(),
+                results: vec![dns_port_result(
+                    "systemd-resolve listening",
+                    Some(systemd_resolved_dns_inspection()),
+                )],
+            },
+            CheckGroup {
+                title: "System services".into(),
+                results: vec![
+                    CheckResult::new("service.network_manager", "NetworkManager")
+                        .set(Status::Error, "running", "NetworkManager is active")
+                        .suggestion("stop and disable NetworkManager")
+                        .service_active(true),
+                    CheckResult::new("service.systemd_resolved", "systemd-resolved")
+                        .set(Status::Error, "running", "systemd-resolved is active")
+                        .suggestion("release DNS port 53")
+                        .service_active(true),
+                    CheckResult::new("service.firewalld", "firewalld")
+                        .set(Status::Error, "running", "firewalld is active")
+                        .suggestion("confirm Landscape ports are allowed")
+                        .service_active(true),
+                ],
+            },
+        ],
+        summary: Status::Error,
+        counts: StatusCounts {
+            pass: 1,
+            warning: 0,
+            error: 4,
+            unknown: 0,
+        },
+    }
+}
+
+fn dns_and_daemon_error_report() -> crate::check::model::CheckReport {
+    use crate::check::model::{CheckGroup, CheckReport, CheckResult, Status, StatusCounts};
+    CheckReport {
+        groups: vec![
+            CheckGroup {
+                title: "Port conflicts".into(),
+                results: vec![dns_port_result(
+                    "systemd-resolve listening",
+                    Some(systemd_resolved_dns_inspection()),
+                )],
+            },
+            CheckGroup {
+                title: "System services".into(),
+                results: vec![
+                    CheckResult::new("service.systemd_resolved", "systemd-resolved")
+                        .set(Status::Warning, "running", "systemd-resolved is active")
+                        .service_active(true),
+                ],
+            },
+            CheckGroup {
+                title: "lkit resident service".into(),
+                results: vec![
+                    CheckResult::new("service.lkit_daemon", "lkit daemon")
+                        .set(Status::Error, "not running", "daemon is down")
+                        .suggestion("run `lkit self install`"),
+                ],
+            },
+        ],
+        summary: Status::Error,
+        counts: StatusCounts {
+            pass: 0,
+            warning: 1,
+            error: 2,
+            unknown: 0,
+        },
+    }
+}
+
+fn dns_report_with_service(
+    reason: &str,
+    inspection: Option<crate::check::model::PortInspection>,
+    resolved_service: Option<crate::check::model::CheckResult>,
+) -> crate::check::model::CheckReport {
+    use crate::check::model::{CheckGroup, CheckReport, Status, StatusCounts};
+    let mut results = vec![dns_port_result(reason, inspection)];
+    if let Some(service) = resolved_service {
+        results.push(service);
+    }
+    CheckReport {
+        groups: vec![CheckGroup {
+            title: "Port conflicts".into(),
+            results,
+        }],
+        summary: Status::Error,
+        counts: StatusCounts {
+            pass: 0,
+            warning: 0,
+            error: 1,
+            unknown: 0,
+        },
+    }
+}
+
+#[test]
+fn preflight_gate_exempts_network_takeover_conflicts_only_when_takeover_enabled() {
+    use super::super::preflight::{GateState, PreflightState, blocking_items};
+    use crate::service::manager::ServiceManagerKind;
+    let _language = LanguageGuard::set(crate::i18n::Language::En);
+    let _territory = DaemonTerritory::new("gate-preflight-takeover", true);
+    let report = takeover_conflicts_only_report();
+    assert_eq!(report.summary, crate::check::model::Status::Error);
+
+    let mut app = ConsoleApp::new();
+    app.menu_index = 1;
+    app.focus = Focus::Panel;
+    app.preflight.state = PreflightState::Complete(report.clone());
+    app.install.takeover_network = true;
+
+    assert_eq!(
+        app.preflight_gate(),
+        GateState::None,
+        "network-takeover exempt checks must not block installation when takeover_network is true"
+    );
+    assert!(
+        blocking_items(&report, true, Some(ServiceManagerKind::Systemd)).is_empty(),
+        "exempt checks must not appear in blocking_items when takeover_network is true"
+    );
+    app.handle_key(key(KeyCode::Down));
+    assert!(
+        !app.install.checks_selected && !app.preflight_dialog,
+        "Down must enter the install form without opening the blocking dialog"
+    );
+
+    app.install.checks_selected = true;
+    app.install.takeover_network = false;
+    assert_eq!(
+        app.preflight_gate(),
+        GateState::Dialog,
+        "without network takeover, host network service and DNS port conflicts must block"
+    );
+    assert_eq!(
+        blocking_items(&report, false, Some(ServiceManagerKind::Systemd)).len(),
+        4
+    );
+    app.handle_key(key(KeyCode::Down));
+    assert!(app.install.checks_selected && app.preflight_dialog);
+}
+
+#[test]
+fn preflight_gate_blocks_on_daemon_while_omitting_exempt_dns_conflict() {
+    use super::super::preflight::{GateState, PreflightState, blocking_items};
+    use crate::service::manager::ServiceManagerKind;
+    let _language = LanguageGuard::set(crate::i18n::Language::En);
+    let _territory = DaemonTerritory::new("gate-preflight-daemon-dns", false);
+    let report = dns_and_daemon_error_report();
+
+    let mut app = ConsoleApp::new();
+    app.menu_index = 1;
+    app.focus = Focus::Panel;
+    app.preflight.state = PreflightState::Complete(report.clone());
+    app.install.takeover_network = true;
+
+    assert_eq!(app.preflight_gate(), GateState::Dialog);
+    assert_eq!(
+        blocking_items(&report, true, Some(ServiceManagerKind::Systemd)),
+        vec!["lkit daemon - run `lkit self install`"]
+    );
+    app.handle_key(key(KeyCode::Down));
+    assert!(app.preflight_dialog);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("Install blocked"));
+    assert!(content.contains("lkit daemon"));
+    assert!(
+        !content.contains("DNS port 53"),
+        "exempt port.dns conflict must not be listed as a blocker when takeover_network is true"
+    );
+}
+
+#[test]
+fn preflight_gate_blocks_unmanaged_mixed_unknown_inactive_and_non_systemd_dns_listeners_on_takeover()
+ {
+    use super::super::install_form::InstallForm;
+    use super::super::preflight::{GateState, PreflightState, blocking_items};
+    use crate::check::model::{
+        CheckResult, PortInspection, PortListenerKind, PortListenerService, Status,
+    };
+    use crate::service::manager::ServiceManagerKind;
+    let _language = LanguageGuard::set(crate::i18n::Language::En);
+    let _territory = DaemonTerritory::new("gate-preflight-dns-unmanaged", true);
+
+    let active_resolved_service = || {
+        CheckResult::new("service.systemd_resolved", "systemd-resolved")
+            .set(Status::Warning, "running", "systemd-resolved is active")
+            .service_active(true)
+    };
+
+    // Even when systemd-resolved.service IS active, foreign (including independently launched
+    // user.slice systemd-resolved), mixed, unknown, incomplete, or unattributed listeners block.
+    let blocking_cases = [
+        (
+            "dnsmasq or user-session systemd-resolved",
+            Some(PortInspection {
+                complete: true,
+                listeners: vec![PortListenerKind::Foreign],
+            }),
+        ),
+        (
+            "systemd-resolve and dnsmasq listening",
+            Some(PortInspection {
+                complete: true,
+                listeners: vec![
+                    PortListenerKind::HostService(PortListenerService::SystemdResolved),
+                    PortListenerKind::Foreign,
+                ],
+            }),
+        ),
+        (
+            "unknown owner",
+            Some(PortInspection {
+                complete: true,
+                listeners: vec![PortListenerKind::Unreadable],
+            }),
+        ),
+        (
+            "incomplete socket inspection",
+            Some(PortInspection {
+                complete: false,
+                listeners: vec![PortListenerKind::HostService(
+                    PortListenerService::SystemdResolved,
+                )],
+            }),
+        ),
+        ("missing structured ownership", None),
+    ];
+
+    for (reason, inspection) in blocking_cases {
+        let report = dns_report_with_service(reason, inspection, Some(active_resolved_service()));
+        let mut app = ConsoleApp::new();
+        app.menu_index = 1;
+        app.focus = Focus::Panel;
+        app.install = InstallForm::for_backend(Some(ServiceManagerKind::Systemd));
+        app.preflight.state = PreflightState::Complete(report.clone());
+
+        assert_eq!(
+            app.preflight_gate(),
+            GateState::Dialog,
+            "port.dns ({reason}) must stay blocking during takeover"
+        );
+        assert_eq!(
+            blocking_items(&report, true, Some(ServiceManagerKind::Systemd)),
+            vec!["DNS port 53 - release DNS port 53"],
+            "port.dns ({reason}) must appear in blocking_items"
+        );
+    }
+
+    // When service.systemd_resolved is absent, Pass, Unknown, or inactive (enabled-only),
+    // port.dns MUST fail closed and stay blocking even on systemd.
+    let inactive_service_cases = [
+        ("absent service.systemd_resolved", None),
+        (
+            "inactive service.systemd_resolved (Pass)",
+            Some(
+                CheckResult::new("service.systemd_resolved", "systemd-resolved")
+                    .set(Status::Pass, "inactive", "not running")
+                    .service_active(false),
+            ),
+        ),
+        (
+            "enabled-only service.systemd_resolved (Warning, active=false)",
+            Some(
+                CheckResult::new("service.systemd_resolved", "systemd-resolved")
+                    .set(Status::Warning, "enabled", "enabled not running")
+                    .service_active(false),
+            ),
+        ),
+        (
+            "unknown service.systemd_resolved (Unknown)",
+            Some(
+                CheckResult::new("service.systemd_resolved", "systemd-resolved").set(
+                    Status::Unknown,
+                    "unknown",
+                    "query failed",
+                ),
+            ),
+        ),
+    ];
+    for (label, service_check) in inactive_service_cases {
+        let report = dns_report_with_service(
+            "systemd-resolve listening",
+            Some(systemd_resolved_dns_inspection()),
+            service_check,
+        );
+        let mut app = ConsoleApp::new();
+        app.menu_index = 1;
+        app.focus = Focus::Panel;
+        app.install = InstallForm::for_backend(Some(ServiceManagerKind::Systemd));
+        app.preflight.state = PreflightState::Complete(report.clone());
+
+        assert_eq!(
+            app.preflight_gate(),
+            GateState::Dialog,
+            "port.dns must stay blocking for {label}"
+        );
+        assert_eq!(
+            blocking_items(&report, true, Some(ServiceManagerKind::Systemd)),
+            vec!["DNS port 53 - release DNS port 53"],
+            "port.dns must appear in blocking_items for {label}"
+        );
+    }
+
+    // Even active systemd-resolved stays blocking on non-systemd backends that do not stop it.
+    let resolved_report = dns_report_with_service(
+        "systemd-resolve listening",
+        Some(systemd_resolved_dns_inspection()),
+        Some(active_resolved_service()),
+    );
+    for backend in [ServiceManagerKind::Openrc, ServiceManagerKind::Sysvinit] {
+        let mut app = ConsoleApp::new();
+        app.menu_index = 1;
+        app.focus = Focus::Panel;
+        app.install = InstallForm::for_backend(Some(backend));
+        app.preflight.state = PreflightState::Complete(resolved_report.clone());
+
+        assert_eq!(
+            app.preflight_gate(),
+            GateState::Dialog,
+            "systemd-resolved port.dns must stay blocking on {backend:?}"
+        );
+        assert_eq!(
+            blocking_items(&resolved_report, true, Some(backend)),
+            vec!["DNS port 53 - release DNS port 53"]
+        );
+    }
+}
