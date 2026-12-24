@@ -73,7 +73,7 @@ lkit set-mirror --restore [--yes]
 
 | 家族 | 软件包管理器 | 修改的文件 |
 | --- | --- | --- |
-| Debian | apt | `/etc/apt/sources.list`、`/etc/apt/sources.list.d/*`（含 deb822 `.sources`；兜底时可能新建 `sources.list.d/lkit-mirror.list`） |
+| Debian | apt | `/etc/apt/sources.list`、`/etc/apt/sources.list.d/*.list` 与 `*.sources`（兜底时可能新建 `sources.list.d/lkit-mirror.list`） |
 | Ubuntu | apt | 同上 |
 | Fedora、Rocky、AlmaLinux | dnf | `/etc/yum.repos.d/*.repo` 与 `/usr/share/dnf5/repos.d/*.repo` |
 | Arch | pacman | `/etc/pacman.d/mirrorlist` |
@@ -84,8 +84,9 @@ lkit set-mirror --restore [--yes]
 ## 重写规则
 
 apt 换源先按源文件格式（one-line `sources.list` 与 deb822 `*.sources`）把内容解析为
-条目（类型、URI、suites、components、options、是否被注释、是否 CD 源），再对命中的
-条目做 URI 替换：只替换 URI 片段，其余字节（注释、缩进、其他字段）逐字保留：
+条目（类型、URI、suites、components、options、是否启用、是否 CD 源），再对命中的启用
+条目做 URI 替换（被 `#` 注释的行与 `Enabled: no` 的 deb822 段落保持原样）：只替换 URI
+片段，其余字节（注释、缩进、多行折叠字段与内联 `Signed-By` 密钥块等其他字段）逐字保留：
 
 - Debian：`deb.debian.org/debian`、`deb.debian.org/debian-security`、
   `deb.debian.org/debian-backports`、`deb.debian.org/debian-ports` 与

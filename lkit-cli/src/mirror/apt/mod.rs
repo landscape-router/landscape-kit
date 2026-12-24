@@ -52,7 +52,7 @@ impl SourcesBackend for AptBackend {
     }
 }
 
-/// 受管 apt 源文件：`sources.list` 与 `sources.list.d/` 下的全部普通文件。
+/// 受管 apt 源文件：`sources.list` 与 `sources.list.d/` 下的 `.list` / `.sources` 普通文件。
 pub(crate) fn managed_files() -> Result<Vec<PathBuf>, MirrorError> {
     let mut files = Vec::new();
     if paths().apt_sources_list.is_file() {
@@ -62,8 +62,12 @@ pub(crate) fn managed_files() -> Result<Vec<PathBuf>, MirrorError> {
         let mut names: Vec<_> = entries
             .filter_map(|entry| entry.ok())
             // `fs::metadata` 跟随符号链接：apt 会读取 symlink 指向的文件，
-            // 这里必须一致（`DirEntry::metadata` 不跟随）。
-            .filter(|entry| fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_file()))
+            // 这里必须一致（`DirEntry::metadata` 不跟随）。仅纳管 `.list` 与 `.sources`
+            // （与 apt `sources.list(5)` 规则一致，忽略 `.bak`/`.save`/`.gpg` 等备份或密钥文件）。
+            .filter(|entry| {
+                is_apt_source_filename(&entry.file_name())
+                    && fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_file())
+            })
             .map(|entry| entry.path())
             .collect();
         names.sort();
@@ -75,6 +79,13 @@ pub(crate) fn managed_files() -> Result<Vec<PathBuf>, MirrorError> {
         )));
     }
     Ok(files)
+}
+
+fn is_apt_source_filename(name: &std::ffi::OsStr) -> bool {
+    !name.to_string_lossy().starts_with('.')
+        && Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext == "list" || ext == "sources")
 }
 
 /// 备份当前全部受管 apt 源文件到 `/var/lib/lkit/mirror-backup/<family>/`。
@@ -135,7 +146,10 @@ fn apply(
             if let Some((commented, count)) = comment_cdrom(base) {
                 // 注释后文件仍有启用条目 → 直接写盘；否则（原本只有 cdrom 源）
                 // 留给兜底处理（注释 cdrom + 合成镜像条目）。
-                if parse_sources(&commented).iter().any(|entry| entry.enabled) {
+                if parse_sources(&commented)
+                    .iter()
+                    .any(|entry| entry.enabled && !entry.uris.is_empty())
+                {
                     changed = Some(commented);
                     cdrom_commented += count;
                 }
@@ -867,6 +881,150 @@ mod apply_tests {
         // restore 后占位写回（空文件，apt 无影响）。
         restore(&host.family).unwrap();
         assert_eq!(fs::read_to_string(&created).unwrap(), "");
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn apply_on_commented_official_or_target_deb_lines_triggers_fallback() {
+        // 1) Comment-only `# deb http://deb.debian.org/...` must trigger fallback, not fake rewrite.
+        let temp = temp_root("apt-commented-official");
+        let content = "# deb http://deb.debian.org/debian bookworm main\n";
+        let sources = sources_file(&temp, content);
+        let _guard = paths_guard(&temp, &sources);
+        let host = debian_host();
+        let report = apply(&host.family, &host.codename, MirrorName::Tuna, false, true).unwrap();
+        assert_eq!(report.fallback, Some(Fallback::SourceAdded));
+        let rewritten = fs::read_to_string(&sources).unwrap();
+        assert!(
+            rewritten.starts_with(content),
+            "commented official line must stay untouched: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("deb https://mirrors.tuna.tsinghua.edu.cn/debian bookworm"),
+            "active mirror source must be synthesized: {rewritten}"
+        );
+
+        // 2) Comment-only `# deb https://mirrors.tuna...` must NOT be treated as already_target no-op.
+        fs::write(
+            &sources,
+            "# deb https://mirrors.tuna.tsinghua.edu.cn/debian bookworm main\n",
+        )
+        .unwrap();
+        let report2 = apply(&host.family, &host.codename, MirrorName::Tuna, false, true).unwrap();
+        assert_eq!(report2.fallback, Some(Fallback::SourceAdded));
+
+        // 3) Blank line + enabled cdrom + commented official `# deb` must disable cdrom and synthesize mirror.
+        fs::write(
+            &sources,
+            concat!(
+                "# Debian installer media\n\n",
+                "deb cdrom:[Debian GNU/Linux 12.5.0 _Bookworm_]/ bookworm main\n",
+                "# deb http://deb.debian.org/debian bookworm main\n",
+            ),
+        )
+        .unwrap();
+        let report3 = apply(&host.family, &host.codename, MirrorName::Tuna, false, true).unwrap();
+        assert_eq!(report3.fallback, Some(Fallback::CdromDisabled));
+        let rewritten3 = fs::read_to_string(&sources).unwrap();
+        assert!(rewritten3.contains("# deb cdrom:[Debian GNU/Linux 12.5.0 _Bookworm_]/"));
+        assert!(rewritten3.contains("# deb http://deb.debian.org/debian bookworm main\n"));
+        assert!(rewritten3.contains("deb https://mirrors.tuna.tsinghua.edu.cn/debian bookworm"));
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn apply_leaves_deb822_cdrom_stanza_intact_without_corrupting_syntax() {
+        let temp = temp_root("apt-deb822-cdrom");
+        let list_d = temp.join("etc/apt/sources.list.d");
+        fs::create_dir_all(&list_d).unwrap();
+        let ubuntu_sources = list_d.join("ubuntu.sources");
+        let content = concat!(
+            "Types: deb\n",
+            "URIs: cdrom:[Ubuntu 24.04 LTS _Noble Numbat_ - Release amd64]/\n",
+            "Suites: noble\n",
+            "Components: main restricted\n",
+            "\n",
+            "Types: deb\n",
+            "URIs: http://archive.ubuntu.com/ubuntu\n",
+            "Suites: noble noble-updates\n",
+            "Components: main universe\n",
+        );
+        fs::write(&ubuntu_sources, content).unwrap();
+        let sources = temp.join("etc/apt/sources.list");
+        let _guard = paths_guard(&temp, &sources);
+        let host = Host {
+            family: Family::Ubuntu,
+            codename: Some("noble".into()),
+        };
+        let report = apply(&host.family, &host.codename, MirrorName::Tuna, false, true).unwrap();
+        assert_eq!(report.changed_files, 1);
+        assert_eq!(report.cdrom_commented, 0);
+        let rewritten = fs::read_to_string(&ubuntu_sources).unwrap();
+        assert!(
+            !rewritten.contains("# Types: deb"),
+            "deb822 cdrom stanza must not have `# ` inserted on its first line: {rewritten}"
+        );
+        assert!(
+            parse_sources_with_diagnostics(&rewritten).1.is_empty(),
+            "rewritten deb822 file must remain syntactically valid: {rewritten}"
+        );
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn managed_files_and_apply_ignore_backup_and_binary_gpg_files_in_sources_list_d() {
+        let temp = temp_root("apt-list-d-filter");
+        let list_d = temp.join("etc/apt/sources.list.d");
+        fs::create_dir_all(&list_d).unwrap();
+        let valid_list = list_d.join("debian.list");
+        let valid_sources = list_d.join("extra.sources");
+        let bak_file = list_d.join("debian.list.bak");
+        let save_file = list_d.join("debian.list.save");
+        let dist_upgrade = list_d.join("extra.sources.distUpgrade");
+        let binary_gpg = list_d.join("archive-keyring.gpg");
+
+        fs::write(
+            &valid_list,
+            "deb http://deb.debian.org/debian bookworm main\n",
+        )
+        .unwrap();
+        fs::write(
+            &valid_sources,
+            concat!(
+                "X-Repolib-Name: Debian Backports\n",
+                "Enabled: yes\n",
+                "Types: deb\n",
+                "URIs: http://deb.debian.org/debian-backports\n",
+                "Suites: bookworm-backports\n",
+                "Components: main\n",
+            ),
+        )
+        .unwrap();
+        let bak_content = "deb http://deb.debian.org/debian bookworm main\n";
+        fs::write(&bak_file, bak_content).unwrap();
+        fs::write(&save_file, "not even a valid deb line\n").unwrap();
+        fs::write(&dist_upgrade, bak_content).unwrap();
+        let gpg_bytes: &[u8] = &[0x99, 0x01, 0xff, 0xfe, b'G', b'P', b'G'];
+        fs::write(&binary_gpg, gpg_bytes).unwrap();
+
+        let sources = temp.join("etc/apt/sources.list");
+        let _guard = paths_guard(&temp, &sources);
+        assert_eq!(
+            managed_files().unwrap(),
+            vec![valid_list.clone(), valid_sources.clone()],
+            "sources.list.d must filter strictly to .list and .sources"
+        );
+        assert!(
+            check_format().unwrap().is_empty(),
+            "check_format must ignore .save and binary .gpg files"
+        );
+
+        let host = debian_host();
+        let report = apply(&host.family, &host.codename, MirrorName::Tuna, false, true).unwrap();
+        assert_eq!(report.changed_files, 2);
+        assert_eq!(report.unrecognized_lines, 0);
+        assert_eq!(fs::read_to_string(&bak_file).unwrap(), bak_content);
+        assert_eq!(fs::read(&binary_gpg).unwrap(), gpg_bytes);
         let _ = fs::remove_dir_all(&temp);
     }
 }
