@@ -6,17 +6,28 @@
 
 ## SFT-01
 
-**Docker 官方源安装：apt 源文件与 dnf 仓库文件生成**
+**Docker 官方源安装：apt 源文件、GPG keyring、dnf 仓库文件与异常清理**
 
 - 测试层：Rust 单元
 - 状态：`已覆盖`
 - 证据：[`software::docker` 测试](../../../../lkit-cli/src/software/docker.rs)
-- 说明：`test-support` 下注入临时路径，断言 apt 的 `docker.list` 按
+- 说明：`test-support` 下注入临时路径，断言 apt 在运行包管理器与写入文件前先校验代号与架构，
+  `docker.list` 按
   `deb [arch=amd64 signed-by=<keyrings>/docker.gpg] <base>/linux/<family> <codename> stable`
-  写入官方 URL（Debian bookworm / Ubuntu jammy），dnf 的 `docker-ce.repo` 按
-  `<base>/linux/<slug>/<主版本>/$basearch/stable` 与 `gpgkey=<base>/linux/<slug>/gpg`
-  写入（Rocky 9）；缺 apt 代号或缺 dnf 版本号时报错阻断；架构映射支持
-  amd64/arm64/armhf。
+  以 `0644` 原子写入官方 URL（Debian bookworm / Ubuntu jammy），GPG dearmor 将
+  `/etc/apt/keyrings` 精确校正为 `0755`（同时收紧 `0777` 与放宽 `0700`，且不篡改已有共享仓库目录
+  权限）并原子写入 `0644` keyring，dnf 的 `docker-ce.repo` 在官方源下按 Fedora 使用 `fedora`、
+  Rocky 使用 `rocky`、AlmaLinux 使用 `alma` 生成 `<base>/linux/<slug>/<主版本>/$basearch/stable`
+  与 `gpgkey=<base>/linux/<slug>/gpg`；快照与实际发布前均以 `O_NOFOLLOW | O_NONBLOCK` 拒绝符号链接与
+  FIFO 并保护 GPG 下载期间的管理员并发修改；发布中途（含 `rename` 后父目录同步失败）或包安装失败、
+  取消时一并移除新建的 `docker.gpg`、`docker.list` / `docker-ce.repo`
+  或原子恢复既有文件的原内容与 `0o7777` 权限位，保留管理员并发外部修改，并在 `ENOSPC` 等恢复失败
+  时保留磁盘暂存备份且在错误中附带回滚失败原因；后台 APT 参数自动附加 `-o Dpkg::Use-Pty=0`；
+  服务启动按 `host_kind()` 分派并复用
+  `wait_for_docker` 轮询等待 `dockerd` 就绪（探测期间置位取消时即使探测返回成功也不吞掉取消）；
+  独立子进程测试（带 `Drop` 取消回收守卫，不进入纯单元清单）覆盖独立进程组（`-pgid`）连同子辅助进程
+  `SIGTERM`→`SIGKILL` 取消、>128 KiB 双管道排空、有界 64 KiB stderr 截断、持续输出子进程不饿死
+  `SIGKILL` 升级、空 stderr 退出码/信号上报、`/dev/null` stdin 与 `DEBIAN_FRONTEND=noninteractive`。
 
 ## SFT-02
 
@@ -25,8 +36,9 @@
 - 测试层：Rust 单元
 - 状态：`已覆盖`
 - 证据：[`software::docker` 测试](../../../../lkit-cli/src/software/docker.rs)
-- 说明：TUNA（Ubuntu jammy）、腾讯云与华为云（Ubuntu noble）与阿里云（Rocky 主
-  版本号从 `9.3` 取 `9`）写入的仓库文件 URL 指向对应镜像主机，其余字段不变。
+- 说明：TUNA（Ubuntu jammy）、腾讯云与华为云（Ubuntu noble）以及阿里云、腾讯云、华为云、TUNA、
+  USTC（Rocky/AlmaLinux 在第三方公共镜像下统一映射到 `centos` 路径，主版本号从 `8.10`/`9.4` 取主版本）
+  写入的仓库文件 URL 指向对应镜像主机，其余字段不变。
 
 ## SFT-03
 

@@ -73,7 +73,7 @@ lkit set-mirror --restore [--yes]
 
 | 家族 | 软件包管理器 | 修改的文件 |
 | --- | --- | --- |
-| Debian | apt | `/etc/apt/sources.list`、`/etc/apt/sources.list.d/*`（含 deb822 `.sources`；兜底时可能新建 `sources.list.d/lkit-mirror.list`） |
+| Debian | apt | `/etc/apt/sources.list`、`/etc/apt/sources.list.d/` 下文件名仅含 `[A-Za-z0-9_.-]` 且不以 `.` 开头的 `*.list` 与 `*.sources`（兜底时可能新建 `sources.list.d/lkit-mirror.list`） |
 | Ubuntu | apt | 同上 |
 | Fedora、Rocky、AlmaLinux | dnf | `/etc/yum.repos.d/*.repo` 与 `/usr/share/dnf5/repos.d/*.repo` |
 | Arch | pacman | `/etc/pacman.d/mirrorlist` |
@@ -84,8 +84,9 @@ lkit set-mirror --restore [--yes]
 ## 重写规则
 
 apt 换源先按源文件格式（one-line `sources.list` 与 deb822 `*.sources`）把内容解析为
-条目（类型、URI、suites、components、options、是否被注释、是否 CD 源），再对命中的
-条目做 URI 替换：只替换 URI 片段，其余字节（注释、缩进、其他字段）逐字保留：
+条目（类型、URI、suites、components、options、是否启用、是否 CD 源），再对命中的启用
+条目做 URI 替换（被 `#` 注释的行与 `Enabled: no` 的 deb822 段落保持原样）：只替换 URI
+片段，其余字节（注释、缩进、多行折叠字段与内联 `Signed-By` 密钥块等其他字段）逐字保留：
 
 - Debian：`deb.debian.org/debian`、`deb.debian.org/debian-security`、
   `deb.debian.org/debian-backports`、`deb.debian.org/debian-ports` 与
@@ -100,9 +101,11 @@ apt 换源先按源文件格式（one-line `sources.list` 与 deb822 `*.sources`
   同样识别为 URI 一并重写，避免换源后"一半镜像一半官方"；缺 suites/components、
   括号不配对等无法安全猜测的行保持原样；
 - 重写后重复的条目自动去重：同一类型（`deb`/`deb-src`）、同一仓库目标（协议
-  http/https 与路径尾 `/` 不区分，与 apt 的判定一致）、同一 suite、行头相同
-  （含 `[options]`，保证 arch 等约束一致）的启用条目，若某条 components 是另一条
-  的子集，则删除子集条目（保留 components 超集的那一条）。常见场景：两个镜像站
+  http/https 与路径尾 `/` 不区分，与 apt 的判定一致）、同一 suite、选项约束一致
+  （one-line 行头含 `[options]` 相同；deb822 除 `URIs` 与 `Components` 外的归一化字段键值如
+  `Architectures`、`Signed-By` 等完全一致）的启用条目，若某条 components 是另一条
+  的子集，则删除子集条目（保留 components 超集的那一条；deb822 段落被去重时其附带的 `#`
+  注释行保留为独立注释块）。常见场景：两个镜像站
   各自配置了同 suite 的条目，换源后落到同一镜像，apt 会报 "configured multiple
   times"——换源时自动合并。components 互相不构成子集（如 `main contrib` 与
   `main non-free`）时不动；已处于目标镜像但存在重复条目的文件也会被修复
@@ -115,29 +118,33 @@ apt 换源先按源文件格式（one-line `sources.list` 与 deb822 `*.sources`
   时效，部分镜像站也不镜像 security）；需要一并替换时加 `--replace-security`。
   Ubuntu 的 security 内容与主仓库合并镜像，没有独立路径，始终随主仓库一起替换，
   该选项对 Ubuntu 不生效；
-- 启用的 `deb cdrom:` 条目默认**注释掉**（在行首插入 `# `，保留其余字节；被注释
-  的 cdrom 行不动）。否则换源后 apt 仍会尝试读取安装介质、在 `apt update` 时提示
-  "Media change"，安装介质不在场时还会卡住。需要保留 CD 源时加 `--keep-cdrom`；
-  已处于目标镜像的文件只要有启用的 cdrom 行同样会注释（不算 no-op）。
+- 启用的 one-line `deb cdrom:` 条目默认**注释掉**（在行首缩进后插入 `# `，保留其余字节；
+  被注释的 cdrom 行与 deb822 段落不动）。否则换源后 apt 仍会尝试读取安装介质、在
+  `apt update` 时提示 "Media change"，安装介质不在场时还会卡住。跨全部受管源文件统一判定：
+  只要任一受管文件改写出或已处于目标网络源，其余仅含 `deb cdrom:` 的文件也会一并注释；
+  需要保留 CD 源时加 `--keep-cdrom`。
 
 没有任何条目可重写（例如离线安装后只有 `deb cdrom:` 行、或默认源被换成自定义/内网
 源）且未处于目标状态时，不再报错，而是自动兜底。以下情况都会进入兜底：
 
-- 存在启用的 `deb cdrom:` 条目且**未**加 `--keep-cdrom` → 把该条目注释掉，并用
-  检测到的发行版代号合成镜像条目追加到同一文件（避免注释后系统没有任何可用源）；
-- 存在启用的 `deb cdrom:` 条目且加了 `--keep-cdrom` → 把该条目转换为所选镜像
-  （保留其 suites/components，如 `deb cdrom:[...]/ bookworm contrib main` →
+- 存在启用的 `deb cdrom:` 条目且**未**加 `--keep-cdrom` → 注释全部受管文件中的启用
+  `deb cdrom:` 行，并用检测到的发行版代号合成镜像条目追加到首个文件（避免注释后系统没有
+  任何可用源）；
+- 存在启用的 `deb cdrom:` 条目且加了 `--keep-cdrom` → 把该条目中的 `cdrom:` URI 转换为
+  所选镜像（保留同一条目中其他自定义 URI 及其 suites/components，如
+  `deb cdrom:[...]/ bookworm contrib main` →
   `deb https://mirrors.tuna.../debian bookworm contrib main`）；被注释的 cdrom 行
   不转换；Ubuntu 在 arm64 等 ports 架构（`uname -m` 判定）上转 `/ubuntu-ports`
   （官方回落 `ports.ubuntu.com`），其余架构转 `/ubuntu`，避免换源后 apt 找不到包；
-- 否则用检测到的发行版代号合成新条目追加到 `sources.list`（不存在时创建
+- 否则用检测到的发行版代号合成新条目追加到 `sources.list`（不存在时写入
   `sources.list.d/lkit-mirror.list`）：Debian 追加 `main contrib non-free` 主仓库与
   官方 security 行（`--replace-security` 时 security 一并换到镜像），Ubuntu 追加
   `main universe restricted multiverse` 主仓库与 security 行（ports 架构同样落
   `/ubuntu-ports`）；`official` 目标同样合成官方主机条目；
 - `sources.list` 为空文件、只有注释、或系统里完全没有源文件（`sources.list` 与
   `sources.list.d` 都不存在，`sources.list.d` 目录缺失也会自动创建）时同样合成
-  新条目，`--restore` 后文件回到原状态（空文件/不存在）；
+  新条目，`--restore` 后文件回到原状态（事先已存在的 `lkit-mirror.list` 恢复其原内容与权限，
+  本次新建时恢复为空占位文件）；
 - 只有检测不到代号（Debian/Ubuntu 的 os-release 缺 `VERSION`/`VERSION_CODENAME`）
   这种极端情况才保留 "没有可识别的官方软件源" 错误。
 

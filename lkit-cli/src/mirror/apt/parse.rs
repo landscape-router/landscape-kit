@@ -17,7 +17,11 @@ pub(crate) struct AptEntry {
     pub(crate) raw: String,
     /// 条目在源文件中的字节区间（one-line 为整行，deb822 为整个 stanza）。
     pub(crate) span: (usize, usize),
-    /// 条目是否启用（未被 `#` 注释）。
+    /// 是否为 deb822 stanza（`false` 为 one-line 条目）。
+    pub(crate) is_deb822: bool,
+    /// 条目内部是否含有格式异常行（含异常行的条目不参与重复删除，确保原样保留）。
+    pub(crate) has_parse_issue: bool,
+    /// 条目是否启用（one-line 未被 `#` 注释；deb822 未设 `Enabled: no`）。
     pub(crate) enabled: bool,
     /// `deb` / `deb-src`（one-line 单个；deb822 的 Types 可多个）。
     pub(crate) deb_types: Vec<String>,
@@ -27,6 +31,9 @@ pub(crate) struct AptEntry {
     pub(crate) suites: Vec<String>,
     /// components（one-line 为 URI 后其余 token；deb822 为 Components 字段）。
     pub(crate) components: Vec<String>,
+    /// deb822 除 `URIs` 与 `Components` 外的归一化字段键值表（按小写字段名排序），
+    /// 用于去重判定，确保 `Architectures`、`Signed-By` 等约束不同的段落不会被误删。
+    pub(crate) deb822_fields: Vec<(String, Vec<String>)>,
 }
 
 /// 条目中的单个 URI 与其在原始文本中的字节区间。
@@ -58,7 +65,7 @@ impl AptEntry {
 }
 
 /// 解析一个 apt 源文件为条目列表。空文件/纯注释文件返回空列表（不报错）。
-/// 按首个非注释行判定格式：`Types:`/`URIs:` 开头视为 deb822，否则按 one-line。
+/// 若文件未以 one-line `deb`/`deb-src` 开头且包含标准 deb822 字段前缀，则按 deb822 解析，否则按 one-line。
 pub(crate) fn parse_sources(text: &str) -> Vec<AptEntry> {
     parse_sources_with_diagnostics(text).0
 }
@@ -86,16 +93,82 @@ pub(crate) struct ParseIssue {
 /// 解析源文件并返回条目与格式诊断。诊断只报告不修改：异常行原样保留，
 /// 换源时也不改写它们。
 pub(crate) fn parse_sources_with_diagnostics(text: &str) -> (Vec<AptEntry>, Vec<ParseIssue>) {
-    let body = text
-        .lines()
-        .map(str::trim_start)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .unwrap_or("");
-    if body.starts_with("Types:") || body.starts_with("URIs:") {
+    if is_deb822_source(text) {
         parse_deb822_with_diagnostics(text)
     } else {
         parse_one_line_with_diagnostics(text)
     }
+}
+
+fn is_deb822_source(text: &str) -> bool {
+    let mut saw_non_comment = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !saw_non_comment {
+            saw_non_comment = true;
+            if starts_with_one_line_deb_type(trimmed) {
+                return false;
+            }
+        }
+        if !line.starts_with([' ', '\t']) && has_deb822_field_prefix(line) {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_one_line_deb_type(trimmed: &str) -> bool {
+    for keyword in ["deb-src", "deb"] {
+        if let Some(rest) = trimmed.strip_prefix(keyword)
+            && (rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_deb822_field_prefix(line: &str) -> bool {
+    let Some((key, _)) = line.split_once(':') else {
+        return false;
+    };
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    const STANDARD_FIELDS: &[&str] = &[
+        "Types",
+        "URIs",
+        "Suites",
+        "Components",
+        "Enabled",
+        "Signed-By",
+        "Architectures",
+        "Architectures-Add",
+        "Architectures-Remove",
+        "Languages",
+        "Targets",
+        "PDiffs",
+        "By-Hash",
+        "Allow-Insecure",
+        "Allow-Weak",
+        "Allow-Downgrade-To-Insecure",
+        "Trusted",
+        "Check-Valid-Until",
+        "Valid-Until-Min",
+        "Valid-Until-Max",
+        "Check-Date",
+        "Date-Max-Future",
+        "InRelease-Path",
+        "Snapshot",
+        "Description",
+    ];
+    STANDARD_FIELDS
+        .iter()
+        .any(|field| key.eq_ignore_ascii_case(field))
+        || (key.len() > 2 && key[..2].eq_ignore_ascii_case("X-"))
 }
 
 // ---------------------------------------------------------------------------
@@ -141,15 +214,20 @@ fn parse_one_line_entry(line: &str) -> (AptEntry, Option<ParseIssueKind>) {
     let mut entry = AptEntry {
         raw: line.to_string(),
         span: (0, line.len()),
+        is_deb822: false,
+        has_parse_issue: false,
         enabled,
         deb_types: Vec::new(),
         uris: Vec::new(),
         suites: Vec::new(),
         components: Vec::new(),
+        deb822_fields: Vec::new(),
     };
     if deb_type != "deb" && deb_type != "deb-src" {
         // 只有未注释的内容行才报 NotADebLine；`# ...` 纯注释不算问题。
         let issue = (enabled && !deb_type.is_empty()).then_some(ParseIssueKind::NotADebLine);
+        entry.has_parse_issue = issue.is_some();
+        entry.enabled = false;
         return (entry, issue);
     }
     entry.deb_types.push(deb_type.to_string());
@@ -177,6 +255,7 @@ fn parse_one_line_entry(line: &str) -> (AptEntry, Option<ParseIssueKind>) {
     }
     // URI（cdrom 特殊：`cdrom:[label]/`，label 可含空格与括号）
     let Some((uri_start, uri_end)) = take_uri(line, pos) else {
+        entry.has_parse_issue = true;
         return (entry, Some(ParseIssueKind::MissingUri));
     };
     entry.uris.push(Uri {
@@ -256,22 +335,54 @@ fn parse_deb822_with_diagnostics(text: &str) -> (Vec<AptEntry>, Vec<ParseIssue>)
     (entries, issues)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Deb822Field {
+    Types,
+    Uris,
+    Suites,
+    Components,
+    Enabled,
+    Other,
+}
+
+impl Deb822Field {
+    fn from_key(key: &str) -> Self {
+        if key.eq_ignore_ascii_case("Types") {
+            Self::Types
+        } else if key.eq_ignore_ascii_case("URIs") {
+            Self::Uris
+        } else if key.eq_ignore_ascii_case("Suites") {
+            Self::Suites
+        } else if key.eq_ignore_ascii_case("Components") {
+            Self::Components
+        } else if key.eq_ignore_ascii_case("Enabled") {
+            Self::Enabled
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// 解析一个 stanza。`base` 是 stanza 在文件中的字节偏移；问题返回 (stanza 内
 /// 0-based 行号, 类型)，由调用方换算成文件行号。
 fn parse_deb822_stanza(stanza: &str, base: usize) -> (AptEntry, Vec<(usize, ParseIssueKind)>) {
     let mut entry = AptEntry {
         raw: stanza.to_string(),
         span: (base, base + stanza.len()),
+        is_deb822: true,
+        has_parse_issue: false,
         enabled: true,
         deb_types: Vec::new(),
         uris: Vec::new(),
         suites: Vec::new(),
         components: Vec::new(),
+        deb822_fields: Vec::new(),
     };
     let mut issues = Vec::new();
+    let mut raw_fields: Vec<(String, Vec<String>)> = Vec::new();
     let mut has_field = false;
-    let mut has_uris = false;
     let mut first_field_line = None;
+    let mut current_field: Option<Deb822Field> = None;
     let mut line_offset = 0usize;
     let mut line_no = 0usize;
     for line in stanza.split_inclusive('\n') {
@@ -281,56 +392,194 @@ fn parse_deb822_stanza(stanza: &str, base: usize) -> (AptEntry, Vec<(usize, Pars
             line_no += 1;
             continue;
         }
+        if line.starts_with([' ', '\t']) {
+            if let Some(field) = current_field {
+                apply_deb822_field_value(&mut entry, field, line, 0, base + line_offset);
+                if let Some((_, values)) = raw_fields.last_mut() {
+                    values.push(line.to_string());
+                }
+            } else {
+                issues.push((line_no, ParseIssueKind::NotAField));
+            }
+            line_offset += line.len();
+            line_no += 1;
+            continue;
+        }
         if let Some(colon_rel) = line.find(':') {
-            let key = line[..colon_rel].trim();
+            let key = &line[..colon_rel];
             // 字段名必须是单个词；URL 冒号（如 one-line 行 `deb http://...`）
             // 会让 key 带空白，判定为非字段行。
             if key.is_empty() || key.contains(char::is_whitespace) {
+                current_field = None;
                 issues.push((line_no, ParseIssueKind::NotAField));
             } else {
                 has_field = true;
                 first_field_line.get_or_insert(line_no);
-                match key {
-                    "Types" => {
-                        entry.deb_types = collect_tokens(line, colon_rel + 1);
-                    }
-                    "URIs" => {
-                        has_uris = true;
-                        let mut token = colon_rel + 1;
-                        loop {
-                            token = skip_ws(line, token);
-                            let Some((start, end)) = take_token(line, token) else {
-                                break;
-                            };
-                            entry.uris.push(Uri {
-                                value: line[start..end].to_string(),
-                                span: (base + line_offset + start, base + line_offset + end),
-                            });
-                            token = end;
-                        }
-                    }
-                    "Suites" => {
-                        entry.suites = collect_tokens(line, colon_rel + 1);
-                    }
-                    "Components" => {
-                        entry.components = collect_tokens(line, colon_rel + 1);
-                    }
-                    _ => {}
-                }
+                let field = Deb822Field::from_key(key);
+                current_field = Some(field);
+                raw_fields.push((
+                    key.to_ascii_lowercase(),
+                    vec![line[colon_rel + 1..].to_string()],
+                ));
+                apply_deb822_field_value(
+                    &mut entry,
+                    field,
+                    line,
+                    colon_rel + 1,
+                    base + line_offset,
+                );
             }
         } else {
+            current_field = None;
             issues.push((line_no, ParseIssueKind::NotAField));
         }
         line_offset += line.len();
         line_no += 1;
     }
-    if has_field && !has_uris {
+    if !has_field {
+        entry.enabled = false;
+    } else if entry.uris.is_empty() {
         issues.push((
             first_field_line.unwrap_or(0),
             ParseIssueKind::StanzaWithoutUris,
         ));
     }
+    entry.has_parse_issue = !issues.is_empty();
+    entry.deb822_fields = canonicalize_deb822_fields(&raw_fields, entry.enabled);
     (entry, issues)
+}
+
+/// 归一化 deb822 stanza 中除 `URIs` 与 `Components` 外的全部字段（含 `Types`、`Suites`、
+/// `Enabled`、`Architectures`、`Signed-By`、自定义扩展字段等），用于安全去重。
+fn canonicalize_deb822_fields(
+    raw_fields: &[(String, Vec<String>)],
+    effective_enabled: bool,
+) -> Vec<(String, Vec<String>)> {
+    let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut saw_nonboolean_enabled = false;
+    for (key, lines) in raw_fields {
+        if matches!(key.as_str(), "uris" | "components") {
+            continue;
+        }
+        if matches!(key.as_str(), "types" | "suites") {
+            let tokens: Vec<String> = lines
+                .iter()
+                .flat_map(|line| collect_tokens(line, 0))
+                .collect();
+            grouped
+                .entry(key.clone())
+                .or_default()
+                .push(tokens.join(" "));
+            continue;
+        }
+        if key == "enabled" {
+            let tokens: Vec<String> = lines
+                .iter()
+                .flat_map(|line| collect_tokens(line, 0))
+                .collect();
+            let all_known_bool = !tokens.is_empty()
+                && tokens.iter().all(|token| {
+                    matches!(
+                        token.to_ascii_lowercase().as_str(),
+                        "no" | "false"
+                            | "0"
+                            | "off"
+                            | "disable"
+                            | "without"
+                            | "yes"
+                            | "true"
+                            | "1"
+                            | "on"
+                            | "enable"
+                            | "with"
+                    )
+                });
+            if !all_known_bool {
+                saw_nonboolean_enabled = true;
+                grouped
+                    .entry(key.clone())
+                    .or_default()
+                    .push(tokens.join(" "));
+            }
+            continue;
+        }
+        let is_inline_pgp = lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("-----BEGIN "));
+        let canonical = if is_inline_pgp {
+            lines
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            lines
+                .iter()
+                .flat_map(|line| line.split_ascii_whitespace())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        grouped.entry(key.clone()).or_default().push(canonical);
+    }
+    if !saw_nonboolean_enabled {
+        grouped.insert(
+            "enabled".to_string(),
+            vec![if effective_enabled { "yes" } else { "no" }.to_string()],
+        );
+    }
+    grouped.into_iter().collect()
+}
+
+fn apply_deb822_field_value(
+    entry: &mut AptEntry,
+    field: Deb822Field,
+    line: &str,
+    from: usize,
+    line_abs_offset: usize,
+) {
+    match field {
+        Deb822Field::Types => {
+            entry.deb_types.extend(collect_tokens(line, from));
+        }
+        Deb822Field::Uris => {
+            let mut token = from;
+            loop {
+                token = skip_ws(line, token);
+                let Some((start, end)) = take_uri(line, token) else {
+                    break;
+                };
+                entry.uris.push(Uri {
+                    value: line[start..end].to_string(),
+                    span: (line_abs_offset + start, line_abs_offset + end),
+                });
+                token = end;
+            }
+        }
+        Deb822Field::Suites => {
+            entry.suites.extend(collect_tokens(line, from));
+        }
+        Deb822Field::Components => {
+            entry.components.extend(collect_tokens(line, from));
+        }
+        Deb822Field::Enabled => {
+            for token in collect_tokens(line, from) {
+                if matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "no" | "false" | "0" | "off" | "disable" | "without"
+                ) {
+                    entry.enabled = false;
+                } else if matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "yes" | "true" | "1" | "on" | "enable" | "with"
+                ) {
+                    entry.enabled = true;
+                }
+            }
+        }
+        Deb822Field::Other => {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -366,8 +615,8 @@ fn take_token(line: &str, pos: usize) -> Option<(usize, usize)> {
 /// 取 `line[pos..]` 起的 URI：cdrom 特殊处理，普通 URL 按空白分隔。
 fn take_uri(line: &str, pos: usize) -> Option<(usize, usize)> {
     let rest = &line[pos..];
-    if rest.starts_with("cdrom:") {
-        // cdrom:[label]/ —— label 可含空格与方括号，匹配到 `]`（可含 `/`）。
+    if rest.starts_with("cdrom:[") {
+        // cdrom:[label]/ —— label 可含空格与方括号，匹配到 `]`（含紧随其后的路径）。
         let mut depth = 0usize;
         let mut scan = 6usize;
         while scan < rest.len() {
@@ -376,11 +625,13 @@ fn take_uri(line: &str, pos: usize) -> Option<(usize, usize)> {
                 b']' if depth > 0 => {
                     depth -= 1;
                     if depth == 0 {
-                        let end = if rest.as_bytes().get(scan + 1) == Some(&b'/') {
-                            scan + 2
-                        } else {
-                            scan + 1
-                        };
+                        let mut end = scan + 1;
+                        while end < rest.len()
+                            && !rest.as_bytes()[end].is_ascii_whitespace()
+                            && rest.as_bytes()[end] != b'#'
+                        {
+                            end += 1;
+                        }
                         return Some((pos, pos + end));
                     }
                 }
@@ -615,6 +866,9 @@ pub(crate) fn rewrite(
     let deletions = duplicate_deletions(&entries, &pairs);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for entry in &entries {
+        if !entry.enabled {
+            continue;
+        }
         for uri in &entry.uris {
             if let Some(new_value) = rewrite_uri(&uri.value, &pairs) {
                 edits.push((uri.span.0, uri.span.1, new_value));
@@ -628,29 +882,44 @@ pub(crate) fn rewrite(
     edits.retain(|(start, end, _)| {
         !deletions
             .iter()
-            .any(|(delete_start, delete_end)| *start >= *delete_start && *end <= *delete_end)
+            .any(|(delete_start, delete_end, _)| *start >= *delete_start && *end <= *delete_end)
     });
-    edits.extend(
-        deletions
-            .into_iter()
-            .map(|(start, end)| (start, end, String::new())),
-    );
+    edits.extend(deletions);
     edits.sort_by_key(|(start, _, _)| *start);
     Some(splice(content, &edits))
 }
 
-/// 去重签名：`deb_types`、行头、归一化后的 URI 列表、suites。
-type DedupKey = (Vec<String>, String, Vec<String>, Vec<String>);
+/// 去重签名：是否 deb822、`deb_types`、one-line 行头、归一化后的 URI 列表、suites、deb822 完整选项字段。
+type DedupKey = (
+    bool,
+    Vec<String>,
+    String,
+    Vec<String>,
+    Vec<String>,
+    Vec<(String, Vec<String>)>,
+);
 
-/// 计算需要整行删除的重复条目区间。仅比较启用条目；见 [`rewrite`] 的规则说明。
-fn duplicate_deletions(entries: &[AptEntry], pairs: &[(String, String)]) -> Vec<(usize, usize)> {
+/// 计算需要删除的重复条目编辑（区间 + 替换文本）。仅比较启用且无解析异常的条目；
+/// deb822 重复段落删除字段时保留其附带的 `#` 注释行作为独立注释块，避免丢失管理员注释。
+fn duplicate_deletions(
+    entries: &[AptEntry],
+    pairs: &[(String, String)],
+) -> Vec<(usize, usize, String)> {
     let mut groups: std::collections::HashMap<DedupKey, Vec<usize>> =
         std::collections::HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
-        if !entry.enabled || entry.deb_types.is_empty() || entry.uris.is_empty() {
+        if !entry.enabled
+            || entry.has_parse_issue
+            || entry.deb_types.is_empty()
+            || entry.uris.is_empty()
+        {
             continue;
         }
-        let head = entry_head(entry);
+        let head = if entry.is_deb822 {
+            String::new()
+        } else {
+            entry_head(entry)
+        };
         // 归一化比较：apt 对 `http://`/`https://` 与路径末尾 `/` 不做区分，
         // 去重必须同样忽略（否则换源后 http/https 两条会继续触发 apt 的
         // "configured multiple times" 警告）。
@@ -663,7 +932,14 @@ fn duplicate_deletions(entries: &[AptEntry], pairs: &[(String, String)]) -> Vec<
             })
             .collect();
         groups
-            .entry((entry.deb_types.clone(), head, uris, entry.suites.clone()))
+            .entry((
+                entry.is_deb822,
+                entry.deb_types.clone(),
+                head,
+                uris,
+                entry.suites.clone(),
+                entry.deb822_fields.clone(),
+            ))
             .or_default()
             .push(index);
     }
@@ -681,18 +957,34 @@ fn duplicate_deletions(entries: &[AptEntry], pairs: &[(String, String)]) -> Vec<
             }
         }
         for index in indices {
-            let components = &entries[*index].components;
+            let entry = &entries[*index];
+            let components = &entry.components;
             let keeper_components = &entries[keeper].components;
             if *index != keeper
                 && components
                     .iter()
                     .all(|component| keeper_components.contains(component))
             {
-                deletions.push(entries[*index].span);
+                deletions.push((entry.span.0, entry.span.1, preserved_deb822_comments(entry)));
             }
         }
     }
     deletions
+}
+
+/// 提取 deb822 被去重段落中的 `#` 注释行：相邻段落原本即由空行分隔，
+/// 仅保留注释行可使其成为独立注释块，语法合法且重复执行保持幂等。
+fn preserved_deb822_comments(entry: &AptEntry) -> String {
+    if !entry.is_deb822 {
+        return String::new();
+    }
+    let mut comments = String::new();
+    for line in entry.raw.split_inclusive('\n') {
+        if line.trim_start().starts_with('#') {
+            comments.push_str(line);
+        }
+    }
+    comments
 }
 
 /// 归一化仓库目标：去掉 scheme 与路径末尾的 `/`（apt 对这两者不区分）。
@@ -731,7 +1023,7 @@ pub(crate) fn already_target(content: &str, family: Family, mirror: MirrorName) 
 fn entry_contains_host(content: &str, host: &str) -> bool {
     parse_sources(content)
         .iter()
-        .any(|entry| entry.contains_host(host))
+        .any(|entry| entry.enabled && entry.contains_host(host))
 }
 
 /// 把第一个启用的 cdrom 条目转换为目标镜像（保留其 suites/components）。
@@ -768,7 +1060,11 @@ pub(crate) fn convert_cdrom_with_arch(
         if !entry.enabled || !entry.is_cdrom() {
             continue;
         }
-        if let Some(uri) = entry.uris.first() {
+        if let Some(uri) = entry
+            .uris
+            .iter()
+            .find(|uri| uri.value.starts_with("cdrom:"))
+        {
             edits.push((uri.span.0, uri.span.1, format!("https://{host}{path}")));
         }
         break;
@@ -787,7 +1083,7 @@ pub(crate) fn comment_cdrom(content: &str) -> Option<(String, usize)> {
     let mut edits = Vec::new();
     let mut count = 0usize;
     for entry in parse_sources(content) {
-        if !entry.enabled || !entry.is_cdrom() || entry.deb_types.is_empty() {
+        if entry.is_deb822 || !entry.enabled || !entry.is_cdrom() || entry.deb_types.is_empty() {
             continue;
         }
         let indent = entry.raw.len() - entry.raw.trim_start().len();
@@ -1262,7 +1558,7 @@ mod tests {
             rewritten,
             concat!(
                 "deb https://mirrors.aliyun.com/debian bookworm main\n",
-                "# deb https://mirrors.aliyun.com/debian bookworm main\n",
+                "# deb https://mirrors.tuna.tsinghua.edu.cn/debian bookworm main\n",
             ),
             "commented entries are not duplicates and stay byte-for-byte: {rewritten}"
         );
@@ -1573,6 +1869,373 @@ mod tests {
 
         let official = synth_lines(Family::Debian, MirrorName::Official, false, "bookworm");
         assert!(official.contains("deb https://deb.debian.org/debian bookworm"));
+    }
+
+    #[test]
+    fn parses_and_rewrites_ubuntu_2404_deb822_with_multiline_fields_and_inline_pgp() {
+        let content = concat!(
+            "# Ubuntu sources have moved to /etc/apt/sources.list.d/ubuntu.sources\n",
+            "Types: deb\n",
+            "URIs:\n",
+            " http://archive.ubuntu.com/ubuntu/\n",
+            "\thttp://security.ubuntu.com/ubuntu/\n",
+            "Suites:\n",
+            " noble\n",
+            " noble-updates\n",
+            "Components: main\n",
+            " restricted\n",
+            " universe\n",
+            " multiverse\n",
+            "Signed-By:\n",
+            " -----BEGIN PGP PUBLIC KEY BLOCK-----\n",
+            " .\n",
+            " Comment: Ubuntu Archive Automatic Signing Key: noble\n",
+            " mQINBFzvJpYBEADcba9f8342+base64/payload==\n",
+            " =3F2a\n",
+            " -----END PGP PUBLIC KEY BLOCK-----\n",
+        );
+        let (entries, issues) = parse_sources_with_diagnostics(content);
+        assert!(
+            issues.is_empty(),
+            "multiline deb822 fields and inline PGP blocks must emit zero issues: {issues:?}"
+        );
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert!(entry.is_deb822);
+        assert!(entry.enabled);
+        assert_eq!(entry.deb_types, vec!["deb"]);
+        assert_eq!(entry.uris.len(), 2);
+        assert_eq!(entry.uris[0].value, "http://archive.ubuntu.com/ubuntu/");
+        assert_eq!(entry.uris[1].value, "http://security.ubuntu.com/ubuntu/");
+        assert_eq!(entry.suites, vec!["noble", "noble-updates"]);
+        assert_eq!(
+            entry.components,
+            vec!["main", "restricted", "universe", "multiverse"]
+        );
+
+        let rewritten = rewrite(content, Family::Ubuntu, MirrorName::Tuna, false).unwrap();
+        assert!(
+            rewritten.contains("URIs:\n http://mirrors.tuna.tsinghua.edu.cn/ubuntu/\n\thttp://mirrors.tuna.tsinghua.edu.cn/ubuntu/\n"),
+            "folded URIs must be rewritten in place preserving indentation: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(" -----BEGIN PGP PUBLIC KEY BLOCK-----\n"),
+            "inline Signed-By PGP block must stay intact: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn dedup_preserves_deb822_stanza_with_folded_components() {
+        let content = concat!(
+            "Types: deb\n",
+            "URIs: https://mirrors.aliyun.com/ubuntu\n",
+            "Suites: noble\n",
+            "Components: main\n",
+            "\n",
+            "Types: deb\n",
+            "URIs: https://mirror.nju.edu.cn/ubuntu\n",
+            "Suites: noble\n",
+            "Components:\n",
+            " main\n",
+            " universe\n",
+        );
+        let rewritten = rewrite(content, Family::Ubuntu, MirrorName::Tuna, false).unwrap();
+        assert_eq!(
+            rewritten
+                .matches("URIs: https://mirrors.tuna.tsinghua.edu.cn/ubuntu")
+                .count(),
+            1,
+            "the subset stanza should be deduplicated: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(" universe\n"),
+            "the stanza providing folded `universe` must be preserved: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn deb822_enabled_no_is_parsed_and_skipped_by_rewrite_dedup_and_already_target() {
+        for flag in ["no", "NO", "False", "0"] {
+            let disabled_stanza = format!(
+                "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble\nComponents: main\nEnabled: {flag}\n"
+            );
+            let entries = parse_sources(&disabled_stanza);
+            assert_eq!(entries.len(), 1);
+            assert!(
+                !entries[0].enabled,
+                "Enabled: {flag} must mark stanza disabled"
+            );
+            assert!(
+                rewrite(&disabled_stanza, Family::Ubuntu, MirrorName::Tuna, false).is_none(),
+                "disabled deb822 stanza must not be rewritten"
+            );
+            assert!(
+                !already_target(&disabled_stanza, Family::Ubuntu, MirrorName::Official),
+                "disabled deb822 stanza must not satisfy already_target"
+            );
+        }
+
+        // `Enabled: no` placed after `URIs:` with more components must NOT delete the active stanza.
+        let mixed = concat!(
+            "Types: deb\n",
+            "URIs: http://archive.ubuntu.com/ubuntu\n",
+            "Suites: noble\n",
+            "Components: main\n",
+            "\n",
+            "Types: deb\n",
+            "URIs: http://mirrors.tuna.tsinghua.edu.cn/ubuntu\n",
+            "Suites: noble\n",
+            "Components: main universe restricted multiverse\n",
+            "Enabled: no\n",
+        );
+        let rewritten = rewrite(mixed, Family::Ubuntu, MirrorName::Tuna, false).unwrap();
+        assert_eq!(
+            rewritten,
+            concat!(
+                "Types: deb\n",
+                "URIs: http://mirrors.tuna.tsinghua.edu.cn/ubuntu\n",
+                "Suites: noble\n",
+                "Components: main\n",
+                "\n",
+                "Types: deb\n",
+                "URIs: http://mirrors.tuna.tsinghua.edu.cn/ubuntu\n",
+                "Suites: noble\n",
+                "Components: main universe restricted multiverse\n",
+                "Enabled: no\n",
+            ),
+            "active stanza must be rewritten and kept; disabled stanza must remain untouched: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn comment_cdrom_skips_deb822_cdrom_stanzas() {
+        let deb822_cdrom = concat!(
+            "Types: deb\n",
+            "URIs: cdrom:[Ubuntu 24.04 LTS _Noble Numbat_ - Release amd64]/\n",
+            "Suites: noble\n",
+            "Components: main restricted\n",
+        );
+        assert!(
+            comment_cdrom(deb822_cdrom).is_none(),
+            "comment_cdrom must skip deb822 stanzas instead of corrupting `Types: deb`"
+        );
+    }
+
+    #[test]
+    fn commented_one_line_entries_are_ignored_by_rewrite_and_already_target() {
+        let commented_official = "# deb http://deb.debian.org/debian bookworm main\n";
+        assert!(
+            rewrite(commented_official, Family::Debian, MirrorName::Tuna, false).is_none(),
+            "commented-out `# deb` lines must not be rewritten"
+        );
+        assert!(
+            !already_target(commented_official, Family::Debian, MirrorName::Official),
+            "commented-out official line must not count as already_target"
+        );
+
+        let commented_target = "# deb https://mirrors.tuna.tsinghua.edu.cn/debian bookworm main\n";
+        assert!(
+            !already_target(commented_target, Family::Debian, MirrorName::Tuna),
+            "commented-out target mirror line must not count as already_target"
+        );
+    }
+
+    #[test]
+    fn detects_deb822_sources_starting_with_repolib_enabled_signed_by_or_suites() {
+        let cases = [
+            concat!(
+                "X-Repolib-Name: Ubuntu System Sources\n",
+                "Enabled: yes\n",
+                "Types: deb\n",
+                "URIs: http://archive.ubuntu.com/ubuntu\n",
+                "Suites: noble\n",
+                "Components: main\n",
+            ),
+            concat!(
+                "Enabled: yes\n",
+                "Types: deb\n",
+                "URIs: http://archive.ubuntu.com/ubuntu\n",
+                "Suites: noble\n",
+                "Components: main\n",
+            ),
+            concat!(
+                "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n",
+                "Types: deb\n",
+                "URIs: http://archive.ubuntu.com/ubuntu\n",
+                "Suites: noble\n",
+                "Components: main\n",
+            ),
+            concat!(
+                "Suites: noble\n",
+                "Types: deb\n",
+                "URIs: http://archive.ubuntu.com/ubuntu\n",
+                "Components: main\n",
+            ),
+        ];
+        for (idx, content) in cases.iter().enumerate() {
+            let (entries, issues) = parse_sources_with_diagnostics(content);
+            assert!(
+                issues.is_empty(),
+                "case {idx} must be detected as clean deb822: {issues:?}"
+            );
+            assert_eq!(entries.len(), 1, "case {idx} must parse as a single stanza");
+            assert!(entries[0].is_deb822, "case {idx} must set is_deb822");
+            assert_eq!(entries[0].uris.len(), 1, "case {idx} must extract URI");
+            let rewritten = rewrite(content, Family::Ubuntu, MirrorName::Ustc, false)
+                .unwrap_or_else(|| panic!("case {idx} must rewrite archive.ubuntu.com"));
+            assert!(
+                rewritten.contains("URIs: http://mirrors.ustc.edu.cn/ubuntu\n"),
+                "case {idx} rewrite output: {rewritten}"
+            );
+        }
+    }
+
+    #[test]
+    fn dedup_preserves_deb822_stanzas_with_differing_architectures_or_signed_by() {
+        let differing_arch = concat!(
+            "Types: deb\n",
+            "URIs:\n",
+            " http://archive.ubuntu.com/ubuntu/\n",
+            "Suites: noble\n",
+            "Components: main universe\n",
+            "Architectures: amd64\n",
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n",
+            "\n",
+            "Types: deb\n",
+            "URIs:\n",
+            " http://mirrors.aliyun.com/ubuntu/\n",
+            "Suites: noble\n",
+            "Components: main\n",
+            "Architectures: i386\n",
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n",
+        );
+        let rewritten_arch =
+            rewrite(differing_arch, Family::Ubuntu, MirrorName::Tuna, false).unwrap();
+        assert_eq!(
+            rewritten_arch
+                .matches("http://mirrors.tuna.tsinghua.edu.cn/ubuntu/")
+                .count(),
+            2,
+            "stanzas differing in Architectures must both be rewritten and preserved: {rewritten_arch}"
+        );
+        assert!(rewritten_arch.contains("Architectures: amd64\n"));
+        assert!(rewritten_arch.contains("Architectures: i386\n"));
+
+        let differing_signed_by = concat!(
+            "Types: deb\n",
+            "URIs:\n",
+            " http://archive.ubuntu.com/ubuntu/\n",
+            "Suites: noble\n",
+            "Components: main universe\n",
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n",
+            "\n",
+            "Types: deb\n",
+            "URIs:\n",
+            " http://mirror.nju.edu.cn/ubuntu/\n",
+            "Suites: noble\n",
+            "Components: main\n",
+            "Signed-By: /etc/apt/keyrings/custom-archive.gpg\n",
+        );
+        let rewritten_key =
+            rewrite(differing_signed_by, Family::Ubuntu, MirrorName::Tuna, false).unwrap();
+        assert_eq!(
+            rewritten_key
+                .matches("http://mirrors.tuna.tsinghua.edu.cn/ubuntu/")
+                .count(),
+            2,
+            "stanzas differing in Signed-By must never be deduplicated: {rewritten_key}"
+        );
+        assert!(
+            rewritten_key.contains("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n")
+        );
+        assert!(rewritten_key.contains("Signed-By: /etc/apt/keyrings/custom-archive.gpg\n"));
+    }
+
+    #[test]
+    fn convert_cdrom_replaces_actual_cdrom_uri_preserving_preceding_custom_uri() {
+        let mixed_deb822 = concat!(
+            "Types: deb\n",
+            "URIs:\n",
+            " https://repo.internal.example.com/ubuntu\n",
+            " cdrom:[Ubuntu 24.04 LTS _Noble Numbat_ - Release amd64 (20240423)]/\n",
+            "Suites: noble\n",
+            "Components: main restricted\n",
+        );
+        let converted =
+            convert_cdrom_with_arch(mixed_deb822, Family::Ubuntu, MirrorName::Tuna, "x86_64")
+                .unwrap();
+        assert_eq!(
+            converted,
+            concat!(
+                "Types: deb\n",
+                "URIs:\n",
+                " https://repo.internal.example.com/ubuntu\n",
+                " https://mirrors.tuna.tsinghua.edu.cn/ubuntu\n",
+                "Suites: noble\n",
+                "Components: main restricted\n",
+            ),
+            "only the cdrom: URI may be replaced; preceding custom URI must remain intact"
+        );
+        assert!(parse_sources_with_diagnostics(&converted).1.is_empty());
+    }
+
+    #[test]
+    fn dedup_preserves_leading_and_internal_deb822_comments_and_is_idempotent() {
+        // (a) Duplicate stanza with leading `#` comment and (b) duplicate stanza with internal `#` comment.
+        let content = concat!(
+            "# Top-of-file administrator header attached to subset stanza\n",
+            "Types: deb\n",
+            "URIs: https://mirrors.aliyun.com/debian\n",
+            "Suites: trixie\n",
+            "Components: main\n",
+            "\n",
+            "Types: deb\n",
+            "URIs: https://deb.debian.org/debian\n",
+            "Suites: trixie\n",
+            "Components: main contrib non-free-firmware\n",
+            "\n",
+            "# Leading operator note on third stanza\n",
+            "Types: deb\n",
+            "# Internal ticket reference #4219\n",
+            "URIs: https://mirror.nju.edu.cn/debian\n",
+            "Suites: trixie\n",
+            "Components: main non-free-firmware\n",
+        );
+        let rewritten = rewrite(content, Family::Debian, MirrorName::Tuna, false).unwrap();
+        assert!(
+            rewritten.contains("# Top-of-file administrator header attached to subset stanza\n"),
+            "leading comment on removed first stanza must be preserved: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("# Leading operator note on third stanza\n"),
+            "leading comment on removed duplicate stanza must be preserved: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("# Internal ticket reference #4219\n"),
+            "internal comment on removed duplicate stanza must be preserved: {rewritten}"
+        );
+
+        let (entries, issues) = parse_sources_with_diagnostics(&rewritten);
+        assert!(
+            issues.is_empty(),
+            "preserved comment blocks must keep DEB822 syntax clean: {issues:?}\n{rewritten}"
+        );
+        let active_entries: Vec<_> = entries.iter().filter(|entry| entry.enabled).collect();
+        assert_eq!(
+            active_entries.len(),
+            1,
+            "duplicate stanzas must still be collapsed to a single active stanza: {rewritten}"
+        );
+        assert_eq!(
+            active_entries[0].components,
+            vec!["main", "contrib", "non-free-firmware"]
+        );
+
+        // (c) Re-running rewrite/dedup a second time is an exact no-op (idempotent).
+        assert!(
+            rewrite(&rewritten, Family::Debian, MirrorName::Tuna, false).is_none(),
+            "second rewrite pass on deduplicated comment-preserving file must be a no-op: {rewritten}"
+        );
     }
 }
 
