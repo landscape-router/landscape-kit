@@ -6,16 +6,23 @@
 
 ## SFT-01
 
-**Docker 官方源安装：apt 源文件与 dnf 仓库文件生成**
+**Docker 官方源安装：apt 源文件、GPG keyring、dnf 仓库文件与异常清理**
 
 - 测试层：Rust 单元
 - 状态：`已覆盖`
 - 证据：[`software::docker` 测试](../../../../lkit-cli/src/software/docker.rs)
 - 说明：`test-support` 下注入临时路径，断言 apt 的 `docker.list` 按
   `deb [arch=amd64 signed-by=<keyrings>/docker.gpg] <base>/linux/<family> <codename> stable`
-  写入官方 URL（Debian bookworm / Ubuntu jammy），dnf 的 `docker-ce.repo` 按
-  `<base>/linux/<slug>/<主版本>/$basearch/stable` 与 `gpgkey=<base>/linux/<slug>/gpg`
-  写入（Rocky 9）；缺 apt 代号或缺 dnf 版本号时报错阻断；架构映射支持
+  写入官方 URL（Debian bookworm / Ubuntu jammy），GPG dearmor 显式校正
+  `0755` keyrings 目录并经同目录临时文件原子写入 `0644` keyring（失败时保留既有文件并捕获
+  stderr），dnf 的 `docker-ce.repo` 按 Fedora 使用 `fedora`、Rocky/AlmaLinux 使用
+  `centos` 生成 `<base>/linux/<slug>/<主版本>/$basearch/stable` 与
+  `gpgkey=<base>/linux/<slug>/gpg`；包安装失败或取消时移除新建的 `docker.list` /
+  `docker-ce.repo` 并恢复事先存在的原文件内容与权限；服务启动按 `host_kind()` 分派并复用
+  `wait_for_docker` 轮询等待 `dockerd` 就绪（探测中途取消立即返回）；子进程捕获执行覆盖
+  >128 KiB 双管道排空、有界 64 KiB stderr 截断、持续输出子进程不饿死 `SIGKILL` 升级、
+  空 stderr 退出码/信号上报、`/dev/null` stdin、`DEBIAN_FRONTEND=noninteractive` 与
+  `SIGTERM` 优雅取消；缺 apt 代号或缺 dnf 版本号时报错阻断；架构映射支持
   amd64/arm64/armhf。
 
 ## SFT-02
@@ -25,8 +32,9 @@
 - 测试层：Rust 单元
 - 状态：`已覆盖`
 - 证据：[`software::docker` 测试](../../../../lkit-cli/src/software/docker.rs)
-- 说明：TUNA（Ubuntu jammy）、腾讯云与华为云（Ubuntu noble）与阿里云（Rocky 主
-  版本号从 `9.3` 取 `9`）写入的仓库文件 URL 指向对应镜像主机，其余字段不变。
+- 说明：TUNA（Ubuntu jammy）、腾讯云与华为云（Ubuntu noble）与阿里云（Rocky/AlmaLinux
+  映射到 `centos` 路径，主版本号从 `9.3`/`9.4` 取 `9`）写入的仓库文件 URL 指向对应镜像
+  主机，其余字段不变。
 
 ## SFT-03
 

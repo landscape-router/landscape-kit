@@ -84,20 +84,25 @@ Alpine 只接受 `--source official`，表示从当前配置的 apk 仓库安装
 
 | 家族 | 软件包管理器 | 安装方式 |
 | --- | --- | --- |
-| Debian、Ubuntu | apt | 写入 GPG key 到 `/etc/apt/keyrings/docker.gpg`、写 `/etc/apt/sources.list.d/docker.list`，`apt-get update` 后安装 `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin` |
-| Fedora、Rocky、AlmaLinux | dnf | 写 `/etc/yum.repos.d/docker-ce.repo`（baseurl 按家族与主版本号生成），安装同套 `docker-ce` 软件包 |
+| Debian、Ubuntu | apt | 原子写入 `0644` GPG key 到 `/etc/apt/keyrings/docker.gpg`（目录 `0755`）、写 `/etc/apt/sources.list.d/docker.list`，以 `DEBIAN_FRONTEND=noninteractive` 执行 `apt-get update` 后安装 `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin` |
+| Fedora、Rocky、AlmaLinux | dnf | 写 `/etc/yum.repos.d/docker-ce.repo`（Fedora 使用 `fedora` 路径，Rocky 与 AlmaLinux 使用 Docker CE 的 `centos` 路径及主版本号），安装同套 `docker-ce` 软件包 |
 | Arch | pacman | 官方仓库直接安装 `docker docker-buildx docker-compose` |
 | Alpine | apk | 当前系统仓库安装 `docker docker-openrc docker-cli-buildx docker-cli-compose`，使用 OpenRC 启用并启动 Docker |
 
 不支持的其他发行版由发行版检测直接报错阻断；缺少 apt 代号或 dnf 主版本
-号、不支持的 CPU 架构（apt 家族）同样报错。
+号、不支持的 CPU 架构（apt 家族）同样报错。若随后的软件包刷新或安装失败、取消，
+本次新建的 `docker.list` 或 `docker-ce.repo` 会被移除，事先已存在的原文件则原子恢复
+为原内容与权限，避免不可用源污染主机的 `apt`/`dnf`。后台捕获模式运行外部命令时关闭
+标准输入（`/dev/null`）并按有界批次并发排空标准输出与错误管道（错误输出保留上限
+64 KiB）；取消安装时先发送 `SIGTERM` 等待包管理器释放锁文件，超时后再发送 `SIGKILL`。
 
-Alpine 安装完成后执行 `rc-update add docker default` 与 `rc-service docker start`，
-随后最多探测 30 次 `docker info`（失败后间隔 500ms），等待 OpenRC 后台启动的 daemon
-就绪；等待支持取消，不把服务启动命令返回视为 daemon 已就绪。
-其他家族通过 `systemctl enable --now docker` 启用并启动服务（找不到 systemctl 时回退
-`service docker start`）。最后以 `docker info` 做最终验证：daemon 未就绪时报
-"服务未运行"错误，安装视为失败。包管理器、OpenRC 启用或启动失败时立即停止，不报告成功。
+安装完成后按当前主机运行的 init 系统启用并启动服务：`systemd` 执行
+`systemctl enable --now docker`，`SysVinit` 执行 `service docker start`，`OpenRC`
+（含 Alpine）执行 `rc-update add docker default` 与 `rc-service docker start`（未识别到
+运行态 init 的容器环境尝试 `systemctl`，缺失时回退 `service docker start`）。随后最多探测
+30 次 `docker info`（失败后间隔 500ms，轮询期间响应取消），等待后台启动的 daemon 就绪；
+超时仍未就绪时报"服务未运行"错误，安装视为失败。包管理器或服务启动命令失败时立即停止，
+不报告成功。
 
 ## 权限与确认
 

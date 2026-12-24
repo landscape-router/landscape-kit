@@ -72,9 +72,7 @@ mirror::pacman::tests
 mirror::apk::tests
 mirror::apk::apply_tests
 mirror::availability::tests
-software::docker::tests::apt_source_file
-software::docker::tests::dnf_repo_file
-software::docker::tests::apt_arch_maps_common_architectures
+software::docker::tests
 software::docker::apk_tests
 service::openrc::tests
 network::network_manager::tests
