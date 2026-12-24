@@ -76,8 +76,9 @@ pub trait HostNetworkAdapter {
 
 `execute_unmanage` 固定执行 收集 → 改写计划 → `backup` → `apply` → `validate`。
 backup 成功后的 apply 错误、validate 错误或 dry-run 非零退出都会自动执行
-`restore_if_unchanged`：仍处于本次编辑结果的文件才会恢复，仍是原始快照的文件跳过，
-检测到其他外部内容或元数据时保留外部修改并返回 `RecoveryFailed`。显式调用
+`restore_if_unchanged`：逐个检查清单中的所有文件，仍处于本次编辑结果的文件全部尽量恢复，
+仍是原始快照的文件跳过；单个文件发生缺失、路径不安全或外部内容/元数据漂移时不中断其余可安全
+恢复的文件，并在全部尝试完成后返回 `RecoveryFailed`。显式调用
 `restore` 仍按 manifest 无条件恢复。工具缺失返回 `Validation::Unavailable`，视为
 warning 性质的成功结果。`FileSet` 为空或计划为空时不创建备份目录。
 
@@ -90,8 +91,8 @@ warning 性质的成功结果。`FileSet` 为空或计划为空时不创建备�
 
 - 主文件 `/etc/network/interfaces`（路径注入，默认即该路径）；
 - 主文件中 `source <glob>` 和 `source-directory <glob>` 指令展开的匹配文件（Debian
-  默认 `source /etc/network/interfaces.d/*`）；source-directory 只收集文件名符合
-  `[A-Za-z0-9_-]+` 的普通文件；
+  默认 `source /etc/network/interfaces.d/*`）；`source-directory` 只收集文件名符合
+  `[A-Za-z0-9_-]+` 的普通文件，跳过普通子目录，同时拒绝符号链接及其他非普通文件；
 - 文件中不包含选中接口 stanza 时视为"该接口不由 ifupdown 管理"：不修改任何文件。
 
 ### 解析规则（ifupdown 0.8 常用语法）
@@ -104,8 +105,8 @@ warning 性质的成功结果。`FileSet` 为空或计划为空时不创建备�
   其后跟随的选项可以缩进，也可以不缩进；下一个标准顶层关键字
   （`iface`、`auto`、`allow-*`、`mapping`、`rename`、`source`、`source-directory`、
   `no-auto-down`、`no-scripts`）结束当前块；空行和注释不结束当前块；
-- 末尾为反斜杠的行会与下一物理行合并；无法结束的续行、未知顶层语句和畸形 stanza
-  返回解析错误，不修改任何文件；
+- 非注释行末尾的反斜杠会与下一物理行合并，注释行（前导空白后以 `#` 开头）末尾的反斜杠不
+  触发续行；无法结束的续行、未知顶层语句和畸形 stanza 返回解析错误，不修改任何文件；
 - 同一接口可同时存在 `inet` 与 `inet6` 块，分别改写；
 - 同一接口在多个文件中（主文件与 interfaces.d）存在重复块：全部改写并全部备份；
 - 无法归类的行、畸形块结构、`source` 展开失败：返回解析错误，不修改任何文件。
@@ -120,8 +121,11 @@ warning 性质的成功结果。`FileSet` 为空或计划为空时不创建备�
    networking.service 或 ifupdown hook 再次处理这些接口；剩余接口和顺序保留。
 
 已处于 `manual`、无 inherits 且无选项的块跳过改写，多次接管幂等；选中接口使用
-`ppp` 方法时拒绝改写。mapping、rename 模式、其他 stanza 的 `inherits`、
-`bridge_ports`/`bond-slaves` 依赖选中接口时拒绝改写。改写与恢复均为独占临时文件 +
+`ppp` 或 `loopback` 方法时拒绝改写。mapping、rename 模式，以及未选中接口通过
+VLAN 子接口名（含多层 `<iface>.<vid>`）、旧式别名（`<iface>:<alias>`）、`inherits`，
+或 `vlan-raw-device`/`bond-master`/`bond-slaves`/`slaves`/`bridge_ports`
+（选项名按 ifupdown 规则大小写不敏感且 `-`/`_` 等价，含 `bridge_ports regex` 及
+VLAN/别名端口名）依赖选中接口时拒绝改写；选中接口列表为空时返回空计划。改写与恢复均为独占临时文件 +
 rename 原子写回，恢复 mode/uid/gid；ACL/xattr 不在当前范围。
 
 ### 备份与恢复格式
@@ -145,7 +149,9 @@ rename 原子写回，恢复 mode/uid/gid；ACL/xattr 不在当前范围。
 
 `restore(manifest)` 先完整读取并验证所有备份，再按 `original` 路径逐字覆盖恢复每个
 文件，覆盖前不要求文件仍处于改写状态（幂等），用于显式回滚/卸载。事务失败使用
-`restore_if_unchanged`，只恢复仍处于本次编辑结果的文件；外部漂移不会被覆盖。
+`restore_if_unchanged`，先校验 manifest 与改写计划一致，再尽量恢复所有仍处于本次编辑结果
+的文件；单个文件缺失、被替换为符号链接或发生外部漂移时保留现场并继续恢复其余未漂移的已改写
+文件，最后返回首个错误。
 恢复后接口是否立即重新配置（如 `systemctl restart networking.service` 重新执行
 `ifup -a`）由调用方决定，本 crate 不执行。
 
@@ -171,7 +177,7 @@ rename 原子写回，恢复 mode/uid/gid；ACL/xattr 不在当前范围。
 
 - `UnreadableFile(path, io)`——读取/写入失败；
 - `UnsupportedSyntax(path, line, reason)`——解析失败；
-- `UnsupportedMethod(path, iface, method)`——`ppp` 等不支持的方法；
+- `UnsupportedMethod(path, iface, method)`——`ppp`、`loopback` 等不支持的方法；
 - `SourceExpansionFailed(path, source)`——`source` 展开失败；
 - `AtomicWriteFailed(path, io)`——tmp/rename 失败；
 - `ValidationFailed(exit, stderr)`——dry-run 校验失败并已成功恢复；
@@ -182,14 +188,16 @@ rename 原子写回，恢复 mode/uid/gid；ACL/xattr 不在当前范围。
 ## 测试策略
 
 - **单元测试**（crate 内，`std::env::temp_dir()` 建临时目录，不新增 dev-dependencies）：
-  - 解析矩阵：注释、空行、缩进/非缩进选项、续行、`auto`/`allow-*`、`mapping`、
-    `rename`、`inherits`、interfaces.d `source`、`source-directory`、重复 stanza、
-    `inet`+`inet6` 双块、损坏文件、畸形块和不安全 shell 展开拒绝；
+  - 解析矩阵：注释（含行尾反斜杠）、空行、缩进/非缩进选项、续行、`auto`/`allow-*`、
+    `mapping`、`rename`、`inherits`、interfaces.d `source`、`source-directory`
+    （跳过普通子目录、拒绝符号链接）、重复 stanza、`inet`+`inet6` 双块、损坏文件、
+    畸形块和不安全 shell 展开拒绝；
   - 改写：`static`/`dhcp`/`manual` 等 method 到 `manual`、删除自动选择项和选项物理
-    行、注释与无关接口逐字节保留、已 manual 的幂等、`ppp`/mapping/rename/bridge/bond
+    行、注释与无关接口逐字节保留、已 manual 的幂等、`ppp`/`loopback`/mapping/rename/
+    VLAN/alias/`vlan-raw-device`/`bond-master`/`slaves`/`bridge_ports regex`/bridge/bond
     拒绝、内容漂移拒绝、mode/uid/gid 保留；
-  - 备份/恢复：逐字一致、私有备份、幂等恢复、guarded rollback 保留外部修改、manifest
-    元数据往返、schema/符号链接拒绝；
+  - 备份/恢复：逐字一致、私有备份、幂等恢复、guarded rollback 保留外部修改并在单文件
+    缺失/符号链接/漂移时继续恢复其余文件、manifest 元数据往返、schema/符号链接拒绝；
   - 原子写回：独占临时文件、旧临时符号链接不跟随、失败路径不留残留。
 - **集成测试**（crate `tests/`）：收集 → 备份 → 改写 → 校验 → 恢复 全流程；
   fixture 提供假 `ifup` 脚本验证校验分支（成功/失败/缺失三种）。

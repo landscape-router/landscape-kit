@@ -57,7 +57,7 @@ pub(crate) fn plan_unmanage(
             if !file_managed.contains(block.iface.as_str()) {
                 continue;
             }
-            if block.method == "ppp" {
+            if matches!(block.method.as_str(), "ppp" | "loopback") {
                 return Err(HostNetError::UnsupportedMethod {
                     path: path.clone(),
                     iface: block.iface.clone(),
@@ -232,9 +232,22 @@ fn reject_selected_dependencies(
     parsed: &parse::ParsedFile,
     selected: &HashSet<&str>,
 ) -> Result<(), HostNetError> {
+    if selected.is_empty() {
+        return Ok(());
+    }
     for block in &parsed.blocks {
         if selected.contains(block.iface.as_str()) {
             continue;
+        }
+        if let Some(parent) = selected_ancestor(&block.iface, selected) {
+            return Err(HostNetError::UnsupportedSyntax {
+                path: path.to_path_buf(),
+                line: block.declaration_lines[0] + 1,
+                reason: format!(
+                    "interface {} depends on selected interface {parent} and cannot be safely left managed",
+                    block.iface
+                ),
+            });
         }
         if let Some(template) = block.inherits.as_deref()
             && selected.contains(template)
@@ -249,33 +262,105 @@ fn reject_selected_dependencies(
             });
         }
         for option in &block.options {
-            if !matches!(
-                option.key.as_str(),
-                "bridge_ports" | "bridge-ports" | "bond-slaves" | "bond_slaves"
-            ) {
-                continue;
-            }
-            for value in &option.values {
-                let pattern =
-                    glob::Pattern::new(value).map_err(|error| HostNetError::UnsupportedSyntax {
-                        path: path.to_path_buf(),
-                        line: option.lines[0] + 1,
-                        reason: format!("invalid {} pattern {value}: {error}", option.key),
-                    })?;
-                if value == "all" || selected.iter().any(|interface| pattern.matches(interface)) {
-                    return Err(HostNetError::UnsupportedSyntax {
-                        path: path.to_path_buf(),
-                        line: option.lines[0] + 1,
-                        reason: format!(
-                            "interface {} depends on a selected interface through {}",
-                            block.iface, option.key
-                        ),
-                    });
+            let normalized_key = normalize_option_key(&option.key);
+            match normalized_key.as_str() {
+                "vlan_raw_device" | "bond_master" => {
+                    if option.values.iter().any(|value| {
+                        selected.contains(value.as_str())
+                            || selected_ancestor(value, selected).is_some()
+                    }) {
+                        return Err(HostNetError::UnsupportedSyntax {
+                            path: path.to_path_buf(),
+                            line: option.lines[0] + 1,
+                            reason: format!(
+                                "interface {} depends on a selected interface through {}",
+                                block.iface, option.key
+                            ),
+                        });
+                    }
                 }
+                "bridge_ports" | "bond_slaves" | "slaves" => {
+                    let is_bridge = normalized_key == "bridge_ports";
+                    if is_bridge && option.values.iter().any(|value| value == "regex") {
+                        return Err(HostNetError::UnsupportedSyntax {
+                            path: path.to_path_buf(),
+                            line: option.lines[0] + 1,
+                            reason: format!(
+                                "interface {} uses regex in {} which cannot be safely evaluated",
+                                block.iface, option.key
+                            ),
+                        });
+                    }
+                    for value in &option.values {
+                        let pattern = glob::Pattern::new(value).map_err(|error| {
+                            HostNetError::UnsupportedSyntax {
+                                path: path.to_path_buf(),
+                                line: option.lines[0] + 1,
+                                reason: format!("invalid {} pattern {value}: {error}", option.key),
+                            }
+                        })?;
+                        if value == "all"
+                            || selected.iter().any(|interface| pattern.matches(interface))
+                            || matches_selected_ancestor(value, selected)
+                        {
+                            return Err(HostNetError::UnsupportedSyntax {
+                                path: path.to_path_buf(),
+                                line: option.lines[0] + 1,
+                                reason: format!(
+                                    "interface {} depends on a selected interface through {}",
+                                    block.iface, option.key
+                                ),
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
     Ok(())
+}
+
+fn normalize_option_key(key: &str) -> String {
+    key.chars()
+        .map(|ch| {
+            if ch == '-' {
+                '_'
+            } else {
+                ch.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+fn selected_ancestor<'a>(name: &'a str, selected: &HashSet<&str>) -> Option<&'a str> {
+    for (index, _) in name.match_indices(['.', ':']) {
+        let parent = &name[..index];
+        let suffix = &name[index + 1..];
+        if !parent.is_empty() && !suffix.is_empty() && selected.contains(parent) {
+            return Some(parent);
+        }
+    }
+    None
+}
+
+fn matches_selected_ancestor(value: &str, selected: &HashSet<&str>) -> bool {
+    for (index, _) in value.match_indices(['.', ':']) {
+        let parent = &value[..index];
+        let suffix = &value[index + 1..];
+        if parent.is_empty() || suffix.is_empty() {
+            continue;
+        }
+        if selected.contains(parent) {
+            return true;
+        }
+        if let Ok(pattern) = glob::Pattern::new(parent)
+            && selected.iter().any(|interface| pattern.matches(interface))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn selection_pattern_matches(pattern: &str, interface: &str) -> Result<bool, String> {
@@ -599,6 +684,38 @@ mod tests {
     }
 
     #[test]
+    fn loopback_method_is_rejected() {
+        let dir = temp_dir("loopback");
+        let path = dir.join("interfaces");
+        std::fs::write(&path, b"auto lo\niface lo inet loopback\n").unwrap();
+        let error =
+            plan_unmanage(&file_set_for(std::slice::from_ref(&path)), &["lo".into()]).unwrap_err();
+        assert!(matches!(
+            error,
+            HostNetError::UnsupportedMethod { ref iface, ref method, .. }
+                if iface == "lo" && method == "loopback"
+        ));
+    }
+
+    #[test]
+    fn comment_ending_with_backslash_does_not_hide_selected_interface() {
+        let dir = temp_dir("comment-backslash");
+        let path = dir.join("interfaces");
+        std::fs::write(
+            &path,
+            b"# note \\\nauto eth0\niface eth0 inet dhcp\n    hostname router\n# eof \\\n",
+        )
+        .unwrap();
+        let plan =
+            plan_unmanage(&file_set_for(std::slice::from_ref(&path)), &["eth0".into()]).unwrap();
+        assert_eq!(plan.edits.len(), 1);
+        assert_eq!(
+            plan.edits[0].content,
+            "# note \\\niface eth0 inet manual\n# eof \\\n"
+        );
+    }
+
+    #[test]
     fn already_manual_without_options_produces_no_edit() {
         let dir = temp_dir("idempotent");
         let path = dir.join("interfaces");
@@ -675,31 +792,194 @@ mod tests {
 
     #[test]
     fn selection_patterns_mappings_renames_and_dependencies_are_rejected() {
-        for (name, content) in [
-            ("selection-pattern", "auto /eth*\niface eth0 inet dhcp\n"),
+        for (name, content, selected) in [
+            (
+                "selection-pattern",
+                "auto /eth*\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
             (
                 "mapping",
                 "mapping eth*\n    script /bin/map\niface eth0 inet dhcp\n",
+                "eth0",
             ),
-            ("rename", "rename eth*=lan\niface eth0 inet dhcp\n"),
-            ("rename-pattern", "rename /eth*=lan\niface eth0 inet dhcp\n"),
+            ("rename", "rename eth*=lan\niface eth0 inet dhcp\n", "eth0"),
+            (
+                "rename-pattern",
+                "rename /eth*=lan\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
             (
                 "bridge",
                 "iface br0 inet manual\n    bridge_ports eth0\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
+            (
+                "bridge-vlan-port",
+                "iface br0 inet manual\n    bridge_ports eth0.100\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
+            (
+                "bridge-qinq-port-parent",
+                "iface br0 inet manual\n    bridge_ports eth0.100.200\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
+            (
+                "bridge-qinq-port-outer-vlan",
+                "iface br0 inet manual\n    bridge_ports eth0.100.200\niface eth0.100 inet dhcp\n",
+                "eth0.100",
+            ),
+            (
+                "bridge-mixed-case",
+                "iface br0 inet manual\n    Bridge-Ports eth0\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
+            (
+                "bridge-regex",
+                "iface br0 inet manual\n    bridge_ports regex eth.* noregex\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
+            (
+                "bridge-hyphen-regex",
+                "iface br0 inet manual\n    bridge-ports regex (eth|enp).*\niface eth0 inet dhcp\n",
+                "eth0",
             ),
             (
                 "bond",
                 "iface bond0 inet manual\n    bond-slaves eth0\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
+            (
+                "bond-slaves-alias",
+                "iface bond0 inet manual\n    slaves eth0\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
+            (
+                "bond-slaves-alias-upper",
+                "iface bond0 inet manual\n    SLAVES eth0\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
+            (
+                "bond-slaves-alias-all",
+                "iface bond0 inet manual\n    slaves all\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
+            (
+                "bond-slaves-alias-glob",
+                "iface bond0 inet manual\n    slaves eth*\niface eth0 inet dhcp\n",
+                "eth0",
+            ),
+            (
+                "bond-master",
+                "iface bond0 inet dhcp\niface eth1 inet manual\n    bond-master bond0\n",
+                "bond0",
+            ),
+            (
+                "bond-master-upper",
+                "iface bond0 inet dhcp\niface eth1 inet manual\n    BOND-MASTER bond0\n",
+                "bond0",
+            ),
+            (
+                "bond-master-underscore",
+                "iface bond0 inet dhcp\niface eth1 inet manual\n    bond_master bond0\n",
+                "bond0",
+            ),
+            (
+                "vlan-dot",
+                "iface eth0 inet dhcp\niface eth0.100 inet static\n    address 192.0.2.1/24\n",
+                "eth0",
+            ),
+            (
+                "vlan-qinq-outer-selected",
+                "iface eth0.100 inet dhcp\niface eth0.100.200 inet static\n    address 192.0.2.1/24\n",
+                "eth0.100",
+            ),
+            (
+                "alias-colon",
+                "iface eth0 inet dhcp\niface eth0:0 inet static\n    address 192.0.2.1/24\n",
+                "eth0",
+            ),
+            (
+                "vlan-alias-outer-selected",
+                "iface eth0.100 inet dhcp\niface eth0.100:0 inet static\n    address 192.0.2.1/24\n",
+                "eth0.100",
+            ),
+            (
+                "vlan-raw-device",
+                "iface eth0 inet dhcp\niface vlan100 inet static\n    vlan-raw-device eth0\n",
+                "eth0",
+            ),
+            (
+                "vlan-raw-device-mixed-case",
+                "iface eth0 inet dhcp\niface vlan100 inet static\n    Vlan-Raw-Device eth0\n",
+                "eth0",
+            ),
+            (
+                "vlan-raw-device-underscore",
+                "iface eth0 inet dhcp\niface vlan100 inet static\n    vlan_raw_device eth0\n",
+                "eth0",
+            ),
+            (
+                "vlan-raw-device-qinq-parent",
+                "iface eth0 inet dhcp\niface vlan200 inet static\n    vlan-raw-device eth0.100\n",
+                "eth0",
             ),
         ] {
             let dir = temp_dir(name);
             let path = dir.join("interfaces");
             std::fs::write(&path, content).unwrap();
-            assert!(matches!(
-                plan_unmanage(&file_set_for(std::slice::from_ref(&path)), &["eth0".into()]),
-                Err(HostNetError::UnsupportedSyntax { .. })
-            ));
+            assert!(
+                matches!(
+                    plan_unmanage(
+                        &file_set_for(std::slice::from_ref(&path)),
+                        &[selected.into()]
+                    ),
+                    Err(HostNetError::UnsupportedSyntax { .. })
+                ),
+                "expected UnsupportedSyntax for case {name}"
+            );
         }
+    }
+
+    #[test]
+    fn unrelated_vlans_aliases_bridges_and_bonds_are_allowed() {
+        let dir = temp_dir("unrelated-deps");
+        let path = dir.join("interfaces");
+        std::fs::write(
+            &path,
+            b"auto eth0\niface eth0 inet dhcp\niface eth1.100 inet static\n    address 192.0.2.1/24\niface eth1:0 inet static\n    address 192.0.2.2/24\niface vlan200 inet static\n    vlan-raw-device eth1\niface br0 inet manual\n    bridge_ports none\niface br1 inet manual\n    bridge_ports eth1 eth1.100\niface bond0 inet manual\n    slaves eth1\niface eth2 inet manual\n    bond-master bond0\n",
+        )
+        .unwrap();
+        let plan =
+            plan_unmanage(&file_set_for(std::slice::from_ref(&path)), &["eth0".into()]).unwrap();
+        assert_eq!(plan.edits.len(), 1);
+        assert!(
+            plan.edits[0]
+                .content
+                .starts_with("iface eth0 inet manual\n")
+        );
+        assert!(plan.edits[0].content.contains("iface eth1.100 inet static"));
+        assert!(plan.edits[0].content.contains("iface eth1:0 inet static"));
+        assert!(plan.edits[0].content.contains("bridge_ports none"));
+        assert!(plan.edits[0].content.contains("bridge_ports eth1 eth1.100"));
+    }
+
+    #[test]
+    fn empty_selection_allows_bridge_ports_regex() {
+        let dir = temp_dir("empty-selection-bridge-regex");
+        let path = dir.join("interfaces");
+        std::fs::write(
+            &path,
+            b"iface br0 inet manual\n    bridge_ports regex eth.*\niface eth0 inet dhcp\n",
+        )
+        .unwrap();
+        let plan = plan_unmanage(&file_set_for(std::slice::from_ref(&path)), &[]).unwrap();
+        assert!(plan.edits.is_empty());
+
+        assert!(matches!(
+            plan_unmanage(&file_set_for(std::slice::from_ref(&path)), &["eth0".into()]),
+            Err(HostNetError::UnsupportedSyntax { .. })
+        ));
     }
 
     #[test]
@@ -733,6 +1013,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"iface eth0 inet dhcp\n");
 
         std::fs::write(&path, original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let plan =
             plan_unmanage(&file_set_for(std::slice::from_ref(&path)), &["eth0".into()]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();

@@ -326,3 +326,33 @@ fn atomic_rewrite_preserves_mode_under_restrictive_umask() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn comment_ending_with_backslash_unmanages_following_interface() {
+    let dir = temp_dir("comment-backslash");
+    let interfaces = dir.join("interfaces");
+    let original = b"# backup path C:\\\nauto eth0\niface eth0 inet dhcp\n    # note \\\n    hostname router\n# eof \\\n";
+    std::fs::write(&interfaces, original).unwrap();
+
+    let adapter = IfupdownAdapter::new();
+    let tools = ToolPaths {
+        ifup: Some(fake_ifup(&dir, 0)),
+    };
+    let outcome = adapter
+        .execute_unmanage(
+            &FileSources::new(interfaces.clone()),
+            &["eth0".into()],
+            &dir.join("backup"),
+            &tools,
+        )
+        .unwrap();
+    assert_eq!(outcome.edited, vec![interfaces.clone()]);
+    assert_eq!(outcome.validation, Validation::Clean);
+    assert_eq!(
+        std::fs::read_to_string(&interfaces).unwrap(),
+        "# backup path C:\\\niface eth0 inet manual\n    # note \\\n# eof \\\n"
+    );
+
+    adapter.restore(&outcome.manifest.unwrap()).unwrap();
+    assert_eq!(std::fs::read(&interfaces).unwrap(), original);
+}
