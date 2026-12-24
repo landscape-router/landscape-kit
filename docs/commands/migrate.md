@@ -25,9 +25,16 @@ lkit migrate --from <CONFIG_DIR> [--install-dir <PATH>]
 
 1. 校验目标根、源实例和导出版本，创建并关联迁移事务。
 2. 创建完整迁移 `.lkb`，包含导出配置、运行二进制和现场 static 内容，验证备份后继续。
-3. 停止旧实例。systemd unit 的原件及运行／开机状态在修改前持久化，随后停止、禁用并
-   解除旧注册冲突。旧实例为前台进程时，操作提示 PID，等待用户从另一会话手工停止；
-   只有验证原进程退出才继续，等待期限沿用启动检查超时，超时失败并保留备份。
+3. 停止旧实例。启用状态为 `linked`、`linked-runtime` 或 `alias`、在
+   `/etc/systemd/system` 下为符号链接或非普通文件、与 `landscape-router.service`
+   同名但原件不位于 `/etc/systemd/system/landscape-router.service`、或受管注册路径
+   `/etc/systemd/system/landscape-router.service` 已被非本次接管的条目占用时，均在
+   修改前直接拒绝；用户须手工停止并解除或清理冲突的 systemd 条目，再手工启动旧
+   Landscape 实例以提供配置导出 API 后重新执行 `lkit migrate`。其余旧 systemd unit
+   在修改前持久化原件摘要及运行／开机状态，停止并禁用后，位于 `/etc/systemd/system`
+   的普通文件原件移入事务目录（跨文件系统时经目标目录同级临时文件原子落盘），其他位置
+   的 unit 执行 `mask`。旧实例为前台进程时，操作提示 PID，等待用户从另一会话手工停
+   止；只有验证原进程退出才继续，等待期限沿用启动检查超时，超时失败并保留备份。
 4. 从备份重建目标 release 和新 data，写入初始化配置，注册并启动受管 Landscape。
 5. 完成启动与稳定健康检查，写入包含本次事务 ID 的安装状态并提交事务。
 

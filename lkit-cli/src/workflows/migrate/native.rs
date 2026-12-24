@@ -59,8 +59,16 @@ pub(super) fn identity(
     let unit = units.into_iter().next();
     let unit_sha256 = unit
         .as_ref()
-        .map(|name| hash_file(Path::new(&systemd::fragment_path(systemd, name)?)).map(|v| v.0))
+        .map(|name| {
+            let (_, fragment) = legacy::validate_legacy_unit_eligible(systemd, name)?;
+            hash_file(&fragment).map(|v| v.0)
+        })
         .transpose()?;
+    legacy::validate_managed_slot_available(
+        &systemd.system_unit_dir,
+        systemd.service_name(ManagedService::LandscapeRouter),
+        unit.as_deref(),
+    )?;
     Ok(SourceIdentity {
         source: source.to_path_buf(),
         device: metadata.dev(),
