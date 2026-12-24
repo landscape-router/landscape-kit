@@ -764,21 +764,30 @@ pub(crate) fn find_units_serving_config_dir(
     systemd: &Systemd,
     config_dir: &Path,
 ) -> Result<Vec<String>, InstallError> {
-    let config_dir = config_dir.canonicalize().map_err(InstallError::Io)?;
     let mut dirs = vec![systemd.system_unit_dir.clone()];
     for dir in [
         "/etc/systemd/system",
-        "/usr/lib/systemd/system",
         "/run/systemd/system",
+        "/usr/local/lib/systemd/system",
+        "/usr/lib/systemd/system",
     ] {
         let path = PathBuf::from(dir);
         if !dirs.contains(&path) {
             dirs.push(path);
         }
     }
+    find_units_serving_config_dir_in(&dirs, config_dir)
+}
+
+pub(crate) fn find_units_serving_config_dir_in(
+    dirs: &[PathBuf],
+    config_dir: &Path,
+) -> Result<Vec<String>, InstallError> {
+    let config_dir = config_dir.canonicalize().map_err(InstallError::Io)?;
+    let mut seen = std::collections::HashSet::new();
     let mut found = Vec::new();
     for dir in dirs {
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(_) => continue,
         };
@@ -787,7 +796,20 @@ pub(crate) fn find_units_serving_config_dir(
             if !name.ends_with(".service") {
                 continue;
             }
-            let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            let entry_path = entry.path();
+            let Ok(link_meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if link_meta.is_dir() {
+                continue;
+            }
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if !std::fs::metadata(&entry_path).is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&entry_path) else {
                 continue;
             };
             let Ok(entries) = parse_unit(&content) else {

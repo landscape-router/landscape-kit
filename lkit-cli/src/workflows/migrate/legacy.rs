@@ -1,11 +1,11 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::super::health::DocsProbe;
 use super::super::manager::{ManagedService, ServiceManager};
 use super::super::plan::InstallError;
 use super::super::root::InstallRoot;
 use super::super::systemd::{self, Availability, Systemd};
-use super::super::transaction::{LegacyUnitBefore, TransactionFile};
+use super::super::transaction::{HostServiceBefore, LegacyUnitBefore, TransactionFile};
 use super::MigrateOptions;
 use super::rollback::move_file;
 use crate::deployment::layout;
@@ -73,7 +73,7 @@ pub(super) fn resolve_legacy_units(
 /// 路径上(旧安装器写入 `/etc/systemd/system` 的形态),systemd 注册的所有权
 /// 保护会拒绝覆盖。实例识别已确认该 unit 属于旧部署,先 stop+disable+移入
 /// 事务目录,使受管注册按「未注册」接管;失败回滚由 [`restore_legacy_unit`]
-/// 放回原件。符号链接、其他 unit 名或无关文件一律不处理。
+/// 放回原件。符号链接、非普通文件、其他 unit 名或无关文件一律不处理。
 pub(crate) fn preempt_registration_conflict(
     root: &InstallRoot,
     transaction: &TransactionFile,
@@ -93,7 +93,7 @@ pub(crate) fn preempt_registration_conflict(
         return Ok(None);
     }
     let is_plain_file = std::fs::symlink_metadata(&managed_path)
-        .map(|metadata| !metadata.file_type().is_symlink())
+        .map(|metadata| metadata.file_type().is_file() && !metadata.file_type().is_symlink())
         .unwrap_or(false);
     if !is_plain_file {
         return Ok(None);
@@ -101,22 +101,127 @@ pub(crate) fn preempt_registration_conflict(
     Ok(Some(stop_legacy_unit(root, transaction, systemd, unit)?))
 }
 
-/// 停止并注销单个旧 unit。原件位于 `/etc/systemd/system` 时把 unit 文件原子移入
-/// 事务目录(否则 `mask` 会占用该路径,与受管 `landscape-router.service` 注册冲突,
-/// 且 systemd 对 `/etc` 下的原件拒绝 mask);其他位置的 unit 走 `stop + disable + mask`。
-pub(crate) fn stop_legacy_unit(
-    _root: &InstallRoot,
-    transaction: &TransactionFile,
+/// 校验旧 systemd unit 是否可由 `lkit migrate` 安全接管与回滚,返回其安装前状态与原件路径。
+///
+/// 拒绝以下无法无损回滚或与受管注册冲突的形态:
+/// - 未安装,或启用状态为 `linked`、`linked-runtime`、`alias`;
+/// - `system_unit_dir/<unit>` 存在但为符号链接或非普通文件(含指向外部原件的 alias 链接);
+/// - 与受管 `landscape-router.service` 同名但原件位于 `system_unit_dir` 之外(避免 `mask`
+///   占用受管注册路径);
+/// - 原件位于 `system_unit_dir` 内但不是磁盘上的普通文件。
+pub(crate) fn validate_legacy_unit_eligible(
     systemd: &Systemd,
     unit: &str,
-) -> Result<LegacyUnitBefore, InstallError> {
+) -> Result<(HostServiceBefore, PathBuf), InstallError> {
     let before = systemd::inspect_host_service(systemd, unit)?;
     if !before.installed {
         return Err(InstallError::ParameterUsage(format!(
             "unit {unit} is not installed"
         )));
     }
-    let fragment = Path::new(&systemd::fragment_path(systemd, unit)?).to_path_buf();
+    let fragment = PathBuf::from(systemd::fragment_path(systemd, unit)?);
+    let managed_unit = systemd.service_name(ManagedService::LandscapeRouter);
+    validate_legacy_unit_facts(
+        unit,
+        managed_unit,
+        &systemd.system_unit_dir,
+        &before.enable_state,
+        &fragment,
+    )?;
+    Ok((before, fragment))
+}
+
+pub(crate) fn validate_legacy_unit_facts(
+    unit: &str,
+    managed_unit_name: &str,
+    system_unit_dir: &Path,
+    enable_state: &str,
+    fragment: &Path,
+) -> Result<(), InstallError> {
+    if matches!(enable_state, "linked" | "linked-runtime" | "alias") {
+        return Err(InstallError::ParameterUsage(format!(
+            "legacy unit {unit} has unsupported enable state {enable_state}; stop and unlink or disable it manually, restart the source instance, and retry"
+        )));
+    }
+    let named_path = system_unit_dir.join(unit);
+    match std::fs::symlink_metadata(&named_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
+            return Err(InstallError::ParameterUsage(format!(
+                "legacy unit entry at {} is not a regular file; stop and unlink or remove it manually, restart the source instance, and retry",
+                named_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(InstallError::Io(error)),
+    }
+    if unit == managed_unit_name && fragment != named_path {
+        return Err(InstallError::ParameterUsage(format!(
+            "legacy unit {unit} at {} conflicts with the managed unit name outside {}; stop and remove or rename it manually, restart the source instance, and retry",
+            fragment.display(),
+            system_unit_dir.display()
+        )));
+    }
+    if fragment.starts_with(system_unit_dir) {
+        match std::fs::symlink_metadata(fragment) {
+            Ok(metadata)
+                if !metadata.file_type().is_symlink() && metadata.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(InstallError::ParameterUsage(format!(
+                    "legacy unit {unit} at {} is not a regular file; stop and unlink or remove it manually, restart the source instance, and retry",
+                    fragment.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(InstallError::ParameterUsage(format!(
+                    "legacy unit {unit} at {} does not exist on disk; stop it and run `systemctl daemon-reload`, restart the source instance, and retry",
+                    fragment.display()
+                )));
+            }
+            Err(error) => return Err(InstallError::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+/// 校验受管注册槽位 `system_unit_dir/<managed_unit_name>` 在进入 `Stopping` 前可用:
+/// 仅允许槽位不存在,或当前已识别的旧部署 unit 正是位于该槽位的普通文件(将由
+/// [`preempt_registration_conflict`] 移入事务目录);若被 `mask` 链接(`-> /dev/null`)、
+/// 其他符号链接、非普通文件或无关普通文件占用,在进入切换阶段前直接拒绝。
+pub(crate) fn validate_managed_slot_available(
+    system_unit_dir: &Path,
+    managed_unit_name: &str,
+    discovered_unit: Option<&str>,
+) -> Result<(), InstallError> {
+    let slot = system_unit_dir.join(managed_unit_name);
+    match std::fs::symlink_metadata(&slot) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(InstallError::Io(error)),
+        Ok(metadata)
+            if discovered_unit == Some(managed_unit_name)
+                && metadata.file_type().is_file()
+                && !metadata.file_type().is_symlink() =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(InstallError::ParameterUsage(format!(
+            "managed unit path {} is already occupied by an unrelated or non-regular entry; unmask or remove it manually before migrating",
+            slot.display()
+        ))),
+    }
+}
+
+/// 停止并注销单个旧 unit。不满足 [`validate_legacy_unit_eligible`] 的旧 unit 在持久化
+/// 或修改前直接拒绝。原件为 `/etc/systemd/system` 下的普通文件时原子移入事务目录
+/// (否则 `mask` 会占用该路径,与受管 `landscape-router.service` 注册冲突,且 systemd 对
+/// `/etc` 下的原件拒绝 mask);其他位置的 unit 走 `stop + disable + mask`。
+pub(crate) fn stop_legacy_unit(
+    _root: &InstallRoot,
+    transaction: &TransactionFile,
+    systemd: &Systemd,
+    unit: &str,
+) -> Result<LegacyUnitBefore, InstallError> {
+    let (before, fragment) = validate_legacy_unit_eligible(systemd, unit)?;
     let file_moved = fragment.starts_with(&systemd.system_unit_dir);
 
     let saved = LegacyUnitBefore {
@@ -162,10 +267,7 @@ pub(crate) fn stop_legacy_unit(
 }
 
 fn is_enabled_state(enable_state: &str) -> bool {
-    matches!(
-        enable_state,
-        "enabled" | "enabled-runtime" | "linked" | "linked-runtime" | "alias"
-    )
+    matches!(enable_state, "enabled" | "enabled-runtime")
 }
 
 /// 前台实例停止确认。非交互模式由 `--yes` 覆盖,不再二次确认。
