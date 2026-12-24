@@ -223,7 +223,10 @@ Landscape 脚本通过 `use lkit.service` 与 `after lkit.service` 声明对 dae
 
 网络接管通过 `service::host_network` 调用各后端的服务状态与恢复操作。systemd 保存
 原 enable/mask 状态；OpenRC 保存各 runlevel 链接；SysVinit 保存 S/K 链接名称、顺序
-及目标。恢复按原运行状态启动或停止服务。
+及目标。恢复按原运行状态启动或停止服务。OpenRC 与 SysVinit 注销受管服务时，先校验
+所有匹配 runlevel／`rc?.d` 启动链接均指向本注册链接或定义原件（包括定义原件已缺失的
+恢复重试现场），通过后再移除启动链接与 `/etc/init.d/<name>`；任一启动链接指向外部目标
+时整体拒绝且不删除任何链接。
 
 三个后端渲染的 Landscape 启动入口均执行 `/usr/local/bin/lkit network startup-check`。
 服务启动检查与 daemon 进程存活依赖分开：已确认的 Landscape 不因 daemon 重启而停服。

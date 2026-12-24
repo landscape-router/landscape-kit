@@ -181,10 +181,11 @@
 - 测试层：Rust 单元、CLI fixture E2E
 - 状态：`已覆盖`
 - 证据：[操作队列](../../../../lkit-cli/src/daemon_operations/tests.rs)、[安装快照](../../../../lkit-cli/src/workflows/install/native.rs)、[首次安装 fixture](../../../../lkit-cli/tests/install_fixture_e2e/install.rs)
-- 说明：验证安装根安全、目录权限及缓存快照、损坏快照拒绝恢复、下载取消仅清理暂存、
+- 说明：验证安装根安全、目录权限及缓存快照、损坏快照拒绝恢复、OpenRC／SysVinit
+  首次安装注册与启用后的回滚清理及宿主网络／DNS 恢复、下载取消仅清理暂存、
   密码文件清理、前端断开后继续执行。CI 在激活、安装状态写入、提交结果写入前及
   网络确认窗口中强杀 daemon，检查原操作 ID、回滚前数据和最终事务结果。
-- 缺口：原生首次安装的真实 TUI 端到端和 OpenRC／SysVinit 故障注入尚未单独覆盖。
+- 缺口：原生首次安装的真实 TUI 端到端和 OpenRC／SysVinit 进程级 daemon 故障注入尚未单独覆盖。
 
 - 说明：release 发布前／发布后与服务启动前的强杀，以及返回错误的恢复验证见[故障矩阵](../../reliability.md#事务故障矩阵)。
 
