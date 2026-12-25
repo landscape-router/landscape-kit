@@ -31,6 +31,8 @@ lkit [--non-interactive] reinit
 
 不接受的参数:`--version`、`--repository`、`--force`、`--takeover-network`。
 reinit 不下载任何资产,版本固定为当前活动版本,release 与静态资产保持逐字节不变。
+非官方 `custom` 与 `drifted` 状态不阻断 reinit（保护备份按运行进程与磁盘一致性规则
+如实快照并标注 `backend` 身份）。
 
 ## 语义
 

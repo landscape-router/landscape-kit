@@ -187,10 +187,13 @@ Schema v1：
 | 字段 | 类型 | 规则 |
 | --- | --- | --- |
 | `url` | string | 必填，相对或绝对安全 URL |
-| `sha256` | string | 必填，64 个小写十六进制字符 |
+| `sha256` | string | 必填，64 个小写十六进制字符（描述传输对象，对 `.zst` 为压缩后哈希） |
 | `size` | integer | 必填，取值范围为 `1..=u64::MAX`，单位为字节 |
+| `sha256_decompressed` | string | 后端压缩资产可选，64 个小写十六进制字符，描述解压落盘形态的原始二进制 SHA-256；供受信官方镜像直接对照后端合法性（见[后端合法性与官方对照](deployment/backend-legality.md)） |
 
-JSON 数值必须能无损转换为 `u64` 正整数。实际下载大小或 SHA-256 不一致时立即失败。
+JSON 数值必须能无损转换为 `u64` 正整数。实际下载大小或 SHA-256 不一致时立即失败；
+声明了 `sha256_decompressed` 时，解压后落盘二进制的 SHA-256 必须与其精确一致。
+`--repository` 仅决定部署来源，自定义第三方仓库的 manifest 不自动授予 `official` 身份。
 
 ### URL 解析与安全
 
@@ -292,25 +295,31 @@ manifest 中的 `size` 和 `sha256` 描述压缩后的 `.zst` 对象。
 5. `static.zip` 可解压并包含预期静态目录；
 6. 压缩包不存在绝对路径、`..` 穿越、设备文件或逃逸链接。
 
-`static.zip` v1 内部结构固定为单一顶层目录 `static/`：
+`static.zip` 官方发布包内部结构固定为单一顶层目录 `static/`（第三方前端源同时兼容扁平
+根目录 `index.html` 布局，见[前端开发规范](frontend/developer.md#包格式)）：
 
 ```text
 static/
 ├── index.html
-├── assets/
-└── 可选的 scalar/ 等普通静态内容
+├── docs/             # Web UI 内置 API 文档入口
+└── assets/
 ```
 
-ZIP 的所有有效条目必须位于 `static/` 前缀下。去掉该前缀后解压到事务临时目录，最终原子移动为 `releases/<version>/static/`。只允许目录和普通文件；解压总字节数不得超过压缩资产声明大小的 `20` 倍和 `1 GiB` 中较小者。
+ZIP 解压前必须扫描全部原始中央目录记录，拒绝精确重复或规范化后冲突的文件名；只允许
+目录和普通文件，拒绝绝对路径、`..` 穿越、`\` 分隔符、设备文件与符号链接；解压总字节数
+不得超过压缩资产声明大小的 `20` 倍和 `1 GiB` 中较小者。
 
 下载、校验或解压失败不得停止当前服务、修改 `current` 或更新成功状态。
 
 目标版本目录已存在时：
 
 - 目录必须位于本 landscape 安装根目录内且不是符号链接；
-- 解压后的后端必须与 manifest 描述的可信压缩资产对应，并通过架构和可执行格式检查；
-- `static/` 必须是普通目录并至少包含普通文件 `index.html`；
-- 满足规则时可复用现有目录；
+- 后端缓存复用必须验证目标二进制的**落盘形态身份**（与官方原始摘要或 manifest 的
+  `sha256_decompressed` 一致，并通过架构与 ELF 检查）；HTTP 源缺少 `sha256_decompressed`
+  时不得仅凭压缩包摘要直接复用缓存，应重新下载并校验解压产物；
+- 后端缓存复用与前端静态目录生成独立处理：选择官方前端时，必须确认 `static/` 来自
+  已验证的官方 `static.zip`（若无法证明，则从官方 `static.zip` 重新解压），禁止缓存
+  复用复活旧第三方前端页面；
 - 不可信或残缺目录立即阻断，v1 不自动删除、隔离或覆盖。
 
 ## 静态页面策略
@@ -332,18 +341,19 @@ ZIP 的所有有效条目必须位于 `static/` 前缀下。去掉该前缀后�
 ## 自定义前端源
 
 `config.toml` 的 `[frontend]` 段登记多个前端源并选择激活项（schema 见
-[配置文件](deployment/config.md)）。前端源与后端发布仓库同协议，但只提供 static
-资产（不要求 webserver 二进制）：
+[配置文件](deployment/config.md#自定义前端frontend)），用户也可通过
+[`lkit frontend`](commands/frontend.md) 一步应用第三方前端或本地静态构建。前端源与
+后端发布仓库相互解耦，只提供静态资产（不要求 webserver 二进制）：
 
-- **GitHub 形式**：源位置 `owner/repo`；解析 `/releases/latest`（作者始终维护
-  latest 为最新发布），release 携带 `static.zip` + `SHASUM256sum.txt`，按清单
-  校验下载物；
+- **GitHub 形式**：支持 `owner/repo`、`https://github.com/<owner>/<repo>` 与
+  `/releases/tag/<tag>`，支持显式 `prerelease` 与 `asset` 选择；资产优先匹配
+  `static.zip`（唯一上传 `.zip` 兜底），校验优先 `SHASUM256sum.txt`、清单缺失时回退
+  GitHub Release API 原生资产 `digest`（两者冲突时拒绝）；
 - **HTTP 形式**：源位置为 protocol v1 base URL；解析 `repository.json` →
-  `channels/stable.json` → `releases/<version>/manifest.json`（`webserver` 空
-  对象，只声明 `assets.static`），按 `assets.static` 的 sha256 + size 校验下载。
+  `channels/stable.json` → `releases/<version>/manifest.json`（`webserver` 空对象，
+  只声明 `assets.static`），按 `assets.static` 的 `sha256` + `size` 校验下载。
 
-前端源解析前端自身的 latest/stable，不与后端版本号匹配；源不可达或元数据非法时，
-需要前端源的命令阻断并提示逃生路径。完整协议、包格式与运行时契约见
+完整协议、双布局 ZIP 规范、兼容范围预警与运行时契约见
 [前端开发规范](frontend/developer.md)。
 
 ## 第三方仓库发布流程

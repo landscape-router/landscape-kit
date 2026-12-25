@@ -306,3 +306,30 @@
 - 状态：`已覆盖`
 - 证据：[控制台备份测试](../../../../lkit-cli/src/console/tests/backup.rs)、[备份面板](../../../../lkit-cli/src/console/backup/mod.rs)、[交互规范](../../../interaction/console.md)
 - 说明：有效的其他架构备份完整性校验通过，但恢复资格失败，不显示损坏弹框或提交恢复。恢复确认默认要求保护备份；B 显式选择失败时继续，选择同时绑定到操作请求和确认上下文，关闭后重新打开恢复确认会复位。确认层解释当前配置快照缺失和恢复后的网络确认要求。
+
+## BKP-14
+
+**非官方与漂移现场如实快照并标注 `backend` 身份**
+
+- 测试层：单元、workflow、CLI
+- 状态：`待补充`
+- 证据：[`.lkb` 备份与回滚](../../../backup/lkb-and-rollback.md#backupmetadata-schema-v1)、[`lkit backup`](../../../commands/backup.md)
+- 说明：`custom` 与 `drifted` 状态下手工 `backup create` 正常打包并写入 `backend` 对象（含 `binary_sha256`、`official_sha256`、`drifted_at_backup`、`original_anchor_sha256`）；`backup list` 与控制台展示 `official` / `custom` / `drifted` / `legacy` 状态。
+
+## RST-19
+
+**外部 `.lkb` 与历史 `legacy` 备份恢复不自动授予 `official`**
+
+- 测试层：单元、workflow
+- 状态：`待补充`
+- 证据：[`lkit restore`](../../../commands/restore.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md#与-lkb-备份及历史状态的兼容规则)
+- 说明：恢复历史无 `backend` 对象或外部 `.lkb` 时交叉校验 `binary_sha256`，提交的 `official_verification` 记为 `unverified`，绝不凭外部 metadata 声明自动授予 `official`；恢复漂移备份前要求显式确认执行风险。
+
+## RST-20
+
+**无已提交安装空机从 `.lkb` 执行首次克隆部署与网络确认**
+
+- 测试层：workflow、daemon、e2e fixture
+- 状态：`待补充`
+- 证据：[`lkit restore` 空机首次克隆部署](../../../commands/restore.md#空机首次克隆部署)
+- 说明：空机 `restore --file <BACKUP.lkb>` 创建以备份为输入的首次安装事务（不伪造旧 state）；残留数据/冲突服务/无 daemon/无法验证接口映射时阻断；保存目标机原宿主网络现场并强制进入 `lkit network confirm` 窗口，确认前重启或超时在 systemd/OpenRC/SysVinit 下确定回滚。

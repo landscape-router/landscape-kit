@@ -130,3 +130,12 @@ CLI 级 E2E 使用 landscape fixture 作为运行中的旧实例、fake systemct
 迁移 fixture 的准备等待预算包含前端源身份校验、daemon 复核与完整二进制备份，
 与生产源进程停止期限分开。运行在普通 CI 用户下的原生成功场景使用隔离 runtime，
 不因缺少 root 跳过；检查点等待失败输出持久化操作记录以区分执行失败与准备超时。
+
+## MIG-13
+
+**迁移提交前尽力官方对照与 `auto_probe` / `--no-probe` 控制**
+
+- 测试层：单元、workflow
+- 状态：`待补充`
+- 证据：[`lkit migrate`](../../../commands/migrate.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md)
+- 说明：收编手工运行实例提交前按 `auto_probe` 尽力对照受信官方源，一致提交为 `official`，不一致提交为 `custom (mismatch)`，离线或 `--no-probe` 提交为 `custom (unverified)`。

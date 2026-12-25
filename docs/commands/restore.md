@@ -1,12 +1,17 @@
 # `lkit restore`
 
-`restore` 在一个已经存在且状态有效的安装内恢复指定 `.lkb`。它不下载仓库资产，也不受
-`switch` 的“只允许升级到更高版本”限制；目标版本由备份 metadata 决定，可以与当前版本
-相同、较低或较高。
+`restore` 支持两种模式：在已有有效安装内恢复指定 `.lkb`（不限版本方向，允许同版本、
+降级或升级），或在无已提交安装的空机上从外部 `.lkb` 执行首次克隆部署。两种模式均不
+下载仓库资产，目标版本由备份 metadata 决定。
 
 ```text
+# 已有安装恢复
 lkit restore (--backup <ID> | --file <PATH>)
              [--allow-no-backup] [--yes]
+
+# 空机首次克隆部署（无已提交安装状态时）
+lkit restore --file <PATH> [--install-dir <PATH>]
+             [--accept-network-config] [--yes]
 ```
 
 `--non-interactive` 和 `--lang` 是全局参数。交互模式必须确认当前版本、目标版本、备份 ID
@@ -35,10 +40,27 @@ daemon 持锁后复核安装根路径、活动版本、安装状态摘要和备�
 也不产生暂存拷贝），服务与现场保持不变，分别返回 `1` 和 `2`。`--backup <ID>` 只接受
 备份 ID 格式 `YYYYMMDD-HHMMSS-<8位小写hex>`，其他取值视为参数错误（`2`）。
 
+## 空机首次克隆部署
+
+当 lkit 地盘不存在已提交 `install-state.json` 且提供 `--file <PATH>` 时，`restore`
+在内部创建**以备份为输入的首次安装事务**（绝不伪造旧 state 复用已有安装的 Restore
+事务），复用首次安装的前置主机检查、前镜像记录与多 init 后端（systemd、OpenRC、
+SysVinit）注册能力：
+
+- 要求目标安装根无残留 `current`/`data`/冲突服务，且支持该能力的运行中 daemon 已就绪
+  （无 daemon 时给出明确 `lkit self install` 引导）；
+- 交互与 `--yes` 确认必须明确告知该操作将导入 `.lkb` 内的原机 `landscape_init.toml`
+  （含原机管理员账号密码、接口绑定与路由/NAT/DNS 配置）；
+- **安全网络克隆约束**：解析备份配置的网络依赖与目标主机物理网卡，明确展示原机
+  WAN/LAN 角色、地址、管理入口与目标机接口映射；无法证明映射安全时（即使接口同名
+  `eth0`/`eth1`）拒绝自动网络接管；
+- 接管前保存目标主机自身的宿主网络现场，并强制保留独立的启动后 `lkit network confirm`
+  确认窗口（`--accept-network-config` 只授权应用配置，不替代连通性确认）；超时、确认
+  前整机重启或手工回滚均恢复目标机原宿主网络与安装前现场。
+
 ## 恢复前检查
 
-恢复只接受已有有效 `install-state.json` 的安装，不负责空目录安装或新机器灾难重建。
-daemon 在创建恢复事务前检查服务注册归属、服务定义和恢复启动检查。systemd、OpenRC
+已有安装路径要求存在有效 `install-state.json`。daemon 在创建恢复事务前检查服务注册归属、服务定义和恢复启动检查。systemd、OpenRC
 与 SysVinit 的 Landscape 服务均须在启动前执行 `lkit network startup-check`，防止
 主机重启后运行尚未确认的配置。服务定义缺少此检查时，恢复拒绝执行并提示先运行
 [`lkit repair service`](repair.md#服务定义修复)，修复成功后重新确认恢复计划；
@@ -119,10 +141,12 @@ OpenRC／SysVinit 恢复注册时同时恢复并复查原 enabled 布尔值，�
 [restore 事务](../deployment/transactions-and-recovery.md#原生-restore-事务schema-v14)。
 
 恢复不得伪造成功，也不得在没有必要事实时猜测 service manager 或 `current`。
-恢复提交的 state 中：`active_version` 取备份 metadata；`webserver` 身份从解包二进制
-现场计算；`static_archive` 身份从备份内 `static.zip` 现场计算——该身份不要求与任何
-仓库 manifest 一致（备份内的 `static.zip` 是备份时从 `current/static/` 现场打包的），
-恢复内容即备份快照（含自定义前端页面）。恢复后如需回到仓库身份，运行
-`repair static`（自定义前端源激活时按激活源意图恢复）。restore 不下载仓库资产，
-不读取也不改写 `config.toml`。
+恢复提交的 state 中：`active_version` 取备份 metadata（符合 `DeployVersion`）；
+`webserver` 身份从解包二进制现场计算并与 `backend.binary_sha256` 交叉校验，
+`official_verification` 对历史无 `backend` 对象的 `.lkb` 及外部 `.lkb` 一律记录为
+`unverified`（外部备份 metadata 中的官方声明不自动授予 `official`，详见
+[后端合法性与官方对照](../deployment/backend-legality.md#与-lkb-备份及历史状态的兼容规则)）；
+`static_archive` 身份从备份内 `static.zip` 现场计算，`frontend` 记录为
+`origin = "backup"`。恢复后如需回到官方或配置前端，运行 `repair static` 或
+`repair binary`。restore 不下载仓库资产，不读取也不改写 `config.toml`。
 

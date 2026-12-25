@@ -101,43 +101,68 @@ no_proxy = ["repo.example.org", "10.0.0.0/8"]
 
 ## 自定义前端（`[frontend]`）
 
-`[frontend]` 段登记多个前端源并选择激活项。配置了自定义前端时，install/update/
-switch 构建版本目录后会按激活源解析前端包并替换 `static/`（`static.zip` 官方基线
-不变）；`repair static` 按激活源意图恢复。不配置该段或激活 `official` = 官方前端。
-完整包格式与发布协议见[前端开发规范](../frontend/developer.md)。
+`[frontend]` 段登记多个前端源并选择激活项。配置了自定义前端时，`install`/`update`/
+`switch` 构建版本目录后会按激活源解析前端包并整体替换 `static/`（`static.zip` 基线
+文件保持不变）；`repair static` 按激活源意图恢复；`lkit frontend use` 一步应用并条件
+写回本段。不配置该段或激活 `official` 等价官方前端。完整包格式与发布协议见
+[前端开发规范](../frontend/developer.md)与 [`lkit frontend`](../commands/frontend.md)。
 
 ```toml
 [frontend]
-active = "community"   # 激活源 id；缺省或 "official" = 官方前端
+active = "vista"       # 激活源 id；缺省或 "official" = 官方前端
+
+[[frontend.sources]]
+id = "vista"
+name = "Landscape Vista"
+kind = "github"        # "github" | "http"
+location = "Cloud370/landscape-vista"
+prerelease = true      # 可选，允许选择最新非 draft 预发布（与 tag 互斥）
+# tag = "v0.1.0-alpha.1"    # 可选，锁定特定 release tag
+# asset = "static.zip"      # 可选，显式指定 release 中的 zip 资产名
+# pin_sha256 = "<64-hex>"   # 可选，锁定允许的资产 SHA-256
 
 [[frontend.sources]]
 id = "community"
-name = "社区前端"        # 可选展示名
-kind = "http"           # "http" | "github"
+name = "社区前端"
+kind = "http"
 location = "https://frontend.example.com/ui/"
-
-[[frontend.sources]]
-id = "dark"
-name = "暗色主题"
-kind = "github"
-location = "someone/dark-ui"
 ```
 
 字段规则（严格校验，与 `[repository]` 同级）：
 
 - `frontend.active` 可选；值只允许 `official` 或已登记 source 的 `id`，指向不存在
   的 id 时**阻断报错**并列出合法 id；
-- `frontend.sources` 可选的数组；`id` 必填且唯一，`kind` 只允许 `github` 或
-  `http`，`location` 按与 `[repository]` 相同的规则校验并规范化（GitHub 为
-  `owner/repo`，HTTP 为 protocol v1 base URL）；
+- `frontend.sources` 可选数组；`id` 必填、唯一且禁止使用保留字 `official`，`kind`
+  只允许 `github` 或 `http`，`location` 按规则校验并规范化（GitHub 为 `owner/repo`，
+  HTTP 为 protocol v1 base URL）；
+- `frontend.sources.tag` 可选，与 `prerelease = true` 互斥；
+- `frontend.sources.asset` 可选，显式指定 GitHub Release 资产文件名；
+- `frontend.sources.pin_sha256` 可选，64 位小写十六进制 SHA-256；
 - `frontend.sources.name` 可选，仅展示；
 - 段缺失、缺失 source 或 `active` 缺省时等价官方前端；
 - 未知字段和未知 section 允许并忽略。
 
-需要解析前端源的命令（install/update/switch）在段损坏时阻断并提示修复或删除该段
-以回落官方；不需要前端源的命令不受影响。`repair static` 是例外：它**宽容**解析
-前端源，配置损坏或缺失时按官方修复处理，保证显式 `--repository` 在配置损坏时仍
-能绕过配置工作（修复官方页面永远安全）。
+需要解析前端源的命令（`install`/`update`/`switch`）在段损坏时阻断并提示修复或删除该段
+以回落官方；不需要前端源的命令不受影响。`repair static` 宽容解析前端源，配置损坏或
+缺失时按官方修复处理，保证显式 `--repository` 在配置损坏时仍能绕过配置工作。
+
+## 官方对照探测（`[verification]`）
+
+`[verification]` 控制非官方或未核验后端在联网操作时的按需官方对照探测（详见
+[后端合法性与官方对照](backend-legality.md#按需官方对照探测与开关)）：
+
+```toml
+[verification]
+auto_probe = true      # 缺省为 true；设为 false 完全关闭自动官方对照探测
+```
+
+- `auto_probe` 缺省为 `true`：在 `update`/`switch`/TUI 检查更新以及 `custom`/`migrate`
+  提交前按需只读拉取官方信任根摘要清单（几百字节，不下载后端二进制，不自动替换文件）；
+- 设为 `false` 后，所有命令都不主动联系官方信任根，`unverified` 状态一律按非官方处理，
+  由用户显式通过 `lkit repair binary` 或 `--accept-custom-backend` 处理；
+- 单次命令可通过 `--no-probe` 临时关闭，不修改 `config.toml`；
+- 后台 daemon 周期循环与纯本地命令（`status`、`backup`、`restore`、`uninstall`、`reinit`）
+  始终不主动发起外网探测。
 
 ## 语言预设
 

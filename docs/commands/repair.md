@@ -9,11 +9,21 @@ lkit repair service
 ```
 
 - `static`：备份当前静态目录并恢复活动版本的静态页面，不创建 `.lkb`。恢复目标按
-  配置的意图决定：激活了自定义前端源（[`[frontend]`](../deployment/config.md)）时
-  重新拉取该前端源的 latest/stable 并应用；否则恢复官方页面。
+  配置的意图决定：激活了自定义前端源（[`[frontend]`](../deployment/config.md#自定义前端frontend)）时
+  直接拉取该前端源并整体替换 `static/`（**不查询后端官方 Release**，开发版后端与离线
+  前端调试场景均可独立工作）；否则恢复官方页面；
 - `--official`：无条件恢复官方静态页面（不解析自定义前端源），并在配置了自定义
-  前端源时提示下次 switch/update 会重新应用自定义前端。
-- `binary`：重新下载并校验活动版本后端；创建 `.lkb` 并执行完整健康检查。
+  前端源时提示下次 `switch`/`update` 会重新应用自定义前端；若当前活动版本为非主线
+  开发版，提示可恢复已验证的包内基线前端或通过 `lkit frontend apply` 应用本地产物；
+- `binary`：作为非官方后端回到主线的标准转正与修复入口（详见
+  [后端合法性与官方对照](../deployment/backend-legality.md#转正与逃生路径)），按三分支执行：
+  1. 落盘字节与受信官方摘要一致且运行进程一致 → 执行带轻量可恢复事务证据的**纯元数据
+     转正**（更新 `official_verification` 为 `verified`，不下载、不停服、不创建 `.lkb`）；
+     若磁盘已一致但运行进程仍为旧构建，明确提示并走受控重启/替换；
+  2. 官方主线存在活动版本但落盘不一致（`custom` 或 `drifted`）→ 经显式确认后下载并
+     校验官方后端，创建保护 `.lkb`、替换并执行完整健康检查（失败自动回滚）；
+  3. 官方主线不存在活动版本（如 prerelease 开发版）→ 明确提示无法原地转正，引导使用
+     `update --accept-custom-backend`、`restore` 或 `uninstall`。
 - 所有修复都只允许现有安装，并且不会隐式切换版本。landscape 根从
   `install-state.json` 发现，命令不接收 `--install-dir`。
 - 未指定 `--repository` 时按 显式 CLI > `config.toml` > 官方 GitHub 的优先级解析来源

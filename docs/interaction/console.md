@@ -20,6 +20,7 @@ lkit --non-interactive install ... # 严格非交互命令模式
 - Install：首次安装表单；
 - Backup：备份列表、创建与恢复；
 - Update：版本更新表单（仅已安装时可用）；
+- Frontend：自定义前端源管理与一键切换（见[`lkit frontend`](../commands/frontend.md)）；
 - Mirror：主机软件源换源面板（见[`lkit set-mirror`](../commands/mirror.md)）；
 - Software：常用软件安装面板（见[`lkit software`](../commands/software.md)）；
 - Reinit：重新初始化面板（仅已安装、后端为 systemd／OpenRC／SysVinit 且宿主网络服务已被接管时可用）；
@@ -31,7 +32,8 @@ Up/Down 导航会跳过它；面板仍可显示“已安装”提示。反之，
 启用（见下文 Uninstall 面板说明）。
 
 Overview 面板以左右双栏展示两个服务(面板小于 52 列时回退为上下堆叠)：
-左栏为 Landscape 安装状态与详情（版本、service manager、初始化、安装根），
+左栏为 Landscape 统一身份卡片（后端版本、合法性状态 `official`/`custom`/`drifted`
+及可选 `build_id`/`commit`、实际落盘前端来源、service manager、初始化与安装根），
 右栏常驻显示 lkit 常驻服务小节：小节标题下带一行灰色简介（说明该服务在后台执行控制台发起的安装、更新和重初始化等特权操作，按栏宽预折行），版本号（当前
 二进制版本，daemon 未运行时也显示）
 与运行状态，运行中显示绿色"lkit 常驻服务：运行中"，未运行显示红色"lkit 常驻服务

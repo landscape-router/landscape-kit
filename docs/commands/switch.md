@@ -7,6 +7,7 @@
 
 ```text
 lkit switch --version <VERSION> [--repository [<BASE_URL>]]
+            [--accept-custom-backend] [--no-probe]
             [--accept-service-change] [--allow-no-backup]
 ```
 
@@ -34,6 +35,25 @@ landscape 根从 `install-state.json` 发现，命令不接收 `--install-dir`�
 初始化完成后，switch 不读取、比较或改写现场保留的
 `data/landscape_init.toml`。该文件内容变化或删除不需要接受参数；初始化锁缺失仍属于
 不可绕过的高危状态。
+
+## 升级合法性门槛与前端兼容提示
+
+切换到更高版本默认要求当前后端处于 `official` 状态（详见
+[后端合法性与官方对照](../deployment/backend-legality.md)）：
+
+- 若当前为 `custom (unverified)` 且未关闭探测（`[verification] auto_probe = true` 且
+  未传 `--no-probe`），升级前按需只读探测官方信任根摘要清单；磁盘哈希一致则直接按
+  官方放行；
+- 确认为非官方（`custom`、`custom (unverified)` 或 `drifted`）时默认拒绝（退出码
+  `1`，不创建事务、不下载资产）；交互模式须追加后端替换确认并输入完整 `yes`，
+  非交互与 daemon 结构化提交必须显式携带 `--accept-custom-backend`；
+- 处于 `drifted` 且运行进程身份与磁盘二进制不一致时，拒绝静默生成混合自动保护备份；
+- 升级成功后目标资产来自受信任官方主线时提交为 `official`（门槛只生效一次）；来自
+  自定义第三方仓库的升级提交为 `custom (unverified)`；
+- 若机器激活了第三方前端且目标后端版本超出其 `frontend.json` 声明的兼容范围，输出
+  明确兼容告警；
+- 同版本 `switch --version <CURRENT>` 仍保持严格主线校验，`custom` 与 `drifted`
+  直接拒绝（提示使用 `lkit repair binary` 或 `lkit custom --allow-same-version`）。
 
 ## 停止服务后的切换
 

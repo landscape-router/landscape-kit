@@ -7,6 +7,7 @@ worker，也不读取终端。操作类型为 `switch`、操作 schema 为 v3，
 
 ```text
 lkit update [--version <VERSION>] [--repository [<BASE_URL>]]
+            [--accept-custom-backend] [--no-probe]
             [--accept-service-change] [--allow-no-backup]
 ```
 
@@ -27,8 +28,12 @@ landscape 根从 `install-state.json` 发现，命令不接收 `--install-dir`�
    - 相同：输出已是最新并返回 `0`，不提交操作、不创建事务、不下载资产；不执行
      switch 的同版本资产校验，不持久化所选来源。
    - 更低：返回参数错误 `2`，不提交操作或创建事务。
-   - 更高：展示具体来源及 `当前 <X> → 目标 <Y>`，要求完整 `yes` 确认。拒绝时返回
-     `1`，不提交操作、不创建事务、不下载资产，不修改安装现场。
+   - 更高：展示具体来源及 `当前 <X> → 目标 <Y>`，要求完整 `yes` 确认。若当前后端为
+     `unverified` 且未关闭探测，前端先按需只读探测官方信任根；确认属于非官方
+     （`custom` / `drifted`）时追加后端替换确认（或由 `--accept-custom-backend`
+     显式授权）。若当前激活第三方前端的 `frontend.json` 声明不兼容目标后端版本，
+     同时给出兼容告警并允许用户选择本次同步切回官方前端。拒绝时返回 `1`，不提交
+     操作、不创建事务、不下载资产，不修改安装现场。
 4. **提交**：确认绑定精确版本 `<Y>`、具体来源、安装根、原活动版本与状态摘要，携带
    `accept_service_change`、`allow_no_backup` 的显式取值，提交一个持久化 `switch`
    操作并显示操作 ID。请求不携带 `latest`、待解析的默认来源或任意命令行。

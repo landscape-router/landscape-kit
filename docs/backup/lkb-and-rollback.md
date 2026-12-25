@@ -211,6 +211,12 @@ Header：
     "init_config": true,
     "geo_cache": true
   },
+  "backend": {
+    "binary_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "official_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "drifted_at_backup": false,
+    "original_anchor_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
   "checksum": "sha256:ab12cd34ef567890ab12cd34ef567890ab12cd34ef567890ab12cd34ef567890"
 }
 ```
@@ -220,19 +226,32 @@ Header：
 - `schema_version` 固定为整数 `1`；
 - `backup_id` 格式为 `{YYYYMMDD-HHMMSS}-{8 位小写十六进制}`，其中时间部分固定使用 UTC，不使用主机本地时区；后缀由 UUID v7 的随机部分生成，不承担内容完整性校验；
 - `created_at` 为 UTC RFC 3339，并与 `backup_id` 的 UTC 时间表示同一次创建操作；
-- `landscape_version` 为规范化 SemVer；
-- `architecture` 只允许 `x86_64` 或 `aarch64`；
+- `landscape_version` 为规范化 `DeployVersion`（允许 prerelease，禁止 build metadata）；
+- `architecture` 只允许 `x86_64`、`aarch64`、`riscv64` 或 `loongarch64`；
 - `remark` 是字符串，可以为空；
 - `auto` 表示是否为安装器自动创建的升级前备份；
 - `scope` v1 只能为 `minimal`；
 - `contents` 五个已定义布尔字段必须为 true；`static_archive` 表示归档携带备份时从
   `current/static/` 现场打包的静态压缩包，用于 restore 现场计算静态资产身份；
+- `backend`（可选对象）记录备份时刻的后端身份快照：
+  - `binary_sha256`：归档内 `landscape-webserver` 的 SHA-256；
+  - `official_sha256`（可空）：备份时 state 中记录的主线对照身份（仅作历史审计声明，
+    外部 `.lkb` 不凭此字段自动授予 `official`）；
+  - `drifted_at_backup`（布尔）：备份时刻磁盘二进制是否偏离原部署锚点；
+  - `original_anchor_sha256`（可空）：备份时刻 state 中的原部署锚点 SHA-256；
+  缺失 `backend` 对象的历史 `.lkb` 在列表与详情中标注为 `legacy`；
 - 归档中的 `static.zip` 条目必须是普通文件（目录或符号链接条目拒绝），解包校验时与
   `contents.static_archive: true` 一并确认；
 - `checksum` 为 `sha256:` 加 64 位小写十六进制字符，校验偏移 1 MiB 到 EOF 的完整 tar.gz 字节；
 - 未知字段允许忽略；必填字段缺失或非法时拒绝。
 
-`checksum` 用于发现损坏，不是数字签名，不能证明来源可信。
+`checksum` 只覆盖归档体、不覆盖 metadata 自身，用于发现传输或落盘损坏，不是数字签名，
+不能证明来源或官方身份可信。
+
+在漂移现场创建备份时：手工 `lkit backup create` 允许记录漂移快照并标注
+`drifted_at_backup: true`；自动保护备份必须校验当前运行进程身份与磁盘二进制一致，
+防止把运行进程 A 的导出配置与磁盘上未知二进制 B 混装进自动回滚快照（详见
+[后端合法性与官方对照](../deployment/backend-legality.md#升级门槛与知情确认)）。
 
 ### 创建顺序与存放
 
