@@ -25,6 +25,12 @@ FIXTURE_RUNNERS = (
     ('uninstall', 'self', 'repair-service', 'manager-backends'), ('fault-matrix',),
 )
 SHARDS = {domain for runner in FIXTURE_RUNNERS for domain in runner}
+# Short PR scenarios can share Docker's local build cache. Containerlab
+# builds static binaries and manages its own topology on a separate runner.
+FLARE_RUNNERS = (
+    ('containerlab',), ('connections', 'double-capture'), ('docker', 'ratelimit'),
+    ('same-segment', 'multiclient', 'daemon'),
+)
 # Ordered by coverage. "network" is the complete VM run, including the
 # production 600-second timeout. A narrower match can never lower this level.
 NETWORK_MODES = ('', 'takeover', 'recovery', 'network')
@@ -163,6 +169,19 @@ def fixture_matrix(selected):
             for group in FIXTURE_RUNNERS if any(name in selected for name in group)]
 
 
+def flare_matrix(mode, scenario='all'):
+    scenarios = [name for group in FLARE_RUNNERS for name in group]
+    if mode not in ('quick', 'full'):
+        raise ValueError('unknown Flare test mode')
+    if scenario != 'all':
+        if scenario not in scenarios:
+            raise ValueError('unknown Linux Flare scenario')
+        return [scenario]
+    if mode == 'quick':
+        return ['+'.join(group) for group in FLARE_RUNNERS]
+    return scenarios
+
+
 def select(paths):
     plan = Plan()
     for path in paths:
@@ -211,7 +230,7 @@ def actions(path):
     return json.loads(data)
 
 
-def previous_green(event, base):
+def previous_green(event, marker):
     """Only the immediately preceding, same-repository PR revision is eligible."""
     pr = event['pull_request']
     before = event.get('before', '')
@@ -231,7 +250,6 @@ def previous_green(event, base):
         return False
     # pull_requests[].base.sha in the runs API can change after a rebase.
     # Check the immutable plan artifact name. Never download code or results.
-    marker = f"ci-plan-{pr['number']}-{base}"
     artifacts = actions(f"runs/{previous['id']}/artifacts?per_page=100")['artifacts']
     if not any(a['name'] == marker and not a['expired'] for a in artifacts):
         return False
@@ -253,16 +271,25 @@ def last_push(event):
 
 
 def event_plan(kind, event):
+    marker = ''
     if kind == 'pull_request':
-        base = event['pull_request']['base']['sha']
+        # A target-branch push can race the PR event. Bind both the diff and
+        # the next run's evidence to the tree that actions/checkout tested.
+        pr = event['pull_request']
         try:
-            if previous_green(event, base):
+            base, source = git('show', '-s', '--format=%P', 'HEAD').decode('ascii').split()
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return Plan.full(), 'Cannot verify PR merge parents, full regression', ''
+        if source != pr['head']['sha'] or not re.fullmatch('[0-9a-f]{40}', base):
+            return Plan.full(), 'Unexpected PR merge parents, full regression', ''
+        # Older markers recorded only the event base, which can be stale.
+        marker = f"ci-plan-v2-{pr['number']}-{base}"
+        try:
+            if base == pr['base']['sha'] and previous_green(event, marker):
                 before = event['before']
-                head = event['pull_request']['head']['sha']
-                return select(changes(before, head)), f'Incremental {before}..{head}'
+                return select(changes(before, source)), f'Incremental {before}..{source}', marker
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
             print('Previous run unavailable. Verifying the complete PR diff.')
-        # Checkout is the PR merge commit, whose first parent is the target base.
         head = 'HEAD'
     elif kind == 'push':
         try:
@@ -270,13 +297,13 @@ def event_plan(kind, event):
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
             base = None
         if not base:
-            return Plan.full(), 'No verified branch baseline, full regression'
+            return Plan.full(), 'No verified branch baseline, full regression', ''
     else:
-        return Plan.full(), 'Full regression'
+        return Plan.full(), 'Full regression', ''
     try:
-        return select(changes(base, head)), f'{kind} {base}..{head}'
+        return select(changes(base, head)), f'{kind} {base}..{head}', marker
     except subprocess.CalledProcessError:
-        return Plan.full(), 'Base unavailable, full regression'
+        return Plan.full(), 'Base unavailable, full regression', ''
 
 
 def main():
@@ -291,14 +318,15 @@ def main():
         return
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
     kind = os.environ['GITHUB_EVENT_NAME']
-    plan, scope = event_plan(kind, event)
+    plan, scope, marker = event_plan(kind, event)
     values = plan.outputs(pull_request=kind == 'pull_request')
-    record = json.dumps(dict(scope=scope, **values), indent=2)
+    record = json.dumps(dict(scope=scope, marker=marker, **values), indent=2)
     print(record)
     Path('ci-plan.json').write_text(record + '\n')
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
         print(f'### CI plan\n```json\n{record}\n```', file=summary)
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+        print(f'marker={marker}', file=output)
         for key, value in values.items():
             print(f'{key}={json.dumps(value)}', file=output)
 

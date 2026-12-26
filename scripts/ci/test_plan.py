@@ -10,6 +10,21 @@ import plan
 
 
 class SelectionTests(unittest.TestCase):
+    def test_flare_matrix_runs_each_linux_scenario_once(self):
+        directory = Path(__file__).resolve().parents[1] / 'flare'
+        expected = [file.stem.removeprefix('e2e-') for file in directory.glob('e2e-*.sh')]
+        quick = plan.flare_matrix('quick')
+        self.assertIn('containerlab', quick)
+        self.assertLess(len(quick), len(expected))
+        self.assertCountEqual([name for group in quick for name in group.split('+')], expected)
+        self.assertCountEqual(plan.flare_matrix('full'), expected)
+        for scenario in expected:
+            self.assertEqual(plan.flare_matrix('full', scenario), [scenario])
+        with self.assertRaises(ValueError):
+            plan.flare_matrix('quick', 'unknown')
+        with self.assertRaises(ValueError):
+            plan.flare_matrix('unknown')
+
     def test_only_affected_crates_and_scenarios_run(self):
         for path, suites, shards, packages in [
             ('docs/testing/README.md', set(), set(), set()),
@@ -95,7 +110,8 @@ class BaselineTests(unittest.TestCase):
         self.run = {'id': 99, 'path': '.github/workflows/ci.yml',
                     'head_sha': self.before, 'head_repository': {'id': 2},
                     'pull_requests': [{'number': 31}], 'conclusion': 'success'}
-        self.marker = {'name': 'ci-plan-31-' + self.base, 'expired': False}
+        self.parents = f'{self.base} {self.head}\n'.encode()
+        self.marker = {'name': 'ci-plan-v2-31-' + self.base, 'expired': False}
         env = patch.dict(os.environ, GITHUB_RUN_ATTEMPT='1')
         env.start()
         self.addCleanup(env.stop)
@@ -104,16 +120,39 @@ class BaselineTests(unittest.TestCase):
         metadata = [{'workflow_runs': [self.run] if runs is None else runs},
                     {'artifacts': [self.marker] if artifacts is None else artifacts}]
         with patch.object(plan, 'actions', side_effect=metadata), patch.object(plan, 'git') as git:
-            git.side_effect = [b'' if ancestor else subprocess.CalledProcessError(1, 'git')]
+            git.side_effect = [self.parents, b'' if ancestor else subprocess.CalledProcessError(1, 'git')]
             with patch.object(plan, 'changes', return_value=['docs/test.md']) as changes:
-                selected, _ = plan.event_plan('pull_request', self.event)
+                selected, _, marker = plan.event_plan('pull_request', self.event)
                 self.assertEqual(selected.suites, set())
+                self.assertEqual(marker, self.marker['name'])
                 return git.call_args, changes.call_args
 
     def test_only_verified_previous_revision_allows_incremental_diff(self):
         ancestor, diff = self.select_pr()
         self.assertEqual(ancestor, call('merge-base', '--is-ancestor', self.before, self.head))
         self.assertEqual(diff, call(self.before, self.head))
+
+    def test_target_advanced_during_checkout_uses_actual_base_for_diff_and_marker(self):
+        actual = 'd' * 40
+        with patch.object(plan, 'git', return_value=f'{actual} {self.head}\n'.encode()) as git, \
+             patch.object(plan, 'actions') as actions, \
+             patch.object(plan, 'changes', return_value=['scripts/flare/e2e-docker.sh']) as changes:
+            selected, _, marker = plan.event_plan('pull_request', self.event)
+            git.assert_called_once_with('show', '-s', '--format=%P', 'HEAD')
+            actions.assert_not_called()
+            changes.assert_called_once_with(actual, 'HEAD')
+            self.assertEqual(marker, 'ci-plan-v2-31-' + actual)
+            self.assertEqual(selected.suites, {'flare'})
+
+    def test_unverified_merge_runs_all_suites_without_an_incremental_marker(self):
+        for parents in [b'', self.base.encode(), f'{self.base} {self.before}'.encode(),
+                        f'{self.base} {self.head} {self.before}'.encode()]:
+            with self.subTest(parents=parents), patch.object(plan, 'git', return_value=parents), \
+                 patch.object(plan, 'actions') as actions:
+                selected, _, marker = plan.event_plan('pull_request', self.event)
+                self.assertEqual(selected, plan.Plan.full())
+                self.assertEqual(marker, '')
+                actions.assert_not_called()
 
     def test_incomplete_or_unrelated_verification_falls_back_to_entire_pr(self):
         for kwargs in [
@@ -124,7 +163,8 @@ class BaselineTests(unittest.TestCase):
             {'runs': [dict(self.run, path='.github/workflows/test-rust.yml')]},
             {'runs': [dict(self.run, pull_requests=[{'number': 30}])]},
             {'artifacts': []}, {'artifacts': [dict(self.marker, expired=True)]},
-            {'artifacts': [dict(self.marker, name='ci-plan-31-another-base')]},
+            {'artifacts': [dict(self.marker, name='ci-plan-v2-31-another-base')]},
+            {'artifacts': [dict(self.marker, name='ci-plan-31-' + self.base)]},
             {'ancestor': False},
         ]:
             with self.subTest(kwargs=kwargs):
@@ -133,15 +173,16 @@ class BaselineTests(unittest.TestCase):
     def test_forks_new_prs_and_reruns_do_not_consult_prior_results(self):
         with patch.object(plan, 'actions') as actions:
             with patch.dict(self.event, action='opened'):
-                self.assertFalse(plan.previous_green(self.event, self.base))
+                self.assertFalse(plan.previous_green(self.event, self.marker['name']))
             with patch.dict(self.event['repository'], id=3):
-                self.assertFalse(plan.previous_green(self.event, self.base))
+                self.assertFalse(plan.previous_green(self.event, self.marker['name']))
             with patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'):
-                self.assertFalse(plan.previous_green(self.event, self.base))
+                self.assertFalse(plan.previous_green(self.event, self.marker['name']))
             actions.assert_not_called()
 
     def test_missing_metadata_or_history_never_turns_into_zero_checks(self):
-        with patch.object(plan, 'actions', side_effect=subprocess.TimeoutExpired('gh', 15)), \
+        with patch.object(plan, 'git', return_value=self.parents), \
+             patch.object(plan, 'actions', side_effect=subprocess.TimeoutExpired('gh', 15)), \
              patch.object(plan, 'changes', side_effect=subprocess.CalledProcessError(1, 'git')):
             self.assertEqual(plan.event_plan('pull_request', self.event)[0], plan.Plan.full())
         for event in ['schedule', 'workflow_dispatch']:

@@ -46,8 +46,22 @@ jobs:
     name: Prepare flare e2e build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      scenarios: ${{ steps.matrix.outputs.scenarios }}
     steps:
       - uses: actions/checkout@v7
+      - name: Group short PR scenarios
+        id: matrix
+        working-directory: scripts/ci
+        env:
+          MODE: ${{ inputs.mode || 'full' }}
+          SCENARIO: ${{ inputs.scenario || 'all' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from plan import flare_matrix
+          print('scenarios=' + json.dumps(flare_matrix(os.environ['MODE'], os.environ['SCENARIO'])))
+          PY
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: flare-dev
@@ -130,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.scenario != 'all' && format('["{0}"]', inputs.scenario) || '["containerlab","connections","docker","double-capture","same-segment","multiclient","ratelimit","daemon"]') }}
+        scenario: ${{ fromJSON(needs.prepare.outputs.scenarios) }}
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v7
@@ -160,7 +174,19 @@ jobs:
         env:
           FLARE_E2E_SKIP_BUILD: "1"
           FLARE_E2E_MODE: ${{ inputs.mode || 'full' }}
-        run: scripts/flare/e2e-${{ matrix.scenario }}.sh
+          SCENARIOS: ${{ matrix.scenario }}
+        run: |
+          IFS=+ read -r -a scenarios <<< "$SCENARIOS"
+          failed=0
+          for scenario in "${scenarios[@]}"; do
+            echo "::group::Flare $scenario"
+            if ! "scripts/flare/e2e-$scenario.sh"; then
+              echo "::error::Flare $scenario failed"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
 
   windows-npcap:
     name: Windows/Npcap guest on the containerlab LAN

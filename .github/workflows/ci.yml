@@ -44,9 +44,9 @@ jobs:
         if: "!contains(fromJSON(steps.plan.outputs.suites), 'rust') && (contains(fromJSON(steps.plan.outputs.suites), 'fixture') || contains(fromJSON(steps.plan.outputs.suites), 'flare'))"
         run: cargo fmt --all -- --check
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'pull_request'
+        if: steps.plan.outputs.marker != ''
         with:
-          name: ci-plan-${{ github.event.pull_request.number }}-${{ github.event.pull_request.base.sha }}
+          name: ${{ steps.plan.outputs.marker }}
           path: ci-plan.json
           retention-days: 2
           if-no-files-found: error

@@ -36,6 +36,7 @@ jobs:
           sudo apt-get install -y qemu-user shellcheck
       - uses: ./.github/actions/setup-musl-tools
         with:
+          test-target: ${{ matrix.target }}
           save-cache: ${{ matrix.arch == 'x86_64' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')) }}
       - name: Check test script
         run: |
