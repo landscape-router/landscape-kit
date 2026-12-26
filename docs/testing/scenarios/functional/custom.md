@@ -6,7 +6,7 @@
 
 - 测试层：单元
 - 状态：`部分覆盖`
-- 证据：[程序验证与离线包格式](../../../deployment/package-format.md)、`formats_share_verification_and_reject_trailing_data`、`rejects_duplicate_unknown_special_or_reordered_payload`
+- 证据：[程序验证与离线包格式](../../../deployment/package-format.md)、`formats_share_verification_and_reject_trailing_data`、`rejects_duplicate_unknown_special_or_reordered_payload`、`lkp_payload_encodings_are_equivalent_and_reject_extra_members`、`manifest_extensions_are_allowed_only_with_unique_keys`、`only_header_inspection_can_skip_corrupt_content_and_asset_limits_are_enforced`（lkit-cli/src/package/tests.rs）
 - 说明：同一资产打包为 `LKP1`（none/zstd/gzip）与标准 `tar`/`tar.gz`/`tar.zst`（首条目 `manifest.json`）得到完全一致的验证产物；按前 4 字节 magic 路由且禁止扩展名绕过和 `LKP1` 回退 `tar`；`LKB1` 报错引导改用 `restore`；重复 manifest/binary、多余文件、符号链接、扩展 tar 头（GNU/PAX/稀疏）、截断/多 member gzip、拼接 zstd、非零尾部、超限嵌套 ZIP 及原始重复中央目录项全部拒绝。
 
 ## CUS-02
@@ -15,7 +15,7 @@
 
 - 测试层：单元、CLI
 - 状态：`部分覆盖`
-- 证据：[`lkit package` 与 `lkit custom`](../../../commands/custom.md#lkit-package)、`formats_share_verification_and_reject_trailing_data`
+- 证据：[`lkit package` 与 `lkit custom`](../../../commands/custom.md#lkit-package)、`formats_share_verification_and_reject_trailing_data`、`fetch_repackages_a_verified_cross_arch_release_for_offline_use`（lkit-cli/src/commands/package.rs）
 - 说明：`package create` 自动读取 ELF64 推导架构并支持跨架构打包；传入前端目录时拒绝源码仓库特征文件；`inspect` 绝不执行包内二进制，区分只读元数据与 `--verify` 完整校验；`package fetch` 从仓库拉取指定官方 stable 版本并打包为离线 `.lkp`。
 
 ## CUS-03

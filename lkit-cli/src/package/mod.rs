@@ -1,4 +1,5 @@
 //! Immutable public program packages. Only verified files leave a private workspace.
+mod json;
 use crate::deployment::{plan::InstallError, state::ArchiveAsset};
 use crate::release::{
     artifacts::{WEBSERVER_BINARY, hash_file, hash_reader},
@@ -90,6 +91,7 @@ impl Manifest {
         Ok(())
     }
     fn decode(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice::<json::UniqueFields>(bytes).map_err(invalid)?;
         let m: Self = serde_json::from_slice(bytes).map_err(invalid)?;
         m.validate()?;
         Ok(m)
