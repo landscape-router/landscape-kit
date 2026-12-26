@@ -564,7 +564,7 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                     && match &record.switch {
                         Some(s) => {
                             tx.operation == transaction::Operation::Switch
-                                && tx.schema_version == 8
+                                && matches!(tx.schema_version, 8 | 15)
                                 && tx.from_version.as_ref() == Some(&s.from_version)
                         }
                         None => {
@@ -769,6 +769,9 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
     let rolled_back = matches!(evidence, Ok(Some(Phase::RolledBack)));
     record.status = match evidence {
         Ok(_) if record.cancel_cleaned => Status::Cancelled,
+        Ok(Some(Phase::AwaitingTrialConfirmation)) if record.kind == Kind::Custom => {
+            Status::AwaitingConfirmation
+        }
         Ok(Some(Phase::AwaitingNetworkConfirmation))
             if matches!(
                 record.kind,

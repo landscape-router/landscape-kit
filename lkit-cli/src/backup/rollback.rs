@@ -119,7 +119,7 @@ pub(crate) async fn rollback_switch_with_boot_id<P: DocsProbe>(
     super::transaction::mark_phase(root, transaction, Phase::RollingBack)?;
     let asset_repair = transaction.schema_version == 7
         && transaction.operation == super::transaction::Operation::Repair;
-    let native_switch = transaction.schema_version == 8
+    let native_switch = matches!(transaction.schema_version, 8 | 15)
         && transaction.operation == super::transaction::Operation::Switch;
     let managed = asset_repair || native_switch || transaction.is_native_restore();
     let result = rollback_switch_inner(
@@ -200,6 +200,9 @@ async fn rollback_switch_inner<P: DocsProbe>(
         RebuildScope::Primary
     };
     reconcile_pending_release_rebuild_in_scope(root, &workspace, from_version, rebuild_scope)?;
+    if transaction.schema_version == 15 && transaction.target_version == transaction.from_version {
+        crate::workflows::trial::restore_original(root, transaction, from_version)?;
+    }
     let from_release = releases_dir.join(from_version);
     if managed && has_intact_static_release(&from_release) {
         // Durable operations preserve an intact previous static directory and its archive

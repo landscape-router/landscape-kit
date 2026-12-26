@@ -26,7 +26,7 @@ pub(crate) use self::cleanup::{
 use self::file::{append_log, load_transaction_file, write_transaction};
 
 pub(crate) const TRANSACTION_SCHEMA_VERSION: u64 = 5;
-pub(crate) const MAX_TRANSACTION_SCHEMA_VERSION: u64 = 14;
+pub(crate) const MAX_TRANSACTION_SCHEMA_VERSION: u64 = 15;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,6 +65,7 @@ pub(crate) enum Phase {
     Activating,
     Verifying,
     AwaitingNetworkConfirmation,
+    AwaitingTrialConfirmation,
     Finalizing,
     RollingBack,
     Committed,
@@ -80,6 +81,7 @@ impl Phase {
             Self::Stopping => "stopping",
             Self::Activating => "activating",
             Self::Verifying => "verifying",
+            Self::AwaitingTrialConfirmation => "awaiting_trial_confirmation",
             Self::AwaitingNetworkConfirmation => "awaiting_network_confirmation",
             Self::Finalizing => "finalizing",
             Self::RollingBack => "rolling_back",

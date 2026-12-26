@@ -90,6 +90,17 @@ pub(crate) async fn switch_input<P: DocsProbe>(
         lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
             InstallError::CorruptedState(format!("invalid active version: {error}"))
         })?;
+    let trial = match &input {
+        ReleaseInput::VerifiedPackage { trial, .. } => *trial,
+        _ => None,
+    };
+    let same = version == from_version
+        && matches!(&input, ReleaseInput::VerifiedPackage { same: true, .. });
+    if (same || trial.is_some()) && args.allow_no_backup {
+        return Err(InstallError::ParameterUsage(
+            "release replacement and trial require a backup".into(),
+        ));
+    }
     match version.cmp(&from_version) {
         std::cmp::Ordering::Less => {
             return Err(InstallError::ParameterUsage(crate::tr!(
@@ -98,6 +109,7 @@ pub(crate) async fn switch_input<P: DocsProbe>(
                 version = version
             )));
         }
+        std::cmp::Ordering::Equal if same => {}
         std::cmp::Ordering::Equal => {
             return Err(InstallError::ParameterUsage(crate::tr!(
                 crate::keys::SWITCH_TARGET_VERSION_ALREADY_ACTIVE
@@ -159,7 +171,7 @@ pub(crate) async fn switch_input<P: DocsProbe>(
     transaction.no_backup = service_stopped;
     crate::deployment::transaction::workspace::select(&mut transaction);
     if native {
-        transaction.schema_version = 8;
+        transaction.schema_version = if same || trial.is_some() { 15 } else { 8 };
         control::associate(&transaction)?;
     }
     super::transaction::begin(root, &transaction)?;
@@ -169,6 +181,9 @@ pub(crate) async fn switch_input<P: DocsProbe>(
         super::transaction::workspace::prepare(root, &transaction)?;
         let prepared = input.stage(root, &transaction, native).await?;
         let built = prepared.built;
+        if same {
+            super::trial::save_original(root, &transaction)?;
+        }
         control::phase(Stage::Preparing)?;
         if !service_stopped {
             let token = (options.token)()?;
@@ -272,7 +287,21 @@ pub(crate) async fn switch_input<P: DocsProbe>(
         if native {
             #[cfg(feature = "test-support")]
             control::checkpoint("switch-before-publish")?;
-            publish_staged(root, &transaction)?;
+            if same {
+                let workspace = super::transaction::workspace::directory(root, &transaction)?;
+                let source = layout::territory_transactions_dir()
+                    .join(&transaction.transaction_id)
+                    .join("target")
+                    .join(transaction.target_release.as_ref().unwrap());
+                super::rollback::rebuild_release_from_backup(
+                    root,
+                    &workspace,
+                    &version.to_string(),
+                    &source,
+                )?;
+            } else {
+                publish_staged(root, &transaction)?;
+            }
         }
         activate_current(root, &version)?;
         #[cfg(feature = "test-support")]
@@ -339,10 +368,14 @@ pub(crate) async fn switch_input<P: DocsProbe>(
         }
         #[cfg(feature = "test-support")]
         control::checkpoint("switch-before-state")?;
+        if let Some(seconds) = trial {
+            return super::trial::begin(root, &transaction, new_state, seconds);
+        }
         super::state::write_state(root, &new_state)?;
         #[cfg(feature = "test-support")]
         control::checkpoint("switch-state-written")?;
         super::transaction::mark_phase(root, &transaction, Phase::Committed)?;
+        super::trial::cleanup(root, &transaction);
         Ok(())
     }
     .await;
@@ -579,7 +612,20 @@ pub(crate) async fn recover_native<P: DocsProbe>(
             write_restored_enablement(root, tx)?;
             cleanup_preparing(root, tx)
         }
-        Phase::Activating | Phase::Verifying | Phase::RollingBack => {
+        Phase::Finalizing if tx.schema_version == 15 => super::trial::finalize(root, tx),
+        Phase::AwaitingTrialConfirmation
+        | Phase::Activating
+        | Phase::Verifying
+        | Phase::RollingBack => {
+            if tx.phase == Phase::AwaitingTrialConfirmation
+                && super::trial::active(
+                    tx,
+                    &crate::network::takeover::current_boot_id()?,
+                    chrono::Utc::now(),
+                )
+            {
+                return Ok(());
+            }
             let snapshot = super::rollback::read_state_snapshot(root, &tx.transaction_id)?;
             if snapshot.service.manager != manager.kind() {
                 return Err(InstallError::Preflight("recovery backend mismatch".into()));

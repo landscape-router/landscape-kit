@@ -382,6 +382,15 @@ async fn recovery_cycle(runtime: &InstallRuntime) {
     let Some((install_root, unfinished)) = pending_recovery() else {
         return;
     };
+    if unfinished.phase == transaction::Phase::AwaitingTrialConfirmation
+        && crate::workflows::trial::active(
+            &unfinished,
+            &crate::network::takeover::current_boot_id().unwrap_or_default(),
+            chrono::Utc::now(),
+        )
+    {
+        return;
+    }
     if (unfinished.operation == transaction::Operation::Reinit
         || matches!(
             unfinished.phase,

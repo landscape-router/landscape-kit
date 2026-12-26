@@ -1,0 +1,235 @@
+//! Recovery policy for custom releases. The decision and complete pending state are
+//! durable before either committing or restoring the previous release.
+use crate::backup::rollback;
+use crate::deployment::{
+    layout,
+    plan::InstallError,
+    root::InstallRoot,
+    state::{self, InstallState},
+    transaction::{self, Phase, TransactionFile},
+};
+use crate::network::takeover::current_boot_id;
+use crate::service::manager::ManagedService;
+use crate::strict_tar::invalid;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize)]
+struct Trial {
+    boot: String,
+    deadline: DateTime<Utc>,
+    pending: InstallState,
+}
+fn dir(tx: &TransactionFile) -> PathBuf {
+    layout::territory_transactions_dir().join(&tx.transaction_id)
+}
+pub fn duration(s: &str) -> Result<u64, String> {
+    let (number, factor) = if let Some(n) = s.strip_suffix('m') {
+        (n, 60)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600)
+    } else {
+        (s.strip_suffix('s').unwrap_or(s), 1)
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(factor))
+        .filter(|s| (1..=86400).contains(s))
+        .ok_or_else(|| "trial duration must be 1s to 24h".into())
+}
+pub fn begin(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+    pending: InstallState,
+    seconds: u64,
+) -> Result<(), InstallError> {
+    let trial = Trial {
+        boot: current_boot_id()?,
+        deadline: Utc::now() + chrono::Duration::seconds(seconds as i64),
+        pending,
+    };
+    rollback::write_file_atomic(
+        &dir(tx).join("trial.json"),
+        &serde_json::to_vec(&trial)?,
+        0o600,
+    )?;
+    super::operation_control::message(&format!(
+        "Run lkit custom confirm by {} or lkit custom rollback to revert.",
+        trial.deadline.to_rfc3339()
+    ))?;
+    transaction::mark_phase(root, tx, Phase::AwaitingTrialConfirmation)
+}
+fn read(tx: &TransactionFile) -> Result<Trial, InstallError> {
+    let trial: Trial = serde_json::from_slice(&std::fs::read(dir(tx).join("trial.json"))?)?;
+    state::validate_state(&trial.pending)?;
+    if tx.schema_version != 15
+        || Some(&trial.pending.active_version) != tx.target_version.as_ref()
+        || trial.pending.canonical_install_root != tx.canonical_install_root
+        || trial.pending.last_transaction_id.as_ref() != Some(&tx.transaction_id)
+    {
+        return Err(invalid("invalid trial identity"));
+    }
+    Ok(trial)
+}
+fn expired(saved: &str, deadline: DateTime<Utc>, boot: &str, now: DateTime<Utc>) -> bool {
+    boot != saved || now >= deadline
+}
+pub fn active(tx: &TransactionFile, boot: &str, now: DateTime<Utc>) -> bool {
+    read(tx).is_ok_and(|t| !expired(&t.boot, t.deadline, boot, now))
+}
+pub fn finalize(root: &InstallRoot, tx: &TransactionFile) -> Result<(), InstallError> {
+    let trial = read(tx)?;
+    state::write_state(root, &trial.pending)?;
+    transaction::mark_phase(root, tx, Phase::Committed)?;
+    cleanup(root, tx);
+    Ok(())
+}
+pub fn cleanup(root: &InstallRoot, tx: &TransactionFile) {
+    if tx.schema_version == 15
+        && let Ok(path) = transaction::workspace::directory(root, tx)
+    {
+        let _ = std::fs::remove_dir_all(path.join("replaced-release"));
+    }
+}
+pub async fn decide(confirm: bool) -> Result<u8, InstallError> {
+    crate::daemon::require_capability(crate::daemon_operations::custom::CAPABILITY)?;
+    let id = {
+        let _guard = crate::deployment::lock::acquire_install_lock()?;
+        let root = state::discover_landscape_root()?.ok_or_else(|| invalid("no installation"))?;
+        let tx = transaction::find_unfinished(&root)?
+            .filter(|t| t.phase == Phase::AwaitingTrialConfirmation)
+            .ok_or_else(|| invalid("no pending custom trial"))?;
+        if confirm {
+            let pending = read(&tx)?.pending;
+            let manager = crate::deployment::runtime::InstallRuntime::production().service_manager;
+            if manager.kind() != pending.service.manager
+                || !manager.is_active(ManagedService::LandscapeRouter)?
+                || crate::deployment::legality::inspect_backend(&root, &pending)?.status
+                    == crate::deployment::legality::BackendStatus::Drifted
+                || std::fs::read_link(root.canonical.join("current"))?
+                    != std::path::Path::new(tx.target_release.as_ref().unwrap())
+            {
+                return Err(invalid("trial deployment changed or stopped"));
+            }
+            crate::deployment::legality::verify_running_backend(
+                manager.as_ref(),
+                &pending.assets.webserver.sha256,
+            )?;
+            if !active(&tx, &current_boot_id()?, Utc::now()) {
+                return Err(invalid("trial has expired"));
+            }
+            transaction::mark_phase(&root, &tx, Phase::Finalizing)?;
+            finalize(&root, &tx)?;
+            return Ok(0);
+        }
+        transaction::mark_phase(&root, &tx, Phase::RollingBack)?;
+        tx.transaction_id
+    };
+    // The daemon owns service stop/start and the rollback health check.
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let tx: TransactionFile = serde_json::from_slice(&std::fs::read(
+            layout::territory_transactions_dir().join(format!("{id}.json")),
+        )?)?;
+        if tx.phase == Phase::RolledBack {
+            return Ok(0);
+        }
+        if tx.phase.is_terminal() {
+            return Ok(6);
+        }
+        crate::daemon::require_capability(crate::daemon_operations::custom::CAPABILITY)?;
+        if crate::daemon_operations::list()?
+            .iter()
+            .any(|r| r.transaction_id.as_ref() == Some(&id) && r.exit_code == Some(6))
+        {
+            return Ok(6);
+        }
+    }
+}
+
+pub fn save_original(root: &InstallRoot, tx: &TransactionFile) -> Result<(), InstallError> {
+    let old = root.canonical.join(tx.previous_current.as_ref().unwrap());
+    let digest = super::repair_snapshot::tree_digest(&old)?;
+    rollback::write_file_atomic(
+        &dir(tx).join("original-release.sha256"),
+        digest.as_bytes(),
+        0o600,
+    )
+}
+pub fn restore_original(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+    version: &str,
+) -> Result<(), InstallError> {
+    let workspace = transaction::workspace::directory(root, tx)?;
+    rollback::reconcile_pending_release_rebuild(root, &workspace, version)?;
+    let saved = workspace.join("replaced-release");
+    let source = if saved.try_exists()? {
+        saved
+    } else {
+        root.canonical.join("releases").join(version)
+    };
+    if super::repair_snapshot::tree_digest(&source)?
+        != std::fs::read_to_string(dir(tx).join("original-release.sha256"))?
+    {
+        return Err(InstallError::CorruptedTransaction(
+            "original release digest mismatch".into(),
+        ));
+    }
+    rollback::restore_replaced_release_dir(root, &workspace, version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn trial_deadline_is_exclusive_and_boot_bound() {
+        let now = Utc::now();
+        assert!(expired("a", now, "a", now));
+        assert!(expired("a", now + chrono::Duration::seconds(1), "b", now));
+        assert!(!expired("a", now + chrono::Duration::seconds(1), "a", now));
+        assert_eq!(duration("5m").unwrap(), 300);
+        for s in ["", "0s", "25h", "1d", "-1m", "99999999999999999999h"] {
+            assert!(duration(s).is_err());
+        }
+    }
+    #[test]
+    fn full_release_swap_restores_distinct_baseline_tree_and_binary() {
+        let w = crate::package::Work::new().unwrap();
+        let _g = layout::test_territory(&w.0.join("territory"));
+        let root = InstallRoot {
+            canonical: w.0.clone(),
+            install_root: w.0.clone(),
+        };
+        let v = semver::Version::new(1, 0, 0);
+        let mut tx = TransactionFile::new_switch(&root, &v, &v).unwrap();
+        tx.schema_version = 15;
+        transaction::workspace::select(&mut tx);
+        let live = w.0.join("releases/1.0.0");
+        let new = w.0.join("staged");
+        for (path, label) in [(&live, "old"), (&new, "new")] {
+            std::fs::create_dir_all(path.join("static")).unwrap();
+            for name in ["landscape-webserver", "static.zip", "static/index.html"] {
+                std::fs::write(path.join(name), format!("{label}-{name}")).unwrap();
+            }
+        }
+        std::fs::create_dir_all(dir(&tx)).unwrap();
+        let workspace = transaction::workspace::prepare(&root, &tx).unwrap();
+        save_original(&root, &tx).unwrap();
+        rollback::rebuild_release_from_backup(&root, &workspace, "1.0.0", &new).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(live.join("static/index.html")).unwrap(),
+            "new-static/index.html"
+        );
+        restore_original(&root, &tx, "1.0.0").unwrap();
+        restore_original(&root, &tx, "1.0.0").unwrap();
+        for name in ["landscape-webserver", "static.zip", "static/index.html"] {
+            assert_eq!(
+                std::fs::read_to_string(live.join(name)).unwrap(),
+                format!("old-{name}")
+            );
+        }
+    }
+}

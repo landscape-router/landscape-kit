@@ -113,10 +113,10 @@ CLI 提交携带整包 SHA-256 的结构化请求；daemon 领取后在同一已
 
 ### 试跑确认窗口（`--trial`）
 
-在主力软路由上验证开发包时，可通过 `--trial <DURATION>`（如 `--trial 5m`）启用试跑确认窗口：
+已安装实例具备运行中的服务与保护备份时，可通过 `--trial <DURATION>`（如 `--trial 5m`，范围 1 秒至 24 小时，支持 s、m、h）启用试跑确认窗口：
 
 1. 目标版本通过健康检查与版本契约校验后不立即提交，而是写入 pending 状态并进入 `awaiting_trial_confirmation`，CLI 返回 `0` 并输出确认命令与截止时间；
-2. 开发者在窗口内实测转发、DNS、Web UI 与管理连通性后执行 `lkit custom confirm`（或在控制台确认）完成提交；
+2. 开发者在窗口内实测转发、DNS、Web UI 与管理连通性后执行 `lkit custom confirm`完成提交；
 3. 若新包导致断网失联、整机重启或窗口超时，daemon 自动使用保护 `.lkb` 与完整 release 恢复依据回滚到上一个稳定版本；用户也可主动运行 `lkit custom rollback` 立即回滚。
 
 ### 官方对照判定与退出码

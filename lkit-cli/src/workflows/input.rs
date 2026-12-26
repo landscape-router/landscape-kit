@@ -24,6 +24,8 @@ pub enum ReleaseInput {
         package: Box<VerifiedPackage>,
         keep: bool,
         probe: bool,
+        trial: Option<u64>,
+        same: bool,
     },
 }
 pub struct Prepared {
@@ -37,6 +39,8 @@ impl ReleaseInput {
         Ok(Self::VerifiedPackage {
             package: Box::new(package),
             keep: args.keep_frontend,
+            trial: args.trial,
+            same: args.allow_same_version,
             probe: legality::probe_enabled(args.no_probe),
         })
     }
@@ -201,6 +205,8 @@ mod tests {
                 package: Box::new(package::verify(&file, None).unwrap()),
                 keep,
                 probe: false,
+                trial: None,
+                same: false,
             };
             let version = input.version().unwrap();
             let tx = if first {

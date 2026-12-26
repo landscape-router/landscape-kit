@@ -545,3 +545,11 @@ schema v13 的 `migrate` 事务由 daemon 执行。源目录和目标根互不�
 默认网关要求，空数组表示没有需要恢复的连接。字段缺失表示旧事务未记录连接身份，
 恢复时提示人工核验，不猜测原连接。新事务的连接恢复失败会阻止 `rolled_back`，
 保留快照与待提交状态供后续重试。
+
+## 自定义版本替换与试跑
+
+带保护备份的同版本替换和试跑使用 schema 15 的 Switch 事务。安装盘工作目录保存整套
+`replaced-release`，事务目录内的 `original-release.sha256` 绑定替换前目录树。
+`trial.json` 保存待提交状态、启动标识与截止时间，`awaiting_trial_confirmation`
+期间阻止其他生命周期修改。确认决策持久化为 `finalizing` 后可幂等完成提交。
+超时、启动标识不符或主动回滚时，daemon 恢复整套 release、保护备份与原服务状态。

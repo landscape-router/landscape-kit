@@ -23,6 +23,32 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
             transaction.schema_version
         )));
     }
+    if transaction.schema_version == 15 {
+        if transaction.operation != Operation::Switch
+            || transaction.no_backup
+            || transaction.install_workspace.is_none()
+            || transaction.phase == Phase::AwaitingNetworkConfirmation
+        {
+            return Err(corrupted(
+                "schema v15 requires a protected release swap".into(),
+            ));
+        }
+        for (v, path) in [
+            (&transaction.from_version, &transaction.previous_current),
+            (&transaction.target_version, &transaction.target_release),
+        ] {
+            let v = v
+                .as_ref()
+                .ok_or_else(|| corrupted("missing swap version".into()))?;
+            if lkit_repository::parse_deploy_version(v).is_err()
+                || path.as_ref() != Some(&format!("releases/{v}"))
+            {
+                return Err(corrupted("invalid release swap path".into()));
+            }
+        }
+    } else if transaction.phase == Phase::AwaitingTrialConfirmation {
+        return Err(corrupted("trial requires a protected release swap".into()));
+    }
     if transaction.schema_version == 14 {
         if transaction.operation != Operation::Restore || transaction.restore_confirmation.is_none()
         {

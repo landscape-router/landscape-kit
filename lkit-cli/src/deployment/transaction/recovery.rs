@@ -424,7 +424,7 @@ async fn recover_switch<P: DocsProbe>(
     systemd: &dyn ServiceManager,
     health: &HealthOptions<P>,
 ) -> Result<(), InstallError> {
-    if transaction.schema_version == 8 {
+    if matches!(transaction.schema_version, 8 | 15) {
         return crate::workflows::switch::recover_native(root, transaction, systemd, health).await;
     }
     match transaction.phase {

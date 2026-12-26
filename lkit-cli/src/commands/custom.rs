@@ -18,10 +18,22 @@ use crate::{
 };
 use std::{path::PathBuf, process::ExitCode};
 
+#[derive(Debug, clap::Subcommand)]
+enum Action {
+    Confirm,
+    Rollback,
+}
 #[derive(Debug, clap::Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub struct Custom {
     #[arg(value_name = "PACKAGE_FILE")]
-    file: PathBuf,
+    file: Option<PathBuf>,
+    #[command(subcommand)]
+    action: Option<Action>,
+    #[arg(long, conflicts_with = "allow_no_backup")]
+    allow_same_version: bool,
+    #[arg(long,value_parser=crate::workflows::trial::duration,conflicts_with="allow_no_backup")]
+    trial: Option<u64>,
     #[arg(long)]
     install_dir: Option<PathBuf>,
     #[arg(long)]
@@ -62,7 +74,13 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
             "custom deployment requires root".into(),
         ));
     }
-    let p = package::verify(&a.file, a.expect_sha256.as_deref())?;
+    if let Some(action) = a.action {
+        return crate::workflows::trial::decide(matches!(action, Action::Confirm)).await;
+    }
+    let file = a
+        .file
+        .ok_or_else(|| invalid("expected a package file, confirm or rollback"))?;
+    let p = package::verify(&file, a.expect_sha256.as_deref())?;
     let m = &p.manifest;
     m.check_host()?;
     let installed = state::read_state()?;
@@ -76,6 +94,8 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
         accept_drift: a.accept_drift,
         no_probe: a.no_probe,
         authorized: false,
+        allow_same_version: a.allow_same_version,
+        trial: a.trial,
     };
     let (root, switch) = if let Some(state) = installed {
         if a.install_dir.is_some()
@@ -88,7 +108,16 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
             ));
         }
         let from = lkit_repository::parse_deploy_version(&state.active_version).map_err(invalid)?;
-        if m.version()? <= from {
+        if m.version()? == from && !a.allow_same_version {
+            if a.yes || is_non_interactive() || a.allow_no_backup {
+                return Err(invalid(
+                    "same-version replacement requires --allow-same-version and a protection backup",
+                ));
+            }
+            prompt_yes("Replace this entire release at the same version? Type yes: ")?;
+            request.allow_same_version = true;
+        }
+        if m.version()? < from {
             return Err(invalid(
                 "custom requires a higher version, use lkit restore for downgrades",
             ));
@@ -117,7 +146,13 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
         };
         (root, Some(switch))
     } else {
-        if a.keep_frontend || a.allow_no_backup || a.accept_drift || a.accept_service_change {
+        if a.trial.is_some()
+            || a.allow_same_version
+            || a.keep_frontend
+            || a.allow_no_backup
+            || a.accept_drift
+            || a.accept_service_change
+        {
             return Err(invalid("switch options require an installation"));
         }
         if m.assets.pages.is_none()
@@ -190,8 +225,43 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
         root.canonical.to_string_lossy().into_owned(),
         request,
         switch,
-        &a.file,
+        &file,
         password.as_deref(),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{Args, Command, FromArgMatches};
+    #[test]
+    fn parses_trial_decisions_and_rejects_unprotected_swaps() {
+        let parse = |args: Vec<&str>| {
+            Custom::augment_args(Command::new("custom"))
+                .try_get_matches_from(args)
+                .and_then(|m| Custom::from_arg_matches(&m))
+        };
+        assert!(matches!(
+            parse(vec!["custom", "confirm"]).unwrap().action,
+            Some(Action::Confirm)
+        ));
+        assert!(matches!(
+            parse(vec!["custom", "rollback"]).unwrap().action,
+            Some(Action::Rollback)
+        ));
+        assert_eq!(
+            parse(vec!["custom", "f", "--trial", "5m"]).unwrap().trial,
+            Some(300)
+        );
+        assert!(
+            parse(vec![
+                "custom",
+                "p",
+                "--allow-no-backup",
+                "--allow-same-version"
+            ])
+            .is_err()
+        );
+    }
 }

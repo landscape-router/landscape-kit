@@ -15,6 +15,8 @@ pub struct CustomRequest {
     pub accept_drift: bool,
     pub no_probe: bool,
     pub authorized: bool,
+    pub allow_same_version: bool,
+    pub trial: Option<u64>,
 }
 pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
     let a = record
@@ -39,7 +41,10 @@ pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
     }
     if let Some(s) = &record.switch {
         let from = lkit_repository::parse_deploy_version(&s.from_version).map_err(invalid)?;
-        if target <= from
+        if target < from
+            || target == from && !a.allow_same_version
+            || a.trial.is_some_and(|s| !(1..=86400).contains(&s))
+            || (a.trial.is_some() || a.allow_same_version) && s.allow_no_backup
             || s.target != a.version
             || !lkit_repository::is_valid_sha256(&s.state_identity)
             || a.admin_user.is_some()
@@ -48,7 +53,7 @@ pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
             return Err(invalid("invalid custom switch"));
         }
     } else {
-        if a.keep_frontend || a.accept_drift {
+        if a.allow_same_version || a.trial.is_some() || a.keep_frontend || a.accept_drift {
             return Err(invalid("first install cannot preserve existing assets"));
         }
         crate::deployment::plan::validate_admin_user(a.admin_user.as_deref().unwrap_or_default())?;
@@ -175,6 +180,8 @@ mod tests {
             accept_drift: false,
             no_probe: true,
             authorized: false,
+            allow_same_version: false,
+            trial: None,
         };
         let enqueue = |a| {
             submit(
@@ -214,6 +221,13 @@ mod tests {
             no_probe: true,
         });
         assert!(validate(&record).is_ok());
+        record.switch.as_mut().unwrap().from_version = "1.1.0-dev.2".into();
+        assert!(validate(&record).is_err());
+        record.custom.as_mut().unwrap().allow_same_version = true;
+        assert!(validate(&record).is_ok());
+        record.switch.as_mut().unwrap().allow_no_backup = true;
+        assert!(validate(&record).is_err());
+        record.switch.as_mut().unwrap().allow_no_backup = false;
         record.switch.as_mut().unwrap().from_version = "2.0.0".into();
         assert!(validate(&record).is_err());
     }
