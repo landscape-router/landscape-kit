@@ -574,34 +574,7 @@ pub(crate) fn resolve_use_source(
         && !args.target.contains('/')
         && let Some(existing) = section.sources.iter().find(|s| s.id == args.target)
     {
-        let mut source = existing.clone();
-        if let Some(name) = &args.name {
-            source.name = Some(name.clone());
-        }
-        if let Some(tag) = &args.tag {
-            source.tag = Some(tag.clone());
-            source.prerelease = false;
-        }
-        if args.prerelease {
-            source.prerelease = true;
-            if args.tag.is_none() {
-                source.tag = None;
-            }
-        }
-        if let Some(asset) = &args.asset {
-            source.asset = Some(asset.clone());
-        }
-        if let Some(pin) = &args.pin_sha256 {
-            source.pin_sha256 = Some(pin.clone());
-        }
-        validate_source_options(
-            source.kind,
-            source.tag.as_deref(),
-            source.prerelease,
-            source.asset.as_deref(),
-            source.pin_sha256.as_deref(),
-        )?;
-        return Ok(source);
+        return merge_use_options(existing.clone(), args, args.tag.clone());
     }
 
     let parsed = parse_frontend_location(&args.target)?;
@@ -627,15 +600,16 @@ pub(crate) fn resolve_use_source(
             "the id {id:?} is invalid or reserved; pass `--id <ID>`"
         )));
     }
-    if let Some(existing) = section.sources.iter().find(|s| s.id == id)
-        && (existing.kind != parsed.kind || existing.location != parsed.location)
-    {
-        return Err(InstallError::ParameterUsage(format!(
-            "frontend source id {id:?} already points to {} ({}); pass `--id <OTHER>` to register {} separately",
-            existing.location,
-            existing.kind.key(),
-            parsed.location
-        )));
+    if let Some(existing) = section.sources.iter().find(|s| s.id == id) {
+        if existing.kind != parsed.kind || existing.location != parsed.location {
+            return Err(InstallError::ParameterUsage(format!(
+                "frontend source id {id:?} already points to {} ({}); pass --id <OTHER> to register {} separately",
+                existing.location,
+                existing.kind.key(),
+                parsed.location
+            )));
+        }
+        return merge_use_options(existing.clone(), args, tag);
     }
     Ok(FrontendSource {
         id,
@@ -647,6 +621,40 @@ pub(crate) fn resolve_use_source(
         asset: args.asset.clone(),
         pin_sha256: args.pin_sha256.clone(),
     })
+}
+
+fn merge_use_options(
+    mut source: FrontendSource,
+    args: &FrontendUse,
+    tag: Option<String>,
+) -> Result<FrontendSource, InstallError> {
+    if let Some(name) = &args.name {
+        source.name = Some(name.clone());
+    }
+    if let Some(tag) = &tag {
+        source.tag = Some(tag.clone());
+        source.prerelease = false;
+    }
+    if args.prerelease {
+        source.prerelease = true;
+        if tag.is_none() {
+            source.tag = None;
+        }
+    }
+    if let Some(asset) = &args.asset {
+        source.asset = Some(asset.clone());
+    }
+    if let Some(pin) = &args.pin_sha256 {
+        source.pin_sha256 = Some(pin.clone());
+    }
+    validate_source_options(
+        source.kind,
+        source.tag.as_deref(),
+        source.prerelease,
+        source.asset.as_deref(),
+        source.pin_sha256.as_deref(),
+    )?;
+    Ok(source)
 }
 
 async fn run_apply(args: &FrontendApply) -> ExitCode {
@@ -927,7 +935,7 @@ fn status() -> Result<(), InstallError> {
     if let Ok(Some(installed)) = state::read_state() {
         if let Some(deployed) = installed.frontend {
             println!(
-                "deployed: origin={}{}{}{}{}",
+                "deployed: origin={}{}{}{}{} tree_sha256={} applied_at={}",
                 deployed.origin.key(),
                 deployed
                     .source_id
@@ -947,13 +955,27 @@ fn status() -> Result<(), InstallError> {
                 deployed
                     .asset_sha256
                     .as_deref()
-                    .map(|sha| format!(" sha256={}...", &sha[..12]))
+                    .map(|sha| format!(" sha256={sha}"))
                     .unwrap_or_default(),
+                deployed.tree_sha256.as_deref().unwrap_or("-"),
+                deployed
+                    .applied_at
+                    .map(|t| t.to_rfc3339())
+                    .unwrap_or_else(|| "-".into()),
             );
             let intent_matches = if active == FRONTEND_OFFICIAL {
                 deployed.origin == state::FrontendOrigin::Official
             } else {
-                deployed.source_id.as_deref() == Some(active)
+                section
+                    .sources
+                    .iter()
+                    .find(|s| s.id == active)
+                    .is_some_and(|s| {
+                        deployed.source_id.as_deref() == Some(active)
+                            && deployed.location.as_ref() == Some(&s.location)
+                            && (s.tag.is_none() || s.tag == deployed.resolved_tag)
+                            && (s.pin_sha256.is_none() || s.pin_sha256 == deployed.asset_sha256)
+                    })
             };
             if !intent_matches {
                 println!(
@@ -1054,6 +1076,31 @@ mod tests {
         assert!(parse_frontend_location("http://github.com/Cloud370/landscape-vista").is_err());
         assert!(parse_frontend_location("not a location").is_err());
         assert!(parse_frontend_location("http://example.com/ui").is_err());
+    }
+
+    #[test]
+    fn same_url_preserves_source_pins_and_options() {
+        let source = FrontendSource {
+            id: "ui".into(),
+            name: Some("UI".into()),
+            kind: RepositorySourceKind::Github,
+            location: "demo/ui".into(),
+            tag: Some("v1".into()),
+            prerelease: false,
+            asset: Some("ui.zip".into()),
+            pin_sha256: Some("a".repeat(64)),
+        };
+        let section = crate::deployment::config::FrontendSection {
+            active: None,
+            sources: vec![source.clone()],
+        };
+        for target in ["https://github.com/demo/ui", "demo/ui", "ui"] {
+            let args = FrontendUse {
+                target: target.into(),
+                ..Default::default()
+            };
+            assert_eq!(resolve_use_source(&args, &section).unwrap(), source);
+        }
     }
 
     #[test]

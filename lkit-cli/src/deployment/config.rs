@@ -383,25 +383,25 @@ fn validate_frontend(
 }
 
 /// 读取 `[verification]` 配置段。文件缺失或段缺失时返回默认值（`auto_probe = true`）；
-/// 文件损坏时宽容返回默认值（不阻断纯本地命令，由仓库/前端解析阻断损坏配置）。
+/// 独立解析探测策略；文件损坏或不可读时禁止自动联网。
 pub(crate) fn resolve_auto_probe_lenient() -> bool {
-    let path = layout::territory_config_file();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return true;
+    #[derive(Deserialize)]
+    struct Settings {
+        verification: Option<VerificationSection>,
+    }
+    let text = match std::fs::read_to_string(layout::territory_config_file()) {
+        Ok(text) => text,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
     };
-    let Ok(config) = toml::from_str::<ConfigFile>(&text) else {
-        return true;
-    };
-    config
-        .verification
-        .map(|section| section.auto_probe)
-        .unwrap_or(true)
+    toml::from_str::<Settings>(&text).is_ok_and(|s| s.verification.unwrap_or_default().auto_probe)
 }
 
 /// 计算当前 `[frontend]` 段的规范化 SHA-256 指纹，供 `frontend use` 做乐观锁并发校验。
 pub(crate) fn frontend_section_fingerprint() -> Result<String, InstallError> {
-    let section = load_frontend()?.unwrap_or_default();
-    let json = serde_json::to_string(&section)
+    frontend_fingerprint(&load_frontend()?.unwrap_or_default())
+}
+fn frontend_fingerprint(section: &FrontendSection) -> Result<String, InstallError> {
+    let json = serde_json::to_string(section)
         .map_err(|error| InstallError::Io(std::io::Error::other(error)))?;
     Ok(crate::release::artifacts::hash_str(&json))
 }
@@ -413,16 +413,65 @@ pub(crate) fn update_frontend_if_unchanged(
 ) -> Result<(), InstallError> {
     let _lock = config_lock()?;
     let mut section = load_frontend()?.unwrap_or_default();
-    let json = serde_json::to_string(&section)
-        .map_err(|error| InstallError::Io(std::io::Error::other(error)))?;
-    let current = crate::release::artifacts::hash_str(&json);
-    if current != expected_fingerprint {
+    if frontend_fingerprint(&section)? != expected_fingerprint {
         return Err(InstallError::UserRefused(
             "the [frontend] section in config.toml changed while applying the frontend; re-run `lkit frontend use` to confirm the updated configuration".into(),
         ));
     }
     update(&mut section)?;
     save_frontend_locked(&section)
+}
+
+/// Both sides of the conditional write are needed if the daemon dies before commit.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FrontendChange {
+    before: Option<FrontendSection>,
+    after: FrontendSection,
+}
+impl FrontendChange {
+    pub fn prepare(expected: &str, source: Option<&FrontendSource>) -> Result<Self, InstallError> {
+        let before = load_frontend()?;
+        let mut after = before.clone().unwrap_or_default();
+        if frontend_fingerprint(&after)? != expected {
+            return Err(InstallError::UserRefused(
+                "frontend configuration changed since preview".into(),
+            ));
+        }
+        if let Some(source) = source {
+            if let Some(item) = after.sources.iter_mut().find(|s| s.id == source.id) {
+                *item = source.clone();
+            } else {
+                after.sources.push(source.clone());
+            }
+        }
+        after.active = source.map(|s| s.id.clone());
+        let after =
+            validate_frontend(&after, &layout::territory_config_file())?.unwrap_or_default();
+        Ok(Self { before, after })
+    }
+
+    pub fn apply(&self) -> Result<(), InstallError> {
+        let expected = frontend_fingerprint(&self.before.clone().unwrap_or_default())?;
+        update_frontend_if_unchanged(&expected, |section| {
+            *section = self.after.clone();
+            Ok(())
+        })
+    }
+
+    pub fn restore(&self) -> Result<(), InstallError> {
+        let _lock = config_lock()?;
+        // Never overwrite an independent edit, including one that caused the CAS to fail.
+        if load_frontend()?.unwrap_or_default() != self.after {
+            return Ok(());
+        }
+        if let Some(before) = &self.before {
+            save_frontend_locked(before)
+        } else {
+            let mut document = editable_config()?;
+            document.remove("frontend");
+            atomic_write(&layout::territory_config_file(), &document.to_string())
+        }
+    }
 }
 
 /// 解析激活的自定义前端源。返回 `Ok(None)` 表示官方前端（段缺失、无 source 或
@@ -1966,6 +2015,22 @@ token = "old-token"
     fn verification_auto_probe_defaults_true_and_respects_config() {
         let (_guard, dir) = setup("verification-probe");
         assert!(resolve_auto_probe_lenient());
+        for (text, expected) in [
+            ("[frontend]\nactive = 7", true),
+            (
+                "[frontend]\nactive = 7\n[verification]\nauto_probe = false",
+                false,
+            ),
+            (
+                "[repository]\nkind = 42\n[verification]\nauto_probe = false",
+                false,
+            ),
+            ("[bad", false),
+            ("[verification]\nauto_probe = 3", false),
+        ] {
+            std::fs::write(dir.join("config.toml"), text).unwrap();
+            assert_eq!(resolve_auto_probe_lenient(), expected);
+        }
         std::fs::write(
             dir.join("config.toml"),
             "schema_version = 1\n[repository]\nkind = \"github\"\nlocation = \"ThisSeanZhang/landscape\"\n[verification]\nauto_probe = false\n",
@@ -1979,6 +2044,7 @@ token = "old-token"
     fn update_frontend_if_unchanged_detects_concurrent_changes() {
         let (_guard, dir) = setup("frontend-cas");
         let fp = frontend_section_fingerprint().unwrap();
+        let change = FrontendChange::prepare(&fp, None).unwrap();
         update_frontend(|section| {
             section.sources.push(FrontendSource {
                 id: "other".into(),
@@ -1993,6 +2059,9 @@ token = "old-token"
             Ok(())
         })
         .unwrap();
+        assert!(change.apply().is_err());
+        change.restore().unwrap();
+        assert_eq!(load_frontend().unwrap().unwrap().sources[0].id, "other");
         let err = update_frontend_if_unchanged(&fp, |section| {
             section.active = Some("other".into());
             Ok(())

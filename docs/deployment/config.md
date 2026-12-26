@@ -156,6 +156,7 @@ location = "https://frontend.example.com/ui/"
 auto_probe = true      # 缺省为 true；设为 false 完全关闭自动官方对照探测
 ```
 
+- 探测策略独立于仓库和前端字段解析。配置文件无法读取或 TOML 语法、探测策略无效时禁用自动探测。
 - `auto_probe` 缺省为 `true`：在 `update`/`switch`/TUI 检查更新以及 `custom`/`migrate`
   提交前按需只读拉取官方信任根摘要清单（几百字节，不下载后端二进制，不自动替换文件）；
 - 设为 `false` 后，所有命令都不主动联系官方信任根，`unverified` 状态一律按非官方处理，

@@ -19,7 +19,11 @@ use ratatui::{
     text::Line,
     widgets::{Block, Paragraph, Wrap},
 };
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver},
+};
 
 fn tr(en: &'static str, zh: &'static str) -> &'static str {
     if crate::i18n::current() == crate::i18n::Language::Zh {
@@ -85,6 +89,16 @@ pub(super) struct Preview {
     pub request: Request,
     pub text: String,
 }
+struct PreviewJob {
+    receiver: Receiver<Result<Preview, String>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for PreviewJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     loaded: bool,
@@ -99,7 +113,7 @@ pub(super) struct Panel {
     pub preview: Option<Preview>,
     scroll: u16,
     delete: Option<String>,
-    job: Option<Receiver<Result<Preview, String>>>,
+    job: Option<PreviewJob>,
     error: Option<String>,
 }
 impl Panel {
@@ -118,7 +132,7 @@ impl Panel {
     }
     pub fn poll(&mut self) {
         if let Some(rx) = &self.job {
-            match rx.try_recv() {
+            match rx.receiver.try_recv() {
                 Ok(Ok(p)) => self.preview = Some(p),
                 Ok(Err(e)) => self.error = Some(e),
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -144,14 +158,26 @@ impl Panel {
         let expected_config_fingerprint = self.fingerprint.clone();
         if let Some(source) = source {
             let (tx, rx) = mpsc::channel();
-            self.job = Some(rx);
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.job = Some(PreviewJob {
+                receiver: rx,
+                cancel: cancel.clone(),
+            });
             std::thread::spawn(move || {
                 let result = (|| -> Result<Preview, InstallError> {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    let (m, preview_sha256) =
-                        rt.block_on(crate::frontend::archive::preview_source(&source))?;
+                    let (m, preview_sha256) = rt.block_on(async {
+                        tokio::select! {
+                            result = crate::frontend::archive::preview_source(&source) => result,
+                            _ = async {
+                                while !cancel.load(Ordering::Relaxed) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                }
+                            } => Err(crate::strict_tar::invalid("preview cancelled")),
+                        }
+                    })?;
                     let warning = m
                         .warning(
                             "frontend",

@@ -19,7 +19,7 @@ use super::state::{
 };
 use super::transaction::{Phase, StaticBackupRef, TransactionFile};
 use crate::daemon_operations::Stage;
-use crate::deployment::{layout, legality};
+use crate::deployment::{config::FrontendChange, layout, legality};
 
 #[derive(Debug)]
 pub(crate) enum RepairOutcome {
@@ -62,6 +62,16 @@ pub(crate) async fn repair_static(
     provider: &ReleaseProvider,
     state: &InstallState,
     official: bool,
+) -> Result<(), InstallError> {
+    repair_static_inner(root, provider, state, official, None).await
+}
+
+async fn repair_static_inner(
+    root: &InstallRoot,
+    provider: &ReleaseProvider,
+    state: &InstallState,
+    official: bool,
+    config_fingerprint: Option<&str>,
 ) -> Result<(), InstallError> {
     let architecture = architecture_from_state(state);
     let active = lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
@@ -131,7 +141,8 @@ pub(crate) async fn repair_static(
             path: format!("transactions/{}/static-backup", transaction.transaction_id),
             target: format!("releases/{}/static", state.active_version),
         });
-        super::repair_snapshot::save(root, &transaction, state)?;
+        let change = config_fingerprint.map(|fp| FrontendChange::prepare(fp, None)).transpose()?;
+        let change = super::repair_snapshot::save(root, &transaction, state, change)?;
         super::transaction::mark_phase(root, &transaction, Phase::Prepared)?;
 
         control::phase(Stage::Activating)?;
@@ -141,13 +152,15 @@ pub(crate) async fn repair_static(
             refresh_version_static_zip(root, &state.active_version, &tx_dir.join("static.zip"))?;
         }
         let replaced = workspace.join("static-replaced");
-        std::fs::rename(&live_static, &replaced).map_err(InstallError::Io)?;
+        std::fs::rename(&live_static, &replaced)?;
+        crate::frontend::sync_parents(&live_static, &replaced)?;
         #[cfg(feature = "test-support")]
         control::checkpoint("static-removed")?;
         std::fs::rename(&staged_static, &live_static).map_err(|error| {
             let _ = std::fs::rename(&replaced, &live_static);
             InstallError::Io(error)
         })?;
+        crate::frontend::sync_parents(&staged_static, &live_static)?;
         #[cfg(feature = "test-support")]
         control::checkpoint("static-installed")?;
         let mut updated = state.clone();
@@ -163,6 +176,9 @@ pub(crate) async fn repair_static(
         super::state::write_state(root, &updated)?;
         #[cfg(feature = "test-support")]
         control::checkpoint("static-state-written")?;
+        if let Some(change) = change {
+            change.apply()?;
+        }
         super::transaction::mark_phase(root, &transaction, Phase::Committed)?;
         if official_restored && custom_source.is_some() {
             eprintln!(
@@ -202,8 +218,9 @@ fn refresh_version_static_zip(
         .join("static.zip");
     let tmp = target.with_extension("zip.tmp");
     std::fs::copy(downloaded, &tmp).map_err(InstallError::Io)?;
-    std::fs::rename(&tmp, &target).map_err(InstallError::Io)?;
-    Ok(())
+    std::fs::File::open(&tmp)?.sync_all()?;
+    std::fs::rename(&tmp, &target)?;
+    rollback::sync_directory(target.parent().unwrap())
 }
 
 fn restore_static(live_static: &Path, tx_dir: &Path) -> Result<(), InstallError> {
@@ -812,20 +829,17 @@ pub(crate) async fn run_frontend_operation(
             repository,
             expected_config_fingerprint,
         } => {
-            let choice = match repository {
-                Some(choice) => choice.clone(),
-                None => crate::deployment::config::resolve_default_choice()?,
-            };
-            let spec = choice.resolve()?;
+            let spec =
+                crate::daemon_operations::frontend::official_repository(repository.as_ref())?;
             let provider = crate::release::repository::provider_for(spec.kind, &spec.location)?;
-            repair_static(&root, &provider, &installed, true).await?;
-            crate::deployment::config::update_frontend_if_unchanged(
-                expected_config_fingerprint,
-                |section| {
-                    section.active = None;
-                    Ok(())
-                },
-            )?;
+            repair_static_inner(
+                &root,
+                &provider,
+                &installed,
+                true,
+                Some(expected_config_fingerprint),
+            )
+            .await?;
         }
         FrontendOperationMode::LocalArchive {
             archive_sha256,
@@ -884,33 +898,21 @@ async fn apply_frontend_remote(
             path: format!("transactions/{}/static-backup", transaction.transaction_id),
             target: format!("releases/{}/static", state.active_version),
         });
-        super::repair_snapshot::save(root, &transaction, state)?;
+        let change = expected_config_fingerprint.map(|fp| FrontendChange::prepare(fp, Some(source))).transpose()?;
+        let change = super::repair_snapshot::save(root, &transaction, state, change)?;
         super::transaction::mark_phase(root, &transaction, Phase::Prepared)?;
 
         control::phase(Stage::Activating)?;
         super::transaction::mark_phase(root, &transaction, Phase::Activating)?;
         activated = true;
-        swap_static_dir(&live_static, &staged_static, &workspace)?;
+        crate::frontend::replace_static_dir(&root.canonical.join("current"), &staged_static)?;
         let mut updated = state.clone();
         updated.frontend = Some(applied_frontend);
         updated.last_transaction_id = Some(transaction.transaction_id.clone());
         updated.committed_at = Some(Utc::now());
         super::state::write_state(root, &updated)?;
-        if let Some(expected_fp) = expected_config_fingerprint {
-            let source_clone = source.clone();
-            crate::deployment::config::update_frontend_if_unchanged(expected_fp, |section| {
-                if let Some(existing) = section
-                    .sources
-                    .iter_mut()
-                    .find(|item| item.id == source_clone.id)
-                {
-                    *existing = source_clone.clone();
-                } else {
-                    section.sources.push(source_clone.clone());
-                }
-                section.active = Some(source_clone.id);
-                Ok(())
-            })?;
+        if let Some(change) = change {
+            change.apply()?;
         }
         super::transaction::mark_phase(root, &transaction, Phase::Committed)?;
         Ok(())
@@ -999,13 +1001,13 @@ fn apply_frontend_local(
             path: format!("transactions/{}/static-backup", transaction.transaction_id),
             target: format!("releases/{}/static", state.active_version),
         });
-        super::repair_snapshot::save(root, &transaction, state)?;
+        super::repair_snapshot::save(root, &transaction, state, None)?;
         super::transaction::mark_phase(root, &transaction, Phase::Prepared)?;
 
         control::phase(Stage::Activating)?;
         super::transaction::mark_phase(root, &transaction, Phase::Activating)?;
         activated = true;
-        swap_static_dir(&live_static, &staged_static, &workspace)?;
+        crate::frontend::replace_static_dir(&root.canonical.join("current"), &staged_static)?;
         let mut updated = state.clone();
         updated.frontend = Some(applied_frontend);
         updated.last_transaction_id = Some(transaction.transaction_id.clone());
@@ -1027,25 +1029,6 @@ fn apply_frontend_local(
             Err(error)
         }
     }
-}
-
-fn swap_static_dir(
-    live_static: &Path,
-    staged_static: &Path,
-    workspace: &Path,
-) -> Result<(), InstallError> {
-    if let Some(parent) = live_static.parent()
-        && crate::frontend::replace_static_dir(parent, staged_static).is_ok()
-    {
-        return Ok(());
-    }
-    let replaced = workspace.join("static-replaced");
-    std::fs::rename(live_static, &replaced).map_err(InstallError::Io)?;
-    std::fs::rename(staged_static, live_static).map_err(|error| {
-        let _ = std::fs::rename(&replaced, live_static);
-        InstallError::Io(error)
-    })?;
-    Ok(())
 }
 
 pub(crate) fn cleanup_preparing(
@@ -1479,6 +1462,96 @@ mod tests {
             .find(|path| path.extension().is_some_and(|ext| ext == "json"))
             .expect("the transaction json must exist");
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn frontend_recovery_restores_config_pages_archive_and_state() {
+        use crate::deployment::config;
+        for official in [true, false] {
+            let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>official</h1>");
+            let (_server, root, provider, _guard) = start_repository("frontend-config", files);
+            activate_version(&root, "1.2.3");
+            let state = install_state(
+                &root,
+                StateServiceManager::Systemd,
+                InitStatus::Complete,
+                &"a".repeat(64),
+                1,
+            );
+            crate::deployment::state::write_state(&root, &state).unwrap();
+            let archive = root.canonical.join("current/static.zip");
+            std::fs::write(&archive, b"baseline").unwrap();
+            let (_remote, location, (sha, _)) = frontend_server("<h1>remote</h1>");
+            let source = config::FrontendSource {
+                id: "remote".into(),
+                name: None,
+                kind: config::RepositorySourceKind::Http,
+                location,
+                tag: None,
+                prerelease: false,
+                asset: None,
+                pin_sha256: None,
+            };
+            if official {
+                config::update_frontend(|s| {
+                    s.active = Some(source.id.clone());
+                    s.sources.push(source.clone());
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let before = config::load_frontend().unwrap();
+            let fp = config::frontend_section_fingerprint().unwrap();
+            if official {
+                repair_static_inner(&root, &provider, &state, true, Some(&fp))
+                    .await
+                    .unwrap();
+            } else {
+                apply_frontend_remote(&root, &state, &source, Some(&sha), Some(&fp))
+                    .await
+                    .unwrap();
+            }
+            assert_ne!(before, config::load_frontend().unwrap());
+            let mut tx: TransactionFile = serde_json::from_value(load_transaction_json()).unwrap();
+            tx.phase = Phase::Activating;
+            crate::deployment::transaction::persist(&root, &tx).unwrap();
+            for _ in 0..2 {
+                super::super::repair_snapshot::restore(&root, &tx).unwrap();
+                assert_eq!(config::load_frontend().unwrap(), before);
+                assert_eq!(std::fs::read(&archive).unwrap(), b"baseline");
+                assert_eq!(
+                    std::fs::read(root.canonical.join("current/static/index.html")).unwrap(),
+                    b"<h1>default</h1>"
+                );
+                assert_eq!(
+                    crate::deployment::state::load_state(&root)
+                        .unwrap()
+                        .unwrap(),
+                    state
+                );
+            }
+            std::fs::remove_dir_all(root.canonical.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn official_frontend_ignores_untrusted_config_and_rejects_explicit_third_party() {
+        use crate::daemon_operations::frontend::official_repository;
+        use crate::deployment::plan::{DEFAULT_HTTP_MIRROR, RepositoryChoice};
+        let (root, _guard) = temp_root("official-repo");
+        std::fs::write(
+            layout::territory_config_file(),
+            "schema_version = 1\n[repository]\nkind = \"github\"\nlocation = \"third/party\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            official_repository(None).unwrap().location,
+            DEFAULT_HTTP_MIRROR
+        );
+        assert!(
+            official_repository(Some(&RepositoryChoice::Github("third/party".into()))).is_err()
+        );
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]

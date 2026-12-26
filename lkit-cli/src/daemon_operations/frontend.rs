@@ -40,6 +40,25 @@ pub(crate) struct FrontendOperationRequest {
     pub mode: FrontendOperationMode,
 }
 
+pub(crate) fn official_repository(
+    explicit: Option<&RepositoryChoice>,
+) -> Result<crate::deployment::plan::ProviderSpec, InstallError> {
+    let choice = match explicit {
+        Some(choice) => choice.clone(),
+        None => crate::deployment::config::resolve_default_choice()?,
+    };
+    let spec = choice.resolve()?;
+    if crate::deployment::legality::is_trusted_official_source(spec.kind, &spec.location) {
+        Ok(spec)
+    } else if explicit.is_some() {
+        Err(InstallError::ParameterUsage(
+            "official pages require the official GitHub repository or mirror".into(),
+        ))
+    } else {
+        RepositoryChoice::Mirror.resolve()
+    }
+}
+
 fn validate_sha256_field(value: &str, label: &str) -> Result<(), InstallError> {
     if !lkit_repository::is_valid_sha256(value) {
         return Err(error(format!(
@@ -58,7 +77,7 @@ pub(super) fn validate(args: &FrontendOperationRequest) -> Result<(), InstallErr
             expected_config_fingerprint,
         } => {
             if let Some(repository) = repository {
-                repository.clone().resolve()?;
+                official_repository(Some(repository))?;
             }
             validate_sha256_field(expected_config_fingerprint, "frontend config fingerprint")?;
         }
@@ -237,7 +256,7 @@ pub(crate) fn take_staged_archive(
     let staged = pkg_path(&record.id)?;
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&staged)
         .map_err(InstallError::Io)?;
     let meta = file.metadata().map_err(InstallError::Io)?;

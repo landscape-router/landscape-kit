@@ -72,7 +72,7 @@
 
 - 测试层：单元
 - 状态：`已覆盖`
-- 证据：[`lkit frontend`](../../../commands/frontend.md#位置解析与归一化)、[前端开发规范](../../../frontend/developer.md#github-形式)、`detects_kind_by_location_shape` / `resolve_use_source_prevents_default_id_collision_across_owners`（lkit-cli/src/commands/frontend.rs）、`resolves_frontend_with_digest_fallback_single_zip_and_conflicts`（lkit-cli/src/release/repository/github.rs）
+- 证据：[`lkit frontend`](../../../commands/frontend.md#位置解析与归一化)、[前端开发规范](../../../frontend/developer.md#github-形式)、`same_url_preserves_source_pins_and_options` / `detects_kind_by_location_shape` / `resolve_use_source_prevents_default_id_collision_across_owners`（lkit-cli/src/commands/frontend.rs）、`resolves_frontend_with_digest_fallback_single_zip_and_conflicts`（lkit-cli/src/release/repository/github.rs）
 - 说明：`https://github.com/<owner>/<repo>` 与 `/releases/tag/<tag>` 正确归一化为 GitHub 源，非法 GitHub 路径直接报参数错误不降级为 HTTP v1；`tag` 与 `--prerelease` 互斥；`static.zip` 优先，不存在时唯一上传 ZIP 或 tar 系列资产兜底且绝不选 GitHub 自动源码 ZIP；多 `.zip` 报错列候选，无 Release 引导本地 `frontend apply`。
 
 ## FE-08
@@ -99,7 +99,7 @@
 
 - 测试层：单元、daemon、e2e fixture
 - 状态：`部分覆盖`
-- 证据：[`lkit frontend use`](../../../commands/frontend.md#frontend-use一步生效)、`update_frontend_if_unchanged_detects_concurrent_changes`（lkit-cli/src/deployment/config.rs）、`custom_frontend_repair_static_decouples_from_backend_repo_and_supports_prerelease`（lkit-cli/src/workflows/repair.rs）
+- 证据：[`lkit frontend use`](../../../commands/frontend.md#frontend-use一步生效)、`frontend_recovery_restores_config_pages_archive_and_state`、`official_frontend_ignores_untrusted_config_and_rejects_explicit_third_party`、`update_frontend_if_unchanged_detects_concurrent_changes`（lkit-cli/src/deployment/config.rs）、`custom_frontend_repair_static_decouples_from_backend_repo_and_supports_prerelease`（lkit-cli/src/workflows/repair.rs）
 - 缺口：完整 daemon 端到端 `frontend use` fixture 测试。
 - 说明：确认同源信任后提交明确来源与 `[frontend]` 配置乐观锁，daemon 直接拉取并原子替换 `current/static/`（不查询后端官方 Release），成功后条件更新 `[frontend]` 段且不覆盖并发修改的其他配置段；并发篡改配置不会替换用户确认的来源，下载失败不污染 `config.toml`。
 

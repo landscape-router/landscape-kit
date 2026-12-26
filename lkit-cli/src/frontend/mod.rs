@@ -182,18 +182,28 @@ async fn fetch_frontend_static(
     Ok(())
 }
 
+pub(crate) fn sync_parents(a: &Path, b: &Path) -> Result<(), InstallError> {
+    let (a, b) = (parent_dir(a)?, parent_dir(b)?);
+    std::fs::File::open(a)?.sync_all()?;
+    if a != b {
+        std::fs::File::open(b)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// 原子替换 `target/static`：同文件系统优先使用 Linux `renameat2(RENAME_EXCHANGE)`
 /// 实现无缺失窗口交换，内核或文件系统不支持时回退至改名让位并在失败时恢复旧目录。
 pub(crate) fn replace_static_dir(target: &Path, new_static: &Path) -> Result<(), InstallError> {
     let live = target.join(STATIC_DIR);
     match std::fs::symlink_metadata(&live) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            std::fs::rename(new_static, &live).map_err(InstallError::Io)?;
-            Ok(())
+            std::fs::rename(new_static, &live)?;
+            sync_parents(new_static, &live)
         }
         Err(error) => Err(InstallError::Io(error)),
         Ok(metadata) if metadata.file_type().is_dir() => {
             if try_rename_exchange(new_static, &live)? {
+                sync_parents(new_static, &live)?;
                 let _ = std::fs::remove_dir_all(new_static);
                 return Ok(());
             }
@@ -205,8 +215,10 @@ pub(crate) fn replace_static_dir(target: &Path, new_static: &Path) -> Result<(),
             std::fs::rename(&live, &backup).map_err(InstallError::Io)?;
             if let Err(error) = std::fs::rename(new_static, &live) {
                 let _ = std::fs::rename(&backup, &live);
+                sync_parents(&backup, &live)?;
                 return Err(InstallError::Io(error));
             }
+            sync_parents(new_static, &live)?;
             let _ = std::fs::remove_dir_all(&backup);
             Ok(())
         }

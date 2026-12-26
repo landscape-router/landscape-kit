@@ -25,6 +25,7 @@ pub(super) struct ConsoleApp {
     pub(super) menu_index: usize,
     pub(super) frontend: super::frontend::Panel,
     pub(super) identity: Vec<String>,
+    overview_active: bool,
     pub(super) focus: Focus,
     pub(super) install: InstallForm,
     pub(super) snapshot: Snapshot,
@@ -65,6 +66,7 @@ impl ConsoleApp {
         Self {
             menu_index: 0,
             frontend: Default::default(),
+            overview_active: true,
             identity: if matches!(snapshot, Snapshot::Installed { .. }) {
                 super::frontend::identity()
             } else {
@@ -170,8 +172,23 @@ impl ConsoleApp {
         if self.menu() == Menu::Frontend && !matches!(self.snapshot, Snapshot::RootRequired) {
             self.frontend.load();
             self.frontend.poll();
+        } else {
+            self.frontend = Default::default();
         }
+        let overview = self.menu() == Menu::Overview;
+        if overview && !self.overview_active && matches!(self.snapshot, Snapshot::Installed { .. })
+        {
+            self.identity = super::frontend::identity();
+        }
+        self.overview_active = overview;
+        let deploying = self.deploy_daemon.is_some();
         self.poll_daemon_deploy();
+        if deploying
+            && self.deploy_daemon.is_none()
+            && matches!(self.snapshot, Snapshot::Installed { .. })
+        {
+            self.identity = super::frontend::identity();
+        }
         if self.menu() == Menu::Install
             && self.install_available()
             && matches!(&self.preflight.state, PreflightState::NotRun)
