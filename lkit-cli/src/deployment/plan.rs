@@ -57,8 +57,9 @@ pub(crate) struct ProviderSpec {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RepositoryChoice {
-    /// GitHub 仓库 `owner/repo`。无显式来源时用 `DEFAULT_REPOSITORY`,
-    /// 配置文件解析出的来源保留其 location。
+    /// GitHub 仓库位置：`owner/repo`、GitHub URL 或带 HTTPS 反代前缀的
+    /// GitHub URL。无显式来源时用 `DEFAULT_REPOSITORY`，配置文件解析出的
+    /// 来源保留规范化后的 location。
     Github(String),
     Mirror,
     Http(String),

@@ -401,9 +401,11 @@ fn console_update_submits_once_and_obeys_detach_and_cancellation_boundaries() {
             terminal.send(key).unwrap();
         }
         terminal
-            .wait_until(|screen| screen.contains("Start update"))
+            .wait_until(|screen| {
+                screen.contains("Start update") && screen.contains("Repository URL")
+            })
             .unwrap();
-        for key in [Key::Down, Key::Down, Key::Enter] {
+        for key in [Key::Down, Key::Down, Key::Down, Key::Enter] {
             terminal.send(key).unwrap();
         }
         terminal
