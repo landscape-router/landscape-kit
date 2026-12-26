@@ -13,6 +13,14 @@ Rust CI 的 CLI 单元测试由 `scripts/ci/lkit-unit-tests.txt` 指定。清单
 Rust workflow 的 `--lib` 不包含 `lkit` 二进制单元测试。CI 单元清单和 fixture 每个分组都经过
 同一个非空校验器，改名或移动测试必须同步更新清单。
 
+[选测计划](../../scripts/ci/plan.py)按顶层模块给 fixture 分组。`console_screen` 和 `console`
+归在同一组，`self_cmd` 属于 `self`。即使只执行一个组，所有编译出的用例也须唯一归组，
+且已声明的组都必须有测试。完整矩阵把 16 个组分配到 10 个 runner，耗时长的组单独运行。
+短组共用 runner，按组启动独立的 libtest 进程。CLI 单测的重叠过滤器只执行一次相同全名，
+两类测试都通过 `--exact` 执行清单里确认过的名字。
+仅列出 fixture 清单时无需启用系统测试。执行分组前，校验器要求 `LKIT_E2E=1`，
+防止用例因缺少开关而全部提前返回。任一分组失败，所属任务和必测结果都必须失败。
+
 本地可使用 `--list-only` 校验清单，只编译并列出测试，不执行全量测试。普通开发仍只运行
 当前修改涉及的精确单元模块；fixture 由 CI 执行。
 

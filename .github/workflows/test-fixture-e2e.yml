@@ -1,33 +1,24 @@
 name: Test fixture e2e
 
 on:
-  push:
-    paths:
-      - scripts/ci/**
-      - Cargo.lock
-      - Cargo.toml
-      - crates/**
-      - lkit-cli/**
-      - .github/workflows/test-fixture-e2e.yml
-      - .github/workflows/test-rust.yml
-  pull_request:
-    paths:
-      - scripts/ci/**
-      - Cargo.lock
-      - Cargo.toml
-      - crates/**
-      - lkit-cli/**
-      - .github/workflows/test-fixture-e2e.yml
-      - .github/workflows/test-rust.yml
   workflow_dispatch:
   workflow_call:
+    inputs:
+      shards:
+        type: string
+        default: '[]'
 
 permissions:
   contents: read
 
 concurrency:
-  group: fixture-e2e-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: fixture-e2e-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   build:
@@ -41,15 +32,15 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: fixture-e2e-build
+          shared-key: cli-test-nodebug
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Compile fixture e2e test and helper binaries
         run: |
           set -euo pipefail
           mkdir -p ci-artifacts
           cargo test --locked -p lkit-cli --features test-support \
-            --test install_fixture_e2e --no-run --message-format=json \
-            | tee ci-artifacts/cargo-build.json
+            --test install_fixture_e2e --no-run --message-format=json-render-diagnostics \
+            > ci-artifacts/cargo-build.json
           test_binary=$(jq -r \
             'select(.reason == "compiler-artifact" and .target.name == "install_fixture_e2e" and (.target.kind | index("test"))) | .executable' \
             ci-artifacts/cargo-build.json \
@@ -61,27 +52,17 @@ jobs:
       - name: Check that the shards cover every compiled fixture test
         id: inventory
         env:
-          # The console shard covers both console:: and console_screen::.
-          SHARDS: >-
-            {"console":"console", "daemon":"daemon::", "fault-matrix":"fault_matrix::",
-             "frontend":"frontend::", "install":"install::", "manager-backends":"manager_backends::",
-             "migrate":"migrate::", "network":"network::", "reinit":"reinit::", "repair":"repair::",
-             "repair-service":"repair_service::", "restore":"restore::", "self":"self_cmd::",
-             "switch":"switch::", "uninstall":"uninstall::", "update":"update::"}
+          SELECTED: ${{ inputs.shards || '[]' }}
         run: |
-          jq -r '.[]' <<<"$SHARDS" > ci-artifacts/fixture-filters
-          python3 scripts/ci/run-test-selection.py --list-only \
-            --manifest ci-artifacts/fixture-filters --report ci-artifacts/fixture-inventory.json -- \
+          python3 scripts/ci/run-test-selection.py --list-only --fixture-matrix "$SELECTED" \
+            --report ci-artifacts/fixture-inventory.json -- \
             "target/debug/$(cat ci-artifacts/test-binary-path)"
-          jq -e 'if .unselected == [] then true else error("unassigned tests: " + (.unselected | join(", "))) end' \
-            ci-artifacts/fixture-inventory.json
-          matrix=$(jq -c 'to_entries | map({domain: .key, filter: .value})' <<<"$SHARDS")
-          echo "shards=$matrix" >> "$GITHUB_OUTPUT"
+          echo "shards=$(jq -c .matrix ci-artifacts/fixture-inventory.json)" >> "$GITHUB_OUTPUT"
       - name: Package compiled fixture e2e binaries
         run: |
           set -eu
           test_binary=$(cat ci-artifacts/test-binary-path)
-          tar -czf ci-artifacts/fixture-e2e-binaries.tar.gz \
+          tar --zstd -cf ci-artifacts/fixture-e2e-binaries.tar.zst \
             -C target/debug \
             "$test_binary" \
             lkit lkit-landscape-fixture lkit-test-systemctl lkit-test-init
@@ -89,7 +70,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: fixture-e2e-binaries
-          path: ci-artifacts/fixture-e2e-binaries.tar.gz
+          path: ci-artifacts/fixture-e2e-binaries.tar.zst
+          compression-level: 0
+          overwrite: true
           if-no-files-found: error
           retention-days: 1
 
@@ -112,7 +95,7 @@ jobs:
       - name: Restore compiled fixture e2e binaries
         run: |
           mkdir -p target/debug
-          tar -xzf ci-artifacts/fixture-e2e-binaries.tar.gz -C target/debug
+          tar --zstd -xf ci-artifacts/fixture-e2e-binaries.tar.zst -C target/debug
       - name: Run ${{ matrix.domain }} fixture e2e tests
         env:
           LKIT_E2E: "1"
@@ -122,7 +105,7 @@ jobs:
           test_binary=$(find target/debug/deps -maxdepth 1 -type f -name 'install_fixture_e2e-*' -perm -111 | sort | tail -n 1)
           test -n "$test_binary"
           python3 scripts/ci/run-test-selection.py \
-            --filter '${{ matrix.filter }}' \
+            --fixture-domain '${{ matrix.domain }}' \
             --report "$LKIT_TEST_ARTIFACT_DIR/test-inventory.json" -- \
             "$test_binary"
       - name: Collect remaining fixture worlds

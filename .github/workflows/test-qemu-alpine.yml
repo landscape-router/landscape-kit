@@ -1,41 +1,6 @@
 name: Alpine apk, bpffs and OpenRC
 
 on:
-  push:
-    branches-ignore: [ci-mirror]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - .cargo/**
-      - lkit-cli/**
-      - crates/**
-      - landscape-flare/**
-      - landscape-terrain-proto/**
-      - scripts/build-musl-static.sh
-      - scripts/test-qemu-alpine.sh
-      - scripts/qemu/alpine/**
-      - .github/actions/setup-musl-tools/**
-      - .github/workflows/test-qemu-alpine.yml
-      - scripts/docker/alpine/**
-      - scripts/install-lkit.sh
-      - scripts/test-install-lkit.sh
-  pull_request:
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - .cargo/**
-      - lkit-cli/**
-      - crates/**
-      - landscape-flare/**
-      - landscape-terrain-proto/**
-      - scripts/build-musl-static.sh
-      - scripts/test-qemu-alpine.sh
-      - scripts/qemu/alpine/**
-      - .github/actions/setup-musl-tools/**
-      - .github/workflows/test-qemu-alpine.yml
-      - scripts/docker/alpine/**
-      - scripts/install-lkit.sh
-      - scripts/test-install-lkit.sh
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -47,8 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: qemu-alpine-${{ github.ref }}
-  cancel-in-progress: true
+  group: qemu-alpine-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   alpine:

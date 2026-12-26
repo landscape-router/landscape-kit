@@ -1,0 +1,146 @@
+"""Selection and baseline contracts, without a network or a working Git repository."""
+import itertools
+import os
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import call, patch
+
+import plan
+
+
+class SelectionTests(unittest.TestCase):
+    def test_only_affected_crates_and_scenarios_run(self):
+        for path, suites, shards, packages in [
+            ('docs/testing/README.md', set(), set(), set()),
+            ('crates/lkit-hostnet/src/ifupdown/edit.rs', {'rust', 'hostnet'}, set(), {'lkit-hostnet'}),
+            ('crates/lkit-publish/src/lib.rs', {'rust', 'publish', 'lifecycle'}, set(), {'lkit-publish'}),
+            ('lkit-cli/src/mirror/apt/parse.rs', {'rust'}, set(), {'lkit-cli'}),
+            ('landscape-flare/src/tui/render.rs', {'rust'}, set(), {'landscape-flare'}),
+            ('landscape-flare/src/client/session.rs', {'rust', 'flare', 'rescue', 'alpine'},
+             set(), {'landscape-flare'}),
+            ('lkit-cli/src/software/base.rs', {'rust', 'alpine', 'software'}, set(), {'lkit-cli'}),
+            ('lkit-cli/src/console/preflight.rs', {'rust', 'fixture'}, {'console'}, {'lkit-cli'}),
+            ('lkit-cli/tests/install_fixture_e2e/self_cmd.rs', {'fixture'}, {'self'}, set()),
+            ('lkit-cli/tests/install_fixture_e2e/support/repo.rs', {'fixture'}, plan.SHARDS, set()),
+            ('scripts/test-qemu-network-takeover.sh', {'network', 'rescue'}, set(), set()),
+        ]:
+            with self.subTest(path=path):
+                selected = plan.select([path])
+                self.assertEqual((selected.suites, selected.shards, selected.packages),
+                                 (suites, shards, packages))
+
+    def test_all_existing_fixture_modules_are_classified(self):
+        directory = Path('lkit-cli/tests/install_fixture_e2e')
+        root = Path(__file__).resolve().parents[2]
+        modules = {file.stem for file in (root / directory).glob('*.rs')} - {'main'}
+        self.assertEqual({plan.fixture_domain(module) for module in modules}, plan.SHARDS)
+        for module in modules:
+            chosen = plan.select([str(directory / f'{module}.rs')])
+            self.assertEqual(chosen.shards, {plan.fixture_domain(module)})
+
+    def test_unknown_paths_and_build_inputs_always_select_full_regression(self):
+        for path in ['Cargo.lock', '.cargo/config.toml', 'lkit-cli/Cargo.toml', 'rust-toolchain.toml',
+                     'scripts/ci/plan.py', 'crates/new/src/lib.rs', 'lkit-cli/src/new.rs',
+                     'lkit-cli/tests/install_fixture_e2e/new.rs', '.github/workflows/ci.yml']:
+            with self.subTest(path=path):
+                self.assertEqual(plan.select(['README.md', path]), plan.Plan.full())
+
+    def test_unions_are_independent_of_file_order(self):
+        narrow = ['service/preflight.rs', 'service/resolv.rs']
+        for parts, expected in [(narrow, 'takeover'), (narrow + ['proxy.rs'], 'recovery'),
+                                (narrow + ['proxy.rs', 'workflows/restore/mod.rs'], 'full')]:
+            for ordering in itertools.permutations(parts):
+                selected = plan.select(['lkit-cli/src/' + path for path in ordering])
+                self.assertIn('network', selected.suites)
+                self.assertEqual(selected.outputs()['network_mode'], expected)
+        selected = plan.select(['.github/workflows/test-rust.yml', 'lkit-cli/src/mirror/apt/mod.rs'])
+        self.assertEqual(selected.outputs()['packages'], ['workspace'])
+
+    @patch.object(plan, 'git')
+    def test_rename_includes_deleted_source_and_new_destination(self, git):
+        git.return_value = b'crates/lkit-hostnet/src/lib.rs\0docs/name with\nnewline.md\0'
+        paths = plan.changes('old', 'new')
+        git.assert_called_once_with('diff', '--no-renames', '--name-only', '-z', 'old', 'new', '--')
+        self.assertEqual(paths[-1], 'docs/name with\nnewline.md')
+        self.assertEqual(plan.select(paths).suites, {'rust', 'hostnet'})
+
+
+class BaselineTests(unittest.TestCase):
+    def setUp(self):
+        self.base, self.before, self.head = 'a' * 40, 'b' * 40, 'c' * 40
+        self.event = {
+            'action': 'synchronize', 'before': self.before, 'repository': {'id': 2},
+            'pull_request': {'number': 31, 'head': {'sha': self.head, 'repo': {'id': 2}},
+                             'base': {'sha': self.base}},
+        }
+        self.run = {'id': 99, 'path': '.github/workflows/ci.yml',
+                    'head_sha': self.before, 'head_repository': {'id': 2},
+                    'pull_requests': [{'number': 31}], 'conclusion': 'success'}
+        self.marker = {'name': 'ci-plan-31-' + self.base, 'expired': False}
+        env = patch.dict(os.environ, GITHUB_RUN_ATTEMPT='1')
+        env.start()
+        self.addCleanup(env.stop)
+
+    def select_pr(self, *, runs=None, artifacts=None, ancestor=True):
+        metadata = [{'workflow_runs': [self.run] if runs is None else runs},
+                    {'artifacts': [self.marker] if artifacts is None else artifacts}]
+        with patch.object(plan, 'actions', side_effect=metadata), patch.object(plan, 'git') as git:
+            git.side_effect = [b'' if ancestor else subprocess.CalledProcessError(1, 'git')]
+            with patch.object(plan, 'changes', return_value=['docs/test.md']) as changes:
+                selected, _ = plan.event_plan('pull_request', self.event)
+                self.assertEqual(selected.suites, set())
+                return git.call_args, changes.call_args
+
+    def test_only_verified_previous_revision_allows_incremental_diff(self):
+        ancestor, diff = self.select_pr()
+        self.assertEqual(ancestor, call('merge-base', '--is-ancestor', self.before, self.head))
+        self.assertEqual(diff, call(self.before, self.head))
+
+    def test_incomplete_or_unrelated_verification_falls_back_to_entire_pr(self):
+        for kwargs in [
+            {'runs': []}, {'runs': [dict(self.run, conclusion='failure')]},
+            {'runs': [dict(self.run, conclusion='cancelled')]},
+            {'runs': [dict(self.run, conclusion=None)]},
+            {'runs': [dict(self.run, head_sha=self.head)]},
+            {'runs': [dict(self.run, path='.github/workflows/test-rust.yml')]},
+            {'runs': [dict(self.run, pull_requests=[{'number': 30}])]},
+            {'artifacts': []}, {'artifacts': [dict(self.marker, expired=True)]},
+            {'artifacts': [dict(self.marker, name='ci-plan-31-another-base')]},
+            {'ancestor': False},
+        ]:
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(self.select_pr(**kwargs)[1], call(self.base, 'HEAD'))
+
+    def test_forks_new_prs_and_reruns_do_not_consult_prior_results(self):
+        with patch.object(plan, 'actions') as actions:
+            with patch.dict(self.event, action='opened'):
+                self.assertFalse(plan.previous_green(self.event, self.base))
+            with patch.dict(self.event['repository'], id=3):
+                self.assertFalse(plan.previous_green(self.event, self.base))
+            with patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'):
+                self.assertFalse(plan.previous_green(self.event, self.base))
+            actions.assert_not_called()
+
+    def test_missing_metadata_or_history_never_turns_into_zero_checks(self):
+        with patch.object(plan, 'actions', side_effect=subprocess.TimeoutExpired('gh', 15)), \
+             patch.object(plan, 'changes', side_effect=subprocess.CalledProcessError(1, 'git')):
+            self.assertEqual(plan.event_plan('pull_request', self.event)[0], plan.Plan.full())
+        for event in ['schedule', 'workflow_dispatch']:
+            self.assertEqual(plan.event_plan(event, {})[0], plan.Plan.full())
+
+    def test_push_uses_last_successful_ancestor_even_after_superseded_merges(self):
+        event = {'ref': 'refs/heads/main', 'before': self.before, 'after': self.head}
+        with patch.object(plan, 'actions', return_value={'workflow_runs': [{'head_sha': self.base}]}), \
+             patch.object(plan, 'git') as git, patch.object(plan, 'changes', return_value=[]) as changes:
+            plan.event_plan('push', event)
+            git.assert_called_once_with('merge-base', '--is-ancestor', self.base, self.head)
+            changes.assert_called_once_with(self.base, 'HEAD')
+            git.side_effect = subprocess.CalledProcessError(1, 'git')
+            self.assertEqual(plan.event_plan('push', event)[0], plan.Plan.full())
+        with patch.object(plan, 'actions', return_value={'workflow_runs': []}):
+            self.assertEqual(plan.event_plan('push', event)[0], plan.Plan.full())
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,27 +1,15 @@
 name: Test Docker software install
 
 on:
-  pull_request:
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - lkit-cli/**
-      - scripts/docker/software/**
-      - scripts/test-docker-software.sh
-      - .github/workflows/test-docker-software.yml
-  push:
-    branches: [dev, main]
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - lkit-cli/**
-      - scripts/docker/software/**
-      - scripts/test-docker-software.sh
-      - .github/workflows/test-docker-software.yml
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: docker-software-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   software:
@@ -48,7 +36,13 @@ jobs:
           docker info
           docker compose version
 
+      - id: build
+        uses: ./.github/actions/build-test-image
+        with:
+          domain: software
+
       - name: Run Docker software E2E
         env:
+          LKIT_E2E_IMAGE: ${{ steps.build.outputs.image }}
           LKIT_E2E_ALLOW_ARM: ${{ matrix.allow_arm }}
         run: scripts/test-docker-software.sh

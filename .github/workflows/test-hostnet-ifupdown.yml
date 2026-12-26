@@ -1,31 +1,15 @@
 name: Test hostnet with Debian ifupdown
 
 on:
-  pull_request:
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - crates/lkit-hostnet/**
-      - docs/network/hostnet.md
-      - docs/testing/scenarios/functional/hostnet.md
-      - .github/workflows/test-hostnet-ifupdown.yml
-  push:
-    branches: [dev, main]
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - crates/lkit-hostnet/**
-      - docs/network/hostnet.md
-      - docs/testing/scenarios/functional/hostnet.md
-      - .github/workflows/test-hostnet-ifupdown.yml
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: hostnet-ifupdown-${{ github.ref }}
-  cancel-in-progress: true
+  group: hostnet-ifupdown-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ifupdown:
@@ -43,6 +27,9 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ifupdown
           rm -rf /var/lib/apt/lists/*
+
+      - name: Exercise collection, editing and guarded rollback
+        run: cargo test --locked -p lkit-hostnet --test ifupdown_flow
 
       - name: Run real ifupdown compatibility test
         env:

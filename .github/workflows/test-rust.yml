@@ -1,37 +1,23 @@
 name: Test Rust workspace
 
 on:
-  pull_request:
-    paths:
-      - scripts/lib/mirror-network-guard.sh
-      - scripts/test-mirror-network-guard.sh
-      - scripts/ci/**
-      - Cargo.lock
-      - Cargo.toml
-      - landscape-terrain-proto/**
-      - crates/**
-      - lkit-cli/**
-      - .github/workflows/test-rust.yml
   push:
-    branches: [dev, main, build/musl-static]
-    paths:
-      - scripts/lib/mirror-network-guard.sh
-      - scripts/test-mirror-network-guard.sh
-      - scripts/ci/**
-      - Cargo.lock
-      - Cargo.toml
-      - landscape-terrain-proto/**
-      - crates/**
-      - lkit-cli/**
-      - .github/workflows/test-rust.yml
+    branches: [build/musl-static]
+  workflow_call:
+    inputs:
+      packages:
+        type: string
+        default: '["workspace"]'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: rust-workspace-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  PACKAGES: ${{ inputs.packages || '["workspace"]' }}
 
 jobs:
   test:
@@ -39,34 +25,63 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: Check mirror network opt-in policy
-        run: bash scripts/test-mirror-network-guard.sh
+      - name: Check standalone CI policy
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/build/musl-static'
+        run: |
+          python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+          bash scripts/test-mirror-network-guard.sh
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@v2
+        if: env.PACKAGES != '["lkit-hostnet"]'
+        with:
+          shared-key: ${{ env.PACKAGES == '["lkit-cli"]' && 'cli-test-nodebug' || 'workspace-nodebug' }}
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && contains(fromJSON(env.PACKAGES), 'workspace') }}
       - name: Build workspace
+        if: contains(fromJSON(env.PACKAGES), 'workspace')
         run: cargo build --locked --workspace --features test-support
       - name: Verify native task tracing in an isolated test binary
+        if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'landscape-terrain-proto')
         run: cargo test --locked -p landscape-terrain-proto --test task_tracing
-      - name: Run unit tests
-        run: cargo test --locked --workspace --features test-support --lib
+      - name: Run library tests
+        run: |
+          if [[ "$PACKAGES" == '["workspace"]' ]]; then
+            cargo test --locked --workspace --features test-support --lib
+          else
+            args=()
+            while IFS= read -r package; do
+              [[ "$package" == lkit-cli || "$package" == landscape-flare ]] || args+=(-p "$package")
+            done < <(jq -r '.[]' <<<"$PACKAGES")
+            if (( ${#args[@]} )); then
+              cargo test --locked --lib "${args[@]}"
+            fi
+          fi
+      - name: Test the Flare client binary including TUI snapshots
+        if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'landscape-flare')
+        run: cargo test --locked -p landscape-flare --bin lflare
       - name: Check the systemctl fixture link model
+        if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'lkit-test-fixture')
         run: |
           cargo test --locked -p lkit-test-fixture --bin lkit-test-systemctl tests::
-      - name: Check test selection runner
-        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
       - name: Run reviewed CLI unit tests
+        if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'lkit-cli')
         run: |
-          python3 scripts/ci/run-test-selection.py \
-            --manifest scripts/ci/lkit-unit-tests.txt \
-            --report ci-artifacts/cli-unit-inventory.json -- \
-            cargo test --locked -p lkit-cli --features test-support --bin lkit
+          set -euo pipefail
+          binary=$(cargo test --locked -p lkit-cli --features test-support --bin lkit \
+            --no-run --message-format=json-render-diagnostics | jq -er -s \
+            '[.[] | select(.reason == "compiler-artifact" and .target.name == "lkit" and .profile.test) | .executable] | unique | if length == 1 then .[0] else error("expected one CLI test binary") end')
+          cd lkit-cli
+          python3 ../scripts/ci/run-test-selection.py \
+            --manifest ../scripts/ci/lkit-unit-tests.txt \
+            --report ../ci-artifacts/cli-unit-inventory.json -- "$binary"
       - name: Upload CLI test inventory
-        if: always()
+        if: always() && hashFiles('ci-artifacts/cli-unit-inventory.json') != ''
         uses: actions/upload-artifact@v7
         with:
           name: cli-unit-inventory
           path: ci-artifacts/cli-unit-inventory.json
-          if-no-files-found: ignore
           retention-days: 7
+          overwrite: true
       - name: Run CLI i18n tests
+        if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'lkit-cli')
         run: cargo test --locked -p lkit-cli --features test-support --test i18n_cli

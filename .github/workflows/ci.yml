@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, dev]
+  schedule:
+    - cron: '17 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      suites: ${{ steps.plan.outputs.suites }}
+      shards: ${{ steps.plan.outputs.shards }}
+      packages: ${{ steps.plan.outputs.packages }}
+      network_mode: ${{ steps.plan.outputs.network_mode }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check selection and mirror policy
+        run: |
+          python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+          bash scripts/test-mirror-network-guard.sh
+      - id: plan
+        name: Select tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/plan.py
+      - name: Check formatting when only test or client programs changed
+        if: "!contains(fromJSON(steps.plan.outputs.suites), 'rust') && (contains(fromJSON(steps.plan.outputs.suites), 'fixture') || contains(fromJSON(steps.plan.outputs.suites), 'flare'))"
+        run: cargo fmt --all -- --check
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'pull_request'
+        with:
+          name: ci-plan-${{ github.event.pull_request.number }}-${{ github.event.pull_request.base.sha }}
+          path: ci-plan.json
+          retention-days: 2
+          if-no-files-found: error
+          overwrite: true
+
+  # Only native production VMs share these binaries. Alpine needs dist/musl.
+  production:
+    needs: plan
+    if: |
+      contains(fromJSON(needs.plan.outputs.suites), 'rescue') ||
+      contains(fromJSON(needs.plan.outputs.suites), 'sysvinit') ||
+      contains(fromJSON(needs.plan.outputs.suites), 'network')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/prepare-vm
+      - run: tar -C target/release -cf "$RUNNER_TEMP/vm.tar" lkit lflare
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vm-programs
+          path: ${{ runner.temp }}/vm.tar
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  rust:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'rust')
+    uses: ./.github/workflows/test-rust.yml
+    with:
+      packages: ${{ needs.plan.outputs.packages }}
+
+  fixture:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'fixture')
+    uses: ./.github/workflows/test-fixture-e2e.yml
+    with:
+      shards: ${{ needs.plan.outputs.shards }}
+
+  hostnet:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'hostnet')
+    uses: ./.github/workflows/test-hostnet-ifupdown.yml
+
+  publish:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'publish')
+    uses: ./.github/workflows/test-publish-http-repository.yml
+
+  musl:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'musl')
+    uses: ./.github/workflows/test-musl.yml
+
+  software:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'software')
+    uses: ./.github/workflows/test-docker-software.yml
+
+  lifecycle:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'lifecycle')
+    uses: ./.github/workflows/test-docker-lifecycle.yml
+
+  flare:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'flare')
+    uses: ./.github/workflows/test-flare.yml
+
+  alpine:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'alpine')
+    uses: ./.github/workflows/test-qemu-alpine.yml
+
+  sysvinit:
+    needs: [plan, production]
+    if: contains(fromJSON(needs.plan.outputs.suites), 'sysvinit')
+    uses: ./.github/workflows/test-qemu-sysvinit.yml
+    with:
+      prebuilt: true
+
+  rescue:
+    needs: [plan, production]
+    if: contains(fromJSON(needs.plan.outputs.suites), 'rescue')
+    uses: ./.github/workflows/test-flare-rescue-vm.yml
+    with:
+      prebuilt: true
+
+  network:
+    needs: [plan, production]
+    if: contains(fromJSON(needs.plan.outputs.suites), 'network')
+    uses: ./.github/workflows/test-qemu-network-takeover.yml
+    with:
+      prebuilt: true
+      mode: ${{ fromJSON(needs.plan.outputs.network_mode) }}
+
+  result:
+    name: CI Result
+    if: always()
+    # Network takeover reports separately. Its real expiration window must not
+    # delay the required suites' verdict. The full run still records its result.
+    needs: [plan, production, rust, fixture, hostnet, publish, musl, software, lifecycle, flare, alpine, sysvinit, rescue]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Check every selected gating suite
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          jobs = json.loads(os.environ['NEEDS'])
+          if jobs['plan']['result'] != 'success':
+              raise SystemExit('Test selection did not complete')
+          selected = set(json.loads(jobs['plan']['outputs']['suites']))
+          if selected & {'network', 'rescue', 'sysvinit'}:
+              selected.add('production')
+          if 'network' in selected:
+              print('Network takeover reports separately as an observational check.')
+              selected.remove('network')
+          for name in sorted(selected):
+              result = jobs[name]['result']
+              print(name, result)
+              if result != 'success':
+                  raise SystemExit(f'{name} did not pass')
+          PY

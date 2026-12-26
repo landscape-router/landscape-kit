@@ -6,18 +6,24 @@ WORKDIR /workspace
 COPY Cargo.toml Cargo.lock rustfmt.toml rust-toolchain.toml ./
 COPY .cargo ./.cargo
 COPY crates ./crates
-COPY lkit-cli ./lkit-cli
+# These binaries depend on the repository and fixture crates. Keep the
+# publisher (including the S3 SDK) reusable across CLI-only edits.
+COPY lkit-cli/Cargo.toml ./lkit-cli/
 COPY landscape-terrain-proto ./landscape-terrain-proto
-COPY landscape-flare ./landscape-flare
-RUN cargo build --locked --profile dist --features test-support -p lkit-cli --bin lkit \
-    && cargo build --locked --release -p lkit-publish --bin lkit-publish \
+COPY landscape-flare/Cargo.toml ./landscape-flare/
+RUN cargo build --locked --release -p lkit-publish --bin lkit-publish \
     && cargo build --locked --release -p lkit-test-fixture \
-       --bin lkit-fixture-release --bin landscape-webserver --bin lkit-test-systemctl
-RUN mkdir -p /output/bin \
+       --bin lkit-fixture-release --bin landscape-webserver --bin lkit-test-systemctl \
+    && mkdir -p /output/bin \
+    && cp target/release/lkit-publish target/release/lkit-fixture-release \
+       target/release/landscape-webserver target/release/lkit-test-systemctl /output/bin/ \
+    && rm -rf target
+COPY lkit-cli/build.rs ./lkit-cli/
+COPY lkit-cli/locales ./lkit-cli/locales
+COPY lkit-cli/src ./lkit-cli/src
+RUN cargo build --locked --profile dist --features test-support -p lkit-cli --bin lkit \
     && cp target/dist/lkit /output/bin/ \
-    && cp target/release/lkit-publish \
-       target/release/lkit-fixture-release target/release/landscape-webserver \
-       target/release/lkit-test-systemctl /output/bin/
+    && rm -rf target
 
 FROM ${DEBIAN_IMAGE}
 RUN apt-get update \

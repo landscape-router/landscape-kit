@@ -8,6 +8,8 @@ services:
       - rustfs-data:/data
 
   e2e:
+    image: ${LKIT_E2E_IMAGE:-lkit-lifecycle-e2e:local}
+    pull_policy: never
     build:
       context: .
       dockerfile: scripts/docker/lifecycle/Dockerfile

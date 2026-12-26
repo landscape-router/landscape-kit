@@ -2,9 +2,12 @@
 """Validate libtest filters against the built binary before executing any tests."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+
+from plan import SHARDS, fixture_domain, fixture_matrix
 
 
 def inventory(output, filters):
@@ -21,11 +24,40 @@ def inventory(output, filters):
             'unselected': [n for n in names if n not in selected]}
 
 
+def fixture_inventory(output, requested):
+    """Validate ALL compiled tests even when executing just a subset."""
+    if not isinstance(requested, list) or len(requested) != len(set(requested)):
+        raise ValueError('expected a list of distinct fixture domains')
+    if not set(requested) <= SHARDS:
+        raise ValueError('unknown fixture domain')
+    groups = {domain: [] for domain in sorted(SHARDS)}
+    tests = set()
+    for line in output.splitlines():
+        if not line.endswith(': test'):
+            continue
+        name = line.removesuffix(': test')
+        domain = fixture_domain(name.partition('::')[0])
+        if domain not in groups or name in tests:
+            raise ValueError(f'unassigned or duplicate fixture test: {name}')
+        groups[domain].append(name)
+        tests.add(name)
+    missing = [domain for domain, names in groups.items() if not names]
+    if missing:
+        raise ValueError(f'empty fixture groups: {missing}')
+    selected = {key: names for key, names in groups.items() if not requested or key in requested}
+    unselected = sorted(tests.difference(*selected.values()))
+    return {'total': len(tests), 'selected_count': len(tests) - len(unselected),
+            'filters': selected, 'empty_filters': [], 'unselected': unselected,
+            'matrix': fixture_matrix(selected)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--manifest', type=Path)
     source.add_argument('--filter', action='append')
+    source.add_argument('--fixture-matrix', type=json.loads)
+    source.add_argument('--fixture-domain')
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--list-only', action='store_true')
     parser.add_argument('command', nargs=argparse.REMAINDER)
@@ -35,13 +67,22 @@ def main():
         command = command[1:]
     if not command:
         parser.error('a cargo test command or libtest binary is required after --')
-    filters = args.filter or [line.strip() for line in args.manifest.read_text().splitlines()
-                              if line.strip() and not line.lstrip().startswith('#')]
+    if args.fixture_domain is not None and not args.list_only and os.environ.get('LKIT_E2E') != '1':
+        raise ValueError('fixture execution requires LKIT_E2E=1')
     # Cargo needs a separator for harness flags; a compiled libtest binary does not.
     separator = ['--'] if Path(command[0]).name == 'cargo' else []
     result = subprocess.run(command + separator + ['--list'], check=True,
                             stdout=subprocess.PIPE, text=True)
-    report = inventory(result.stdout, filters)
+    if args.fixture_domain is not None:
+        report = fixture_inventory(result.stdout, args.fixture_domain.split('+'))
+    elif args.fixture_matrix is not None:
+        if not args.list_only:
+            parser.error('--fixture-matrix requires --list-only')
+        report = fixture_inventory(result.stdout, args.fixture_matrix)
+    else:
+        filters = args.filter or [line.strip() for line in args.manifest.read_text().splitlines()
+                                  if line.strip() and not line.lstrip().startswith('#')]
+        report = inventory(result.stdout, filters)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + '\n')
     print(f"Selected {report['selected_count']}/{report['total']} tests; "
@@ -49,8 +90,14 @@ def main():
     if report['empty_filters']:
         raise ValueError(f"filters match zero tests: {report['empty_filters']}")
     if not args.list_only:
-        for test_filter in filters:
-            subprocess.run(command + [test_filter], check=True)
+        # Preserve process isolation across reviewed groups. Never run a
+        # substring twice or select names outside the validated inventory.
+        seen = set()
+        for group in report['filters'].values():
+            names = [name for name in group if name not in seen]
+            if names:
+                subprocess.run(command + separator + ['--exact', *names], check=True)
+                seen.update(names)
 
 
 if __name__ == '__main__':

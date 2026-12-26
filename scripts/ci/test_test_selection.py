@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -29,6 +30,17 @@ class InventoryTests(unittest.TestCase):
         report = selection.inventory('a::one: test\na::two: test\n', ['a::', 'a::one'])
         self.assertEqual(report['selected_count'], 2)
 
+    def test_overlapping_groups_execute_each_exact_name_only_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            argv = ['runner', '--filter', 'a::one', '--filter', 'a::', '--report',
+                    str(Path(directory) / 'inventory.json'), '--', 'binary']
+            with patch('sys.argv', argv), patch.object(selection.subprocess, 'run') as run:
+                run.return_value.stdout = 'a::one: test\na::two: test\nb::one: test\n'
+                selection.main()
+                self.assertEqual([invocation.args[0] for invocation in run.call_args_list], [
+                    ['binary', '--list'], ['binary', '--exact', 'a::one'],
+                    ['binary', '--exact', 'a::two']])
+
     def test_zero_match_aborts_before_execution_and_keeps_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / 'inventory.json'
@@ -51,6 +63,72 @@ class InventoryTests(unittest.TestCase):
                     selection.main()
                 self.assertEqual(run.call_count, 2)
                 self.assertEqual(run.call_args_list[0].args[0][-2:], ['--', '--list'])
+
+
+class FixtureTests(unittest.TestCase):
+    def setUp(self):
+        modules = [name.replace('-', '_') if name != 'self' else 'self_cmd'
+                   for name in sorted(selection.SHARDS)]
+        self.listing = ''.join(f'{name}::one: test\n' for name in modules)
+        self.listing += 'console_screen::render: test\nrestore::from_console: test\n'
+
+    def test_console_includes_screens_without_capturing_other_modules(self):
+        report = selection.fixture_inventory(self.listing, ['console'])
+        self.assertEqual(report['matrix'], [{'domain': 'console'}])
+        self.assertEqual(report['filters']['console'], ['console::one', 'console_screen::render'])
+        self.assertIn('restore::from_console', report['unselected'])
+        self.assertEqual(report['selected_count'], 2)
+
+    def test_default_release_matrix_covers_every_test_once(self):
+        report = selection.fixture_inventory(self.listing, [])
+        scheduled = [name for runner in report['matrix'] for name in runner['domain'].split('+')]
+        self.assertCountEqual(scheduled, selection.SHARDS)
+        self.assertEqual(report['unselected'], [])
+        self.assertEqual(report['total'], sum(map(len, report['filters'].values())))
+        self.assertEqual(report['filters']['self'], ['self_cmd::one'])
+
+    def test_fixture_execution_requires_explicit_opt_in(self):
+        argv = ['runner', '--fixture-domain', 'repair', '--report', 'unused', '--', 'binary']
+        with patch.dict(os.environ, clear=True), patch('sys.argv', argv), \
+             patch.object(selection.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'LKIT_E2E=1'):
+                selection.main()
+            run.assert_not_called()
+
+    @patch.dict(os.environ, LKIT_E2E='1')
+    def test_selected_fixture_failure_propagates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            argv = ['runner', '--fixture-domain', 'repair', '--report',
+                    str(Path(directory) / 'inventory.json'), '--', 'binary']
+            listed = subprocess.CompletedProcess([], 0, stdout=self.listing)
+            with patch('sys.argv', argv), patch.object(selection.subprocess, 'run') as run:
+                run.side_effect = [listed, subprocess.CalledProcessError(101, ['binary'])]
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    selection.main()
+                self.assertEqual(error.exception.returncode, 101)
+                run.assert_called_with(['binary', '--exact', 'repair::one'], check=True)
+
+    @patch.dict(os.environ, LKIT_E2E='1')
+    def test_short_domains_share_a_runner_but_use_independent_processes(self):
+        report = selection.fixture_inventory(self.listing, ['frontend', 'update', 'switch'])
+        self.assertEqual(report['matrix'], [{'domain': 'switch'}, {'domain': 'update+frontend'}])
+        with tempfile.TemporaryDirectory() as directory:
+            argv = ['runner', '--fixture-domain', 'update+frontend', '--report',
+                    str(Path(directory) / 'inventory.json'), '--', 'binary']
+            with patch('sys.argv', argv), patch.object(selection.subprocess, 'run') as run:
+                run.return_value.stdout = self.listing
+                selection.main()
+                self.assertCountEqual([invocation.args[0] for invocation in run.call_args_list[1:]], [
+                    ['binary', '--exact', 'frontend::one'], ['binary', '--exact', 'update::one']])
+
+    def test_subset_still_rejects_unknown_missing_and_duplicate_tests(self):
+        for listing in [self.listing + 'future::one: test\n', self.listing + 'self_cmd::one: test\n',
+                        self.listing.replace('switch::one: test\n', '')]:
+            with self.assertRaises(ValueError):
+                selection.fixture_inventory(listing, ['console'])
+        for request in [['future'], ['console', 'console'], 'console']:
+            with self.assertRaises(ValueError):
+                selection.fixture_inventory(self.listing, request)
 
 
 if __name__ == '__main__':
