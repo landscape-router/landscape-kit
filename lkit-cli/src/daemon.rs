@@ -69,6 +69,28 @@ pub(crate) async fn run_with_runtime(runtime: InstallRuntime) -> ExitCode {
     }
 }
 
+const CAPABILITIES: &[&str] = &[
+    "network-recovery-v1.pid",
+    "service-repair-v1.pid",
+    "operations-v1.pid",
+    "operations-v2.pid",
+    "operations-v3.pid",
+    "install-v1.pid",
+    "reinit-v1.pid",
+    "network-operations-v1.pid",
+    "uninstall-v1.pid",
+    "restore-v2.pid",
+    "switch-v1.pid",
+    "migrate-v1.pid",
+    "asset-repair-v2.pid",
+    crate::daemon_operations::frontend::FRONTEND_CAPABILITY,
+    crate::daemon_operations::custom::CAPABILITY,
+    crate::daemon_operations::bootstrap::CAPABILITY,
+    crate::daemon_operations::SWITCH_CAPABILITY,
+    crate::daemon_operations::MIGRATE_CAPABILITY,
+    crate::daemon_operations::ASSET_CAPABILITY,
+];
+
 async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
     let _instance_lock =
         crate::daemon_supervisor::instance_lock("daemon.lock").map_err(InstallError::Io)?;
@@ -88,39 +110,9 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
     )
     .map_err(InstallError::Io)?;
     write_pidfile(&pidfile)?;
-    let recovery_capability = layout::territory_run_dir().join("network-recovery-v1.pid");
-    write_pidfile(&recovery_capability)?;
-    let service_capability = layout::territory_run_dir().join("service-repair-v1.pid");
-    write_pidfile(&service_capability)?;
-    let operations_capability = layout::territory_run_dir().join("operations-v1.pid");
-    write_pidfile(&operations_capability)?;
-    let operations_v3 = layout::territory_run_dir().join("operations-v3.pid");
-    write_pidfile(&operations_v3)?;
-    let operations_v2 = layout::territory_run_dir().join("operations-v2.pid");
-    write_pidfile(&operations_v2)?;
-    let migrate_capability = layout::territory_run_dir().join("migrate-v1.pid");
-    write_pidfile(&migrate_capability)?;
-    let install_capability = layout::territory_run_dir().join("install-v1.pid");
-    write_pidfile(&install_capability)?;
-    let reinit_capability = layout::territory_run_dir().join("reinit-v1.pid");
-    write_pidfile(&reinit_capability)?;
-    let network_operations = layout::territory_run_dir().join("network-operations-v1.pid");
-    write_pidfile(&network_operations)?;
-    let uninstall_capability = layout::territory_run_dir().join("uninstall-v1.pid");
-    write_pidfile(&uninstall_capability)?;
-    let restore_capability = layout::territory_run_dir().join("restore-v2.pid");
-    write_pidfile(&restore_capability)?;
-    let switch_capability = layout::territory_run_dir().join("switch-v1.pid");
-    write_pidfile(&switch_capability)?;
-    let assets_capability = layout::territory_run_dir().join("asset-repair-v2.pid");
-    write_pidfile(&assets_capability)?;
-    let frontend_capability =
-        layout::territory_run_dir().join(crate::daemon_operations::frontend::FRONTEND_CAPABILITY);
-    write_pidfile(&frontend_capability)?;
-    write_pidfile(&layout::territory_run_dir().join(crate::daemon_operations::custom::CAPABILITY))?;
-    write_pidfile(
-        &layout::territory_run_dir().join(crate::daemon_operations::bootstrap::CAPABILITY),
-    )?;
+    for name in CAPABILITIES {
+        write_pidfile(&layout::territory_run_dir().join(name))?;
+    }
     #[cfg(feature = "test-support")]
     crate::workflows::operation_control::checkpoint("daemon-starting")?;
 
@@ -185,19 +177,9 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
         let _ = task.await;
     }
     drop(flare);
-    let _ = std::fs::remove_file(&migrate_capability);
-    let _ = std::fs::remove_file(&install_capability);
-    let _ = std::fs::remove_file(&reinit_capability);
-    let _ = std::fs::remove_file(&network_operations);
-    let _ = std::fs::remove_file(&uninstall_capability);
-    let _ = std::fs::remove_file(&restore_capability);
-    let _ = std::fs::remove_file(&switch_capability);
-    let _ = std::fs::remove_file(&assets_capability);
-    let _ = std::fs::remove_file(&operations_v3);
-    let _ = std::fs::remove_file(&operations_v2);
-    let _ = std::fs::remove_file(&operations_capability);
-    let _ = std::fs::remove_file(&service_capability);
-    let _ = std::fs::remove_file(&recovery_capability);
+    for name in CAPABILITIES {
+        let _ = std::fs::remove_file(layout::territory_run_dir().join(name));
+    }
     let _ = std::fs::remove_file(&pidfile);
     Ok(())
 }
@@ -412,7 +394,10 @@ async fn recovery_cycle(runtime: &InstallRuntime) {
     }
     let health = match runtime.health_options() {
         Ok(health) => health,
-        Err(_) => return,
+        Err(_) => {
+            record_recovery_failure(&unfinished);
+            return;
+        }
     };
     match transaction::recover_interrupted(
         &install_root,
@@ -427,13 +412,31 @@ async fn recovery_cycle(runtime: &InstallRuntime) {
             unfinished.operation.key(),
             unfinished.transaction_id
         ),
-        Err(error) => eprintln!(
-            "lkit daemon: recovering interrupted {} transaction {} failed: {error}",
-            unfinished.operation.key(),
-            unfinished.transaction_id
-        ),
+        Err(error) => {
+            record_recovery_failure(&unfinished);
+            eprintln!(
+                "lkit daemon: recovering interrupted {} transaction {} failed: {error}",
+                unfinished.operation.key(),
+                unfinished.transaction_id
+            );
+        }
     }
     drop(lock);
+}
+
+fn record_recovery_failure(tx: &transaction::TransactionFile) {
+    if tx.schema_version == 15
+        && matches!(
+            tx.phase,
+            transaction::Phase::AwaitingTrialConfirmation
+                | transaction::Phase::RollingBack
+                | transaction::Phase::Activating
+                | transaction::Phase::Verifying
+        )
+        && let Err(err) = crate::daemon_operations::record_trial_rollback_failure(tx)
+    {
+        eprintln!("lkit daemon: could not record trial rollback failure: {err}");
+    }
 }
 
 fn pending_recovery() -> Option<(
@@ -597,6 +600,23 @@ mod tests {
         let instance = crate::daemon_supervisor::instance_lock("daemon.lock").unwrap();
         assert!(is_running());
         assert!(require_capability("service-repair-v1.pid").is_ok());
+        for (old, new) in [
+            ("switch-v1.pid", crate::daemon_operations::SWITCH_CAPABILITY),
+            (
+                "migrate-v1.pid",
+                crate::daemon_operations::MIGRATE_CAPABILITY,
+            ),
+            (
+                "asset-repair-v2.pid",
+                crate::daemon_operations::ASSET_CAPABILITY,
+            ),
+        ] {
+            write_pidfile(&layout::territory_run_dir().join(old)).unwrap();
+            assert!(require_capability(new).is_err());
+            assert!(CAPABILITIES.contains(&new));
+            write_pidfile(&layout::territory_run_dir().join(new)).unwrap();
+            assert!(require_capability(new).is_ok());
+        }
         drop(instance);
         assert!(!is_running());
         assert!(require_capability("service-repair-v1.pid").is_err());

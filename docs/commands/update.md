@@ -58,7 +58,7 @@ landscape 根从 `install-state.json` 发现，命令不接收 `--install-dir`�
 lkit switch --version latest
 ```
 
-需要指定来源时追加 `--repository <BASE_URL>`。update 提交前检查 `switch-v1.pid`
+需要指定来源时追加 `--repository <BASE_URL>`。update 提交前检查 `switch-v2.pid`
 能力；daemon 不可用或不支持协议时明确失败，不回退到 worker 或前台执行。
 
 ## 控制台分发

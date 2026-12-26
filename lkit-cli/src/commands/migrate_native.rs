@@ -11,7 +11,7 @@ async fn submit(args: &Migrate) -> Result<u8, plan::InstallError> {
             "migration requires root".into(),
         ));
     }
-    crate::daemon::require_capability("migrate-v1.pid")?;
+    crate::daemon::require_capability(crate::daemon_operations::MIGRATE_CAPABILITY)?;
     let selected = plan::select_install_root(
         args.install_dir.as_deref(),
         std::env::var("LKIT_INSTALL_DIR").ok().as_deref(),

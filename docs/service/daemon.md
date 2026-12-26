@@ -38,7 +38,9 @@ CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负
 写入并同步到磁盘，可以跨主机启动保留。记录只包含受支持的操作类型、安装根、状态、事务关联和结果说明，
 repair 操作记录写入 schema v2，switch 写入 v3，restore 写入 v4，uninstall 写入 v5，网络确认／手工回滚写入 v6，reinit 写入 v7，install 写入 v8，migrate 写入 v9；不保存密码、环境变量或任意命令行。操作类型分别为 `repair_service`、
 `repair_static`、`repair_binary`、`switch`、`restore`、`uninstall`、`network_confirm`、`network_rollback`、`reinit`、`install`、`migrate`，请求载荷按类型校验；未知类型、字段或不支持的
-协议版本在入队前拒绝。操作类型与业务事务中的 `operation` 不必同名：
+协议版本在入队前拒绝。切换、迁移和资产修复分别要求 `switch-v2.pid`、`migrate-v2.pid`
+和 `asset-repair-v3.pid` 与运行中的 daemon PID 匹配。正常退出时删除全部能力标记。
+扫描队列时逐条警告并跳过不可读或不兼容的记录，保留其文件，其他请求仍可领取。操作类型与业务事务中的 `operation` 不必同名：
 static／binary 对应 `repair` 事务，并分别校验 `static_backup`／`.lkb` 等恢复依据。
 
 全屏观察页在网络待确认期间持续读取原操作记录。其他会话确认或 daemon 自动回滚后，
@@ -166,7 +168,7 @@ CLI 与真实 daemon 的交互、前端断开、强杀 daemon、重启和结果�
 
 ## switch 请求与执行上下文
 
-`switch` 使用操作 schema v3 和 `switch-v1.pid` 能力标记。参数为目标版本（精确 stable
+`switch` 使用操作 schema v3 和 `switch-v2.pid` 能力标记。参数为目标版本（精确 stable
 版本或 `latest`）、仓库选择、`accept_service_change`、`allow_no_backup`，并绑定提交时
 的活动版本与安装状态摘要。已解析目标版本独立持久化；事务关联必须匹配安装根、原版本
 和解析出的目标版本。CLI／TUI 只提交和观察，daemon 直接调用切换工作流。

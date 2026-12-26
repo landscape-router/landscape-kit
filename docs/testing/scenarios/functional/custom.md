@@ -51,7 +51,7 @@
 
 - 测试层：单元、workflow、e2e fixture
 - 状态：`部分覆盖`
-- 证据：[`lkit custom` 同版本完整替换](../../../commands/custom.md#已安装分支受控切换与同版本验证)、`full_release_swap_restores_distinct_baseline_tree_and_binary`（lkit-cli/src/workflows/trial.rs）、`parses_trial_decisions_and_rejects_unprotected_swaps`（lkit-cli/src/commands/custom.rs）
+- 证据：[`lkit custom` 同版本完整替换](../../../commands/custom.md#已安装分支受控切换与同版本验证)、`same_version_trial_rollback_preserves_original_mode_and_digest_on_retry`、`full_release_swap_restores_distinct_baseline_tree_and_binary`（lkit-cli/src/workflows/trial.rs）、`parses_trial_decisions_and_rejects_unprotected_swaps`（lkit-cli/src/commands/custom.rs）
 - 缺口：真实服务与守护进程的中断、重启和健康检查场景由集成测试验证。
 - 说明：同版本覆盖必须显式 `--allow-same-version` 或交互确认，禁止与 `--allow-no-backup` 组合，禁止同版本缓存复用；在发布前、原子交换后、启动验证中、状态写入后分别注入失败或中断，均完整恢复原始二进制、基线 `static.zip`、静态树与旧状态（不产生旧后端 + 新前端混合态）。
 
@@ -124,6 +124,6 @@
 
 - 测试层：workflow、daemon、e2e fixture
 - 状态：`部分覆盖`
-- 证据：[试跑确认窗口](../../../commands/custom.md#试跑确认窗口--trial)、`trial_deadline_is_exclusive_and_boot_bound`（lkit-cli/src/workflows/trial.rs）、`parses_trial_decisions_and_rejects_unprotected_swaps`（lkit-cli/src/commands/custom.rs）
+- 证据：[试跑确认窗口](../../../commands/custom.md#试跑确认窗口--trial)、`trial_rollback_failure_persists_exit_six_without_ending_recovery`、`trial_startup_guard_checks_boot_expiry_and_rollback_permit`、`trial_deadline_is_exclusive_and_boot_bound`（lkit-cli/src/workflows/trial.rs）、`parses_trial_decisions_and_rejects_unprotected_swaps`（lkit-cli/src/commands/custom.rs）
 - 缺口：真实服务与守护进程的中断、重启和健康检查场景由集成测试验证。
 - 说明：携带 `--trial` 启动验证通过后进入 `awaiting_trial_confirmation`；执行 `lkit custom confirm` 正式提交；超时、确认前重启或 `lkit custom rollback` 由 daemon 自动回滚至上一个稳定版本与保护 `.lkb`。

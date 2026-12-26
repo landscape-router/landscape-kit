@@ -84,11 +84,9 @@ pub(crate) fn startup_check_at(boot: &str, now: DateTime<Utc>) -> Result<(), Ins
         if tx.phase.is_terminal() {
             continue;
         }
-        if tx.phase == Phase::AwaitingTrialConfirmation
-            && !crate::workflows::trial::active(&tx, boot, now)
-        {
+        if tx.schema_version == 15 && !crate::workflows::trial::startup_allowed(&tx, boot, now) {
             return Err(InstallError::Preflight(
-                "expired custom trial requires rollback before startup".into(),
+                "custom release requires recovery before startup".into(),
             ));
         }
         let Some((deadline, saved_boot)) = tx.confirmation_window() else {

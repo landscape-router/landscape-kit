@@ -251,6 +251,12 @@ pub(crate) async fn switch_input<P: DocsProbe>(
         if native || !service_stopped {
             super::rollback::write_state_snapshot(root, &transaction.transaction_id, state)?;
         }
+        if transaction.schema_version == 15 {
+            super::trial::protect_activation(
+                &transaction,
+                &crate::network::takeover::current_boot_id()?,
+            )?;
+        }
         if native {
             super::repair_snapshot::sync_tree(
                 &layout::territory_transactions_dir().join(&transaction.transaction_id),
@@ -729,6 +735,12 @@ pub(crate) async fn run_operation(
         &definition,
         &root.canonical,
     )?;
+    if record.custom.as_ref().is_some_and(|a| a.trial.is_some())
+        && runtime.test_runtime_path.is_none()
+        && !definition.contains("network startup-check")
+    {
+        return Err(InstallError::Preflight("Landscape service definition lacks the recovery startup check; run lkit repair service before --trial".into()));
+    }
     if installed.service.definition_sha256.as_deref()
         != Some(super::artifacts::hash_str(&definition).as_str())
         && !args.accept_service_change

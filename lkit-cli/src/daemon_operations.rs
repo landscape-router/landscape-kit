@@ -23,6 +23,10 @@ use std::os::{
 };
 use std::path::PathBuf;
 
+pub(crate) const SWITCH_CAPABILITY: &str = "switch-v2.pid";
+pub(crate) const MIGRATE_CAPABILITY: &str = "migrate-v2.pid";
+pub(crate) const ASSET_CAPABILITY: &str = "asset-repair-v3.pid";
+
 fn error(message: impl Into<String>) -> InstallError {
     InstallError::Preflight(message.into())
 }
@@ -243,8 +247,14 @@ fn save(record: &Record) -> Result<(), InstallError> {
     )
 }
 pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
-    let bytes = std::fs::read(path(id)?).map_err(InstallError::Io)?;
-    let record: Record = serde_json::from_slice(&bytes)
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path(id)?)?;
+    if !file.metadata()?.is_file() {
+        return Err(error("operation record must be a regular file"));
+    }
+    let record: Record = serde_json::from_reader(std::io::BufReader::new(file))
         .map_err(|e| error(format!("invalid operation record: {e}")))?;
     if !(1..=12).contains(&record.schema_version) || record.id != id {
         return Err(error("operation identity or schema mismatch"));
@@ -433,12 +443,16 @@ fn scan_queue() -> Result<(Vec<Record>, bool), InstallError> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(".pkg.tmp"));
         if path.extension().is_some_and(|ext| ext == "json") {
-            records.push(read(
-                path.file_stem()
-                    .unwrap()
-                    .to_str()
-                    .ok_or_else(|| error("invalid operation filename"))?,
-            )?);
+            let id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            match read(id) {
+                Ok(record) => records.push(record),
+                Err(_) => eprintln!(
+                    "lkit daemon: skipping unreadable or incompatible operation record {path:?}"
+                ),
+            }
         }
     }
     records.sort_by(|a, b| a.id.cmp(&b.id));
@@ -777,6 +791,28 @@ fn cleanup_cancel(
     Ok(())
 }
 
+/// Keep the transaction retryable while allowing a waiting rollback client to exit.
+pub(crate) fn record_trial_rollback_failure(
+    tx: &transaction::TransactionFile,
+) -> Result<(), InstallError> {
+    let _guard = queue_lock()?;
+    if let Some(mut record) = list()?.into_iter().find(|r| {
+        r.kind == Kind::Custom
+            && r.transaction_id.as_ref() == Some(&tx.transaction_id)
+            && matches_transaction(r, tx)
+            && !r.status.terminal()
+    }) {
+        record.status = Status::Recovering;
+        record.stage = Stage::RollingBack;
+        record.cancellable = false;
+        record.exit_code = Some(6);
+        record.message = Some("Custom rollback failed. The daemon will retry recovery.".into());
+        record.revision += 1;
+        save(&record)?;
+    }
+    Ok(())
+}
+
 /// Reconcile durable evidence, never replay the workflow after a crash.
 fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<(), InstallError> {
     reinit::remove_input(record)?;
@@ -1061,7 +1097,7 @@ pub(crate) async fn submit_and_wait(
     let capability = if kind == Kind::Service {
         "operations-v2.pid"
     } else {
-        "asset-repair-v2.pid"
+        ASSET_CAPABILITY
     };
     crate::daemon::require_capability(capability)?;
     let root =
@@ -1102,7 +1138,7 @@ pub(crate) async fn submit_switch_and_wait(
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("switch requires root"));
     }
-    let capability = "switch-v1.pid";
+    let capability = SWITCH_CAPABILITY;
     crate::daemon::require_capability(capability)?;
     let root =
         state::discover_landscape_root()?.ok_or_else(|| error("no Landscape installation"))?;
@@ -1243,9 +1279,9 @@ pub(crate) async fn submit_confirmed_switch_and_wait(
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("update requires root"));
     }
-    crate::daemon::require_capability("switch-v1.pid")?;
+    crate::daemon::require_capability(SWITCH_CAPABILITY)?;
     let record = submit_operation(root, Kind::Switch, None, Some(args))?;
-    wait_for_result(record, "switch-v1.pid", full_screen).await
+    wait_for_result(record, SWITCH_CAPABILITY, full_screen).await
 }
 pub(crate) fn set_message(id: &str, message: &str) -> Result<(), InstallError> {
     let _guard = queue_lock()?;

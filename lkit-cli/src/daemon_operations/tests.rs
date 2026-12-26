@@ -197,14 +197,26 @@ fn live_failure_is_terminal_and_committed_evidence_wins_over_returned_error() {
     assert_eq!(read(&second.id).unwrap().status, Status::Succeeded);
 }
 #[test]
-fn rejects_traversal_and_corrupt_records_without_claiming_other_work() {
+fn queue_skips_corrupt_and_unreadable_records_and_runs_valid_work() {
     let f = Fixture::new();
     let record = f.submit();
-    f.submit();
+    let unreadable = f.submit();
+    let valid = f.submit();
     assert!(read("../state").is_err());
     assert!(cancel("../state").is_err());
     std::fs::write(path(&record.id).unwrap(), b"broken").unwrap();
-    assert!(claim().is_err());
+    let file = path(&unreadable.id).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(file).unwrap();
+    assert!(read(&record.id).is_err());
+    assert!(
+        execute_next(|r| {
+            assert_eq!(r.id, valid.id);
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert_eq!(read(&valid.id).unwrap().status, Status::Succeeded);
 }
 
 fn asset_request() -> AssetRequest {
@@ -399,6 +411,46 @@ fn queued_switch(f: &Fixture, target: &str) -> Record {
     )
     .unwrap()
 }
+#[test]
+fn trial_rollback_failure_persists_exit_six_without_ending_recovery() {
+    let f = Fixture::new();
+    let mut r = queued_switch(&f, "2.0.0");
+    let root = normalize_install_root(&f.dir.join("landscape")).unwrap();
+    let mut tx = transaction::TransactionFile::new_switch(
+        &root,
+        &semver::Version::new(1, 0, 0),
+        &semver::Version::new(2, 0, 0),
+    )
+    .unwrap();
+    tx.schema_version = 15;
+    transaction::workspace::select(&mut tx);
+    tx.phase = transaction::Phase::RollingBack;
+    r.schema_version = 11;
+    r.kind = Kind::Custom;
+    r.status = Status::AwaitingConfirmation;
+    r.transaction_id = Some(tx.transaction_id.clone());
+    r.resolved_version = Some("2.0.0".into());
+    r.custom = Some(custom::CustomRequest {
+        version: "2.0.0".into(),
+        sha256: "a".repeat(64),
+        admin_user: None,
+        network: None,
+        keep_frontend: false,
+        accept_drift: false,
+        no_probe: true,
+        authorized: true,
+        allow_same_version: false,
+        trial: Some(60),
+    });
+    save(&r).unwrap();
+    record_trial_rollback_failure(&tx).unwrap();
+    let failed = read(&r.id).unwrap();
+    assert_eq!(failed.status, Status::Recovering);
+    assert_eq!(failed.exit_code, Some(6));
+    assert!(failed.message.unwrap().contains("retry"));
+    assert_eq!(failed.transaction_id, r.transaction_id);
+}
+
 #[test]
 fn switch_request_binds_resolved_target_and_rejects_wrong_transactions() {
     let f = Fixture::new();

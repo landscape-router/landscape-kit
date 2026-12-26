@@ -39,6 +39,25 @@ pub fn duration(s: &str) -> Result<u64, String> {
         .filter(|s| (1..=86400).contains(s))
         .ok_or_else(|| "trial duration must be 1s to 24h".into())
 }
+pub fn protect_activation(tx: &TransactionFile, boot: &str) -> Result<(), InstallError> {
+    rollback::write_file_atomic(&dir(tx).join("activation-boot-id"), boot.as_bytes(), 0o600)
+}
+
+pub fn startup_allowed(tx: &TransactionFile, boot: &str, now: DateTime<Utc>) -> bool {
+    match tx.phase {
+        Phase::Activating | Phase::Verifying => {
+            std::fs::read_to_string(dir(tx).join("activation-boot-id"))
+                .as_deref()
+                .is_ok_and(|id| id == boot)
+        }
+        Phase::AwaitingTrialConfirmation => active(tx, boot, now),
+        Phase::RollingBack => std::fs::read_to_string(dir(tx).join("restored-boot-id"))
+            .as_deref()
+            .is_ok_and(|id| id == boot),
+        _ => true,
+    }
+}
+
 pub fn begin(
     root: &InstallRoot,
     tx: &TransactionFile,
@@ -46,7 +65,7 @@ pub fn begin(
     seconds: u64,
 ) -> Result<(), InstallError> {
     let trial = Trial {
-        boot: current_boot_id()?,
+        boot: std::fs::read_to_string(dir(tx).join("activation-boot-id"))?,
         deadline: Utc::now() + chrono::Duration::seconds(seconds as i64),
         pending,
     };
