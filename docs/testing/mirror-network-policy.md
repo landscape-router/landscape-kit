@@ -47,5 +47,5 @@ git push origin HEAD:ci-mirror
 ## 验证
 
 `bash scripts/test-mirror-network-guard.sh` 使用纯 shell 函数验证 14 种许可／事件／ref
-组合，不启动 Docker、不访问网络。普通 Rust CI 显式运行该测试和镜像离线单测。
+组合，不启动 Docker、不访问网络。统一 CI 在选测前运行 guard 测试，镜像代码变动同时运行 Rust 离线单测。
 实际镜像兼容性必须由 `ci-mirror` 的 push 验证，静态检查通过不代表实测已运行。

@@ -1,39 +1,19 @@
 name: QEMU SysVinit lifecycle
 
 on:
-  pull_request:
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - lkit-cli/**
-      - crates/**
-      - landscape-terrain-proto/**
-      - .cargo/**
-      - scripts/test-qemu-sysvinit.sh
-      - scripts/qemu/sysvinit/**
-      - .github/workflows/test-qemu-sysvinit.yml
-  push:
-    branches: ['**', '!ci-mirror']
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - lkit-cli/**
-      - crates/**
-      - landscape-terrain-proto/**
-      - .cargo/**
-      - scripts/test-qemu-sysvinit.sh
-      - scripts/qemu/sysvinit/**
-      - .github/workflows/test-qemu-sysvinit.yml
-  schedule:
-    - cron: '43 5 * * 3'
+  workflow_call:
+    inputs:
+      prebuilt:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: qemu-sysvinit-${{ github.ref }}
-  cancel-in-progress: true
+  group: qemu-sysvinit-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   qemu-sysvinit:
@@ -57,8 +37,9 @@ jobs:
       - name: Check VM scripts
         run: shellcheck scripts/test-qemu-sysvinit.sh scripts/qemu/sysvinit/*.sh
 
-      - name: Build production lkit
-        run: cargo build --locked --release -p lkit-cli --bin lkit
+      - uses: ./.github/actions/prepare-vm
+        with:
+          prebuilt: ${{ inputs.prebuilt || false }}
 
       - name: Run real SysVinit lifecycle
         env:

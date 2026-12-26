@@ -251,7 +251,7 @@ printf '%s\n' '/dev/vda / ext4 defaults 0 1' '/dev/vdb /srv ext4 defaults 0 2' >
 mkdir -p "$rootfs/srv"
 printf '%s\n' 'Disposable QEMU network acceptance guest' >"$rootfs/etc/lkit-qemu-network"
 install -d -m 0700 "$rootfs/var/lib/lkit-qemu"
-if [[ ${1:-} != --flare-rollback && ${1:-} != --flare-password ]]; then
+if [[ ${1:-} != --flare-rollback && ${1:-} != --flare-password && ${1:-} != --takeover-only ]]; then
   install -m 0755 "$lkit_binary" "$rootfs/var/lib/lkit-qemu/candidate-lkit"
   sha256sum "$lkit_binary" | cut -d ' ' -f 1 >"$rootfs/var/lib/lkit-qemu/candidate-lkit.sha256"
   upgrade_pin=$repo_root/scripts/qemu/network/lkit-upgrade-releases.json
@@ -940,7 +940,7 @@ run_real_backup_journey() {
   journey_guest remove-local-backup
   journey_api mutate
   restore_real_backup file
-  run_restore_fault_journey
+  run_restore_fault_journey "${1:-}"
   journey_api link-up
   assert_confirmed_wan_plan restored
 
@@ -1016,7 +1016,9 @@ assert_confirmed_wan_plan confirm
 lan_ssh "jq -e '.phase == \"committed\"' /root/.lkit/transactions/*.json" >/dev/null
 lan_ssh "jq -e '.active_version != null' /root/.lkit/state/install-state.json" >/dev/null
 lan_ssh "! find /etc/systemd/system -maxdepth 1 -name 'lkit-network-*' | grep -q ."
-run_real_backup_journey
+if [[ ${1:-} != --takeover-only ]]; then
+  run_real_backup_journey "${1:-}"
+fi
 lan_ssh 'systemctl poweroff' >/dev/null 2>&1 || true
 
 for _ in $(seq 1 60); do
@@ -1029,6 +1031,11 @@ kill -0 "$active_qemu_pid" >/dev/null 2>&1 && {
 }
 active_qemu_pid=
 cleanup_vm
+
+if [[ ${1:-} == --takeover-only ]]; then
+  echo "QEMU network confirmation and reboot rollback passed"
+  exit 0
+fi
 
 boot_vm legacy-upgrade
 wan_ssh 'python3 /var/lib/lkit-qemu/upgrade-guest.py prepare' | tee -a "$artifact_dir/upgrade-assertions.log"

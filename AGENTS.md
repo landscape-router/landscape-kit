@@ -23,9 +23,9 @@ cargo test -p lkit-cli <module-filter>
 
 - Run unit tests for the current change only (e.g. `cargo test -p lkit-cli <module-filter>`),
   never the full test suite after every code change.
-- The e2e fixture suite (`lkit-cli/tests/install_fixture_e2e/`, ~6 minutes) runs in CI
-  on every push and as a PR check via `.github/workflows/test-fixture-e2e.yml`, not locally before each
-  commit. To run it manually: `cargo test -p lkit-cli --features test-support --test install_fixture_e2e`.
+- CI owns the e2e fixture suite (`lkit-cli/tests/install_fixture_e2e/`). For the
+  selection rules and full regression entry points, see [CI scheduling](docs/testing/README.md#ci-调度与验证范围).
+  Never run this suite locally before a commit.
 - For the console TUI domain prefer the docker-isolated entry
   `scripts/test-docker-console.sh`: it builds in a container and runs the suite with
   `--network none` (loopback only) as root, so it can never touch host networking.

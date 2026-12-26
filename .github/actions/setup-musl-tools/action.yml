@@ -10,8 +10,7 @@ runs:
     - uses: Swatinem/rust-cache@v2
       with:
         # Cargo downloads and this Ubuntu host tool are independent of the target compiler.
-        shared-key: musl-tools-ubuntu24-${{ hashFiles('Cargo.lock', '.github/actions/setup-musl-tools/action.yml') }}
-        add-rust-environment-hash-key: false
+        shared-key: musl-tools-ubuntu24-${{ hashFiles('.github/actions/setup-musl-tools/action.yml') }}
         cache-targets: false
         save-if: ${{ inputs.save-cache }}
     - shell: bash

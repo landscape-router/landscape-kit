@@ -1,31 +1,6 @@
 name: Test musl architectures
 
 on:
-  push:
-    branches: [main, dev, build/musl-static]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .cargo/**
-      - lkit-cli/**
-      - landscape-terrain-proto/**
-      - crates/lkit-repository/**
-      - scripts/test-musl.sh
-      - .github/actions/setup-musl-tools/**
-      - .github/workflows/test-musl.yml
-  pull_request:
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .cargo/**
-      - lkit-cli/**
-      - landscape-terrain-proto/**
-      - crates/lkit-repository/**
-      - scripts/test-musl.sh
-      - .github/actions/setup-musl-tools/**
-      - .github/workflows/test-musl.yml
   workflow_dispatch:
   workflow_call:
 
@@ -33,8 +8,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: musl-tests-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: musl-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:

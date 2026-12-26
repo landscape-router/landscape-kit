@@ -150,13 +150,14 @@ fn repair_service_daemon_survives_frontend_disconnect_and_recovers_crash() {
         let record = || -> serde_json::Value {
             serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap()
         };
-        let id = record()["id"].as_str().unwrap().to_string();
-        assert_eq!(record()["status"], "queued");
+        let operation = record();
+        let id = operation["id"].as_str().unwrap();
+        assert_eq!(operation["status"], "queued");
         frontend.kill().unwrap();
         frontend.wait().unwrap();
         let query = harness
             .command()
-            .args(["operation", "status", &id])
+            .args(["operation", "status", id])
             .output()
             .unwrap();
         assert!(
@@ -174,7 +175,7 @@ fn repair_service_daemon_survives_frontend_disconnect_and_recovers_crash() {
         assert!(
             !harness
                 .command()
-                .args(["operation", "cancel", &id])
+                .args(["operation", "cancel", id])
                 .output()
                 .unwrap()
                 .status
@@ -187,7 +188,11 @@ fn repair_service_daemon_survives_frontend_disconnect_and_recovers_crash() {
         if crash {
             daemon = harness.spawn_daemon(&runtime);
         }
-        wait_until(|| record()["status"] == if crash { "failed" } else { "succeeded" });
+        harness.wait_for_status(
+            &operation,
+            if crash { "failed" } else { "succeeded" },
+            std::time::Duration::from_secs(30),
+        );
         let tx_id = record()["transaction_id"].as_str().unwrap().to_string();
         let tx: serde_json::Value = serde_json::from_slice(
             &std::fs::read(harness.transactions_dir().join(format!("{tx_id}.json"))).unwrap(),
@@ -200,8 +205,7 @@ fn repair_service_daemon_survives_frontend_disconnect_and_recovers_crash() {
         );
         let before = std::fs::read(&record_path).unwrap();
         drop(daemon);
-        let _restarted = harness.spawn_daemon(&runtime);
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        let _restarted = harness.restart_with_terminal_queue(&runtime);
         assert_eq!(
             std::fs::read(&record_path).unwrap(),
             before,

@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Select CI suites from the tested Git trees. Only fixed identifiers reach Actions."""
+import argparse
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from urllib.parse import urlencode
+
+
+# Entries are additive. Unclassified files (including new crates and global
+# build settings) deliberately select every suite. Globs match across '/'.
+SUITES = {
+    'rust', 'fixture', 'lifecycle', 'software', 'hostnet', 'publish', 'musl',
+    'flare', 'rescue', 'network', 'alpine', 'sysvinit',
+}
+# Long domains run alone. Pack short domains into the same runner while
+# keeping separate libtest processes and selecting only the affected domains.
+FIXTURE_RUNNERS = (
+    ('switch',), ('restore',), ('repair',), ('install',), ('migrate',),
+    ('update', 'frontend'), ('console', 'daemon'), ('reinit', 'network'),
+    ('uninstall', 'self', 'repair-service', 'manager-backends'), ('fault-matrix',),
+)
+SHARDS = {domain for runner in FIXTURE_RUNNERS for domain in runner}
+# Ordered by coverage. "network" is the complete VM run, including the
+# production 600-second timeout. A narrower match can never lower this level.
+NETWORK_MODES = ('', 'takeover', 'recovery', 'network')
+# path(s), additional suites, fixture shards. Every production CLI edit also
+# runs the reviewed CLI manifest and i18n tests. Shared paths use broader rules.
+CLI = [
+    ('mirror/* commands/set_mirror.rs', '', ''),
+    ('software/* commands/software.rs', 'software alpine', ''),
+    ('flare/* commands/flare.rs', 'flare rescue alpine', 'daemon self network'),
+    ('console/* interaction/presentation/* i18n.rs', '', 'console'),
+    ('console/network_wizard/* console/tests/wizard.rs', 'takeover', 'network install reinit'),
+    ('frontend/* commands/frontend.rs', 'lifecycle', 'console frontend switch update repair'),
+    ('workflows/migrate/* commands/migrate*.rs', 'lifecycle', 'console migrate'),
+    ('workflows/repair*.rs commands/repair.rs', 'lifecycle', 'console repair repair-service'),
+    ('workflows/repair_service.rs', 'alpine sysvinit recovery', 'manager-backends self'),
+    ('workflows/reinit* commands/reinit*.rs', 'recovery', 'console reinit network'),
+    ('workflows/uninstall/* commands/uninstall.rs', 'lifecycle', 'console uninstall'),
+    ('workflows/switch* workflows/trial.rs commands/switch.rs commands/update.rs '
+     'commands/custom.rs package/* commands/package.rs', 'lifecycle',
+     'switch update frontend repair console fault-matrix daemon'),
+    ('backup/* commands/backup/* commands/restore.rs workflows/restore/* strict_tar.rs',
+     'lifecycle network musl', '*'),
+    ('network/* commands/network.rs', 'network rescue', 'network install reinit restore daemon console'),
+    ('check/* commands/check.rs', 'takeover alpine sysvinit', 'install reinit console manager-backends'),
+    ('service/openrc*.rs', 'alpine lifecycle', 'manager-backends self repair-service'),
+    ('service/sysvinit.rs', 'sysvinit lifecycle', 'manager-backends self repair-service'),
+    ('service/resolv.rs service/networkd.rs service/host_network.rs', 'takeover rescue',
+     'network install reinit restore'),
+    ('service/preflight.rs', 'takeover alpine sysvinit', 'install reinit console manager-backends'),
+    ('service/manager*.rs service/process.rs service/systemd*.rs',
+     'lifecycle recovery rescue alpine sysvinit', '*'),
+    ('commands/self*.rs', 'recovery rescue alpine sysvinit', 'self repair-service manager-backends'),
+    ('release/* proxy.rs', 'lifecycle recovery musl', '*'),
+    ('workflows/install/* commands/install*.rs', 'lifecycle takeover rescue alpine sysvinit', '*'),
+    ('daemon* deployment/* commands/manage.rs commands/existing.rs workflows/bootstrap/*',
+     'lifecycle network rescue flare alpine sysvinit software musl', '*'),
+    ('bin/* fixture_diagnostics_tests.rs', '', '*'),
+]
+# Cargo-only crates and system adapters are separate inputs. The publisher and
+# CLI both depend on lkit-repository, but neither depends on lkit-hostnet.
+RULES = [
+    ('crates/lkit-hostnet/* docs/network/hostnet.md docs/testing/scenarios/functional/hostnet.md',
+     'hostnet', '', 'lkit-hostnet'),
+    ('crates/lkit-publish/*', 'publish lifecycle', '', 'lkit-publish'),
+    ('crates/lkit-repository/*', 'publish lifecycle musl recovery', '*',
+     'lkit-repository lkit-publish lkit-cli'),
+    ('crates/lkit-test-fixture/*', 'lifecycle', '*', 'lkit-test-fixture lkit-cli'),
+    ('landscape-terrain-proto/*', 'flare rescue musl alpine', 'daemon self network',
+     'landscape-terrain-proto landscape-flare lkit-cli'),
+    ('landscape-flare/*', 'flare rescue alpine', '', 'landscape-flare'),
+    ('lkit-cli/locales/*', '', 'console', 'lkit-cli'),
+    ('lkit-cli/tests/i18n_cli*', '', '', 'lkit-cli'),
+    ('lkit-cli/tests/install_fixture_e2e/support/* lkit-cli/tests/install_fixture_e2e/main.rs', '', '*', ''),
+    ('scripts/docker/lifecycle/* scripts/test-docker-lifecycle.sh', 'lifecycle', '', ''),
+    ('scripts/lib/rustfs-test.sh', 'lifecycle publish', '', ''),
+    ('scripts/docker/software/* scripts/test-docker-software.sh', 'software', '', ''),
+    ('scripts/flare/*', 'flare', '', ''),
+    ('scripts/qemu/network/* scripts/test-qemu-network-takeover.sh', 'network rescue', '', ''),
+    ('scripts/qemu/sysvinit/* scripts/test-qemu-sysvinit.sh', 'sysvinit', '', ''),
+    ('scripts/qemu/alpine/* scripts/docker/alpine/* scripts/test-qemu-alpine.sh '
+     'scripts/install-lkit.sh scripts/test-install-lkit.sh', 'alpine', '', ''),
+    ('scripts/build-musl-static.sh scripts/test-musl.sh .github/actions/setup-musl-tools/*',
+     'musl alpine', '', ''),
+    ('scripts/test-publish-http-repository.sh', 'publish', '', ''),
+    ('scripts/ci/lkit-unit-tests.txt', '', '', 'lkit-cli'),
+    ('scripts/lib/mirror-network-guard.sh scripts/test-mirror-network-guard.sh', 'alpine', '', ''),
+    ('.github/workflows/test-flare-rescue-vm.yml', 'rescue', '', ''),
+    ('.github/workflows/test-qemu-network-takeover.yml', 'network', '', ''),
+    ('.github/workflows/test-qemu-alpine.yml', 'alpine', '', ''),
+    ('.github/workflows/test-qemu-sysvinit.yml', 'sysvinit', '', ''),
+    ('.github/actions/prepare-vm/*', 'network rescue sysvinit', '', ''),
+    ('.github/actions/build-test-image/*', 'lifecycle software', '', ''),
+    ('.github/workflows/test-docker-lifecycle.yml', 'lifecycle', '', ''),
+    ('.github/workflows/test-docker-software.yml', 'software', '', ''),
+    ('.github/workflows/test-fixture-e2e.yml', '', '*', ''),
+    ('.github/workflows/test-flare.yml', 'flare', '', ''),
+    ('.github/workflows/test-hostnet-ifupdown.yml', 'hostnet', '', 'lkit-hostnet'),
+    ('.github/workflows/test-publish-http-repository.yml', 'publish', '', 'lkit-publish'),
+    ('.github/workflows/test-musl.yml', 'musl', '', ''),
+    ('.github/workflows/test-rust.yml', '', '', 'workspace'),
+    ('docs/* README*.md CONTRIBUTING*.md AGENTS.md LICENSE .github/*.md', '', '', ''),
+]
+
+
+def matches(path, patterns):
+    return any(fnmatchcase(path, pattern) for pattern in patterns.split())
+
+
+@dataclass
+class Plan:
+    suites: set = field(default_factory=set)
+    shards: set = field(default_factory=set)
+    packages: set = field(default_factory=set)
+    network_mode: str = ''
+
+    def add(self, suites, shards, packages):
+        jobs = set(suites.split())
+        for mode in NETWORK_MODES[1:]:
+            if mode in jobs:
+                if NETWORK_MODES.index(mode) > NETWORK_MODES.index(self.network_mode):
+                    self.network_mode = mode
+                self.suites.add('network')
+                jobs.remove(mode)
+        self.suites.update(jobs)
+        self.shards.update(SHARDS if shards == '*' else shards.split())
+        self.packages.update(packages.split())
+        if self.packages:
+            self.suites.add('rust')
+        if self.shards:
+            self.suites.add('fixture')
+
+    @classmethod
+    def full(cls):
+        return cls(SUITES.copy(), SHARDS.copy(), {'workspace'}, 'network')
+
+    def outputs(self):
+        if not self.suites <= SUITES or not self.shards <= SHARDS:
+            raise ValueError('unknown CI suite or fixture shard')
+        packages = ['workspace'] if 'workspace' in self.packages else sorted(self.packages)
+        return {'suites': sorted(self.suites), 'shards': sorted(self.shards),
+                'packages': packages,
+                'network_mode': 'full' if self.network_mode == 'network' else self.network_mode}
+
+
+def fixture_domain(module):
+    return {'console_screen': 'console', 'self_cmd': 'self'}.get(module, module.replace('_', '-'))
+
+
+def fixture_matrix(selected):
+    return [{'domain': '+'.join(name for name in group if name in selected)}
+            for group in FIXTURE_RUNNERS if any(name in selected for name in group)]
+
+
+def select(paths):
+    plan = Plan()
+    for path in paths:
+        if path.endswith('/Cargo.toml'):
+            return Plan.full()
+        if matches(path, 'landscape-flare/src/tui/* landscape-flare/src/i18n.rs landscape-flare/locales/*'):
+            plan.add('', '', 'landscape-flare')
+            continue
+        matched = False
+        if path.startswith('lkit-cli/src/'):
+            for patterns, suites, shards in CLI:
+                if matches(path.removeprefix('lkit-cli/src/'), patterns):
+                    plan.add(suites, shards, 'lkit-cli')
+                    matched = True
+            if not matched and path.startswith('lkit-cli/src/service/'):
+                plan.add('lifecycle network rescue alpine sysvinit', '*', 'lkit-cli')
+                matched = True
+        else:
+            module = re.fullmatch(r'lkit-cli/tests/install_fixture_e2e/(\w+)\.rs', path)
+            if module and fixture_domain(module[1]) in SHARDS:
+                plan.add('', fixture_domain(module[1]), '')
+                continue
+            for patterns, suites, shards, packages in RULES:
+                if matches(path, patterns):
+                    plan.add(suites, shards, packages)
+                    matched = True
+        if not matched:
+            return Plan.full()
+    return plan
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args])
+
+
+def changes(base, head):
+    # Do not parse newline-separated paths or let rename detection hide a deletion.
+    data = git('diff', '--no-renames', '--name-only', '-z', base, head, '--')
+    return [os.fsdecode(p) for p in data.split(b'\0') if p]
+
+
+def actions(path):
+    data = subprocess.check_output(
+        ['gh', 'api', f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/{path}"],
+        timeout=15)
+    return json.loads(data)
+
+
+def previous_green(event, base):
+    """Only the immediately preceding, same-repository PR revision is eligible."""
+    pr = event['pull_request']
+    before = event.get('before', '')
+    if (event['action'] != 'synchronize' or not re.fullmatch('[0-9a-f]{40}', before)
+            or pr['head']['repo']['id'] != event['repository']['id']
+            or os.environ.get('GITHUB_RUN_ATTEMPT', '1') != '1'):
+        return False
+    query = urlencode({'event': 'pull_request', 'head_sha': before, 'per_page': 100})
+    # The new workflow may exist only on the PR branch. Query by revision
+    # and match its path explicitly instead of resolving it on the default branch.
+    runs = actions('runs?' + query)['workflow_runs']
+    previous = next((run for run in runs if run['path'] == '.github/workflows/ci.yml'
+                     and run['head_sha'] == before
+                     and run['head_repository']['id'] == event['repository']['id']
+                     and any(p['number'] == pr['number'] for p in run['pull_requests'])), None)
+    if not previous or previous['conclusion'] != 'success':
+        return False
+    # pull_requests[].base.sha in the runs API can change after a rebase.
+    # Check the immutable plan artifact name. Never download code or results.
+    marker = f"ci-plan-{pr['number']}-{base}"
+    artifacts = actions(f"runs/{previous['id']}/artifacts?per_page=100")['artifacts']
+    if not any(a['name'] == marker and not a['expired'] for a in artifacts):
+        return False
+    git('merge-base', '--is-ancestor', before, pr['head']['sha'])
+    return True
+
+
+def last_push(event):
+    # Several merges may land while one run is executing. GitHub may replace
+    # the pending run, so event.before alone would miss intermediate changes.
+    branch = event['ref'].removeprefix('refs/heads/')
+    query = urlencode({'event': 'push', 'branch': branch, 'status': 'success', 'per_page': 1})
+    runs = actions('workflows/ci.yml/runs?' + query)['workflow_runs']
+    if not runs or runs[0]['head_sha'] == event['after']:
+        return None
+    base = runs[0]['head_sha']
+    git('merge-base', '--is-ancestor', base, event['after'])
+    return base
+
+
+def event_plan(kind, event):
+    if kind == 'pull_request':
+        base = event['pull_request']['base']['sha']
+        try:
+            if previous_green(event, base):
+                before = event['before']
+                head = event['pull_request']['head']['sha']
+                return select(changes(before, head)), f'Incremental {before}..{head}'
+        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+            print('Previous run unavailable. Verifying the complete PR diff.')
+        # Checkout is the PR merge commit, whose first parent is the target base.
+        head = 'HEAD'
+    elif kind == 'push':
+        try:
+            base, head = last_push(event), 'HEAD'
+        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+            base = None
+        if not base:
+            return Plan.full(), 'No verified branch baseline, full regression'
+    else:
+        return Plan.full(), 'Full regression'
+    try:
+        return select(changes(base, head)), f'{kind} {base}..{head}'
+    except subprocess.CalledProcessError:
+        return Plan.full(), 'Base unavailable, full regression'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--base', help='Compare two local commits without Actions')
+    parser.add_argument('--head', default='HEAD')
+    args = parser.parse_args()
+    if args.base:
+        print(json.dumps(select(changes(args.base, args.head)).outputs(), indent=2))
+        return
+    event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
+    plan, scope = event_plan(os.environ['GITHUB_EVENT_NAME'], event)
+    values = plan.outputs()
+    record = json.dumps(dict(scope=scope, **values), indent=2)
+    print(record)
+    Path('ci-plan.json').write_text(record + '\n')
+    with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+        print(f'### CI plan\n```json\n{record}\n```', file=summary)
+    with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+        for key, value in values.items():
+            print(f'{key}={json.dumps(value)}', file=output)
+
+
+if __name__ == '__main__':
+    main()

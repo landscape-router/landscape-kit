@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -229,10 +229,16 @@ pub(crate) fn frontend_files_for(version: &str, html: &str) -> HashMap<String, V
 }
 
 pub(crate) fn repository_files_for(version: &str) -> HashMap<String, Vec<u8>> {
-    let executable = std::fs::read(LANDSCAPE_FIXTURE).unwrap();
-    let compressed = zstd::encode_all(executable.as_slice(), 3).unwrap();
+    // Only the compiled program is shared. Tests can mutate their own assets
+    // and manifests without affecting the next repository in this process.
+    static PROGRAM: OnceLock<(Vec<u8>, String, u64)> = OnceLock::new();
+    let (compressed, webserver_sha, webserver_size) = PROGRAM.get_or_init(|| {
+        let executable = std::fs::read(LANDSCAPE_FIXTURE).unwrap();
+        let compressed = zstd::encode_all(executable.as_slice(), 3).unwrap();
+        let (digest, size) = sha256(&compressed);
+        (compressed, digest, size)
+    });
     let static_zip = static_zip();
-    let (webserver_sha, webserver_size) = sha256(&compressed);
     let (static_sha, static_size) = sha256(&static_zip);
     let architecture = match std::env::consts::ARCH {
         "x86_64" => "x86_64",
@@ -271,7 +277,10 @@ pub(crate) fn repository_files_for(version: &str) -> HashMap<String, Vec<u8>> {
             format!("/releases/{version}/manifest.json"),
             serde_json::to_vec(&manifest).unwrap(),
         ),
-        (format!("/releases/{version}/{asset_name}"), compressed),
+        (
+            format!("/releases/{version}/{asset_name}"),
+            compressed.clone(),
+        ),
         (format!("/releases/{version}/static.zip"), static_zip),
     ])
 }

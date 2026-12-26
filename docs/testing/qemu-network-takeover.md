@@ -1,7 +1,7 @@
 # QEMU/KVM 网络接管测试
 
 `scripts/test-qemu-network-takeover.sh` 在硬件虚拟化的 x86_64 Linux 主机上构建一个
-Debian systemd 根文件系统，并运行三台从同一基线派生的干净虚拟机。虚拟机包含真实
+Debian systemd 根文件系统，完整模式运行三台从同一基线派生的干净虚拟机。虚拟机包含真实
 NetworkManager、firewalld、systemd-resolved、OpenSSH 与两个 virtio 网卡；Landscape
 由生产 `lkit` 从正式 provider 下载，不使用 fake systemctl 或 fake `ip`。
 每台 guest 的 `<scenario>-environment.log` 保存发行版、内核、PID 1 可执行文件、lkit 版本
@@ -34,10 +34,19 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
   scripts/test-qemu-network-takeover.sh
 ```
 
-GitHub workflow 路径过滤包含 CLI、内部 crates、Terrain 协议库与 Cargo 配置，在相关 PR、main push、每周计划和手工触发时自动运行，只授予
-`contents: read` 与 `actions: read`，不使用 repository secrets。该 check 初期为
-observational，不应加入 branch protection required checks。workflow 使用只读 Actions API
-报告最近 20 次完成结果；只有连续 20 次成功后才应由仓库管理员把它提升为 required check。
+[CI 选测](README.md#ci-调度与验证范围)对所有变更取覆盖最广的模式，复用当次生产构建。
+
+| 模式 | 执行范围 | 典型输入 |
+| --- | --- | --- |
+| `takeover` | 前两台虚拟机的接管、未确认重启回滚、LAN 确认和 WAN 验证 | 安装、预检、解析器 |
+| `recovery` | 完整流程中除真实 600 秒到期之外的所有场景，保留主动回滚、重启、断电和升级 | 发布下载、服务管理、自升级 |
+| `full` | 三台虚拟机的全部场景，真实等待生产超时 | 恢复、事务、网络核心、测试基础设施及完整回归 |
+
+`--takeover-only` 和 `--skip-restore-timeout` 分别对应前两种模式。无参数、每日完整 CI、
+网络工作流的每周计划和手动验收均使用 `full`，不修改生产时钟或事务期限。
+工作流只授予 `contents: read` 与 `actions: read`。网络接管单独报告观察结果。
+独立工作流通过只读 API 统计最近 20 次已完成的运行，按影响范围选测的 CI 不计入该窗口。
+连续 20 次成功后才由管理员考虑提升为 required check。
 
 ## 验证边界
 

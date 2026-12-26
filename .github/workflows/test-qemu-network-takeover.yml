@@ -1,31 +1,16 @@
 name: QEMU network takeover
 
 on:
-  pull_request:
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - lkit-cli/**
-      - crates/**
-      - landscape-terrain-proto/**
-      - .cargo/**
-      - scripts/test-qemu-network-takeover.sh
-      - scripts/qemu/network/**
-      - .github/workflows/test-qemu-network-takeover.yml
-  push:
-    branches: [main]
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - lkit-cli/**
-      - crates/**
-      - landscape-terrain-proto/**
-      - .cargo/**
-      - scripts/test-qemu-network-takeover.sh
-      - scripts/qemu/network/**
-      - .github/workflows/test-qemu-network-takeover.yml
   schedule:
     - cron: "31 5 * * 3"
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: full
+      prebuilt:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -33,8 +18,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: qemu-network-${{ github.ref }}
-  cancel-in-progress: true
+  group: qemu-network-takeover-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   qemu-network:
@@ -61,18 +46,26 @@ jobs:
           python3 -c 'import ast,pathlib; [ast.parse(p.read_text(), filename=str(p)) for p in pathlib.Path("scripts/qemu/network").glob("*.py")]'
           python3 -m unittest discover -s scripts/qemu/network -p 'test_*.py'
 
-      - name: Build production lkit
-        run: cargo build --locked --release -p lkit-cli --bin lkit
+      - uses: ./.github/actions/prepare-vm
+        with:
+          prebuilt: ${{ inputs.prebuilt || false }}
 
-      - name: Run official Landscape install, backup recovery and network takeover
+      - name: Run selected network acceptance scenarios
         env:
+          MODE: ${{ inputs.mode || 'full' }}
           GITHUB_TOKEN: ${{ github.token }}
           LKIT_QEMU_PREBUILT: ${{ github.workspace }}/target/release/lkit
           LKIT_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/qemu-network-artifacts
           LKIT_QEMU_USE_HOST_RESOLVED: '1'
         run: |
+          case "$MODE" in
+            takeover) args=(--takeover-only) ;;
+            recovery) args=(--skip-restore-timeout) ;;
+            full) args=() ;;
+            *) echo "Unknown network mode" >&2; exit 2 ;;
+          esac
           sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED \
-            scripts/test-qemu-network-takeover.sh
+            scripts/test-qemu-network-takeover.sh "${args[@]}"
 
       - name: Upload VM assertions and diagnostics
         if: always()
@@ -85,7 +78,7 @@ jobs:
 
   promotion-readiness:
     name: Report 20-run promotion readiness
-    if: always() && github.event_name != 'pull_request'
+    if: always() && !inputs.prebuilt && github.event_name != 'pull_request'
     needs: qemu-network
     runs-on: ubuntu-24.04
     env:

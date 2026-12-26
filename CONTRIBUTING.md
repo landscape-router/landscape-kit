@@ -94,9 +94,9 @@ scripts/test-docker-console.sh          # builds in a container, then runs with
 ```
 
 The first run populates the `lkit-console-e2e-target`/`lkit-console-e2e-cargo`
-volumes; later runs are incremental. CI runs the same suite per push via the
-fixture e2e workflow (`console` domain filter matches both `console::` and
-`console_screen::`).
+volumes. Later builds reuse them. [CI](docs/testing/README.md) selects the
+`console` fixture group for relevant changes and for full regression runs.
+The group includes both `console::` and `console_screen::`.
 
 ## Questions
 

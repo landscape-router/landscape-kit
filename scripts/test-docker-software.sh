@@ -38,10 +38,15 @@ cleanup() {
 trap cleanup EXIT
 docker volume rm "$volume" >/dev/null 2>&1 || true
 
-echo "== building lkit release binary =="
-docker build --file "$root/scripts/docker/software/Dockerfile" --tag lkit-software-builder "$root"
-docker run --rm --volume "$volume:/out" lkit-software-builder cp /output/lkit /out/lkit
-docker run --rm --volume "$volume:/out" lkit-software-builder test -x /out/lkit
+builder=${LKIT_E2E_IMAGE:-lkit-software-builder}
+if [[ -n ${LKIT_E2E_IMAGE:-} ]]; then
+  docker image inspect "$builder" >/dev/null
+else
+  echo "== building lkit release binary =="
+  docker build --file "$root/scripts/docker/software/Dockerfile" --tag "$builder" "$root"
+fi
+docker run --rm --volume "$volume:/out" "$builder" cp /output/lkit /out/lkit
+docker run --rm --volume "$volume:/out" "$builder" test -x /out/lkit
 
 overall=0
 # Arch Linux 官方镜像只有 amd64 manifest;aarch64 job 跳过 archlinux。
