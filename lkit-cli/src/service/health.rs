@@ -1,5 +1,7 @@
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use super::plan::InstallError;
 use super::process::{self, Protocol};
@@ -79,7 +81,7 @@ pub(crate) struct StartupOptions<'a, P: DocsProbe> {
     pub stable_duration: Duration,
 }
 
-/// 180 秒启动等待:每秒检查一次,任一条件满足后返回。
+/// 最多等待配置的启动时长，每秒复查，所有启动条件同时满足后返回。
 pub(crate) async fn wait_for_startup<P: DocsProbe>(
     options: &StartupOptions<'_, P>,
 ) -> Result<(), InstallError> {
@@ -93,14 +95,22 @@ pub(crate) async fn wait_for_startup<P: DocsProbe>(
         if !process_alive(options.expected_pid) {
             return Err(health("landscape process exited during startup".into()));
         }
-        if startup_conditions_met(options).await {
+        let remaining = options.startup_timeout.saturating_sub(started.elapsed());
+        if tokio::time::timeout(remaining, startup_conditions_met(options))
+            .await
+            .unwrap_or(false)
+        {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let remaining = options.startup_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
     }
     Err(health(format!(
         "startup did not reach all conditions within {} seconds",
-        options.startup_timeout.as_secs()
+        options.startup_timeout.as_secs_f64()
     )))
 }
 
@@ -110,7 +120,9 @@ pub(crate) async fn observe_stable<P: DocsProbe>(
     options: &StartupOptions<'_, P>,
 ) -> Result<(), InstallError> {
     let started = Instant::now();
-    while started.elapsed() < options.stable_duration {
+    loop {
+        // Always sample at the end, including a fractional last interval.
+        let final_sample = started.elapsed() >= options.stable_duration;
         if unit_unhealthy(options) {
             return Err(health(
                 "systemd unit entered a restarting or failed state during observation".into(),
@@ -125,7 +137,13 @@ pub(crate) async fn observe_stable<P: DocsProbe>(
                     .into(),
             ));
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        if final_sample {
+            break;
+        }
+        let remaining = options.stable_duration.saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
+        }
     }
     if !options.docs.docs_ok().await {
         return Err(health(
@@ -224,7 +242,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn startup_succeeds_when_conditions_met() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -240,15 +258,17 @@ mod tests {
             init_required: false,
             data_dir: &data,
             startup_timeout: Duration::from_secs(5),
-            stable_duration: Duration::from_secs(1),
+            stable_duration: Duration::from_millis(1200),
         };
         wait_for_startup(&options).await.unwrap();
+        let started = Instant::now();
         observe_stable(&options).await.unwrap();
+        assert_eq!(started.elapsed(), options.stable_duration);
         drop(listener);
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn startup_fails_when_port_not_owned() {
         let data = temp_dir("port");
         let options = StartupOptions {
@@ -264,7 +284,9 @@ mod tests {
             startup_timeout: Duration::from_millis(1500),
             stable_duration: Duration::from_secs(1),
         };
+        let started = Instant::now();
         assert!(wait_for_startup(&options).await.is_err());
+        assert_eq!(started.elapsed(), options.startup_timeout);
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -291,7 +313,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn startup_requires_init_files_when_configured() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -322,7 +344,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn startup_timeout_includes_a_pending_docs_request() {
+        struct PendingDocs;
+        impl DocsProbe for PendingDocs {
+            async fn docs_ok(&self) -> bool {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                true
+            }
+        }
+        let options = StartupOptions {
+            ports: &[],
+            expected_pid: std::process::id(),
+            docs: &PendingDocs,
+            unit_state: None,
+            init_required: false,
+            data_dir: Path::new(""),
+            startup_timeout: Duration::from_millis(1500),
+            stable_duration: STABLE_OBSERVATION,
+        };
+        let started = Instant::now();
+        assert!(wait_for_startup(&options).await.is_err());
+        assert_eq!(started.elapsed(), options.startup_timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observation_checks_unit_at_the_end_of_a_partial_interval() {
+        let started = Instant::now();
+        let duration = Duration::from_millis(1200);
+        let state = || {
+            Some(
+                if started.elapsed() >= duration {
+                    "failed"
+                } else {
+                    "active"
+                }
+                .to_owned(),
+            )
+        };
+        let options = StartupOptions {
+            ports: &[],
+            expected_pid: std::process::id(),
+            docs: &AllOkDocs,
+            unit_state: Some(&state),
+            init_required: false,
+            data_dir: Path::new(""),
+            startup_timeout: STARTUP_TIMEOUT,
+            stable_duration: duration,
+        };
+        assert!(matches!(
+            observe_stable(&options).await,
+            Err(InstallError::HealthCheck(_))
+        ));
+        assert_eq!(started.elapsed(), duration);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn observation_detects_failing_docs() {
         let docs = ToggleDocs {
             ok: AtomicBool::new(true),
@@ -344,14 +421,9 @@ mod tests {
             stable_duration: Duration::from_millis(2500),
         };
         wait_for_startup(&options).await.unwrap();
-        let outcome = std::thread::scope(|scope| {
-            let observer = scope.spawn(|| {
-                let runtime = tokio::runtime::Runtime::new().unwrap();
-                runtime.block_on(observe_stable(&options))
-            });
-            std::thread::sleep(Duration::from_millis(300));
+        let (outcome, ()) = tokio::join!(observe_stable(&options), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
             docs.ok.store(false, Ordering::Relaxed);
-            observer.join().unwrap()
         });
         assert!(outcome.is_err());
         drop(listener);

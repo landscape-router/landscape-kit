@@ -157,7 +157,7 @@ GET /api/v1/system/config/export
 | `missing_init_artifacts` | 不创建初始化锁和 `landscape.toml` | 初始化完成条件 |
 | `health_error` | `/api/docs` 返回 `503` | HTTPS 健康检查失败 |
 | `export_error` | 配置导出 API 返回 `500` | backup/upgrade 导出失败 |
-| `exit_during_stability` | 就绪后经过 `exit_after_ms` 主动退出 | 稳定观察和失败清理 |
+| `exit_during_stability` | 首次健康请求成功后开始计时，经过 `exit_after_ms` 主动退出，后续请求不重置计时器 | 稳定观察和失败清理 |
 
 这些场景是声明式的，测试不需要在运行中调用控制 API，避免额外同步和竞态复杂度。
 

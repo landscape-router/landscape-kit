@@ -23,7 +23,7 @@ flare 域验证 L2 防失联通道：`lflare` 客户端与 `lkit flare` 服务�
 | [`scripts/flare/connection_probe.py`](../../scripts/flare/connection_probe.py) | 容器内的 TCP 连接探针，`transfer` 支持随机数据突发发送、限速发送和半关闭验证 |
 | `scripts/flare/Dockerfile` | Debian 13 slim 镜像，双模式运行时依赖：有 `packages/*.deb` 时离线 dpkg 安装（本地，`docker build` 无需网络），无 `.deb` 时（CI）apt 在线安装 `iproute2 python3`；内置测试服务与协议/连接探针 |
 | `scripts/flare/fetch-packages.sh` | 在宿主用 apt 下载 `.deb` 到 `scripts/flare/packages/`（gitignored，仅保留 `.gitkeep`），供本地离线镜像构建使用 |
-| `.github/workflows/test-flare.yml` | Linux 准备作业编译当前提交，需要 v5 互通时按固定提交、工具链和构建输入恢复参照 daemon，缓存未命中才编译。各场景从本次运行保留一天的 `flare-linux` 构件解包可执行文件。Containerlab 使用独立的 musl 依赖缓存编译供 Alpine 和 Debian 共用的静态版本。 |
+| `.github/workflows/test-flare.yml` | 原生 Linux 和 Containerlab 所需的 musl 静态版本并行编译，依赖缓存分开。v5 互通参照按固定提交、工具链和构建输入恢复，缓存未命中才编译。普通分组解包本次的 `flare-linux`。Containerlab 只从中取 v5，搭配本次的 `flare-lab-linux` 静态程序。 |
 
 ## 传输完整性
 
@@ -36,6 +36,14 @@ flare 域验证 L2 防失联通道：`lflare` 客户端与 `lkit flare` 服务�
   `e2e-docker.sh --loss-only` 只运行后者。
 - 普通传输最多允许连续 60 秒无进展，包含按 128 KiB/s 发送的 20 MiB 持续传输。
   10% 丢包时连续重传可能跨过 60 秒退避上限，空闲窗口为 120 秒。超时按单次收发计算。
+
+Containerlab 分开断言认证失败与指定设备已离线。测试要求客户端自行返回对应错误，
+超时、进程异常或发现失败不能替代认证失败。PR 的丢包重传由连接生命周期场景验证。
+完整验收在多设备拓扑中还要验证受损链路上的 HTTP 转发，并检查实际丢包计数。
+客户端一次安装终端和 SSH 测试依赖。路由器先在没有 sshd 的环境中完成救援验证，
+进入 SSH 场景才安装服务端。
+固定 v5 的令牌不匹配、错误 PSK 和客户端断开均以本次动作之后的服务端新记录为准。
+错误 PSK 的发现阶段拒绝由 Docker 互通场景覆盖，限速场景验证流量受限和合法会话仍可用。
 
 [CI 选测](../testing/README.md#ci-调度与验证范围)在 PR 设置 `FLARE_E2E_MODE=quick`。
 PR 的[场景分组](../../scripts/ci/plan.py)让短场景复用同一运行机上的镜像层，

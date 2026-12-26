@@ -125,6 +125,8 @@ fn run(args: Args) -> Result<()> {
         http_port: 6_300,
         https_port: 6_443,
         ready_delay_ms: args.ready_delay_ms,
+        // The lifecycle harness observes stability for 1.2 s after the first probe.
+        exit_after_ms: 500,
         export_version: version.to_string(),
         export_content: format!("version = \"{version}\"\n"),
         ..LandscapeFixtureConfig::default()

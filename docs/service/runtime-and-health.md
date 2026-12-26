@@ -260,6 +260,7 @@ systemd 集成或启动失败时安装失败并回滚。原件刷新与回滚同
 本节健康检查只适用于由 `lkit` 通过 systemd 启动的 Landscape。
 
 从 `systemctl start` 成功返回后开始，最长等待 `180` 秒，每秒检查一次。
+启动阶段的 HTTPS 探测和下一次轮询等待都受剩余时间限制。
 
 进程提前退出或 systemd unit 明确进入 `failed` 时立即失败，不等待超时。
 
@@ -288,6 +289,6 @@ systemd 集成或启动失败时安装失败并回滚。原件刷新与回滚同
 - PID 不退出或更换；
 - systemd unit 不进入 restarting 或 failed；
 - 固定端口监听不消失；
-- 观察结束时再次请求 `/api/docs` 并获得 `2xx` 或 `3xx`。
+- 到达观察期限时再次检查 unit、进程和监听端口，再请求 `/api/docs` 并获得 `2xx` 或 `3xx`。
 
 任一条件失败即判定目标版本启动失败。

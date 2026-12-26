@@ -86,12 +86,11 @@
 - 测试层：CLI fixture E2E
 - 状态：`已覆盖`
 - 证据：[reinit 工作流](../../../../lkit-cli/src/workflows/reinit.rs)、[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/reinit.rs)
-- 说明：健康检查注入失败（base_url 指向不可达端口）→ 激活失败自动回滚；注入
-  同时使回滚后的健康检查失败，验证 `RollbackFailed` 分支（退出码 `6`、事务标记
-  `rolling_back` 并重试）：数据在健康检查前已恢复（`landscape_init.toml` 复原）、事务不进入
-  确认窗口。注入只作用于激活阶段时走 `RolledBack` 分支（退出码 `5`）。
-- 缺口：激活/健康检查失败自动回滚（退出码 `5`）与回滚失败（退出码 `6`）无 fixture
-  注入场景；switch/restore 的同类回滚测试不覆盖 reinit。
+- 说明：正常安装及确认后，故障运行时将健康检查指向本地 fixture 仓库的缺失路径，
+  每次保留 1.5 秒用于初次探测和复查。核对实际收到的请求，以及激活和回滚复检的两次超时。
+  退出码为 `6`，事务停在 `rolling_back`，
+  原始 `landscape_init.toml` 已恢复，服务仍在运行。
+- 缺口：仅激活失败、自动回滚成功并返回 `5` 的 reinit 场景。
 
 ## REI-09
 

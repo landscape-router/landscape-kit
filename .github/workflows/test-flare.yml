@@ -60,7 +60,8 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           from plan import flare_matrix
-          print('scenarios=' + json.dumps(flare_matrix(os.environ['MODE'], os.environ['SCENARIO'])))
+          groups = flare_matrix(os.environ['MODE'], os.environ['SCENARIO'])
+          print('scenarios=' + json.dumps([g for g in groups if g != 'containerlab']))
           PY
       - uses: Swatinem/rust-cache@v2
         with:
@@ -137,7 +138,7 @@ jobs:
           retention-days: 2
 
   e2e:
-    if: github.event_name != 'workflow_dispatch' || inputs.scenario != 'windows-npcap'
+    if: needs.prepare.outputs.scenarios != '[]'
     name: Flare e2e (${{ matrix.scenario }})
     needs: prepare
     runs-on: ubuntu-24.04
@@ -148,14 +149,6 @@ jobs:
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v7
-      - name: Restore static Linux build dependencies
-        if: matrix.scenario == 'containerlab'
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: flare-lab-musl
-          key: ${{ hashFiles('scripts/flare/prepare-containerlab.sh') }}
-          cache-bin: false
-          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - uses: actions/download-artifact@v8
         with:
           name: flare-linux
@@ -164,9 +157,6 @@ jobs:
         run: |
           mkdir -p target/debug
           tar -C target/debug -xzf "$RUNNER_TEMP/flare-linux.tar.gz"
-      - name: Prepare containerlab and the static Linux binaries
-        if: matrix.scenario == 'containerlab'
-        run: bash scripts/flare/prepare-containerlab.sh
       - name: Run ${{ matrix.scenario }} e2e
         # The e2e image installs runtime dependencies via apt inside the
         # Dockerfile (no .deb files are present in CI); locally the scripts
@@ -187,6 +177,54 @@ jobs:
             echo "::endgroup::"
           done
           exit "$failed"
+
+  lab-build:
+    if: inputs.scenario == 'all' || inputs.scenario == 'containerlab'
+    name: Build static Flare programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: flare-lab-musl
+          key: ${{ hashFiles('scripts/flare/prepare-containerlab.sh') }}
+          cache-bin: false
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Compile without waiting for the native or v5 build
+        run: |
+          bash scripts/flare/prepare-containerlab.sh --build-only
+          tar -C target/x86_64-unknown-linux-musl/debug -czf "$RUNNER_TEMP/lab.tar.gz" lkit lflare
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flare-lab-linux
+          path: ${{ runner.temp }}/lab.tar.gz
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  containerlab:
+    needs: [prepare, lab-build]
+    name: Flare e2e (containerlab)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: flare-*linux
+          merge-multiple: true
+          path: ${{ runner.temp }}
+      - name: Run the multi-router topology with the static client and pinned v5 daemon
+        env:
+          FLARE_E2E_MODE: ${{ inputs.mode || 'full' }}
+        run: |
+          mkdir -p target/debug target/x86_64-unknown-linux-musl/debug
+          tar -C target/debug -xzf "$RUNNER_TEMP/flare-linux.tar.gz" lkit-v5
+          tar -C target/x86_64-unknown-linux-musl/debug -xzf "$RUNNER_TEMP/lab.tar.gz"
+          bash scripts/flare/prepare-containerlab.sh --install-only
+          scripts/flare/e2e-containerlab.sh
 
   windows-npcap:
     name: Windows/Npcap guest on the containerlab LAN

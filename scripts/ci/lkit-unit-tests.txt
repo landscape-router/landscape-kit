@@ -25,6 +25,7 @@ check::service::tests
 check::kernel::tests
 service::preflight::tests
 service::process::tests
+service::health::tests
 commands::manage::tests
 commands::lkit_self::upgrade_tests
 network::discovery::tests

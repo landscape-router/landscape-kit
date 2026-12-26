@@ -138,10 +138,14 @@ PY
       sleep 1
     done
     [[ $(cat "/sys/class/net/$wan/carrier") == 0 ]]
-    if curl --fail --silent --connect-timeout 3 --max-time 8 https://api.github.com >/dev/null 2>&1; then
-      echo 'Repository remained reachable while the virtual WAN cable was disconnected' >&2
-      exit 1
-    fi
+    # Any HTTP response (even a rate-limit error) proves connectivity.
+    rc=0
+    response=$(curl --silent --connect-timeout 3 --max-time 8 --output /dev/null \
+      --write-out '%{http_code}' https://api.github.com) || rc=$?
+    case "$rc/$response" in
+      6/000|7/000|28/000) ;;
+      *) echo "Offline check failed (curl $rc, HTTP $response)" >&2; exit 1 ;;
+    esac
     echo 'PASS: WAN carrier is down and the official repository is unreachable'
     ;;
   restore-id|restore-file)

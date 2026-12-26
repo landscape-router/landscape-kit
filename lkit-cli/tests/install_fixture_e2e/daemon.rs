@@ -2,7 +2,10 @@ use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::support::{E2E_LOCK, InstallHarness, LKIT, VERSION, e2e_enabled, write_valid_state_at};
+use super::support::{
+    E2E_LOCK, InstallHarness, LKIT, VERSION, e2e_enabled, read_only_transaction,
+    wait_for_checkpoint, write_valid_state_at,
+};
 
 /// daemon 周期恢复:CLI 进程消失后遗留的未完成事务由 daemon 自动按
 /// `recover_interrupted` 语义恢复(SSH 断开、崩溃等场景的续跑/回滚)。
@@ -74,9 +77,10 @@ fn daemon_defers_while_the_install_lock_is_held() {
     let locked = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     assert_eq!(locked, 0, "test must hold the install lock");
 
-    let mut daemon = spawn_daemon(&harness);
+    let point = "recovery-lock-busy";
+    let daemon = harness.spawn_daemon_at_checkpoint(&harness.runtime_config, point);
     let transaction_file = harness.transactions_dir().join("t.json");
-    std::thread::sleep(Duration::from_secs(7));
+    wait_for_checkpoint(&harness, point, "daemon");
     let content = std::fs::read_to_string(&transaction_file).unwrap();
     assert!(
         content.contains("\"phase\": \"activating\""),
@@ -93,64 +97,7 @@ fn daemon_defers_while_the_install_lock_is_held() {
         "daemon must recover after the lock is released",
     );
 
-    terminate(&mut daemon);
-}
-
-/// DAE-03:网络接管待确认阶段保持人工处理——daemon 周期跳过
-/// `awaiting_network_confirmation` 事务,不代替用户确认、不触碰现场。
-#[test]
-fn daemon_waits_for_unexpired_network_confirmation() {
-    if !e2e_enabled() {
-        return;
-    }
-    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let harness = InstallHarness::new("daemon-pending-takeover", "healthy", 30_000);
-    let root = prepare_interrupted_install(&harness);
-
-    let transaction_file = harness.transactions_dir().join("t.json");
-    let mut transaction: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&transaction_file).unwrap()).unwrap();
-    transaction["phase"] = "awaiting_network_confirmation".into();
-    transaction["network_takeover"] = serde_json::json!({
-        "plan": {
-            "mode": "wan_dhcp",
-            "wan": "ens3",
-            "selected_macs": [{"name": "ens3", "mac": "52:54:00:12:34:01"}],
-        },
-        "host_services": [],
-        "confirmation_deadline": (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339(),
-        "rollback_service": "lkit-network-tx-rollback.service",
-        "rollback_timer": "lkit-network-tx-rollback.timer",
-        "boot_rollback_service": "lkit-network-tx-boot-rollback.service",
-        "recovery_binary": "service/lkit-network-recovery",
-        "pending_state": format!(
-            "transactions/{}/pending-install-state.json",
-            transaction["transaction_id"].as_str().unwrap()
-        ),
-    });
-    std::fs::write(
-        &transaction_file,
-        serde_json::to_vec_pretty(&transaction).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        root.join("current").exists(),
-        "the interrupted install scene must stay intact"
-    );
-
-    let mut daemon = spawn_daemon(&harness);
-    std::thread::sleep(Duration::from_secs(7));
-    let transaction: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&transaction_file).unwrap()).unwrap();
-    assert_eq!(
-        transaction["phase"], "awaiting_network_confirmation",
-        "daemon must wait while a network confirmation deadline has not expired"
-    );
-    assert!(
-        process_alive(daemon.id()),
-        "daemon must stay alive while deferring"
-    );
-    terminate(&mut daemon);
+    drop(daemon);
 }
 
 /// 构造中断现场:landscape 根(install_root)有暂存的 release/current/data;
@@ -249,68 +196,81 @@ fn process_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// DAE-03: the same daemon must leave the pending takeover alone until expiration.
 #[test]
-fn daemon_rolls_back_expired_or_rebooted_network_takeover() {
+fn daemon_waits_for_unexpired_network_confirmation() {
     if !e2e_enabled() {
         return;
     }
-    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    for reboot in [false, true] {
-        let harness = InstallHarness::new("daemon-network-recovery", "healthy", 30_000);
-        harness.seed_host_services();
-        harness.seed_host_service("systemd-networkd.service");
-        harness.seed_host_service("systemd-networkd.socket");
-        let output = harness.run_takeover();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let file = std::fs::read_dir(harness.transactions_dir())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
-            .unwrap();
-        let mut tx: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        if reboot {
-            tx["network_takeover"]["boot_id"] = uuid::Uuid::now_v7().to_string().into();
-            tx["network_takeover"]["confirmation_deadline"] = (chrono::Utc::now()
-                + chrono::Duration::minutes(10))
-            .to_rfc3339()
-            .into();
-        } else {
-            tx["network_takeover"]["confirmation_deadline"] = (chrono::Utc::now()
-                - chrono::Duration::seconds(1))
-            .to_rfc3339()
-            .into();
-        }
-        std::fs::write(&file, serde_json::to_vec_pretty(&tx).unwrap()).unwrap();
-        let mut daemon = harness
-            .command()
-            .args(["daemon", "--test-runtime"])
-            .arg(&harness.runtime_config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        wait_for(
-            || {
-                std::fs::read(&file)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .is_some_and(|tx| tx["phase"] == "rolled_back")
-            },
-            "daemon must finish automatic network rollback",
-        );
-        terminate(&mut daemon);
-        super::support::assert_host_services_restored(
-            &harness,
-            &["systemd-networkd.service", "systemd-networkd.socket"],
-        );
-        assert!(!harness.install_root.join("data").exists());
-        assert!(!harness.install_root.join("current").exists());
+    exercise_takeover_recovery(false);
+}
+
+#[test]
+fn daemon_rolls_back_rebooted_network_takeover_before_deadline() {
+    if !e2e_enabled() {
+        return;
     }
+    exercise_takeover_recovery(true);
+}
+
+fn exercise_takeover_recovery(reboot: bool) {
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let harness = InstallHarness::new("daemon-network-recovery", "healthy", 30_000);
+    harness.seed_host_services();
+    harness.seed_host_service("systemd-networkd.service");
+    harness.seed_host_service("systemd-networkd.socket");
+    let output = harness.run_takeover();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut tx = read_only_transaction(&harness.territory);
+    assert_eq!(tx["phase"], "awaiting_network_confirmation");
+    let id = tx["transaction_id"].as_str().unwrap();
+    let file = harness.transactions_dir().join(format!("{id}.json"));
+    let point = "recovery-awaiting-confirmation";
+    let daemon = if reboot {
+        tx["network_takeover"]["boot_id"] = uuid::Uuid::now_v7().to_string().into();
+        std::fs::write(&file, serde_json::to_vec_pretty(&tx).unwrap()).unwrap();
+        harness.spawn_daemon(&harness.runtime_config)
+    } else {
+        let original = std::fs::read(&file).unwrap();
+        let daemon = harness.spawn_daemon_at_checkpoint(&harness.runtime_config, point);
+        for _ in 0..2 {
+            wait_for_checkpoint(&harness, point, "daemon");
+            std::fs::remove_file(
+                harness
+                    .run_dir()
+                    .join(format!("test-repair-{point}.reached")),
+            )
+            .unwrap();
+            assert!(process_alive(daemon.id()));
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            assert!(harness.install_root.join("current").exists());
+            assert!(harness.install_root.join("data").is_dir());
+        }
+        tx["network_takeover"]["confirmation_deadline"] = (chrono::Utc::now()
+            - chrono::Duration::seconds(1))
+        .to_rfc3339()
+        .into();
+        // Publish atomically while the daemon is polling the same transaction.
+        let expired = file.with_extension("expired");
+        std::fs::write(&expired, serde_json::to_vec_pretty(&tx).unwrap()).unwrap();
+        std::fs::rename(expired, &file).unwrap();
+        daemon
+    };
+    wait_for(
+        || read_only_transaction(&harness.territory)["phase"] == "rolled_back",
+        "daemon must finish automatic network rollback",
+    );
+    drop(daemon);
+    super::support::assert_host_services_restored(
+        &harness,
+        &["systemd-networkd.service", "systemd-networkd.socket"],
+    );
+    assert!(!harness.install_root.join("data").exists());
+    assert!(!harness.install_root.join("current").exists());
 }
 
 /// DAE-13: the same supervisor is used by all init backend definitions.

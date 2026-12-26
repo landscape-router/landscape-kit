@@ -294,6 +294,8 @@ async fn restore_prepared<P: DocsProbe>(
             manager.start(ManagedService::LandscapeRouter)?;
             super::transaction::mark_phase(root, &transaction, Phase::Verifying)?;
             control::phase(Stage::Verifying)?;
+            #[cfg(feature = "test-support")]
+            control::checkpoint("restore-verifying")?;
 
             let pid = manager.main_pid(ManagedService::LandscapeRouter)?;
             if pid == 0 {

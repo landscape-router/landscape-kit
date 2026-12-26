@@ -11,8 +11,8 @@ wait_for_restore_fault() {
   local deadline=$((SECONDS + seconds))
   local next_progress=$((SECONDS + 60))
   while (( SECONDS < deadline )); do
-    if lan_ssh "bash /var/lib/lkit-qemu/journey-guest.sh fault-$stage $scenario" >/dev/null 2>&1; then
-      journey_guest "fault-$stage $scenario"
+    # The pending assertion also writes the transaction and operation IDs.
+    if journey_guest "fault-$stage $scenario" 2>/dev/null; then
       return 0
     fi
     # Variables in this command are intentionally evaluated only in the guest.

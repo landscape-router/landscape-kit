@@ -372,6 +372,15 @@ async fn recovery_cycle(runtime: &InstallRuntime) {
     }
     let lock = match lock::acquire_install_lock() {
         Ok(lock) => lock,
+        #[cfg(feature = "test-support")]
+        Err(InstallError::LockBusy) => {
+            if let Err(error) =
+                crate::workflows::operation_control::checkpoint("recovery-lock-busy")
+            {
+                eprintln!("lkit daemon: recovery checkpoint failed: {error}");
+            }
+            return;
+        }
         Err(_) => return,
     };
     // The CLI may have committed or replaced the transaction since the poll.

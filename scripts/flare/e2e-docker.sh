@@ -117,57 +117,41 @@ fi
 docker rm -f "$CLI2" >/dev/null 2>&1 || true
 
 echo "== anti-scanning: client without token must not get a session =="
+before=$(fixture_event_count "$SRV" "token mismatch")
 docker run -d --name "$CLI3" --network "$NET" \
   --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
   --cap-add NET_RAW \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" /opt/bin/lflare cli --psk "$PSK" --dev eth0 --forward 2324:6443
-sleep 8
-if docker logs "$CLI3" 2>&1 | grep -c "session .* established" >/dev/null; then
-  echo "FAIL: tokenless client established a session"
+wait_new_fixture_event "$SRV" "token mismatch" "$before"
+sessions=$(fixture_session_count "$CLI3")
+if (( sessions != 0 )); then
+  echo "FAIL: rejected client established a session" >&2
   exit 1
 fi
-echo "tokenless client stays unauthenticated OK"
-if ! docker logs "$SRV" 2>&1 | grep -c "token mismatch" >/dev/null; then
-  echo "FAIL: server did not log the token mismatch"
-  exit 1
-fi
+echo "token mismatch rejection confirmed"
 docker rm -f "$CLI3" >/dev/null 2>&1 || true
 
 echo "== wrong psk: client with a bad secret must be rejected =="
+before=$(fixture_event_count "$SRV" "cannot open")
 docker run -d --name "$CLI4" --network "$NET" \
   --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
   --cap-add NET_RAW \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" /opt/bin/lflare cli --psk wrong-secret --dev eth0 --token "$TOKEN" --forward 2325:6443
-sleep 8
-if docker logs "$CLI4" 2>&1 | grep -c "session .* established" >/dev/null; then
-  echo "FAIL: client with wrong psk established a session"
+wait_new_fixture_event "$SRV" "cannot open" "$before"
+sessions=$(fixture_session_count "$CLI4")
+if (( sessions != 0 )); then
+  echo "FAIL: rejected client established a session" >&2
   exit 1
 fi
-# The DISCOVER is sealed with the psk, so the server must stay silent:
-# the client is rejected at discovery, never reaching the auth stage.
-if ! docker logs "$SRV" 2>&1 | grep -c "cannot open" >/dev/null; then
-  echo "FAIL: server did not reject the wrong-psk DISCOVER"
-  docker logs "$SRV" 2>&1 | tail -10
-  exit 1
-fi
-echo "wrong psk rejected OK"
+echo "cannot open rejection confirmed"
 docker rm -f "$CLI4" >/dev/null 2>&1 || true
 
 echo "== teardown: SIGTERM the client, server must drop it immediately =="
+before=$(fixture_event_count "$SRV" "sent teardown")
 docker kill -s SIGTERM "$CLI" >/dev/null
-for _ in $(seq 1 10); do
-  if docker logs "$SRV" 2>&1 | grep -c "sent teardown" >/dev/null; then
-    break
-  fi
-  sleep 1
-done
-if ! docker logs "$SRV" 2>&1 | grep -c "sent teardown" >/dev/null; then
-  echo "FAIL: server never saw the client teardown"
-  docker logs "$SRV" 2>&1 | tail -10
-  exit 1
-fi
+wait_new_fixture_event "$SRV" "sent teardown" "$before"
 echo "teardown OK"
 docker rm -f "$CLI" >/dev/null 2>&1 || true
 docker run -d --name "$CLI" --network "$NET" \

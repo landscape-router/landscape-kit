@@ -28,6 +28,23 @@ fixture_session_count() {
   docker logs "$1" 2>&1 | awk '/session .* established/ { n++ } END { print n+0 }'
 }
 
+fixture_event_count() {
+  docker logs "$1" 2>&1 | awk -v event="$2" 'index($0, event) { n++ } END { print n+0 }'
+}
+
+# A previous client may have produced the same message. Only a fresh event counts.
+wait_new_fixture_event() {
+  local server=$1 event=$2 before=$3 count deadline=$((SECONDS + 10))
+  while (( SECONDS < deadline )); do
+    count=$(fixture_event_count "$server" "$event") || return 1
+    if (( count > before )); then return 0; fi
+    sleep .2
+  done
+  echo "FAIL: no new '$event' event on $server" >&2
+  docker logs "$server" 2>&1 | tail -10 >&2 || true
+  return 1
+}
+
 wait_sessions() {
   local client=$1 want=${2:-1} tries=${3:-30} count i
   for ((i = 0; i < tries; i++)); do

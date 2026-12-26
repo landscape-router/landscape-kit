@@ -251,7 +251,7 @@ printf '%s\n' '/dev/vda / ext4 defaults 0 1' '/dev/vdb /srv ext4 defaults 0 2' >
 mkdir -p "$rootfs/srv"
 printf '%s\n' 'Disposable QEMU network acceptance guest' >"$rootfs/etc/lkit-qemu-network"
 install -d -m 0700 "$rootfs/var/lib/lkit-qemu"
-if [[ ${1:-} != --flare-rollback && ${1:-} != --flare-password && ${1:-} != --takeover-only ]]; then
+if [[ ${1:-} != --flare-rollback && ${1:-} != --flare-password && ${1:-} != --takeover-only && ${1:-} != --pr-restore ]]; then
   install -m 0755 "$lkit_binary" "$rootfs/var/lib/lkit-qemu/candidate-lkit"
   sha256sum "$lkit_binary" | cut -d ' ' -f 1 >"$rootfs/var/lib/lkit-qemu/candidate-lkit.sha256"
   upgrade_pin=$repo_root/scripts/qemu/network/lkit-upgrade-releases.json
@@ -767,23 +767,20 @@ start_takeover() {
   local scenario=$1
   local wan_index
   wan_index=$(interface_selection)
-  set +e
   wan_ssh 'systemctl is-active --quiet lkit.service || /usr/local/bin/lkit self install' \
     || {
       echo "failed to ensure the resident lkit daemon" >&2
       return 1
     }
-  local install_started=$SECONDS
+  local install_started=$SECONDS install_status=0
   printf '%s\n1\n\n\n\n' "$wan_index" | timeout 900 ssh "${ssh_common[@]}" \
     -tt -p "$active_ssh_port" root@127.0.0.1 \
     bash /var/lib/lkit-qemu/install.sh --takeover-network \
     --install-dir /srv/landscape \
     --admin-user admin --password-file /var/lib/lkit-qemu/password \
     --version "$landscape_version" \
-    >"$artifact_dir/$scenario-install.log" 2>&1
-  local install_status=$?
+    >"$artifact_dir/$scenario-install.log" 2>&1 || install_status=$?
   local install_elapsed=$((SECONDS - install_started))
-  set -e
   if [[ $install_status -ne 0 && $install_status -ne 124 && $install_status -ne 255 ]]; then
     echo "takeover command failed before the expected SSH disconnect (status $install_status after ${install_elapsed}s)" >&2
     wait_for_ssh wan || true
@@ -835,7 +832,7 @@ restore_real_backup() {
   local deadline=$((SECONDS + 240))
   local pending=false
   while (( SECONDS < deadline )); do
-    if lan_ssh "bash /var/lib/lkit-qemu/journey-guest.sh pending-$mode" >/dev/null 2>&1; then
+    if journey_guest "pending-$mode" 2>/dev/null; then
       pending=true
       break
     fi
@@ -847,7 +844,6 @@ restore_real_backup() {
     sleep 2
   done
   [[ $pending == true ]] || { echo "restore by $mode never reached confirmation" >&2; return 1; }
-  journey_guest "pending-$mode"
   journey_guest offline
   # These are independent LAN-client assertions while the new state is uncommitted.
   journey_api assert
@@ -938,8 +934,8 @@ run_real_backup_journey() {
   journey_guest offline
   restore_real_backup id
   journey_guest remove-local-backup
-  journey_api mutate
-  restore_real_backup file
+  # The fault journey ends with a confirmed external-file restore. Use that
+  # same commit to prove persistence across both subsequent reboots.
   run_restore_fault_journey "${1:-}"
   journey_api link-up
   assert_confirmed_wan_plan restored
@@ -972,85 +968,106 @@ if [[ ${1:-} == --flare-rollback || ${1:-} == --flare-password ]]; then
   exit 0
 fi
 
-boot_vm reboot-rollback
-start_takeover reboot-rollback
-lan_ssh 'bash -s' >/dev/null <<'GUEST'
+run_reboot_rollback() {
+  boot_vm reboot-rollback
+  start_takeover reboot-rollback
+  lan_ssh 'bash -s' >/dev/null <<'GUEST'
 jq -e '[.network_takeover.network_manager[] | select(.uuid == "1c776a18-1caf-4ac8-8f46-5573fb8db501" and .ipv4 and .gateway4)] | length == 1' /root/.lkit/transactions/*.json
 GUEST
-lan_ssh 'mv /etc/NetworkManager/system-connections/wan.nmconnection /var/lib/lkit-qemu/wan.saved; touch /var/lib/lkit-qemu/force-ra; systemctl enable lkit-qemu-recovery-check.service'
-lan_ssh 'systemctl reboot' >/dev/null 2>&1 || true
-rollback_ready=false
-rollback_deadline=$((SECONDS + 300))
-while (( SECONDS < rollback_deadline )); do
-  if wan_ssh \
-    "jq -e '.phase == \"rolled_back\"' /root/.lkit/transactions/*.json >/dev/null && systemctl is-active --quiet NetworkManager && systemctl is-active --quiet firewalld && systemctl is-active --quiet systemd-resolved" \
-    >/dev/null 2>&1; then
-    rollback_ready=true
-    break
+  lan_ssh 'mv /etc/NetworkManager/system-connections/wan.nmconnection /var/lib/lkit-qemu/wan.saved; touch /var/lib/lkit-qemu/force-ra; systemctl enable lkit-qemu-recovery-check.service'
+  lan_ssh 'systemctl reboot' >/dev/null 2>&1 || true
+  local rollback_ready=false
+  local rollback_deadline=$((SECONDS + 300))
+  while (( SECONDS < rollback_deadline )); do
+    if wan_ssh \
+      "jq -e '.phase == \"rolled_back\"' /root/.lkit/transactions/*.json >/dev/null && systemctl is-active --quiet NetworkManager && systemctl is-active --quiet firewalld && systemctl is-active --quiet systemd-resolved" \
+      >/dev/null 2>&1; then
+      rollback_ready=true
+      break
+    fi
+    kill -0 "$active_qemu_pid" >/dev/null 2>&1 || break
+    sleep 2
+  done
+  [[ $rollback_ready == true ]] || {
+    collect_guest_diagnostics reboot-rollback
+    echo "boot recovery did not restore WAN SSH, the transaction and original host services" >&2
+    exit 1
+  }
+  wan_ssh 'test ! -e /root/.lkit/state/install-state.json'
+  wan_ssh 'test ! -e /srv/landscape/data'
+  wan_ssh 'test -f /var/lib/lkit-qemu/retry-checked && test -f /var/lib/lkit-qemu/ra-observed'
+  wan_ssh 'nmcli -t -f UUID,DEVICE connection show --active | grep -q "^1c776a18-1caf-4ac8-8f46-5573fb8db501:"'
+  # Variables and command substitutions are evaluated inside the guest.
+  # shellcheck disable=SC2016
+  wan_ssh 'test "$(readlink /etc/systemd/system/lkit-qemu-relative.target.wants/NetworkManager.service)" = ../NetworkManager.service'
+  # Variables and command substitutions are evaluated inside the guest.
+  # shellcheck disable=SC2016
+  wan_ssh 'test "$(readlink /etc/systemd/system/lkit-qemu-absolute.target.wants/NetworkManager.service)" = "$(cat /var/lib/lkit-qemu/network-manager-vendor)"'
+  cleanup_vm
+}
+
+run_confirmation() {
+  boot_vm confirm
+  start_takeover confirm
+  lan_ssh '/usr/local/bin/lkit network confirm' \
+    >"$artifact_dir/confirm-command.log" 2>&1
+  assert_confirmed_wan_plan confirm
+  lan_ssh "jq -e '.phase == \"committed\"' /root/.lkit/transactions/*.json" >/dev/null
+  lan_ssh "jq -e '.active_version != null' /root/.lkit/state/install-state.json" >/dev/null
+  lan_ssh "! find /etc/systemd/system -maxdepth 1 -name 'lkit-network-*' | grep -q ."
+  if [[ ${1:-} != --takeover-only ]]; then
+    run_real_backup_journey "${1:-}"
   fi
-  kill -0 "$active_qemu_pid" >/dev/null 2>&1 || break
-  sleep 2
-done
-[[ $rollback_ready == true ]] || {
-  collect_guest_diagnostics reboot-rollback
-  echo "boot recovery did not restore WAN SSH, the transaction and original host services" >&2
-  exit 1
+  lan_ssh 'systemctl poweroff' >/dev/null 2>&1 || true
+
+  for _ in $(seq 1 60); do
+    kill -0 "$active_qemu_pid" >/dev/null 2>&1 || break
+    sleep 1
+  done
+  kill -0 "$active_qemu_pid" >/dev/null 2>&1 && {
+    echo "confirmed VM did not power off" >&2
+    exit 1
+  }
+  active_qemu_pid=
+  cleanup_vm
 }
-wan_ssh 'test ! -e /root/.lkit/state/install-state.json'
-wan_ssh 'test ! -e /srv/landscape/data'
-wan_ssh 'test -f /var/lib/lkit-qemu/retry-checked && test -f /var/lib/lkit-qemu/ra-observed'
-wan_ssh 'nmcli -t -f UUID,DEVICE connection show --active | grep -q "^1c776a18-1caf-4ac8-8f46-5573fb8db501:"'
-# Variables and command substitutions are evaluated inside the guest.
-# shellcheck disable=SC2016
-wan_ssh 'test "$(readlink /etc/systemd/system/lkit-qemu-relative.target.wants/NetworkManager.service)" = ../NetworkManager.service'
-# Variables and command substitutions are evaluated inside the guest.
-# shellcheck disable=SC2016
-wan_ssh 'test "$(readlink /etc/systemd/system/lkit-qemu-absolute.target.wants/NetworkManager.service)" = "$(cat /var/lib/lkit-qemu/network-manager-vendor)"'
-cleanup_vm
 
-boot_vm confirm
-start_takeover confirm
-lan_ssh '/usr/local/bin/lkit network confirm' \
-  >"$artifact_dir/confirm-command.log" 2>&1
-assert_confirmed_wan_plan confirm
-lan_ssh "jq -e '.phase == \"committed\"' /root/.lkit/transactions/*.json" >/dev/null
-lan_ssh "jq -e '.active_version != null' /root/.lkit/state/install-state.json" >/dev/null
-lan_ssh "! find /etc/systemd/system -maxdepth 1 -name 'lkit-network-*' | grep -q ."
-if [[ ${1:-} != --takeover-only ]]; then
-  run_real_backup_journey "${1:-}"
-fi
-lan_ssh 'systemctl poweroff' >/dev/null 2>&1 || true
-
-for _ in $(seq 1 60); do
-  kill -0 "$active_qemu_pid" >/dev/null 2>&1 || break
-  sleep 1
-done
-kill -0 "$active_qemu_pid" >/dev/null 2>&1 && {
-  echo "confirmed VM did not power off" >&2
-  exit 1
+run_legacy_upgrade() {
+  boot_vm legacy-upgrade
+  wan_ssh 'python3 /var/lib/lkit-qemu/upgrade-guest.py prepare' | tee -a "$artifact_dir/upgrade-assertions.log"
+  start_takeover legacy-upgrade
+  lan_ssh '/usr/local/bin/lkit network confirm' | tee -a "$artifact_dir/upgrade-assertions.log"
+  upgrade_guest_async move-to-disk
+  journey_guest identity
+  journey_api seed
+  upgrade_guest_async upgrade
+  journey_api assert
+  reboot_restored_vm present
+  lan_ssh 'python3 /var/lib/lkit-qemu/upgrade-guest.py assert-rebooted' | tee -a "$artifact_dir/upgrade-assertions.log"
+  journey_api assert
+  assert_confirmed_wan_plan upgraded
+  lan_ssh 'systemctl poweroff' >/dev/null 2>&1 || true
+  cleanup_vm
 }
-active_qemu_pid=
-cleanup_vm
 
-if [[ ${1:-} == --takeover-only ]]; then
-  echo "QEMU network confirmation and reboot rollback passed"
-  exit 0
-fi
+case ${1:-} in
+  --pr-restore)
+    run_confirmation --skip-restore-timeout
+    ;;
+  --pr-rollback-upgrade)
+    run_reboot_rollback
+    run_legacy_upgrade
+    ;;
+  --takeover-only)
+    run_reboot_rollback
+    run_confirmation --takeover-only
+    ;;
+  --skip-restore-timeout|'')
+    run_reboot_rollback
+    run_confirmation "${1:-}"
+    run_legacy_upgrade
+    ;;
+  *) echo "Unknown network acceptance mode" >&2; exit 2 ;;
+esac
 
-boot_vm legacy-upgrade
-wan_ssh 'python3 /var/lib/lkit-qemu/upgrade-guest.py prepare' | tee -a "$artifact_dir/upgrade-assertions.log"
-start_takeover legacy-upgrade
-lan_ssh '/usr/local/bin/lkit network confirm' | tee -a "$artifact_dir/upgrade-assertions.log"
-upgrade_guest_async move-to-disk
-journey_guest identity
-journey_api seed
-upgrade_guest_async upgrade
-journey_api assert
-reboot_restored_vm present
-lan_ssh 'python3 /var/lib/lkit-qemu/upgrade-guest.py assert-rebooted' | tee -a "$artifact_dir/upgrade-assertions.log"
-journey_api assert
-assert_confirmed_wan_plan upgraded
-lan_ssh 'systemctl poweroff' >/dev/null 2>&1 || true
-cleanup_vm
-
-echo "QEMU official installation, upgrade, guarded recovery, power-loss and business acceptance passed"
+echo "QEMU network acceptance passed (${1:-full})"
