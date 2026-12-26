@@ -233,8 +233,7 @@ def verify_transfer(
                 with contextlib.suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
 
-    # FLR-02 exercises retransmission on an open stream. FLR-01 separately
-    # requires delivery of outstanding replies after the sender's FIN.
+    # The pinned v5 server needs the stream open until the last echo under loss.
     if not half_close_after_send:
         sock.shutdown(socket.SHUT_WR)
     try:

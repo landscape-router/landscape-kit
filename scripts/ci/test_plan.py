@@ -57,6 +57,24 @@ class SelectionTests(unittest.TestCase):
         selected = plan.select(['.github/workflows/test-rust.yml', 'lkit-cli/src/mirror/apt/mod.rs'])
         self.assertEqual(selected.outputs()['packages'], ['workspace'])
 
+    def test_pr_defers_long_scenarios_without_dropping_suites(self):
+        for paths, pr_modes, branch_modes in [
+            (['Cargo.lock'], ('quick', 'recovery'), ('full', 'full')),
+            (['scripts/flare/e2e-connections.sh'], ('quick', ''), ('full', '')),
+            (['lkit-cli/src/workflows/restore/mod.rs'], ('', 'recovery'), ('', 'full')),
+            (['lkit-cli/src/proxy.rs'], ('', 'recovery'), ('', 'recovery')),
+            (['lkit-cli/src/service/preflight.rs'], ('', 'takeover'), ('', 'takeover')),
+            (['README.md'], ('', ''), ('', '')),
+        ]:
+            with self.subTest(paths=paths):
+                selected = plan.select(paths)
+                pr = selected.outputs(pull_request=True)
+                branch = selected.outputs()
+                self.assertEqual((pr['flare_mode'], pr['network_mode']), pr_modes)
+                self.assertEqual((branch['flare_mode'], branch['network_mode']), branch_modes)
+                for key in ('suites', 'packages', 'shards'):
+                    self.assertEqual(pr[key], branch[key])
+
     @patch.object(plan, 'git')
     def test_rename_includes_deleted_source_and_new_destination(self, git):
         git.return_value = b'crates/lkit-hostnet/src/lib.rs\0docs/name with\nnewline.md\0'

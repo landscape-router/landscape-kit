@@ -2,9 +2,9 @@
 # Docker-based end-to-end test: the daemon-hosted flare deployment form.
 #
 # The flare server normally runs inside `lkit daemon` (config.toml `[flare]`
-# section). This scenario verifies that the daemon-hosted server accepts an
-# `lflare` client: DISCOVER -> RESP -> AUTH_REQ -> AUTH_ACK and a live session
-# (KEEPALIVE) are enough. A read-only tmpfs occupies /sys/fs/bpf to verify
+# section). This scenario verifies that the daemon-hosted server accepts a
+# client through authentication and session establishment.
+# A read-only tmpfs occupies /sys/fs/bpf to verify
 # that bpffs preparation errors do not disable daemon-hosted flare.
 # Tunnel forwarding is NOT exercised here (see the
 # FLR-19 scenario note: the full "failed network takeover, recover through
@@ -19,7 +19,7 @@
 # Usage: scripts/flare/e2e-daemon.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-source scripts/flare/fixture-login.sh
+source scripts/flare/docker-fixture.sh
 
 NET=lndp-daemon-test
 IMAGE=lndp-test:latest
@@ -114,13 +114,7 @@ if ! docker logs "$SRV" 2>&1 | grep "cannot prepare bpffs at /sys/fs/bpf:.*conti
 fi
 
 echo "== wait for the client session =="
-for _ in $(seq 1 30); do
-  if docker logs "$CLI" 2>&1 | grep "session .* established" >/dev/null; then
-    break
-  fi
-  sleep 1
-done
-if ! docker logs "$CLI" 2>&1 | grep "session .* established" >/dev/null; then
+if ! wait_sessions "$CLI"; then
   echo "FAIL: the client never established a session through the daemon-hosted server"
   docker logs "$CLI" 2>&1 | tail -20
   docker logs "$SRV" 2>&1 | tail -20
@@ -136,11 +130,4 @@ if ! docker logs "$SRV" 2>&1 | grep "authenticated, session" >/dev/null; then
 fi
 echo "authentication confirmed on the daemon side"
 
-echo "== keepalives must keep the session alive =="
-sleep 6
-if ! docker logs "$CLI" 2>&1 | grep "keepalive" >/dev/null; then
-  # lflare logs keepalives; the authoritative liveness check is the server
-  # not tearing the peer down within the stale window.
-  :
-fi
 echo "DAEMON-HOSTED FLARE E2E PASSED"

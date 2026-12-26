@@ -140,13 +140,18 @@ class Plan:
     def full(cls):
         return cls(SUITES.copy(), SHARDS.copy(), {'workspace'}, 'network')
 
-    def outputs(self):
+    def outputs(self, *, pull_request=False):
         if not self.suites <= SUITES or not self.shards <= SHARDS:
             raise ValueError('unknown CI suite or fixture shard')
         packages = ['workspace'] if 'workspace' in self.packages else sorted(self.packages)
+        # Apply timing policy after path selection, including full-diff fallbacks.
+        network = self.network_mode
+        if network == 'network':
+            network = 'recovery' if pull_request else 'full'
+        flare = 'quick' if pull_request else 'full'
         return {'suites': sorted(self.suites), 'shards': sorted(self.shards),
                 'packages': packages,
-                'network_mode': 'full' if self.network_mode == 'network' else self.network_mode}
+                'network_mode': network, 'flare_mode': flare if 'flare' in self.suites else ''}
 
 
 def fixture_domain(module):
@@ -278,13 +283,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base', help='Compare two local commits without Actions')
     parser.add_argument('--head', default='HEAD')
+    parser.add_argument('--pull-request', action='store_true', help='Preview PR timing with --base')
     args = parser.parse_args()
     if args.base:
-        print(json.dumps(select(changes(args.base, args.head)).outputs(), indent=2))
+        selected = select(changes(args.base, args.head))
+        print(json.dumps(selected.outputs(pull_request=args.pull_request), indent=2))
         return
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
-    plan, scope = event_plan(os.environ['GITHUB_EVENT_NAME'], event)
-    values = plan.outputs()
+    kind = os.environ['GITHUB_EVENT_NAME']
+    plan, scope = event_plan(kind, event)
+    values = plan.outputs(pull_request=kind == 'pull_request')
     record = json.dumps(dict(scope=scope, **values), indent=2)
     print(record)
     Path('ci-plan.json').write_text(record + '\n')

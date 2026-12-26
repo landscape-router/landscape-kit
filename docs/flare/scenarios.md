@@ -17,9 +17,11 @@
 
 - 测试层：flare e2e
 - 状态：`已覆盖`
-- 证据：[flare e2e 脚本](../../scripts/flare/e2e-docker.sh)（tc netem 10% loss）
-- 说明：服务端 eth0 注入 10% 随机丢包，要求队列实际发生丢包。客户端保持双向连接，收齐并逐字节核对 2 MiB 回包后再关闭写端。
-- 缺口：持续丢包时，若客户端在收齐回包前半关闭，反向传输可能停滞。该组合仍需单独验证。
+- 证据：[当前两端](../../scripts/flare/e2e-connections.sh)、[固定 v5 服务端](../../scripts/flare/e2e-docker.sh)、
+  [单包丢失与部分确认](../testing/scenarios/functional/flare.md#flr-34)
+- 说明：服务端 eth0 注入丢包并检查队列丢包数，逐字节校验 2 MiB 回包与 EOF。
+  当前两端在客户端发完即半关闭时验证反向重传，固定 v5 服务端在回包收齐后半关闭。
+  [传输完整性](testing.md#传输完整性)列出 PR 与完整验收的丢包率和超时。
 
 ## FLR-03
 
@@ -169,8 +171,8 @@
   先配置不存在的网卡，观察任务启动失败，再通过 `flare setup --dev eth0` 修正；
   daemon PID 保持不变，后续周期启动恢复通道并接受客户端。
   容器将只读 tmpfs 挂在 `/sys/fs/bpf`，断言 daemon 报告 bpffs 准备失败后仍托管 flare；
-  `lflare` 客户端完成 发现、选定目标、Noise 握手及 root 密码认证 并建立会话、保持 keepalive 即通过。本场景只验证"daemon 托管方式下能连上"，
-   不做端口转发与隧道数据传输。日志检查完整消费 `docker logs` 输出，在 `pipefail`
+  `lflare` 客户端完成发现、选定目标、Noise 握手及 root 密码认证并建立会话即通过。
+  保活由 [FLR-15](#flr-15) 和 [FLR-25](#flr-25) 验证。日志检查完整消费 `docker logs` 输出，在 `pipefail`
    模式下不因匹配后提前关闭管道而把成功会话误判为失败。
 
 ## FLR-20

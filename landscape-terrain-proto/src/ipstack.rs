@@ -212,7 +212,7 @@ impl IpStack {
             SocketBuffer::new(vec![0u8; SOCKET_BUFFER]),
         );
         socket.listen(port).expect("listening on internal port");
-        self.sockets.add(socket)
+        self.add_socket(socket)
     }
 
     /// Open a TCP connection to `(remote, remote_port)` from the given local
@@ -234,7 +234,7 @@ impl IpStack {
                 local_port,
             )
             .expect("opening internal connection");
-        self.sockets.add(socket)
+        self.add_socket(socket)
     }
 
     pub fn socket(&mut self, handle: SocketHandle) -> &mut TcpSocket<'static> {
@@ -249,9 +249,8 @@ impl IpStack {
         self.sockets.add(socket)
     }
 
-    /// If the listener accepted a connection, move it out of the listener and
-    /// return `(established_handle, new_listener_handle)` so more connections
-    /// can be accepted.
+    /// Keep the accepted connection in its socket slot and return
+    /// `(established_handle, new_listener_handle)`.
     pub fn accept(
         &mut self,
         listener: SocketHandle,
@@ -265,13 +264,7 @@ impl IpStack {
         if self.socket(listener).is_listening() {
             return None;
         }
-        let established = match self.remove_socket(listener) {
-            smoltcp::socket::Socket::Tcp(s) => s,
-            _ => unreachable!(),
-        };
-        let conn = self.add_socket(established);
-        let listener = self.add_listener(port);
-        Some((conn, listener))
+        Some((listener, self.add_listener(port)))
     }
 
     /// Enqueue bytes into the socket's transmit buffer; returns how many were
@@ -378,6 +371,65 @@ mod tests {
         );
         assert!(!client.poll_at(deadline).is_empty());
         assert!(client.poll_delay_at(deadline).unwrap() > Duration::ZERO);
+    }
+
+    #[test]
+    fn peer_fin_preserves_retransmission_of_lost_response() {
+        let (mut client, mut server, client_handle, server_handle) = connected_pair();
+        let now = SmolInstant::from_micros(0);
+        const REPLY: &[u8] = b"reply";
+        assert_eq!(server.send_bytes(server_handle, REPLY), REPLY.len());
+        // The response is lost while the client's FIN is in flight.
+        assert_eq!(server.poll_at(now).len(), 1);
+        client.close_socket(client_handle);
+        exchange_due(&mut client, &mut server, now);
+        assert!(server.peer_eof(server_handle));
+        assert_eq!(server.socket(server_handle).send_queue(), REPLY.len());
+
+        let delay = server
+            .poll_delay_at(now)
+            .expect("peer FIN must not cancel the outstanding response's retransmit timer");
+        let deadline = now + smoltcp::time::Duration::from_micros(delay.as_micros() as u64);
+        exchange_due(&mut client, &mut server, deadline);
+        let mut buf = [0; REPLY.len()];
+        assert_eq!(client.recv_bytes(client_handle, &mut buf), REPLY.len());
+        assert_eq!(&buf, REPLY);
+    }
+
+    #[test]
+    fn partial_ack_after_peer_fin_preserves_lost_tail() {
+        for close_after_send in [false, true] {
+            let (mut client, mut server, ch, sh) = connected_pair();
+            let now = SmolInstant::from_micros(0);
+            client.close_socket(ch);
+            exchange_due(&mut client, &mut server, now);
+            assert!(server.peer_eof(sh));
+
+            // Send two separate segments. Deliver only the first and its ACK
+            // while the sender is in CLOSE-WAIT or LAST-ACK.
+            client.socket(ch).set_ack_delay(None);
+            server.socket(sh).set_nagle_enabled(false);
+            assert_eq!(server.send_bytes(sh, b"a"), 1);
+            for packet in server.poll_at(now) {
+                client.push_packet(&packet);
+            }
+            assert_eq!(server.send_bytes(sh, b"b"), 1);
+            if close_after_send {
+                server.close_socket(sh);
+            }
+            assert_eq!(server.poll_at(now).len(), 1); // Drop the tail.
+            exchange_due(&mut client, &mut server, now);
+            assert_eq!(server.socket(sh).send_queue(), 1);
+            let delay = server
+                .poll_delay_at(now)
+                .expect("tail needs a retransmit timer");
+            let deadline = now + smoltcp::time::Duration::from_micros(delay.as_micros() as u64);
+            exchange_due(&mut client, &mut server, deadline);
+            let mut buf = [0; 2];
+            assert_eq!(client.recv_bytes(ch, &mut buf), 2);
+            assert_eq!(&buf, b"ab");
+            assert_eq!(client.peer_eof(ch), close_after_send);
+        }
     }
 
     #[test]
@@ -491,6 +543,8 @@ mod tests {
             }
             for listener in &mut listeners {
                 if let Some((handle, replacement)) = server.accept(*listener, INTERNAL_PORT) {
+                    assert_eq!(handle, *listener);
+                    assert!(server.socket(replacement).is_listening());
                     *listener = replacement;
                     accepted.push(handle);
                 }

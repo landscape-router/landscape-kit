@@ -11,7 +11,7 @@
 #
 # Steps:
 #   1. handshake + base data integrity (2 MiB through the tunnel)
-#   2. inject 10% packet loss on the server's eth0 (tc netem)
+#   2. in full mode, inject 10% packet loss on the server's eth0 (tc netem)
 #   3. repeat the transfer, expect identical bytes (smoltcp retransmits)
 #   4. whitelist rejection: forward to a non-allowed port must close
 #   5. anti-scanning: client without token must not get a session
@@ -23,6 +23,7 @@
 # Usage: scripts/flare/e2e-docker.sh [--loss-only]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/flare/docker-fixture.sh
 
 NET=lndp-test
 IMAGE=lndp-test:latest
@@ -33,7 +34,6 @@ CLI3=landscape-cli-notoken
 CLI4=landscape-cli-badpsk
 PSK=secret
 TOKEN=lndp-token
-LOSS_PERCENT=10
 
 cleanup() {
   docker rm -f "$SRV" "$CLI" "$CLI2" "$CLI3" "$CLI4" >/dev/null 2>&1 || true
@@ -63,20 +63,8 @@ docker run -d --name "$CLI" --network "$NET" \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" /opt/bin/lflare cli --psk "$PSK" --dev eth0 --token "$TOKEN" --forward 2222:6443
 
-wait_session() {
-  local name=$1
-  local tries=${2:-30}
-  for _ in $(seq 1 "$tries"); do
-    if docker logs "$name" 2>&1 | grep -c "session .* established" >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 echo "== wait for session =="
-if ! wait_session "$CLI"; then
+if ! wait_sessions "$CLI"; then
   echo "FAIL: client never established a session"
   docker logs "$CLI" 2>&1 | tail -20
   docker logs "$SRV" 2>&1 | tail -20
@@ -94,20 +82,12 @@ if [[ "${1:-}" != "--loss-only" ]]; then
   transfer "base transfer (no loss)" --half-close-after-send
 fi
 
-echo "== inject ${LOSS_PERCENT}% loss on server eth0 =="
-docker exec "$SRV" tc qdisc add dev eth0 root netem loss ${LOSS_PERCENT}%
-if ! transfer "transfer with ${LOSS_PERCENT}% packet loss"; then
-  docker exec "$SRV" tc -s qdisc show dev eth0 >&2 || true
-  exit 1
+# The pinned v5 server cannot retransmit reliably after an early FIN.
+# Exercise that combination between current peers in e2e-connections.sh.
+if [[ "$FLARE_E2E_MODE" == full || "${1:-}" == --loss-only ]]; then
+  fixture_loss_transfer "$SRV" "$CLI" 10
 fi
-stats=$(docker exec "$SRV" tc -s qdisc show dev eth0)
-echo "$stats"
-if ! grep -Eq 'dropped [1-9][0-9]*,' <<<"$stats"; then
-  echo "FAIL: no packet drops observed during the loss test" >&2
-  exit 1
-fi
-docker exec "$SRV" tc qdisc del dev eth0 root
-if [[ "${1:-}" == "--loss-only" ]]; then
+if [[ "${1:-}" == --loss-only ]]; then
   exit 0
 fi
 
@@ -117,7 +97,11 @@ docker run -d --name "$CLI2" --network "$NET" \
   --cap-add NET_RAW \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" /opt/bin/lflare cli --psk "$PSK" --dev eth0 --token "$TOKEN" --forward 2323:8080
-sleep 4
+if ! wait_sessions "$CLI2"; then
+  echo "FAIL: whitelist client never established a session"
+  docker logs "$CLI2" 2>&1 | tail -20
+  exit 1
+fi
 # the smoltcp leg always establishes transiently; what matters is that the
 # server closes the connection after reading the forbidden target port
 if docker exec "$CLI2" bash -c '
@@ -191,7 +175,7 @@ docker run -d --name "$CLI" --network "$NET" \
   --cap-add NET_RAW \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" /opt/bin/lflare cli --psk "$PSK" --dev eth0 --token "$TOKEN" --forward 2222:6443
-if ! wait_session "$CLI"; then
+if ! wait_sessions "$CLI"; then
   echo "FAIL: client did not re-establish after the teardown test"
   exit 1
 fi
@@ -214,16 +198,9 @@ docker exec "$CLI" cat /tmp/replay.log 2>/dev/null
 echo "replay injection OK"
 
 echo "== server restart: client must reconnect and transfer again =="
+before=$(fixture_session_count "$CLI")
 docker restart "$SRV" >/dev/null
-before=$(docker logs "$CLI" 2>&1 | grep -c "session .* established")
-for _ in $(seq 1 45); do
-  now=$(docker logs "$CLI" 2>&1 | grep -c "session .* established")
-  if [ "$now" -gt "$before" ]; then
-    break
-  fi
-  sleep 1
-done
-if [ "$(docker logs "$CLI" 2>&1 | grep -c 'session .* established')" -le "$before" ]; then
+if ! wait_sessions "$CLI" "$((before + 1))" 45; then
   echo "FAIL: client never reconnected after server restart"
   docker logs "$CLI" 2>&1 | tail -10
   docker logs "$SRV" 2>&1 | tail -10

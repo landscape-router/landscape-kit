@@ -13,7 +13,8 @@ flare 域验证 L2 防失联通道：`lflare` 客户端与 `lkit flare` 服务�
 | --- | --- |
 | `scripts/flare/e2e-containerlab.sh` | Debian 与 Alpine 上的两个 v6 daemon、一个客户端及共用二层桥，测试同名选机、不同密码来源、私有发现与真实 v5 互通 |
 | `scripts/flare/e2e-docker.sh` | 固定 v5 daemon 与新客户端旧版入口。 单网段全功能场景（握手/传输/丢包/白名单/令牌/错误 psk/teardown/重放/重启） |
-| `scripts/flare/e2e-connections.sh` | 单映射连接生命周期（TCP/HTTP 并发、正常与 RST 回收、慢读背压、已建立连接空闲保活） |
+| `scripts/flare/e2e-connections.sh` | 单映射连接生命周期（TCP/HTTP 并发、正常与 RST 回收、慢读背压、丢包时半关闭、已建立连接空闲保活） |
+| [`scripts/flare/docker-fixture.sh`](../../scripts/flare/docker-fixture.sh) | Docker 场景共用的设备登录、会话建立等待与丢包传输校验。重启前记录会话次数，重启后等待新会话。 |
 | `scripts/flare/e2e-double-capture.sh` | 桥双重捕获场景（服务端容器内 eth0 挂入 br0、两者 MAC 不同，`--dev any` 双捕同一广播，握手与传输仍须完成） |
 | `scripts/flare/e2e-same-segment.sh` | 同段多客户端场景（并发/优雅重启/硬杀恢复/20 MiB） |
 | `scripts/flare/e2e-multiclient.sh` | 双网段多客户端场景（teardown 隔离/空闲保活） |
@@ -22,20 +23,28 @@ flare 域验证 L2 防失联通道：`lflare` 客户端与 `lkit flare` 服务�
 | [`scripts/flare/connection_probe.py`](../../scripts/flare/connection_probe.py) | 容器内的 TCP 连接探针，`transfer` 支持随机数据突发发送、限速发送和半关闭验证 |
 | `scripts/flare/Dockerfile` | Debian 13 slim 镜像，双模式运行时依赖：有 `packages/*.deb` 时离线 dpkg 安装（本地，`docker build` 无需网络），无 `.deb` 时（CI）apt 在线安装 `iproute2 python3`；内置测试服务与协议/连接探针 |
 | `scripts/flare/fetch-packages.sh` | 在宿主用 apt 下载 `.deb` 到 `scripts/flare/packages/`（gitignored，仅保留 `.gitkeep`），供本地离线镜像构建使用 |
-| `.github/workflows/test-flare.yml` | Linux 准备作业编译当前提交，需要 v5 互通时按固定提交、工具链和构建输入恢复参照 daemon，缓存未命中才编译。各场景从本次运行保留一天的 `flare-linux` 构件解包可执行文件。containerlab 另编译供 Alpine 和 Debian 共用的静态版本。 |
+| `.github/workflows/test-flare.yml` | Linux 准备作业编译当前提交，需要 v5 互通时按固定提交、工具链和构建输入恢复参照 daemon，缓存未命中才编译。各场景从本次运行保留一天的 `flare-linux` 构件解包可执行文件。Containerlab 使用独立的 musl 依赖缓存编译供 Alpine 和 Debian 共用的静态版本。 |
 
 ## 传输完整性
 
-客户端在同一条 TCP 连接上并发收发随机数据，按已知字节数校验完整回包，再关闭写端并检查对端 EOF。
-无丢包基线使用 `--half-close-after-send`，发完即关闭写端，验证仍能收齐反向响应。
-丢包场景单独验证重传与数据完整性，记录服务端队列丢包统计。`e2e-docker.sh --loss-only` 只运行丢包传输。
-截断、内容变化、多余字节和超时都使测试失败。普通传输的空闲超时为 60 秒，20 MiB 持续传输为 600 秒。
-持续传输按 128 KiB/s 发送，双网段的空闲保活场景单独等待 50 秒以跨过会话过期时间。
+客户端在同一条 TCP 连接上并发收发随机数据，按已知字节数校验完整回包并检查对端 EOF。
+截断、内容变化、多余字节和超时都使测试失败。丢包测试还要求服务端 `tc` 统计有实际丢包。
+
+- 当前客户端和服务端使用 `--half-close-after-send`，发完 2 MiB 就关闭写端，验证仍能收齐反向响应。
+  PR 在服务端出口注入 2% 丢包，完整验收注入 10%。
+- 固定 v5 服务端保留旧协议栈。无丢包基线验证提前半关闭，10% 丢包互通验证收齐 2 MiB 回包再关闭写端。
+  `e2e-docker.sh --loss-only` 只运行后者。
+- 普通传输最多允许连续 60 秒无进展，包含按 128 KiB/s 发送的 20 MiB 持续传输。
+  10% 丢包时连续重传可能跨过 60 秒退避上限，空闲窗口为 120 秒。超时按单次收发计算。
+
+[CI 选测](../testing/README.md#ci-调度与验证范围)在 PR 设置 `FLARE_E2E_MODE=quick`。
+相关主分支推送、定时和手动执行使用默认的 `full`，覆盖 10% 丢包、持续传输和两个 50 秒保活场景。
+保活分别验证同一条 TCP 连接和跨网段会话在 45 秒过期窗口之后仍能传输。
 
 ## 协议栈调度单测
 
 [调度场景](../testing/scenarios/functional/flare.md)使用内存协议栈、模拟时间和有界 channel，
-覆盖空闲无定时轮询、SYN 重传、延迟 ACK、FIN/TIME-WAIT、窗口恢复、通知合并与取消安全。
+覆盖空闲无定时轮询、SYN 重传、延迟 ACK、半关闭后丢失回包与尾包的重传、FIN/TIME-WAIT、窗口恢复、通知合并与取消安全。
 本地只运行对应模块；真实链路吞吐、慢读与丢包回归由 CI 的上述 e2e 入口验证。
 
 ```sh

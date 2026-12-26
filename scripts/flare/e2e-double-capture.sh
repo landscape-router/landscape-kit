@@ -36,7 +36,7 @@
 # Usage: test/e2e-double-capture.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-source scripts/flare/fixture-login.sh
+source scripts/flare/docker-fixture.sh
 
 NET=lndp-dbl
 IMAGE=lndp-test:latest
@@ -83,18 +83,7 @@ docker run -d --name "$CLI" --network "$NET" \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --auth root --password-file /opt/fixture-password --psk "$PSK" --dev eth0 --token "$TOKEN" --forward 2222:6443
 
-wait_session() {
-  local tries=45
-  for _ in $(seq 1 "$tries"); do
-    if [ "$(docker logs "$CLI" 2>&1 | grep -c "session .* established" || true)" -ge 1 ]; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
-if ! wait_session; then
+if ! wait_sessions "$CLI" 1 45; then
   echo "FAIL: the client never established a session under double capture"
   echo "== client log =="
   docker logs "$CLI" 2>&1 | tail -20

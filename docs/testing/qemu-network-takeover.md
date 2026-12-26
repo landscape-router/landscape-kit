@@ -42,7 +42,8 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 | `recovery` | 完整流程中除真实 600 秒到期之外的所有场景，保留主动回滚、重启、断电和升级 | 发布下载、服务管理、自升级 |
 | `full` | 三台虚拟机的全部场景，真实等待生产超时 | 恢复、事务、网络核心、测试基础设施及完整回归 |
 
-`--takeover-only` 和 `--skip-restore-timeout` 分别对应前两种模式。无参数、每日完整 CI、
+`--takeover-only` 和 `--skip-restore-timeout` 分别对应前两种模式。PR 选中 `full` 时运行
+`recovery`，由 `main` 和 `dev` 的相关推送验证真实超时。无参数、每日完整 CI、
 网络工作流的每周计划和手动验收均使用 `full`，不修改生产时钟或事务期限。
 工作流只授予 `contents: read` 与 `actions: read`。网络接管单独报告观察结果。
 独立工作流通过只读 API 统计最近 20 次已完成的运行，按影响范围选测的 CI 不计入该窗口。

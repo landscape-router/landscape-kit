@@ -25,10 +25,13 @@
 - 状态：`已覆盖`
 - 证据：[协议栈](../../../../landscape-terrain-proto/src/ipstack.rs)
   （`lost_syn_retransmits_at_deadline_without_ingress`、
+  `peer_fin_preserves_retransmission_of_lost_response`、
+  `partial_ack_after_peer_fin_preserves_lost_tail`、
   `data_delayed_ack_and_fin_advance_using_only_deadlines`）、
   [调度规范](../../../flare/protocol.md#隧道与端口转发)。
 - 说明：仅按下一截止时间和待处理入站数据推进，验证丢失 SYN 后重传、延迟 ACK、FIN
-  和 TIME-WAIT 到期；限制同一时间点的推进次数以检测零延迟忙循环。
+  和 TIME-WAIT 到期。反向响应丢失时，对端 FIN 及随后只确认部分数据的 ACK 都不能取消重传。
+  限制同一时间点的推进次数以检测零延迟忙循环。
 
 ## FLR-35
 

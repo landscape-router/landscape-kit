@@ -10,13 +10,13 @@
 #   1. both clients establish their own encrypted session
 #   2. concurrent transfers through both tunnels are intact
 #   3. teardown of one client does not disturb the other's session
-#   4. an idle session outlives the stale timeout (keepalive echoes) and
+#   4. in full mode, an idle session outlives the stale timeout (keepalive echoes) and
 #      transfers again
 #
 # Usage: test/e2e-multiclient.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-source scripts/flare/fixture-login.sh
+source scripts/flare/docker-fixture.sh
 
 NET_A=lndp-mc-a
 NET_B=lndp-mc-b
@@ -60,29 +60,17 @@ start_client() {
     "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --auth root --password-file /opt/fixture-password --psk "$PSK" --dev eth0 --forward "$port":6443
 }
 
-wait_session() {
-  local name=$1
-  local tries=${2:-30}
-  for _ in $(seq 1 "$tries"); do
-    if docker logs "$name" 2>&1 | grep -c "session .* established" >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 echo "== start client A (network A) and client B (network B) =="
 start_client "$CLI_A" "$NET_A" 2222
 start_client "$CLI_B" "$NET_B" 2223
 
-if ! wait_session "$CLI_A"; then
+if ! wait_sessions "$CLI_A"; then
   echo "FAIL: client A never established a session"
   docker logs "$CLI_A" 2>&1 | tail -20
   docker logs "$SRV" 2>&1 | tail -20
   exit 1
 fi
-if ! wait_session "$CLI_B"; then
+if ! wait_sessions "$CLI_B"; then
   echo "FAIL: client B never established a session"
   docker logs "$CLI_B" 2>&1 | tail -20
   docker logs "$SRV" 2>&1 | tail -20
@@ -126,11 +114,11 @@ fi
 transfer "$CLI_B" 2223 "client B transfer after A teardown"
 echo "teardown isolation OK"
 
-echo "== idle session outlives the stale timeout (keepalive echoes) =="
-# 50s idle is longer than the server's 45s stale sweep; keepalives must
-# keep the peer alive so this transfer still works.
-sleep 50
-transfer "$CLI_B" 2223 "client B transfer after 50s idle"
-echo "idle keepalive OK"
+if [[ "$FLARE_E2E_MODE" == full ]]; then
+  echo "== idle session outlives the 45s stale timeout (keepalive echoes) =="
+  sleep 50
+  transfer "$CLI_B" 2223 "client B transfer after 50s idle"
+  echo "idle keepalive OK"
+fi
 
 echo "ALL MULTI-CLIENT E2E TESTS PASSED"

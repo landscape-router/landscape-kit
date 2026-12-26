@@ -7,10 +7,11 @@
 #   3. recycle 480 clean short connections in concurrent waves
 #   4. recycle 192 reset connections and verify fresh connections recover
 #   5. keep accepting traffic while slow readers apply TCP backpressure
-#   6. keep one established TCP connection alive across 50 seconds of idle
+#   6. in full mode, keep one established connection alive across 50s idle
+#   7. deliver a complete echo after the sender's FIN under packet loss
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-source scripts/flare/fixture-login.sh
+source scripts/flare/docker-fixture.sh
 
 NET=flare-connections
 IMAGE=lndp-test:latest
@@ -36,7 +37,7 @@ docker network create "$NET" >/dev/null
 echo "== start server and client =="
 docker run -d --name "$SRV" --network "$NET" \
   --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
-  --cap-add NET_RAW \
+  --cap-add NET_RAW --cap-add NET_ADMIN \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" bash -c 'python3 /opt/fake_service.py & exec /opt/bin/lkit flare serve --psk '"$PSK"' --dev any --token '"$TOKEN"' --forward-ports 6443,8080'
 fingerprint=$(fixture_login "$SRV")
@@ -47,13 +48,7 @@ docker run -d --name "$CLI" --network "$NET" \
   "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --auth root --password-file /opt/fixture-password --psk "$PSK" --dev eth0 --token "$TOKEN" \
     --forward 2222:6443 --forward 2280:8080
 
-for i in $(seq 1 30); do
-  if docker logs "$CLI" 2>&1 | grep -c "session .* established" >/dev/null; then
-    break
-  fi
-  sleep 1
-done
-if ! docker logs "$CLI" 2>&1 | grep -c "session .* established" >/dev/null; then
+if ! wait_sessions "$CLI"; then
   echo "FAIL: client never established a session"
   docker logs "$CLI" 2>&1 | tail -30
   docker logs "$SRV" 2>&1 | tail -30
@@ -82,7 +77,12 @@ run_probe "reset cleanup and recovery" 2222 \
   resets --waves 8 --parallel 24 --bytes 2048
 run_probe "slow-reader backpressure isolation" 2222 \
   backpressure --connections 12 --bytes 262144 --hold-seconds 2
-run_probe "established connection survives idle period" 2222 \
-  idle --seconds 50 --bytes 4096
+loss_percent=2
+if [[ "$FLARE_E2E_MODE" == full ]]; then
+  run_probe "established connection survives idle period" 2222 \
+    idle --seconds 50 --bytes 4096
+  loss_percent=10
+fi
+fixture_loss_transfer "$SRV" "$CLI" "$loss_percent" --half-close-after-send
 
 echo "ALL CONNECTION-LIFECYCLE E2E TESTS PASSED"

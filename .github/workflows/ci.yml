@@ -25,6 +25,7 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
       packages: ${{ steps.plan.outputs.packages }}
       network_mode: ${{ steps.plan.outputs.network_mode }}
+      flare_mode: ${{ steps.plan.outputs.flare_mode }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -115,6 +116,8 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.suites), 'flare')
     uses: ./.github/workflows/test-flare.yml
+    with:
+      mode: ${{ fromJSON(needs.plan.outputs.flare_mode) }}
 
   alpine:
     needs: plan
