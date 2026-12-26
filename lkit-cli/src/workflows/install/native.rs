@@ -474,7 +474,8 @@ pub(crate) async fn run_operation(
     std::fs::set_permissions(directory(&tx), std::fs::Permissions::from_mode(0o700))
         .map_err(InstallError::Io)?;
     let result: Result<bool, InstallError> = async {
-        let prepared = input.stage(&root, &tx, true).await?;
+        let identity = provider.as_ref().map(|p| (p.kind(), p.location()));
+        let prepared = input.stage(&root, &tx, true, identity).await?;
         let built = prepared.built;
         control::phase(Stage::Preparing)?;
         control::step(Step::SavingRecovery);

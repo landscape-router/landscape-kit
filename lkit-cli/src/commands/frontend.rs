@@ -48,7 +48,7 @@ pub struct FrontendAdd {
 pub struct FrontendUse {
     /// Target: GitHub URL, owner/repo, HTTP URL, registered source id, or `official`
     pub target: String,
-    /// Optional source id when registering a new source (defaults to repository name)
+    /// Select a registered alias or set the id for a new source
     #[arg(long)]
     pub id: Option<String>,
     /// Optional display name
@@ -586,6 +586,21 @@ pub(crate) fn resolve_use_source(
         args.asset.as_deref(),
         args.pin_sha256.as_deref(),
     )?;
+    if args.id.is_none() {
+        let mut aliases = section
+            .sources
+            .iter()
+            .filter(|source| source.kind == parsed.kind && source.location == parsed.location);
+        if let Some(existing) = aliases.next() {
+            if aliases.next().is_some() {
+                return Err(InstallError::ParameterUsage(
+                    "multiple frontend sources match this location, pass `--id <ID>` to select one"
+                        .into(),
+                ));
+            }
+            return merge_use_options(existing.clone(), args, tag);
+        }
+    }
     let id = match (&args.id, &parsed.default_id) {
         (Some(explicit), _) => explicit.clone(),
         (None, Some(derived)) => derived.clone(),
@@ -1081,7 +1096,7 @@ mod tests {
     #[test]
     fn same_url_preserves_source_pins_and_options() {
         let source = FrontendSource {
-            id: "ui".into(),
+            id: "my-alias".into(),
             name: Some("UI".into()),
             kind: RepositorySourceKind::Github,
             location: "demo/ui".into(),
@@ -1094,13 +1109,44 @@ mod tests {
             active: None,
             sources: vec![source.clone()],
         };
-        for target in ["https://github.com/demo/ui", "demo/ui", "ui"] {
+        for target in ["https://github.com/demo/ui", "demo/ui", "my-alias"] {
             let args = FrontendUse {
                 target: target.into(),
                 ..Default::default()
             };
             assert_eq!(resolve_use_source(&args, &section).unwrap(), source);
         }
+    }
+
+    #[test]
+    fn multiple_url_aliases_require_an_explicit_id() {
+        let mut args = FrontendUse {
+            target: "https://example.com/ui/".into(),
+            id: Some("first".into()),
+            ..Default::default()
+        };
+        let first = resolve_use_source(&args, &Default::default()).unwrap();
+        let second = FrontendSource {
+            id: "second".into(),
+            ..first.clone()
+        };
+        let section = crate::deployment::config::FrontendSection {
+            active: None,
+            sources: vec![first.clone(), second.clone()],
+        };
+        args.id = None;
+        assert!(matches!(
+            resolve_use_source(&args, &section),
+            Err(InstallError::ParameterUsage(message)) if message.contains("--id <ID>")
+        ));
+        args.id = Some("second".into());
+        assert_eq!(resolve_use_source(&args, &section).unwrap(), second);
+        args.id = None;
+        let single = crate::deployment::config::FrontendSection {
+            active: None,
+            sources: vec![first.clone()],
+        };
+        assert_eq!(resolve_use_source(&args, &single).unwrap(), first);
     }
 
     #[test]

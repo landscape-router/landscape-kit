@@ -179,7 +179,11 @@ pub(crate) async fn switch_input<P: DocsProbe>(
 
     let result: Result<(), InstallError> = async {
         super::transaction::workspace::prepare(root, &transaction)?;
-        let prepared = input.stage(root, &transaction, native).await?;
+        let provider = args
+            .provider_identity
+            .as_ref()
+            .map(|(kind, location)| (*kind, location.as_str()));
+        let prepared = input.stage(root, &transaction, native, provider).await?;
         let built = prepared.built;
         if same {
             super::trial::save_original(root, &transaction)?;
@@ -709,6 +713,78 @@ pub(crate) fn authorize_repository_switch(
     )))
 }
 
+fn has_startup_check(kind: StateServiceManager, definition: &str) -> bool {
+    let invokes_check = |command: &str, override_argv0: bool| {
+        let mut words = command.split_whitespace();
+        let Some(exe) = words.next() else {
+            return false;
+        };
+        if override_argv0 {
+            words.next();
+        }
+        exe.rsplit('/').next() == Some("lkit") && words.eq(["network", "startup-check"])
+    };
+    let mut in_start_section = false;
+    let mut required = false;
+    for line in definition.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match kind {
+            StateServiceManager::Systemd => {
+                if line.starts_with(';') {
+                    continue;
+                }
+                if line.starts_with('[') {
+                    in_start_section = line == "[Service]";
+                } else if in_start_section
+                    && let Some((key, value)) = line.split_once('=')
+                    && key.trim() == "ExecStartPre"
+                {
+                    let value = value.trim();
+                    if value.is_empty() {
+                        required = false;
+                        continue;
+                    }
+                    let command = value.trim_start_matches(['-', '+', '!', '@', ':']);
+                    let prefixes = &value[..value.len() - command.len()];
+                    required |=
+                        !prefixes.contains('-') && invokes_check(command, prefixes.contains('@'));
+                }
+            }
+            StateServiceManager::Openrc | StateServiceManager::Sysvinit => {
+                // Only the managed script's start path can gate the router process.
+                match (kind, line) {
+                    (StateServiceManager::Openrc, "start() {" | "start_pre() {")
+                    | (StateServiceManager::Sysvinit, "start)") => in_start_section = true,
+                    (_, "}" | ";;") => in_start_section = false,
+                    _ => {}
+                }
+                if !in_start_section {
+                    continue;
+                }
+                if line.starts_with("start-stop-daemon ") {
+                    return false;
+                }
+                let Some((command, on_failure)) = line.split_once("||") else {
+                    continue;
+                };
+                let mut words = on_failure.trim().trim_end_matches(';').split_whitespace();
+                if invokes_check(command, false)
+                    && matches!(words.next(), Some("exit" | "return"))
+                    && words
+                        .next()
+                        .is_some_and(|code| code.parse::<u8>().is_ok_and(|n| n > 0))
+                    && words.next().is_none()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    required
+}
+
 /// Called with the installation lock held on the daemon's operation thread.
 pub(crate) async fn run_operation(
     runtime: &crate::deployment::runtime::InstallRuntime,
@@ -760,7 +836,7 @@ pub(crate) async fn run_operation(
     )?;
     if record.custom.as_ref().is_some_and(|a| a.trial.is_some())
         && runtime.test_runtime_path.is_none()
-        && !definition.contains("network startup-check")
+        && !has_startup_check(manager.kind(), &definition)
     {
         return Err(InstallError::Preflight("Landscape service definition lacks the recovery startup check; run lkit repair service before --trial".into()));
     }
@@ -903,6 +979,51 @@ pub(crate) async fn run_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trial_requires_an_effective_systemd_pre_start_check() {
+        let check = "/usr/local/bin/lkit network startup-check";
+        let valid = |unit: &str| has_startup_check(StateServiceManager::Systemd, unit);
+        for prefix in [
+            "# ExecStartPre=",
+            "; ExecStartPre=",
+            "ExecStartPre=-",
+            "ExecStartPre=!-",
+            "ExecStart=",
+            "ExecStartPre=echo ",
+        ] {
+            assert!(!valid(&format!("[Service]\n{prefix}{check}")));
+        }
+        assert!(!valid(&format!("[Unit]\nExecStartPre={check}")));
+        assert!(!valid(&format!(
+            "[Service]\nExecStartPre={check}\nExecStartPre=  "
+        )));
+        for prefix in ["", "+", "!", "@/usr/local/bin/lkit "] {
+            assert!(valid(&format!(
+                "[Service]\nExecStartPre=\nExecStartPre = {prefix}{check}\nExecStartPre=/bin/true\n[Install]\nExecStartPre="
+            )));
+        }
+    }
+
+    #[test]
+    fn trial_requires_shell_startup_check_failure_to_abort() {
+        for (kind, start, abort) in [
+            (StateServiceManager::Openrc, "start() {", "return 1"),
+            (StateServiceManager::Sysvinit, "start)", "exit 1"),
+        ] {
+            let check = "/usr/local/bin/lkit network startup-check";
+            let valid = |line: &str| has_startup_check(kind, &format!("{start}\n  {line}"));
+            assert!(valid(&format!("{check} || {abort}")));
+            assert!(!valid(&format!("# {check} || {abort}")));
+            assert!(!valid(&format!(";;\nstop)\n{check} || {abort}")));
+            assert!(!valid(&format!(
+                "start-stop-daemon --start\n{check} || {abort}"
+            )));
+            for suffix in ["", " || true", " || :", " || exit 0"] {
+                assert!(!valid(&format!("{check}{suffix}")));
+            }
+        }
+    }
+
     #[test]
     fn same_version_switch_requires_official_even_with_replacement_authorization() {
         use crate::deployment::legality::BackendStatus;

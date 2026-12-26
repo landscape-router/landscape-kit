@@ -1183,6 +1183,26 @@ fn migration_request() -> MigrateRequest {
     }
 }
 #[test]
+fn default_switch_and_migrate_requests_round_trip_without_new_boolean_keys() {
+    let f = Fixture::new();
+    let switch = queued_switch(&f, "latest").switch.unwrap();
+    let json = serde_json::to_value(switch).unwrap();
+    for key in ["accept_custom_backend", "no_probe", "official_frontend"] {
+        assert!(json.get(key).is_none());
+    }
+    let decoded: SwitchRequest = serde_json::from_value(json).unwrap();
+    assert!(!decoded.accept_custom_backend && !decoded.no_probe && !decoded.official_frontend);
+
+    let json = serde_json::to_value(migration_request()).unwrap();
+    assert!(json.get("no_probe").is_none());
+    assert!(
+        !serde_json::from_value::<MigrateRequest>(json)
+            .unwrap()
+            .no_probe
+    );
+}
+
+#[test]
 fn migration_is_cancellable_only_while_queued_and_receipts_bind_the_target() {
     let f = Fixture::new();
     let root = normalize_install_root(&f.dir.join("landscape")).unwrap();

@@ -19,7 +19,7 @@ pub(crate) struct MigrateRequest {
     pub source: SourceIdentity,
     pub version: String,
     pub repository: crate::deployment::plan::RepositoryChoice,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub no_probe: bool,
 }
 fn validate(args: &MigrateRequest) -> Result<(), InstallError> {

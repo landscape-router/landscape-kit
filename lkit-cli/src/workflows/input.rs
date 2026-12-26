@@ -10,7 +10,7 @@ use crate::package::{VerifiedPackage, identity};
 use crate::release::{
     artifacts::{BuiltRelease, WEBSERVER_BINARY},
     repository::{
-        Architecture, Release,
+        Architecture, ProviderKind, Release,
         archive::{extract_frontend_archive, pack_static_zip},
     },
 };
@@ -33,6 +33,36 @@ pub struct Prepared {
     pub built: BuiltRelease,
     pub archive: ArchiveAsset,
 }
+
+pub(super) fn repository_frontend(
+    pages: &Path,
+    release: &Release,
+    provider: Option<(ProviderKind, &str)>,
+) -> Result<FrontendState, InstallError> {
+    let (origin, location) = match provider {
+        Some((kind, location)) if legality::is_trusted_official_source(kind, location) => {
+            (FrontendOrigin::Official, None)
+        }
+        Some((ProviderKind::Github, location)) => {
+            (FrontendOrigin::Github, Some(location.to_owned()))
+        }
+        Some((ProviderKind::Http, location)) => (FrontendOrigin::Http, Some(location.to_owned())),
+        None => (FrontendOrigin::Unknown, None),
+    };
+    let meta = crate::frontend::read_frontend_metadata(pages);
+    Ok(FrontendState {
+        origin,
+        source_id: None,
+        location,
+        resolved_tag: Some(release.version.to_string()),
+        asset_sha256: Some(release.assets.static_archive.sha256.clone()),
+        tree_sha256: Some(super::repair_snapshot::tree_digest(pages)?),
+        name: meta.name,
+        version: meta.version,
+        applied_at: Some(chrono::Utc::now()),
+    })
+}
+
 impl ReleaseInput {
     pub fn custom(record: &crate::daemon_operations::Record) -> Result<Self, InstallError> {
         let package = crate::daemon_operations::custom::take(record)?;
@@ -59,6 +89,7 @@ impl ReleaseInput {
         root: &InstallRoot,
         tx: &TransactionFile,
         native: bool,
+        provider: Option<(ProviderKind, &str)>,
     ) -> Result<Prepared, InstallError> {
         let target = layout::territory_transactions_dir()
             .join(&tx.transaction_id)
@@ -88,19 +119,8 @@ impl ReleaseInput {
                             .join("releases")
                             .join(release.version.to_string())
                     };
-                    let pages = dir.join("static");
-                    let meta = crate::frontend::read_frontend_metadata(&pages);
-                    built.frontend = Some(FrontendState {
-                        origin: FrontendOrigin::Official,
-                        source_id: None,
-                        location: None,
-                        resolved_tag: Some(release.version.to_string()),
-                        asset_sha256: Some(a.sha256.clone()),
-                        tree_sha256: Some(super::repair_snapshot::tree_digest(&pages)?),
-                        name: meta.name,
-                        version: meta.version,
-                        applied_at: Some(chrono::Utc::now()),
-                    });
+                    built.frontend =
+                        Some(repository_frontend(&dir.join("static"), release, provider)?);
                 }
 
                 Ok(Prepared {
@@ -277,7 +297,7 @@ mod tests {
                 TransactionFile::new_switch(&root, &Version::new(1, 0, 0), &version)
             }
             .unwrap();
-            let staged = input.stage(&root, &tx, true).await;
+            let staged = input.stage(&root, &tx, true, None).await;
             if first && !pages {
                 assert!(staged.is_err());
                 continue;

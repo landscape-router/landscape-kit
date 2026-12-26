@@ -4,13 +4,13 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
-use lkit_repository::{parse_deploy_version, zip_path_parts};
+use lkit_repository::parse_deploy_version;
 use sha2::{Digest, Sha256};
 
 use super::super::plan::InstallError;
 use super::{
     BackupMetadata, BackupScope, LKB_HEADER_LEN, LKB_MAGIC, LKB_METADATA_CAPACITY, LKB_MIN_LEN,
-    hex, invalid_backup,
+    MAX_TAR_BYTES, MAX_TAR_ENTRIES, hex, invalid_backup, tar_path_parts,
 };
 
 pub(crate) fn verify_lkb(bytes: &[u8]) -> Result<BackupMetadata, InstallError> {
@@ -135,7 +135,6 @@ pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetad
     let metadata = verify_lkb(bytes)?;
     create_secure_dir(target_dir, 0o700)?;
     let decoder = GzDecoder::new(&bytes[LKB_METADATA_CAPACITY..]);
-    const MAX_TAR_BYTES: u64 = 2 << 30;
     let mut archive = tar::Archive::new(decoder.take(MAX_TAR_BYTES + 1));
     let mut remaining = MAX_TAR_BYTES;
     let mut extracted_files = std::collections::HashSet::new();
@@ -147,7 +146,7 @@ pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetad
     {
         let mut entry =
             entry.map_err(|error| invalid_backup(format!("tar entry failed: {error}")))?;
-        if index >= 100_000 || entry.size() > remaining {
+        if index >= MAX_TAR_ENTRIES || entry.size() > remaining {
             return Err(invalid_backup(
                 "tar entry count or expansion limit exceeded".into(),
             ));
@@ -159,16 +158,7 @@ pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetad
             .into_owned()
             .to_string_lossy()
             .into_owned();
-        if name.starts_with('/') || name.contains('\\') {
-            return Err(invalid_backup(format!(
-                "tar entry {name} is not a safe relative path"
-            )));
-        }
-        let parts = zip_path_parts(&name)
-            .map_err(|_| invalid_backup(format!("tar entry {name} has an unsafe path")))?;
-        if parts.len() > 64 {
-            return Err(invalid_backup("tar path exceeds depth limit".into()));
-        }
+        let parts = tar_path_parts(&name)?;
         if parts.is_empty() {
             continue;
         }
@@ -387,6 +377,34 @@ mod tests {
         std::fs::create_dir_all(geo_tmp.join("ip")).unwrap();
         std::fs::write(geo_tmp.join("ip/geo.dat"), b"geo").unwrap();
         (webserver, static_dir, geo_tmp)
+    }
+
+    #[test]
+    fn round_trips_a_flat_frontend_at_the_zip_depth_limit() {
+        let work = crate::package::Work::new().unwrap();
+        let (binary, pages, geo) = backup_source(&work.0);
+        let path = Path::new(&"a/".repeat(63)).join("app.js");
+        std::fs::create_dir_all(pages.join(path.parent().unwrap())).unwrap();
+        std::fs::write(pages.join(&path), b"deep").unwrap();
+        let backup = create_backup(
+            &work.0.join("backups"),
+            &semver::Version::new(1, 2, 3),
+            "x86_64",
+            &binary,
+            "",
+            &pages,
+            &geo,
+            "",
+            true,
+            None,
+        )
+        .unwrap();
+        let target = work.0.join("extracted");
+        extract_lkb(&std::fs::read(work.0.join(backup.path)).unwrap(), &target).unwrap();
+        assert_eq!(
+            std::fs::read(target.join("static").join(path)).unwrap(),
+            b"deep"
+        );
     }
 
     #[test]

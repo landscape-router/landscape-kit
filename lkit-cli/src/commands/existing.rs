@@ -44,9 +44,11 @@ async fn run_installed_inner(
                 "--repair-static and --repair-binary cannot be combined".into(),
             ));
         }
-        let (provider, _override) = resolve_provider(args, &plan.root)?;
-        let health = runtime.health_options()?;
         if args.repair_static {
+            let provider = crate::workflows::repair::static_provider(
+                args.repository.as_ref(),
+                args.repair_official,
+            )?;
             crate::workflows::repair::repair_static(
                 &plan.root,
                 &provider,
@@ -60,6 +62,8 @@ async fn run_installed_inner(
             );
             return Ok(ExitCode::SUCCESS);
         }
+        let (provider, _override) = resolve_provider(args, &plan.root)?;
+        let health = runtime.health_options()?;
         let data_dir = plan.root.canonical.join("data");
         let switch_options = pipeline::SwitchOptions {
             export_base_url: runtime.export_base_url.clone(),

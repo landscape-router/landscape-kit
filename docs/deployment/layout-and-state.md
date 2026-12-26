@@ -222,7 +222,8 @@ lkit 地盘尚不存在时,允许先创建地盘和 `run/` 再获取锁。目标
 
 `install-state.json`、事务文件、受管服务定义和 `.lkb` 最终文件必须使用目标同目录或
 同一文件系统内的临时文件,完整写入并 `fsync` 文件后通过原子 rename 提交。临时文件或
-rename 失败时保持原目标不变,不得推进事务阶段。
+rename 失败时保持原目标不变,不得推进事务阶段。`install-state.json` 替换后还须对父目录
+执行 `fsync`，同步失败时向调用方报告错误。
 
 目标 release 必须在 `releases/` 所在文件系统内的事务临时目录中完整构建并校验,再
 rename 为最终 `releases/<version>`。`current` 必须使用安装根目录内的临时软链接加原子
@@ -344,7 +345,8 @@ lkit 区分两类版本约束：
   的实际前端内容；
 - `frontend`（可选）记录最近一次应用到 `current/static/` 的实际前端身份，与 `config.toml`
   配置意图和 `assets.static_archive` 分离；`origin` 取值为 `official`、`github`、`http`、
-  `local`、`package`、`backup` 或 `unknown`；
+  `local`、`package`、`backup` 或 `unknown`。安装、切换和静态修复使用发布仓库页面时，
+  只有受信官方仓库和镜像记为 `official`，第三方来源按类型记录并保存归一化的 `location`；
 - `initialization.status` 只允许 `pending` 或 `complete`；首次安装尚未由用户启动时为 `pending`；
 - `initialization.lock_present` 是提交状态时对初始化锁的观察结果；`status: pending` 时必须为 false，`status: complete` 时必须为 true；
 - `initialization.initialized_at` 在 `pending` 时必须为 `null`，在 `complete` 时为 UTC RFC 3339；

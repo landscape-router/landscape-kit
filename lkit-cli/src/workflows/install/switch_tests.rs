@@ -181,7 +181,7 @@ async fn switches_version_after_first_install() {
             allow_no_backup: false,
             accept_custom_backend: true,
             no_probe: true,
-            ..Default::default()
+            provider_identity: Some((world.provider.kind(), world.provider.location().into())),
         },
         &world.systemd,
         &switch_options(&world._server.base, &health, true),
@@ -208,6 +208,15 @@ async fn switches_version_after_first_install() {
         .unwrap()
         .unwrap();
     assert_eq!(state.active_version, "1.3.0");
+    let frontend = state.frontend.as_ref().unwrap();
+    assert_eq!(
+        frontend.origin,
+        crate::deployment::state::FrontendOrigin::Http
+    );
+    assert_eq!(
+        frontend.location.as_deref(),
+        Some(world.provider.location())
+    );
     assert_eq!(state.service.manager, StateServiceManager::Systemd);
     assert!(state.service.verified);
     assert!(

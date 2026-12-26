@@ -436,6 +436,7 @@ pub(crate) fn write_state(_root: &InstallRoot, state: &InstallState) -> Result<(
     file.write_all(&bytes).map_err(InstallError::Io)?;
     file.sync_all().map_err(InstallError::Io)?;
     std::fs::rename(&tmp, &path).map_err(InstallError::Io)?;
+    std::fs::File::open(state_dir)?.sync_all()?;
     Ok(())
 }
 

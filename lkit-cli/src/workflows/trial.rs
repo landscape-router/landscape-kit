@@ -112,6 +112,49 @@ pub fn cleanup(root: &InstallRoot, tx: &TransactionFile) {
         let _ = std::fs::remove_dir_all(path.join("replaced-release"));
     }
 }
+const ROLLBACK_FAILURE: &str = "rollback-failed.txt";
+
+pub(crate) fn set_rollback_failure(
+    tx: &TransactionFile,
+    failure: Option<&InstallError>,
+) -> Result<(), InstallError> {
+    if let Some(error) = failure {
+        // Never copy raw service output or configuration into observer diagnostics.
+        let reason = match error {
+            InstallError::HealthCheck(_) => "Restored service failed its health check.",
+            InstallError::Systemd(_) => "Service management failed during rollback.",
+            InstallError::InvalidBackup(_) => "Protection backup validation failed.",
+            InstallError::Io(_) => "Filesystem operation failed during rollback.",
+            _ => "Trial rollback failed. The daemon will retry recovery.",
+        };
+        let dir = rollback::ensure_transaction_dir(&tx.transaction_id)?;
+        return rollback::write_file_atomic(&dir.join(ROLLBACK_FAILURE), reason.as_bytes(), 0o600);
+    }
+    let dir = rollback::validate_transaction_dir(&tx.transaction_id)?;
+    match std::fs::remove_file(dir.join(ROLLBACK_FAILURE)) {
+        Ok(()) => rollback::sync_directory(&dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn rollback_outcome(tx: &TransactionFile) -> Result<Option<u8>, InstallError> {
+    if tx.phase == Phase::RolledBack {
+        return Ok(Some(0));
+    }
+    if tx.phase.is_terminal() {
+        return Ok(Some(6));
+    }
+    match std::fs::read_to_string(dir(tx).join(ROLLBACK_FAILURE)) {
+        Ok(reason) => {
+            eprintln!("lkit custom rollback: {reason}");
+            Ok(Some(6))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub async fn decide(confirm: bool) -> Result<u8, InstallError> {
     crate::daemon::require_capability(crate::daemon_operations::custom::CAPABILITY)?;
     let id = {
@@ -152,11 +195,8 @@ pub async fn decide(confirm: bool) -> Result<u8, InstallError> {
         let tx: TransactionFile = serde_json::from_slice(&std::fs::read(
             layout::territory_transactions_dir().join(format!("{id}.json")),
         )?)?;
-        if tx.phase == Phase::RolledBack {
-            return Ok(0);
-        }
-        if tx.phase.is_terminal() {
-            return Ok(6);
+        if let Some(code) = rollback_outcome(&tx)? {
+            return Ok(code);
         }
         crate::daemon::require_capability(crate::daemon_operations::custom::CAPABILITY)?;
         if crate::daemon_operations::list()?
@@ -203,6 +243,30 @@ pub fn restore_original(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rollback_failure_is_observable_without_an_operation_and_cleared_on_retry() {
+        let work = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&work.0.join("territory"));
+        let root = InstallRoot {
+            canonical: work.0.clone(),
+            install_root: work.0.clone(),
+        };
+        let v = semver::Version::new(1, 0, 0);
+        let mut tx = TransactionFile::new_switch(&root, &v, &v).unwrap();
+        tx.schema_version = 15;
+        tx.phase = Phase::RollingBack;
+        assert_eq!(rollback_outcome(&tx).unwrap(), None);
+        set_rollback_failure(&tx, Some(&InstallError::HealthCheck("secret".into()))).unwrap();
+        assert!(crate::daemon_operations::list().unwrap().is_empty());
+        assert_eq!(rollback_outcome(&tx).unwrap(), Some(6));
+        let path = dir(&tx).join(ROLLBACK_FAILURE);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("secret"));
+        tx.phase = Phase::RolledBack;
+        assert_eq!(rollback_outcome(&tx).unwrap(), Some(0));
+        set_rollback_failure(&tx, None).unwrap();
+        assert!(!path.exists());
+    }
+
     #[test]
     fn trial_deadline_is_exclusive_and_boot_bound() {
         let now = Utc::now();

@@ -99,6 +99,10 @@ pub(crate) struct AssetRequest {
     pub replace_sha256: Option<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SwitchRequest {
@@ -108,11 +112,11 @@ pub(crate) struct SwitchRequest {
     pub repository: Option<crate::deployment::plan::RepositoryChoice>,
     pub accept_service_change: bool,
     pub allow_no_backup: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub accept_custom_backend: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub no_probe: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub official_frontend: bool,
 }
 

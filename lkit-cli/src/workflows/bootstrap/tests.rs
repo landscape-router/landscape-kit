@@ -110,6 +110,9 @@ async fn backup_is_bound_to_confirmed_bytes_and_stages_only_release_assets() {
     let pages = w.0.join("static");
     fs::create_dir(&pages).unwrap();
     fs::write(pages.join("index.html"), b"frontend").unwrap();
+    let deep_asset = Path::new(&"a/".repeat(63)).join("app.js");
+    fs::create_dir_all(pages.join(deep_asset.parent().unwrap())).unwrap();
+    fs::write(pages.join(&deep_asset), b"deep").unwrap();
     let geo = w.0.join("geo_tmp");
     fs::create_dir(&geo).unwrap();
     fs::write(geo.join("cached"), b"geo").unwrap();
@@ -172,7 +175,7 @@ async fn backup_is_bound_to_confirmed_bytes_and_stages_only_release_assets() {
         b"geo"
     );
     let input = crate::workflows::input::ReleaseInput::Backup(Box::new(b));
-    let staged = input.stage(&root, &tx, true).await.unwrap();
+    let staged = input.stage(&root, &tx, true, None).await.unwrap();
     assert_eq!(
         staged.built.frontend.unwrap().origin,
         FrontendOrigin::Backup
@@ -185,6 +188,10 @@ async fn backup_is_bound_to_confirmed_bytes_and_stages_only_release_assets() {
     assert_eq!(
         fs::read(dir.join("static/index.html")).unwrap(),
         b"frontend"
+    );
+    assert_eq!(
+        fs::read(dir.join("static").join(deep_asset)).unwrap(),
+        b"deep"
     );
     assert_eq!(
         fs::metadata(dir.join(WEBSERVER_BINARY)).unwrap().mode() & 0o777,

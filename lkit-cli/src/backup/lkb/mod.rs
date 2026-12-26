@@ -34,6 +34,18 @@ pub(crate) const LKB_METADATA_CAPACITY: usize = 1024 * 1024;
 pub(crate) const LKB_MIN_LEN: u64 = 1024 * 1024 + 1;
 
 const BACKUP_ID_ATTEMPTS: usize = 8;
+const MAX_TAR_BYTES: u64 = 2 << 30;
+const MAX_TAR_ENTRIES: usize = 100_000;
+
+fn tar_path_parts(name: &str) -> Result<Vec<&str>, InstallError> {
+    let parts = lkit_repository::zip_path_parts(name)
+        .map_err(|_| invalid_backup(format!("tar entry {name} has an unsafe path")))?;
+    // The archive adds a static/ prefix to flat frontend paths of up to 64 components.
+    if parts.len() > 66 {
+        return Err(invalid_backup("tar path exceeds depth limit".into()));
+    }
+    Ok(parts)
+}
 
 /// 备份创建过程的进度事件。`total` 是归档条目的文件数（目录不算）。
 #[derive(Clone, Debug, Eq, PartialEq)]

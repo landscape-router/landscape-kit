@@ -11,10 +11,10 @@ lkit repair service
 - `static`：备份当前静态目录并恢复活动版本的静态页面，不创建 `.lkb`。恢复目标按
   配置的意图决定：激活了自定义前端源（[`[frontend]`](../deployment/config.md#自定义前端frontend)）时
   直接拉取该前端源并整体替换 `static/`（**不查询后端官方 Release**，开发版后端与离线
-  前端调试场景均可独立工作）；否则恢复官方页面；
-- `--official`：无条件恢复官方静态页面（不解析自定义前端源），并在配置了自定义
-  前端源时提示下次 `switch`/`update` 会重新应用自定义前端；若当前活动版本为非主线
-  开发版，提示可恢复已验证的包内基线前端或通过 `lkit frontend apply` 应用本地产物；
+  前端调试场景均可独立工作）；否则恢复所选发布仓库的页面；
+- `--official` 跳过自定义前端源。未指定 `--repository` 时只使用受信官方来源，默认仓库为
+  第三方时使用内置官方镜像。显式指定的仓库优先，第三方页面按实际来源记录为
+  `http` 或 `github`，并保留仓库位置。下次 `switch`/`update` 仍会应用已激活的自定义前端；
 - `binary`：作为非官方后端回到主线的标准转正与修复入口（详见
   [后端合法性与官方对照](../deployment/backend-legality.md#转正与逃生路径)），按三分支执行：
   1. 落盘字节与受信官方摘要一致且运行进程一致 → 执行带轻量可恢复事务证据的**纯元数据
@@ -29,10 +29,9 @@ lkit repair service
   `install-state.json` 发现，命令不接收 `--install-dir`。
 - 未指定 `--repository` 时按 显式 CLI > `config.toml` > 官方 GitHub 的优先级解析来源
   （文件缺失时官方 GitHub，损坏时报错阻断，见[配置文件](../deployment/config.md)）。
-  前端源解析是**宽容**的：`config.toml` 损坏或缺失时 `repair static` 按官方修复
-  处理，保证显式 `--repository` 在配置损坏时仍能绕过配置工作。
+  `repair static` 指定 `--repository` 时，即使 `config.toml` 损坏也能从指定仓库恢复页面。
 - static/binary repair 始终验证本次实际使用的资产：下载物与本次解析来源的元数据（manifest /
-  `SHASUM256sum.txt`）严格一致；官方路径成功后更新 state 中的 static archive 身份
+  `SHASUM256sum.txt`）严格一致；从发布仓库恢复页面后更新 state 中的 static archive 身份
   并刷新版本目录 `static.zip`（恢复备份/手工替换造成的身份漂移）。binary repair
   使用第三方仓库时要求解压后的后端身份与安装锚点一致。成功后不写入、不修改 `config.toml`。
 - 自定义前端源不可达时，本次操作失败并提示使用 `--official`。交互前端可在用户
@@ -63,11 +62,13 @@ static／binary 请求绑定提交时的活动版本；排队期间版本变化�
 
 ## 资产修复与恢复
 
-static 修复不停止服务。修改前保存静态目录、原 `static.zip` 及旧安装状态；恢复
+static 修复不停止服务。修改前保存静态目录、原 `static.zip` 及旧安装状态。
+同一文件系统支持 `RENAME_EXCHANGE` 时原子交换静态目录，否则使用可恢复的两步改名。恢复
 必须让这些对象保持一致，不能只恢复页面而保留新归档或新摘要。不创建 `.lkb`，不
 重建 Landscape data。binary 修复按安装记录的 systemd、OpenRC 或 SysVinit 后端
 管理服务；无法管理受管实例或无法完成导出与保护备份时，在修改前失败，不等待人工
-停进程。激活失败使用 `.lkb`、旧二进制、旧状态和服务快照恢复，并执行相应健康验证。
+停进程。磁盘后端已漂移且与运行进程不一致时，daemon 在下载替换二进制前拒绝修复。
+激活失败使用 `.lkb`、旧二进制、旧状态和服务快照恢复，并执行相应健康验证。
 
 两种资产修复提交前中断按各自事务恢复；事务已经提交但操作结果未写入时补写成功，
 不重新执行。恢复失败保留诊断现场和阻断依据。详见

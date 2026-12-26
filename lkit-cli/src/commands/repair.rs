@@ -20,7 +20,7 @@ pub struct Repair {
     pub target: RepairTarget,
     #[arg(long, num_args = 0..=1, value_name = "BASE_URL")]
     pub repository: Option<Option<String>>,
-    /// Restore the official frontend pages unconditionally, ignoring any configured custom frontend source
+    /// Ignore custom frontend sources and use the official repository unless --repository is given
     #[arg(long)]
     pub official: bool,
     /// Authorize replacement of a different backend by the official build

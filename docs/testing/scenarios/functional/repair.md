@@ -13,7 +13,9 @@
 - 证据：[daemon repair fixture](../../../../lkit-cli/tests/install_fixture_e2e/repair.rs)、[工作流测试](../../../../lkit-cli/src/workflows/repair.rs)、[请求契约](../../../service/daemon.md#repair-请求与执行上下文)
 - 缺口：交互控制台的端到端请求一致性与安装状态变化的完整竞争矩阵。
 - 说明：请求按类型校验参数，区分仓库四种选择；不支持的操作类型或协议在入队前拒绝。
-  领取后重新核对安装根和版本，现场变化时失败。成功时验证后端身份、版本不变、
+  领取后重新核对安装根和版本，现场变化时失败。CI 的
+  `binary_repair_rejects_running_disk_mismatch_before_download` 验证磁盘二进制被替换且与
+  运行进程不一致时，在访问第三方仓库前拒绝修复。成功时验证后端身份、版本不变、
   事务已提交及操作成功；重复查询结果不产生第二次修复。
 
 ## REP-02

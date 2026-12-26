@@ -40,6 +40,8 @@ repair 操作记录写入 schema v2，switch 写入 v3，restore 写入 v4，uni
 `repair_static`、`repair_binary`、`switch`、`restore`、`uninstall`、`network_confirm`、`network_rollback`、`reinit`、`install`、`migrate`，请求载荷按类型校验；未知类型、字段或不支持的
 协议版本在入队前拒绝。切换、迁移和资产修复分别要求 `switch-v2.pid`、`migrate-v2.pid`
 和 `asset-repair-v3.pid` 与运行中的 daemon PID 匹配。正常退出时删除全部能力标记。
+切换请求中的 `accept_custom_backend`、`no_probe`、`official_frontend` 和迁移请求中的
+`no_probe` 缺省为 `false`，只有值为 `true` 时才写入，保证旧版 CLI 能继续读取已提交的请求。
 扫描队列时逐条警告并跳过不可读或不兼容的记录，保留其文件，其他请求仍可领取。操作类型与业务事务中的 `operation` 不必同名：
 static／binary 对应 `repair` 事务，并分别校验 `static_backup`／`.lkb` 等恢复依据。
 

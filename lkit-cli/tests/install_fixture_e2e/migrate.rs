@@ -134,7 +134,13 @@ fn migrate_command(harness: &InstallHarness, source: &Path, runtime: &Path) -> C
             &harness.world.systemctl_config,
         )
         .env("LKIT_TERRITORY", &harness.territory)
-        .args(["migrate", "--non-interactive", "--yes", "--from"])
+        .args([
+            "migrate",
+            "--non-interactive",
+            "--yes",
+            "--no-probe",
+            "--from",
+        ])
         .arg(source)
         .args(["--repository"])
         .arg(&harness.repository.base_url)

@@ -14,8 +14,8 @@ use super::super::transaction::BackupRef;
 use super::verify_lkb;
 use super::{
     BACKUP_ID_ATTEMPTS, BackupArchitecture, BackupBackendMetadata, BackupContents, BackupMetadata,
-    BackupProgress, BackupScope, LKB_HEADER_LEN, LKB_MAGIC, LKB_METADATA_CAPACITY, hex,
-    invalid_backup,
+    BackupProgress, BackupScope, LKB_HEADER_LEN, LKB_MAGIC, LKB_METADATA_CAPACITY, MAX_TAR_BYTES,
+    MAX_TAR_ENTRIES, hex, invalid_backup, tar_path_parts,
 };
 use crate::network::config::SelectedInterface;
 use crate::release::artifacts::HashingReader;
@@ -27,7 +27,29 @@ struct HashingWriter<W: Write> {
     bytes: u64,
 }
 
-type TarBuilder<'a> = tar::Builder<GzEncoder<HashingWriter<&'a mut File>>>;
+type TarBuilder<'a> = tar::Builder<TarSink<GzEncoder<HashingWriter<&'a mut File>>>>;
+
+// Count uncompressed tar bytes, including headers, long names and padding.
+struct TarSink<W> {
+    inner: W,
+    remaining: u64,
+    entries: usize,
+}
+
+impl<W: Write> Write for TarSink<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.remaining {
+            return Err(io::Error::other("tar expansion limit exceeded"));
+        }
+        let written = self.inner.write(buf)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 impl<W: Write> HashingWriter<W> {
     fn finish(self) -> (String, u64) {
@@ -240,8 +262,12 @@ fn stream_tar_gz(
             hasher: Sha256::new(),
             bytes: 0,
         };
-        let encoder = GzEncoder::new(sink, Compression::default());
-        let mut builder = tar::Builder::new(encoder);
+        let mut builder = tar::Builder::new(TarSink {
+            inner: GzEncoder::new(sink, Compression::default()),
+            remaining: MAX_TAR_BYTES,
+            // Binary, init, static.zip, the two directory roots and optional interfaces.
+            entries: 5 + usize::from(interfaces.is_some()),
+        });
         let file = File::open(webserver)?;
         let meta = file.metadata()?;
         let mut header = tar::Header::new_gnu();
@@ -313,7 +339,7 @@ fn stream_tar_gz(
             .finish()
             .map_err(|error| invalid_backup(format!("failed to finish tar: {error}")))?;
         let encoder = match builder.into_inner() {
-            Ok(encoder) => encoder,
+            Ok(sink) => sink.inner,
             Err(error) => {
                 return Err(invalid_backup(format!("failed to finalize tar: {error}")));
             }
@@ -457,6 +483,11 @@ fn append_tree(
                 invalid_backup("archive source contains a non-UTF-8 file name".into())
             })?;
             let rel_path = format!("{rel}/{name}");
+            tar_path_parts(&rel_path)?;
+            builder.get_mut().entries += 1;
+            if builder.get_ref().entries > MAX_TAR_ENTRIES {
+                return Err(invalid_backup("tar entry count limit exceeded".into()));
+            }
             let file_type = entry.file_type().map_err(InstallError::Io)?;
             if file_type.is_symlink() {
                 return Err(invalid_backup(format!("{rel_path} is a symbolic link")));

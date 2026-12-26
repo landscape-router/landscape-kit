@@ -127,7 +127,19 @@ async fn first_install_impl<P: DocsProbe>(
     }
     super::transaction::begin(root, &transaction)?;
     let result: Result<(Release, bool), InstallError> = async {
-        let built = build_release(root, &release).await?;
+        let mut built = build_release(root, &release).await?;
+        if built.frontend.is_none() {
+            let pages = root
+                .canonical
+                .join("releases")
+                .join(release.version.to_string())
+                .join("static");
+            built.frontend = Some(super::input::repository_frontend(
+                &pages,
+                &release,
+                Some((provider.kind(), provider.location())),
+            )?);
+        }
 
         let init_config = build_init_config(root, &release.version, credentials, network)?;
         write_init_config(root, &init_config)?;

@@ -302,6 +302,12 @@ async fn performs_first_install_from_http_repository() {
 
     let state = super::super::state::load_state(&root).unwrap().unwrap();
     assert_eq!(state.active_version, "1.2.3");
+    let frontend = state.frontend.as_ref().unwrap();
+    assert_eq!(
+        frontend.origin,
+        crate::deployment::state::FrontendOrigin::Http
+    );
+    assert_eq!(frontend.location.as_deref(), Some(provider.location()));
     assert_eq!(state.initialization.status, InitStatus::Complete);
     assert!(state.initialization.lock_present);
     assert!(state.initialization.initialized_at.is_some());

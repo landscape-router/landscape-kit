@@ -113,7 +113,10 @@ CLI 提交携带整包 SHA-256 的结构化请求；daemon 领取后在同一已
 
 ### 试跑确认窗口（`--trial`）
 
-已安装实例具备运行中的服务、保护备份和带 `network startup-check` 的服务定义时，可通过 `--trial <DURATION>`（如 `--trial 5m`，范围 1 秒至 24 小时，支持 s、m、h）启用试跑确认窗口：
+已安装实例须具备运行中的服务、保护备份和有效的 `lkit network startup-check` 启动检查。
+systemd 的 `[Service]` 中须有未被清空且不忽略失败的 `ExecStartPre`。OpenRC 和 SysVinit
+脚本须在检查失败时终止启动。满足条件后可通过 `--trial <DURATION>`（如 `--trial 5m`，
+范围 1 秒至 24 小时，支持 s、m、h）启用试跑确认窗口：
 
 1. 目标版本通过健康检查与版本契约校验后不立即提交，而是写入 pending 状态并进入 `awaiting_trial_confirmation`，CLI 返回 `0` 并输出确认命令与截止时间；
 2. 开发者在窗口内实测转发、DNS、Web UI 与管理连通性后执行 `lkit custom confirm`完成提交；
@@ -121,8 +124,10 @@ CLI 提交携带整包 SHA-256 的结构化请求；daemon 领取后在同一已
 
 激活前持久化启动标识。激活、验证阶段跨重启及确认窗口过期时禁止启动候选版本。
 回滚期间仅在旧版本与数据均恢复、`restored-boot-id` 与本次开机匹配时才允许服务启动。
-同版本回滚按完整目录摘要恢复原目录和文件权限。daemon 回滚失败时写入脱敏说明和退出码
-`6`，事务保留为可重试状态。
+同版本回滚按完整目录摘要恢复原目录和文件权限。daemon 回滚失败时在
+`transactions/<id>/rollback-failed.txt` 写入脱敏原因，并在关联操作记录中写入退出码 `6`。
+即使操作记录缺失或不可读，`custom rollback` 也能据此报告原因并返回 `6`。
+daemon 继续重试，回滚成功后删除该文件。
 
 ### 官方对照判定与退出码
 

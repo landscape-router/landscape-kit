@@ -44,19 +44,30 @@ fn verify_backend_identity(
     Ok(())
 }
 
+pub(crate) fn static_provider(
+    repository: Option<&super::plan::RepositoryChoice>,
+    official: bool,
+) -> Result<ReleaseProvider, InstallError> {
+    let spec = match repository {
+        Some(choice) => choice.clone().resolve()?,
+        None if official => crate::daemon_operations::frontend::official_repository(None)?,
+        None => super::config::resolve_default_choice()?.resolve()?,
+    };
+    Ok(super::repository::provider_for(spec.kind, &spec.location)?)
+}
+
 /// 纯静态页面修复:不停止 Landscape、不创建 `.lkb`,也不做任何运行态检查。
 /// 静态文件由运行中的 Landscape 热加载,因此只需备份现有 `static/`、
 /// 原子替换为目标静态内容并提交状态;失败时从备份恢复。
 ///
 /// 意图驱动:配置了激活的自定义前端源且未指定 `--official` 时,重新拉取该前端源
-/// 的 latest/stable 并应用;否则恢复官方页面。官方路径成功后刷新版本目录
+/// 的 latest/stable 并应用;否则恢复所选仓库的页面。仓库路径成功后刷新版本目录
 /// `static.zip` 并更新 state 中的 static archive 身份(可修复恢复/手工替换造成的
 /// 身份漂移)。下载物仍与其解析来源的元数据严格校验,不再以 state 身份为门槛,
 /// 因此 `repair static` 在任何状态下都可用。
 ///
 /// 前端源解析是**宽容**的:config.toml 损坏、缺失或 active 指向不存在的 id 时一律
-/// 按官方修复处理,绝不阻断。repair 是恢复工具,显式 `--repository` 在配置损坏时
-/// 必须仍能绕过配置工作(e2e 契约),且修复官方页面永远安全。
+/// 按所选仓库修复处理。显式 `--repository` 在配置损坏时仍能绕过配置工作。
 pub(crate) async fn repair_static(
     root: &InstallRoot,
     provider: &ReleaseProvider,
@@ -98,9 +109,9 @@ async fn repair_static_inner(
         std::fs::create_dir_all(&tx_dir).map_err(InstallError::Io)?;
         let new_static = tx_dir.join("static");
         let backup_dir = tx_dir.join("static-backup");
-        // 解耦后端官方仓库查询：仅官方路径请求后端 Release；激活自定义前端源时
+        // 解耦后端官方仓库查询：仅发布仓库路径请求后端 Release；激活自定义前端源时
         // 直接拉取该前端源，支持开发版 prerelease 后端与离线/不可达后端仓库。
-        let (official_release, applied_frontend) = control::download(async {
+        let (repository_release, applied_frontend) = control::download(async {
             if let Some(source) = custom_source.as_ref() {
                 let frontend_state = crate::frontend::fetch_from_source(source, &active, &tx_dir)
                     .await
@@ -113,24 +124,14 @@ async fn repair_static_inner(
             } else {
                 let release = provider.release(&active, architecture).await?;
                 pipeline::fetch_static_asset(&release, &tx_dir).await?;
-                let tree_sha256 =
-                    super::repair_snapshot::tree_digest(&tx_dir.join("static")).ok();
-                let frontend_state = FrontendState {
-                    origin: FrontendOrigin::Official,
-                    source_id: None,
-                    location: None,
-                    resolved_tag: None,
-                    asset_sha256: Some(release.assets.static_archive.sha256.clone()),
-                    tree_sha256,
-                    name: None,
-                    version: None,
-                    applied_at: Some(Utc::now()),
-                };
+                let frontend_state = super::input::repository_frontend(
+                    &new_static, &release, Some((provider.kind(), provider.location())),
+                )?;
                 Ok((Some(release), frontend_state))
             }
         })
         .await?;
-        let official_restored = official_release.is_some();
+        let from_repository = repository_release.is_some();
         control::phase(Stage::Preparing)?;
         let workspace = super::transaction::workspace::prepare(root, &transaction)?;
         let staged_static = workspace.join("static-new");
@@ -148,23 +149,26 @@ async fn repair_static_inner(
         control::phase(Stage::Activating)?;
         super::transaction::mark_phase(root, &transaction, Phase::Activating)?;
         activated = true;
-        if official_restored {
+        if from_repository {
             refresh_version_static_zip(root, &state.active_version, &tx_dir.join("static.zip"))?;
         }
-        let replaced = workspace.join("static-replaced");
-        std::fs::rename(&live_static, &replaced)?;
-        crate::frontend::sync_parents(&live_static, &replaced)?;
+        #[cfg(not(feature = "test-support"))]
+        crate::frontend::replace_static_dir(&root.canonical.join("current"), &staged_static)?;
         #[cfg(feature = "test-support")]
-        control::checkpoint("static-removed")?;
-        std::fs::rename(&staged_static, &live_static).map_err(|error| {
-            let _ = std::fs::rename(&replaced, &live_static);
-            InstallError::Io(error)
-        })?;
-        crate::frontend::sync_parents(&staged_static, &live_static)?;
-        #[cfg(feature = "test-support")]
-        control::checkpoint("static-installed")?;
+        {
+            let replaced = workspace.join("static-replaced");
+            std::fs::rename(&live_static, &replaced)?;
+            crate::frontend::sync_parents(&live_static, &replaced)?;
+            control::checkpoint("static-removed")?;
+            std::fs::rename(&staged_static, &live_static).map_err(|error| {
+                let _ = std::fs::rename(&replaced, &live_static);
+                InstallError::Io(error)
+            })?;
+            crate::frontend::sync_parents(&staged_static, &live_static)?;
+            control::checkpoint("static-installed")?;
+        }
         let mut updated = state.clone();
-        if let Some(release) = official_release.as_ref() {
+        if let Some(release) = repository_release.as_ref() {
             updated.assets.static_archive = ArchiveAsset {
                 sha256: release.assets.static_archive.sha256.clone(),
                 size: release.assets.static_archive.size,
@@ -180,7 +184,7 @@ async fn repair_static_inner(
             change.apply()?;
         }
         super::transaction::mark_phase(root, &transaction, Phase::Committed)?;
-        if official_restored && custom_source.is_some() {
+        if from_repository && custom_source.is_some() {
             eprintln!(
                 "repair: {}",
                 crate::tr!(crate::keys::REPAIR_STATIC_OFFICIAL_REAPPLY_NOTE)
@@ -714,12 +718,7 @@ pub(crate) async fn run_assets(
         if let Some(source) = custom_source {
             apply_frontend_remote(&root, &installed, &source, None, None).await?;
         } else {
-            let choice = match &args.repository {
-                Some(choice) => choice.clone(),
-                None => crate::deployment::config::resolve_default_choice()?,
-            };
-            let spec = choice.resolve()?;
-            let provider = crate::release::repository::provider_for(spec.kind, &spec.location)?;
+            let provider = static_provider(args.repository.as_ref(), args.official)?;
             repair_static(&root, &provider, &installed, args.official).await?;
         }
         return Ok(0);
@@ -1548,6 +1547,14 @@ mod tests {
             official_repository(None).unwrap().location,
             DEFAULT_HTTP_MIRROR
         );
+        assert_eq!(
+            static_provider(None, true).unwrap().location(),
+            DEFAULT_HTTP_MIRROR
+        );
+        assert_eq!(
+            static_provider(None, false).unwrap().location(),
+            "third/party"
+        );
         assert!(
             official_repository(Some(&RepositoryChoice::Github("third/party".into()))).is_err()
         );
@@ -1915,7 +1922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn static_repair_official_forces_the_official_pages() {
+    async fn static_repair_official_bypasses_custom_pages_but_records_explicit_http_repository() {
         let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>official</h1>");
         let (_server, root, provider, _guard) = start_repository("official-repair", files);
         activate_version(&root, "1.2.3");
@@ -1941,7 +1948,8 @@ mod tests {
         )
         .unwrap();
 
-        // --official 无条件恢复官方页面并更新身份。
+        let choice = crate::deployment::plan::RepositoryChoice::Http(provider.location().into());
+        let provider = static_provider(Some(&choice), true).unwrap();
         repair_static(&root, &provider, &state, true).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(root.canonical.join("current/static/index.html")).unwrap(),
@@ -1950,6 +1958,9 @@ mod tests {
         let updated = crate::deployment::state::load_state(&root)
             .unwrap()
             .unwrap();
+        let frontend = updated.frontend.unwrap();
+        assert_eq!(frontend.origin, FrontendOrigin::Http);
+        assert_eq!(frontend.location.as_deref(), Some(provider.location()));
         let release = provider
             .release(
                 &semver::Version::new(1, 2, 3),

@@ -3,7 +3,10 @@ use super::support::{
     wait_for_checkpoint,
 };
 use std::{
-    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
     process::{Child, Stdio},
     sync::{
         Arc,
@@ -128,18 +131,62 @@ fn assert_success(output: &std::process::Output) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
-fn alter_asset(h: &InstallHarness, target: &str) -> (std::path::PathBuf, Vec<u8>) {
+fn prepare_asset(h: &InstallHarness, target: &str) -> (std::path::PathBuf, Vec<u8>) {
     let path = h.install_root.join(if target == "static" {
         "current/static/index.html"
     } else {
         "current/landscape-webserver"
     });
     let original = std::fs::read(&path).unwrap();
+    // Binary repair downloads the pinned build even when the running executable
+    // still matches disk. Only the mismatch rejection test replaces that inode.
+    if target == "static" {
+        std::fs::write(&path, b"tampered asset").unwrap();
+    }
+    (path, original)
+}
+
+#[test]
+fn binary_repair_rejects_running_disk_mismatch_before_download() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("repair-mismatch", "healthy", 30_000);
+    assert_success(&h.run());
+    let path = h.install_root.join("current/landscape-webserver");
     let temp = path.with_extension("tampered");
     std::fs::write(&temp, b"tampered asset").unwrap();
     std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::rename(temp, &path).unwrap();
-    (path, original)
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let requests = h.repository.request_paths();
+    let output = h
+        .command()
+        .args([
+            "repair",
+            "binary",
+            "--repository",
+            &h.repository.base_url,
+            "--test-runtime",
+        ])
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let operation = records(&h).pop().unwrap();
+    assert_eq!(operation["status"], "failed");
+    assert!(
+        operation["message"]
+            .as_str()
+            .unwrap()
+            .contains("running backend differs from disk"),
+        "{operation}"
+    );
+    assert!(operation["transaction_id"].is_null());
+    assert_eq!(h.repository.request_paths(), requests);
+    assert_eq!(std::fs::read(path).unwrap(), b"tampered asset");
 }
 
 #[test]
@@ -152,7 +199,8 @@ fn repairs_assets_directly_in_daemon_and_keeps_terminal_results_across_restart()
         let (h, _territory) =
             InstallHarness::new("repair-assets", "healthy", 30_000).with_tmpfs_territory();
         assert_success(&h.run());
-        let (asset, original) = alter_asset(&h, target);
+        let (asset, original) = prepare_asset(&h, target);
+        let old_inode = std::fs::metadata(&asset).unwrap().ino();
         let runtime = h.daemon_runtime();
         let mut config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&runtime).unwrap()).unwrap();
@@ -187,6 +235,7 @@ fn repairs_assets_directly_in_daemon_and_keeps_terminal_results_across_restart()
             .unwrap();
         assert_success(&output);
         assert_eq!(std::fs::read(&asset).unwrap(), original);
+        assert_ne!(std::fs::metadata(&asset).unwrap().ino(), old_inode);
         let operation = records(&h).pop().unwrap();
         assert_eq!(operation["status"], "succeeded");
         assert_eq!(operation["exit_code"], 0);
@@ -231,7 +280,8 @@ fn disconnected_asset_downloads_can_be_cancelled_or_recovered_without_replay() {
         for crash in [false, true] {
             let h = InstallHarness::new("repair-download", "healthy", 30_000);
             assert_success(&h.run());
-            let (asset, _) = alter_asset(&h, target);
+            let (asset, _) = prepare_asset(&h, target);
+            let before = std::fs::read(&asset).unwrap();
             let gate = Gate(Arc::new(AtomicBool::new(false)));
             let suffix = if target == "static" {
                 "static.zip"
@@ -283,7 +333,7 @@ fn disconnected_asset_downloads_can_be_cancelled_or_recovered_without_replay() {
                 );
             }
             wait_until(|| records(&h)[0]["status"] == if crash { "failed" } else { "cancelled" });
-            assert_eq!(std::fs::read(&asset).unwrap(), b"tampered asset");
+            assert_eq!(std::fs::read(&asset).unwrap(), before);
             let result = records(&h)[0].clone();
             if !crash {
                 assert_eq!(result["cancel_cleaned"], true);
@@ -497,7 +547,7 @@ fn static_crash_windows_restore_pages_archive_and_state_together() {
         for archive_present in [false, true] {
             let h = InstallHarness::new("static-crash-window", "healthy", 30_000);
             assert_success(&h.run());
-            let (asset, _) = alter_asset(&h, "static");
+            let (asset, _) = prepare_asset(&h, "static");
             let archive = h.install_root.join("current/static.zip");
             if archive_present {
                 std::fs::write(&archive, b"previous archive").unwrap();
@@ -551,7 +601,8 @@ fn committed_repairs_recover_missing_results_without_replaying_side_effects() {
     for target in ["static", "binary"] {
         let h = InstallHarness::new("repair-commit-window", "healthy", 30_000);
         assert_success(&h.run());
-        let (asset, original) = alter_asset(&h, target);
+        let (asset, original) = prepare_asset(&h, target);
+        let old_inode = std::fs::metadata(&asset).unwrap().ino();
         let runtime = h.daemon_runtime();
         let gate = checkpoint_gate(&h, "before-result");
         let mut daemon = h.spawn_daemon_at_checkpoint(&runtime, "before-result");
@@ -561,6 +612,8 @@ fn committed_repairs_recover_missing_results_without_replaying_side_effects() {
         assert_eq!(operation["status"], "running");
         assert_eq!(transaction(&h, &operation)["phase"], "committed");
         assert_eq!(std::fs::read(&asset).unwrap(), original);
+        let committed_inode = std::fs::metadata(&asset).unwrap().ino();
+        assert_ne!(committed_inode, old_inode);
         let state = std::fs::read(h.state_path()).unwrap();
         let service_log = service_mutations(&h);
         let requests = h.repository.request_paths();
@@ -579,6 +632,7 @@ fn committed_repairs_recover_missing_results_without_replaying_side_effects() {
         std::thread::sleep(Duration::from_secs(3));
         assert_eq!(records(&h), vec![result]);
         assert_eq!(std::fs::read(&asset).unwrap(), original);
+        assert_eq!(std::fs::metadata(&asset).unwrap().ino(), committed_inode);
         assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
         assert_eq!(h.repository.request_paths(), requests);
         assert_eq!(service_mutations(&h), service_log);
@@ -625,7 +679,7 @@ fn failed_static_rollback_blocks_mutations_and_resumes_after_filesystem_repair()
     let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let h = InstallHarness::new("repair-rollback-fault", "healthy", 30_000);
     assert_success(&h.run());
-    let (asset, _) = alter_asset(&h, "static");
+    let (asset, _) = prepare_asset(&h, "static");
     let old_state = std::fs::read(h.state_path()).unwrap();
     let archive = h.install_root.join("current/static.zip");
     let old_archive = std::fs::read(&archive).unwrap();
@@ -675,7 +729,8 @@ fn failed_cancellation_cleanup_survives_restart_and_resumes_without_download() {
     for target in ["static", "binary"] {
         let h = InstallHarness::new("repair-cancel-fault", "healthy", 30_000);
         assert_success(&h.run());
-        let (asset, _) = alter_asset(&h, target);
+        let (asset, _) = prepare_asset(&h, target);
+        let before = std::fs::read(&asset).unwrap();
         let old_state = std::fs::read(h.state_path()).unwrap();
         let service_log = service_mutations(&h);
         let gate = Gate(Arc::new(AtomicBool::new(false)));
@@ -731,7 +786,7 @@ fn failed_cancellation_cleanup_survives_restart_and_resumes_without_download() {
         assert_eq!(transaction(&h, &result)["phase"], "failed");
         assert!(!dir.exists());
         assert_eq!(server.request_paths(), requests);
-        assert_eq!(std::fs::read(asset).unwrap(), b"tampered asset");
+        assert_eq!(std::fs::read(asset).unwrap(), before);
         assert_eq!(std::fs::read(h.state_path()).unwrap(), old_state);
         assert_eq!(service_mutations(&h), service_log);
     }

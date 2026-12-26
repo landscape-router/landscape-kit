@@ -172,14 +172,17 @@ fn checked_zip(
     let mut tail = vec![0u8; tail_len];
     file.read_exact(&mut tail).map_err(RepositoryError::Io)?;
 
-    // 从末尾向前寻找合法的 EOCD（comment_len 与文件尾精确对齐）。
+    // zip can retry an earlier EOCD even when its comment ends before EOF.
     let mut eocd_rel = None;
     for pos in (0..=tail_len - 22).rev() {
         if tail[pos..pos + 4] == EOCD_SIG {
             let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
-            if pos + 22 + comment_len == tail_len {
+            let end = pos + 22 + comment_len;
+            if end <= tail_len && eocd_rel.is_some() {
+                return Err(invalid("multiple ZIP end-of-central-directory records"));
+            }
+            if end == tail_len {
                 eocd_rel = Some(pos);
-                break;
             }
         }
     }
@@ -217,8 +220,14 @@ fn checked_zip(
             .map_err(RepositoryError::Io)?;
         let mut z64 = [0; 56];
         file.read_exact(&mut z64).map_err(RepositoryError::Io)?;
+        let record_size = u64_at(&z64, 4);
+        if record_size > 64 * 1024 {
+            return Err(invalid(
+                "ZIP64 end-of-central-directory record is too large",
+            ));
+        }
         if z64[..4] != ZIP64_EOCD_SIG
-            || u64_at(&z64, 4) != eocd_abs - 20 - cd_end - 12
+            || record_size != eocd_abs - 20 - cd_end - 12
             || z64[16..24] != [0; 8]
             || u64_at(&z64, 24) != u64_at(&z64, 32)
             || (total_entries != 0xffff && total_entries != u64_at(&z64, 32))
@@ -394,7 +403,7 @@ fn classify_frontend_zip_layout(
     let mut all_under_static = true;
     let mut has_root_index = false;
     let mut has_static_index = false;
-    let mut saw_any_non_empty = false;
+    let mut max_depth = 0;
 
     for index in 0..zip.len() {
         let entry = zip
@@ -409,12 +418,6 @@ fn classify_frontend_zip_layout(
             version: version.clone(),
             reason: format!("entry {name} has an unsafe path: {reason}"),
         })?;
-        if parts.len() > MAX_ZIP_DEPTH {
-            return Err(RepositoryError::Extract {
-                version: version.clone(),
-                reason: format!("entry {name} exceeds the {MAX_ZIP_DEPTH} path depth limit"),
-            });
-        }
         if parts.is_empty() {
             return Err(RepositoryError::Extract {
                 version: version.clone(),
@@ -427,7 +430,7 @@ fn classify_frontend_zip_layout(
                 reason: "source repository marker".into(),
             });
         }
-        saw_any_non_empty = true;
+        max_depth = max_depth.max(parts.len());
         if parts[0] != "static" {
             all_under_static = false;
         }
@@ -440,7 +443,14 @@ fn classify_frontend_zip_layout(
         }
     }
 
-    if !saw_any_non_empty {
+    // Backups wrap flat frontends in static/. Count the path we actually extract.
+    if max_depth > MAX_ZIP_DEPTH + usize::from(all_under_static && has_static_index) {
+        return Err(RepositoryError::Extract {
+            version: version.clone(),
+            reason: format!("frontend exceeds the {MAX_ZIP_DEPTH} path depth limit"),
+        });
+    }
+    if max_depth == 0 {
         return Err(RepositoryError::Extract {
             version: version.clone(),
             reason: "frontend archive is empty".into(),
@@ -1522,6 +1532,38 @@ mod tests {
     }
 
     #[test]
+    fn rejects_multiple_eocd_candidates_and_oversized_zip64_records() {
+        let work = crate::package::Work::new().unwrap();
+        let path = work.0.join("archive.zip");
+        let check = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            checked_zip(std::fs::File::open(&path).unwrap(), &Version::new(1, 0, 0))
+                .unwrap_err()
+                .to_string()
+        };
+        let mut first = make_zip(&[("static/index.html", b"ok")]);
+        let mut second = [0u8; 22];
+        second[..4].copy_from_slice(b"PK\x05\x06");
+        second[16..20].copy_from_slice(&(first.len() as u32).to_le_bytes());
+        for len in [0u16, 22] {
+            let offset = first.len() - 2;
+            first[offset..].copy_from_slice(&len.to_le_bytes());
+            assert!(check(&[first.as_slice(), &second].concat()).contains("multiple ZIP"));
+        }
+
+        let size = 64 * 1024 + 1u64;
+        let mut zip64 = vec![0u8; size as usize + 12];
+        zip64[..4].copy_from_slice(b"PK\x06\x06");
+        zip64[4..12].copy_from_slice(&size.to_le_bytes());
+        zip64.extend_from_slice(b"PK\x06\x07");
+        zip64.extend_from_slice(&[0; 12]);
+        zip64.extend_from_slice(&1u32.to_le_bytes());
+        second[16..20].fill(0xff);
+        zip64.extend_from_slice(&second);
+        assert!(check(&zip64).contains("ZIP64 end-of-central-directory record is too large"));
+    }
+
+    #[test]
     fn rejects_inconsistent_eocd_counts_and_extents() {
         let temp = unique_temp_dir("bad-eocd");
         let archive = temp.join("static.zip");
@@ -1632,6 +1674,18 @@ mod tests {
         assert_eq!(
             std::fs::read(flat_out.join("static/assets/logo.svg")).unwrap(),
             b"<svg/>"
+        );
+
+        // In a flat layout, a static/ asset directory still counts toward the limit.
+        let deep = format!("static/{}app.js", "a/".repeat(63));
+        let bytes = make_zip(&[("index.html", b"ok"), (&deep, b"deep")]);
+        std::fs::write(&flat_zip, bytes).unwrap();
+        assert!(
+            frontend_zip(
+                std::fs::File::open(&flat_zip).unwrap(),
+                &Version::new(1, 0, 0)
+            )
+            .is_err()
         );
 
         // 双入口（同时含 index.html 与 static/index.html）拒绝

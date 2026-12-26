@@ -394,8 +394,8 @@ async fn recovery_cycle(runtime: &InstallRuntime) {
     }
     let health = match runtime.health_options() {
         Ok(health) => health,
-        Err(_) => {
-            record_recovery_failure(&unfinished);
+        Err(error) => {
+            record_recovery_result(&unfinished, Some(&error));
             return;
         }
     };
@@ -407,13 +407,16 @@ async fn recovery_cycle(runtime: &InstallRuntime) {
     )
     .await
     {
-        Ok(()) => println!(
-            "lkit daemon: recovered interrupted {} transaction {}",
-            unfinished.operation.key(),
-            unfinished.transaction_id
-        ),
+        Ok(()) => {
+            record_recovery_result(&unfinished, None);
+            println!(
+                "lkit daemon: recovered interrupted {} transaction {}",
+                unfinished.operation.key(),
+                unfinished.transaction_id
+            );
+        }
         Err(error) => {
-            record_recovery_failure(&unfinished);
+            record_recovery_result(&unfinished, Some(&error));
             eprintln!(
                 "lkit daemon: recovering interrupted {} transaction {} failed: {error}",
                 unfinished.operation.key(),
@@ -424,15 +427,22 @@ async fn recovery_cycle(runtime: &InstallRuntime) {
     drop(lock);
 }
 
-fn record_recovery_failure(tx: &transaction::TransactionFile) {
-    if tx.schema_version == 15
-        && matches!(
+fn record_recovery_result(tx: &transaction::TransactionFile, failure: Option<&InstallError>) {
+    if tx.schema_version != 15
+        || !matches!(
             tx.phase,
             transaction::Phase::AwaitingTrialConfirmation
                 | transaction::Phase::RollingBack
                 | transaction::Phase::Activating
                 | transaction::Phase::Verifying
         )
+    {
+        return;
+    }
+    if let Err(err) = crate::workflows::trial::set_rollback_failure(tx, failure) {
+        eprintln!("lkit daemon: could not update trial rollback evidence: {err}");
+    }
+    if failure.is_some()
         && let Err(err) = crate::daemon_operations::record_trial_rollback_failure(tx)
     {
         eprintln!("lkit daemon: could not record trial rollback failure: {err}");
