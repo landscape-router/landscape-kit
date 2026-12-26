@@ -38,7 +38,7 @@ CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负
 写入并同步到磁盘，可以跨主机启动保留。记录只包含受支持的操作类型、安装根、状态、事务关联和结果说明，
 repair 操作记录写入 schema v2，switch 写入 v3，restore 写入 v4，uninstall 写入 v5，网络确认／手工回滚写入 v6，reinit 写入 v7，install 写入 v8，migrate 写入 v9；不保存密码、环境变量或任意命令行。操作类型分别为 `repair_service`、
 `repair_static`、`repair_binary`、`switch`、`restore`、`uninstall`、`network_confirm`、`network_rollback`、`reinit`、`install`、`migrate`，请求载荷按类型校验；未知类型、字段或不支持的
-协议版本在入队前拒绝。切换检查 `switch-v2.pid`，迁移和资产修复分别要求 `migrate-v2.pid`
+协议版本在入队前拒绝。切换按请求检查 `switch-v2.pid` 或 `switch-v3.pid`，迁移和资产修复分别要求 `migrate-v2.pid`
 和 `asset-repair-v3.pid`（静态修复）或 `asset-repair-v4.pid`（后端修复）与运行中的 daemon PID 匹配。正常退出时删除全部能力标记。
 切换请求中的 `accept_custom_backend`、`no_probe`、`official_frontend` 和迁移请求中的
 `no_probe` 缺省为 `false`，只有值为 `true` 时才写入，保证旧版 CLI 能继续读取已提交的请求。
@@ -170,7 +170,8 @@ CLI 与真实 daemon 的交互、前端断开、强杀 daemon、重启和结果�
 
 ## switch 请求与执行上下文
 
-`switch` 使用操作 schema v3 和 `switch-v2.pid` 能力标记。参数为目标版本（精确 stable
+`switch` 使用操作 schema v3。普通请求检查 `switch-v2.pid`，带 `approval` 的请求检查
+`switch-v3.pid`。参数为目标版本（精确 stable
 版本或 `latest`）、仓库选择、`accept_service_change`、`allow_no_backup`，并绑定提交时
 的活动版本与安装状态摘要。已解析目标版本独立持久化；事务关联必须匹配安装根、原版本
 和解析出的目标版本。CLI／TUI 只提交和观察，daemon 直接调用切换工作流。
@@ -179,11 +180,13 @@ CLI 与真实 daemon 的交互、前端断开、强杀 daemon、重启和结果�
 下载取消完成清理后才报告 cancelled；进入 preparing 后不接受取消。旧安装状态、服务
 定义和服务状态在停服务前保存，三个后端共用恢复规则。同版本校验成功可无切换事务；
 已提交事务只补写操作结果，恢复失败保留阻断状态，不启动后续修改请求。
-`update` 复用该操作类型、schema 与能力标记，提交的目标必须是前端已确认的精确 stable
-版本；来源固定为确认时解析出的 provider kind 与 location，原活动版本和状态摘要也
-来自该确认上下文。daemon 重新校验现场，可重新获取精确版本元数据，但不得重新查询
-latest 或读取默认来源来改写请求。前端只读解析和等待确认不持有安装锁、不创建操作；
-拒绝确认、同版本与降级均不入队。协议不接受任意命令行、环境或终端句柄。
+交互 switch 和 update 提交已确认的精确 stable 版本、具体来源与 `approval`。批准信息包含
+当前落盘后端摘要、目标架构和资产摘要及大小、解压摘要（如可用）、前端配置指纹及第三方
+前端包摘要或仓库页面选择。记录通过资产摘要绑定内容，资产下载地址及其 URL 凭据不写入请求。
+daemon 在安装锁内重新读取精确版本元数据，并核对现场与实际暂存资产。预览仅在真实升级
+将使用第三方前端时临时读取该前端包，不创建事务。非交互 `switch --version latest` 与
+旧客户端的普通请求仍由 daemon 解析。新版 CLI 在缺少所需能力时拒绝入队并给出
+升级提示。旧 CLI 无法读取带 `approval` 的操作记录，查看这类记录请用新版 CLI。协议不接受任意命令行、环境或终端句柄。
 详见 [`lkit switch`](../commands/switch.md) 与 [`lkit update`](../commands/update.md)。
 
 ## 备份恢复操作

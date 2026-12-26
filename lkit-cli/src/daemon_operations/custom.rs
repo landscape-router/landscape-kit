@@ -46,6 +46,7 @@ pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
             || a.trial.is_some_and(|s| !(1..=86400).contains(&s))
             || (a.trial.is_some() || a.allow_same_version) && s.allow_no_backup
             || s.target != a.version
+            || s.approval.is_some()
             || !lkit_repository::is_valid_sha256(&s.state_identity)
             || a.admin_user.is_some()
             || a.network.is_some()
@@ -213,6 +214,7 @@ mod tests {
         record.custom.as_mut().unwrap().admin_user = None;
         record.switch = Some(SwitchRequest {
             official_frontend: false,
+            approval: None,
             from_version: "1.0.0".into(),
             state_identity: "0".repeat(64),
             target: p.manifest.version,

@@ -399,6 +399,7 @@ fn queued_switch(f: &Fixture, target: &str) -> Record {
         None,
         Some(SwitchRequest {
             official_frontend: false,
+            approval: None,
             from_version: "1.0.0".into(),
             state_identity: "a".repeat(64),
             target: target.into(),
@@ -1229,11 +1230,17 @@ fn default_switch_and_migrate_requests_round_trip_without_new_boolean_keys() {
     let f = Fixture::new();
     let switch = queued_switch(&f, "latest").switch.unwrap();
     let json = serde_json::to_value(switch).unwrap();
-    for key in ["accept_custom_backend", "no_probe", "official_frontend"] {
+    for key in [
+        "accept_custom_backend",
+        "no_probe",
+        "official_frontend",
+        "approval",
+    ] {
         assert!(json.get(key).is_none());
     }
     let decoded: SwitchRequest = serde_json::from_value(json).unwrap();
     assert!(!decoded.accept_custom_backend && !decoded.no_probe && !decoded.official_frontend);
+    assert_eq!(switch_capability(&decoded), SWITCH_CAPABILITY);
 
     let json = serde_json::to_value(migration_request()).unwrap();
     assert!(json.get("no_probe").is_none());
@@ -1242,6 +1249,28 @@ fn default_switch_and_migrate_requests_round_trip_without_new_boolean_keys() {
             .unwrap()
             .no_probe
     );
+}
+
+#[test]
+fn planned_switch_uses_a_new_capability_and_requires_an_exact_upgrade() {
+    let f = Fixture::new();
+    let mut request = queued_switch(&f, "latest").switch.unwrap();
+    request.repository = Some(crate::deployment::plan::RepositoryChoice::Http(
+        "https://example.invalid/".into(),
+    ));
+    request.approval = Some(crate::workflows::switch::approval::test_approval());
+    assert_eq!(switch_capability(&request), SWITCH_APPROVAL_CAPABILITY);
+    assert!(validate_switch(&request).is_err());
+    request.target = request.from_version.clone();
+    assert!(validate_switch(&request).is_err());
+    request.target = "100.0.0".into();
+    validate_switch(&request).unwrap();
+    request.official_frontend = true;
+    assert!(validate_switch(&request).is_err());
+    request.approval.as_mut().unwrap().frontend_sha256 = None;
+    assert!(validate_switch(&request).is_err());
+    request.official_frontend = false;
+    validate_switch(&request).unwrap();
 }
 
 #[test]

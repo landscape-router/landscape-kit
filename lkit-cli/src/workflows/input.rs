@@ -63,6 +63,17 @@ pub(super) fn repository_frontend(
     })
 }
 
+pub(super) fn staged_release(tx: &TransactionFile) -> Result<std::path::PathBuf, InstallError> {
+    let release = tx
+        .target_release
+        .as_deref()
+        .ok_or_else(|| invalid("missing target release"))?;
+    Ok(layout::territory_transactions_dir()
+        .join(&tx.transaction_id)
+        .join("target")
+        .join(release))
+}
+
 impl ReleaseInput {
     pub fn custom(record: &crate::daemon_operations::Record) -> Result<Self, InstallError> {
         let package = crate::daemon_operations::custom::take(record)?;
@@ -91,34 +102,59 @@ impl ReleaseInput {
         native: bool,
         provider: Option<(ProviderKind, &str)>,
     ) -> Result<Prepared, InstallError> {
-        let target = layout::territory_transactions_dir()
-            .join(&tx.transaction_id)
-            .join("target")
-            .join(
-                tx.target_release
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing target release"))?,
-            );
+        self.stage_with_approval(root, tx, native, provider, None)
+            .await
+    }
+
+    pub(super) async fn stage_with_approval(
+        &self,
+        root: &InstallRoot,
+        tx: &TransactionFile,
+        native: bool,
+        provider: Option<(ProviderKind, &str)>,
+        approval: Option<&super::switch::approval::RepositoryApproval>,
+    ) -> Result<Prepared, InstallError> {
+        let target = staged_release(tx)?;
         match self {
             Self::Backup(b) => b.stage(&target),
             Self::Repository(release, official) => {
-                let mut built = if native {
-                    super::operation_control::download(super::switch::build_staged(
-                        root, tx, release, *official,
-                    ))
-                    .await?
+                let (mut built, dir) = if native {
+                    let source = approval
+                        .map(|plan| plan.pinned_frontend())
+                        .transpose()?
+                        .flatten();
+                    let built = super::operation_control::download(async {
+                        let mut built = super::switch::build_staged(
+                            root,
+                            tx,
+                            release,
+                            *official || approval.is_some(),
+                        )
+                        .await?;
+                        if let Some(source) = source {
+                            built.frontend = Some(
+                                crate::frontend::apply_frontend_source(
+                                    &source,
+                                    &release.version,
+                                    &target,
+                                )
+                                .await?,
+                            );
+                        }
+                        Ok(built)
+                    })
+                    .await?;
+                    (built, target)
                 } else {
-                    super::artifacts::build_release(root, release).await?
+                    (
+                        super::artifacts::build_release(root, release).await?,
+                        root.canonical
+                            .join("releases")
+                            .join(release.version.to_string()),
+                    )
                 };
                 let a = &release.assets.static_archive;
                 if built.frontend.is_none() {
-                    let dir = if native {
-                        target
-                    } else {
-                        root.canonical
-                            .join("releases")
-                            .join(release.version.to_string())
-                    };
                     built.frontend =
                         Some(repository_frontend(&dir.join("static"), release, provider)?);
                 }

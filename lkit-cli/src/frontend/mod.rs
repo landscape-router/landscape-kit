@@ -50,6 +50,20 @@ pub(crate) async fn apply_frontend(
     backend_version: &Version,
     target: &Path,
 ) -> Result<Option<FrontendState>, InstallError> {
+    parent_dir(target)?;
+    let Some(source) = config::resolve_active_frontend()? else {
+        return Ok(None);
+    };
+    apply_frontend_source(&source, backend_version, target)
+        .await
+        .map(Some)
+}
+
+pub(crate) async fn apply_frontend_source(
+    source: &FrontendSource,
+    backend_version: &Version,
+    target: &Path,
+) -> Result<FrontendState, InstallError> {
     // 工作目录放在 target 同级（与 `.install-<version>-*.tmp` 同区），不依赖地盘。
     let parent = parent_dir(target).map_err(InstallError::Io)?;
     let work = parent.join(format!(
@@ -59,11 +73,9 @@ pub(crate) async fn apply_frontend(
     ));
     std::fs::create_dir(&work).map_err(InstallError::Io)?;
     let _cleanup = DirCleanup(work.clone());
-    let Some(frontend_state) = fetch_active_frontend(backend_version, &work).await? else {
-        return Ok(None);
-    };
+    let frontend_state = fetch_from_source(source, backend_version, &work).await?;
     replace_static_dir(target, &work.join(STATIC_DIR))?;
-    Ok(Some(frontend_state))
+    Ok(frontend_state)
 }
 
 /// 当未配置自定义前端且复用了既有版本目录时，从已校验的官方 `target/static.zip`

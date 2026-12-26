@@ -38,7 +38,9 @@ commands::lkit_self::upgrade_tests
 network::discovery::tests
 network::recovery::tests
 commands::update::tests
+commands::custom::tests::parses_trial_decisions_and_rejects_unprotected_swaps
 console::tests::update
+console::tests::snapshots::snapshot_update_confirm_en
 interaction::presentation::operation::tests
 console::tests::backup
 console::tests::ops
@@ -66,8 +68,10 @@ commands::uninstall::tests
 workflows::restore::native::tests
 workflows::restore::confirmation::tests
 interaction::presentation::screens::restore::tests
+workflows::input::tests
 workflows::switch::tests
 workflows::switch::publication::tests
+workflows::switch::approval::tests
 workflows::trial::tests
 workflows::status::tests
 console::tests::app::trial_screen_shows_both_builds_and_requires_an_explicit_unexpired_choice

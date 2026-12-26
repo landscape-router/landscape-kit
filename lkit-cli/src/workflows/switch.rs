@@ -16,6 +16,7 @@ use crate::daemon_operations::Stage;
 use crate::deployment::layout;
 use crate::deployment::transaction::Protocol;
 
+pub(crate) mod approval;
 mod publication;
 pub(crate) use publication::{publish_staged, rollback_staged};
 
@@ -90,17 +91,19 @@ pub(crate) async fn switch_version<P: DocsProbe>(
         args,
         manager,
         options,
+        None,
     )
     .await
 }
 
-pub(crate) async fn switch_input<P: DocsProbe>(
+async fn switch_input<P: DocsProbe>(
     root: &InstallRoot,
     state: &InstallState,
     input: ReleaseInput,
     args: &SwitchArgs,
     manager: &dyn ServiceManager,
     options: &SwitchOptions<'_, P>,
+    approval: Option<&approval::RepositoryApproval>,
 ) -> Result<SwitchOutcome, InstallError> {
     let version = input.version()?;
     let from_version =
@@ -137,6 +140,9 @@ pub(crate) async fn switch_input<P: DocsProbe>(
     let architecture = architecture_from_state(state);
     check_initialization(root, state)?;
     let inspection = crate::deployment::legality::inspect_backend(root, state)?;
+    if let Some(approval) = approval {
+        approval.check_current(&inspection.disk_sha256)?;
+    }
     let probe_allowed = crate::deployment::legality::probe_enabled(args.no_probe);
     let (backend_status, _) = crate::deployment::legality::evaluate_with_probe(
         &inspection,
@@ -205,8 +211,9 @@ pub(crate) async fn switch_input<P: DocsProbe>(
             .provider_identity
             .as_ref()
             .map(|(kind, location)| (*kind, location.as_str()));
-        let prepared = input.stage(root, &transaction, native, provider).await?;
-        let built = prepared.built;
+        let prepared = input
+            .stage_with_approval(root, &transaction, native, provider, approval)
+            .await?;
         if same {
             super::trial::save_original(root, &transaction)?;
         }
@@ -271,6 +278,12 @@ pub(crate) async fn switch_input<P: DocsProbe>(
                 &layout::territory_transactions_dir().join(&transaction.transaction_id),
             )?;
         }
+        if let Some(approval) = approval {
+            approval.check_staged(&super::input::staged_release(&transaction)?, &prepared)?;
+            let current = crate::deployment::legality::inspect_backend(root, state)?;
+            approval.check_current(&current.disk_sha256)?;
+            approval.pinned_frontend()?;
+        }
         if service_stopped {
             require_still_stopped(
                 manager,
@@ -314,10 +327,7 @@ pub(crate) async fn switch_input<P: DocsProbe>(
             control::checkpoint("switch-before-publish")?;
             if same {
                 let workspace = super::transaction::workspace::directory(root, &transaction)?;
-                let source = layout::territory_transactions_dir()
-                    .join(&transaction.transaction_id)
-                    .join("target")
-                    .join(transaction.target_release.as_ref().unwrap());
+                let source = super::input::staged_release(&transaction)?;
                 super::rollback::rebuild_release_from_backup(
                     root,
                     &workspace,
@@ -361,6 +371,7 @@ pub(crate) async fn switch_input<P: DocsProbe>(
             health::wait_for_startup(&options).await?;
             health::observe_stable(&options).await?;
         }
+        let built = prepared.built;
         let mut new_state = build_switched_state(
             root,
             &version,
@@ -913,6 +924,9 @@ pub(crate) async fn run_operation(
     }
     check_initialization(&root, &installed)?;
     let inspection = crate::deployment::legality::inspect_backend(&root, &installed)?;
+    if let Some(approval) = &args.approval {
+        approval.check_current(&inspection.disk_sha256)?;
+    }
     let authorized_drift = inspection.status == crate::deployment::legality::BackendStatus::Drifted
         && record
             .custom
@@ -956,14 +970,6 @@ pub(crate) async fn run_operation(
                 InstallError::CorruptedState(format!("invalid active version: {error}"))
             })?;
         let architecture = architecture_from_state(&installed);
-        let probe_allowed = crate::deployment::legality::probe_enabled(args.no_probe);
-        let (backend_status, _) = crate::deployment::legality::evaluate_with_probe(
-            &inspection,
-            &current_version,
-            architecture,
-            probe_allowed,
-        )
-        .await;
         let choice = match &args.repository {
             Some(choice) => choice.clone(),
             None => super::config::resolve_default_choice()?,
@@ -977,14 +983,29 @@ pub(crate) async fn run_operation(
                 .ok_or(InstallError::NoStableVersion)?,
             TargetVersion::Version(version) => provider.release(&version, architecture).await?,
         };
+        if let Some(approval) = &args.approval {
+            if release.version.to_string() != args.target {
+                return Err(InstallError::UserRefused(
+                    "Repository returned a different version. Preview and confirm the upgrade again.".into(),
+                ));
+            }
+            approval.check_release(installed.assets.webserver.architecture, &release)?;
+        }
         control::resolved_version(&release.version.to_string())?;
-        authorize_repository_switch(
-            backend_status,
-            &current_version,
-            &release.version,
-            args.accept_custom_backend,
-        )?;
-        if release.version == current_version {
+        if release.version <= current_version {
+            let (backend_status, _) = crate::deployment::legality::evaluate_with_probe(
+                &inspection,
+                &current_version,
+                architecture,
+                crate::deployment::legality::probe_enabled(args.no_probe),
+            )
+            .await;
+            authorize_repository_switch(
+                backend_status,
+                &current_version,
+                &release.version,
+                args.accept_custom_backend,
+            )?;
             crate::commands::existing::same_version_install(
                 args.accept_service_change,
                 false,
@@ -1030,6 +1051,7 @@ pub(crate) async fn run_operation(
         },
         manager,
         &options,
+        args.approval.as_ref(),
     )
     .await?
     {

@@ -29,8 +29,8 @@ landscape 根从 `install-state.json` 发现，命令不接收 `--install-dir`�
 
 未指定 `--repository` 时按 显式 CLI > `config.toml` > 官方 GitHub 的优先级解析来源
 （文件缺失时官方 GitHub，损坏时报错阻断，见[配置文件](../deployment/config.md)）。
-显式指定其他仓库即表示本次切换使用该来源，不再进行第二次确认。切换成功、失败或回滚
-都不会写入或修改 `config.toml`。
+显式指定的仓库用于本次切换，不单独询问是否更换来源。切换成功、失败或回滚均保留
+`config.toml` 原样。
 
 初始化完成后，switch 不读取、比较或改写现场保留的
 `data/landscape_init.toml`。该文件内容变化或删除不需要接受参数；初始化锁缺失仍属于
@@ -45,13 +45,13 @@ landscape 根从 `install-state.json` 发现，命令不接收 `--install-dir`�
   未传 `--no-probe`），升级前按需只读探测官方信任根摘要清单；磁盘哈希一致则直接按
   官方放行；
 - 确认为非官方（`custom`、`custom (unverified)` 或 `drifted`）时默认拒绝（退出码
-  `1`，不创建事务、不下载资产）；交互模式须追加后端替换确认并输入完整 `yes`，
+  `1`，不创建事务、不下载后端）；交互模式须追加后端替换确认并输入完整 `yes`，
   非交互与 daemon 结构化提交必须显式携带 `--accept-custom-backend`；
 - 授权替换漂移后端时，仅放行受管服务的主进程，要求执行路径与参数属于本安装，且摘要匹配旧状态锚点或本次磁盘检查结果；
 - 处于 `drifted` 且运行进程身份与磁盘二进制不一致时，拒绝静默生成混合自动保护备份；
 - 升级成功后目标资产来自受信任官方主线时提交为 `official`（门槛只生效一次）；来自
   自定义第三方仓库的升级提交为 `custom (unverified)`；
-- 若机器激活了第三方前端且目标后端版本超出其 `frontend.json` 声明的兼容范围，输出
+- 若本次将应用的第三方前端的 `frontend.json` 声明与目标后端版本不兼容，输出
   明确兼容告警；
 - 同版本 `switch --version <CURRENT>` 要求核验为 `official`，`--accept-custom-backend` 仅授权升级。其他状态
   直接拒绝（提示使用 `lkit repair binary` 或 `lkit custom --allow-same-version`）。
@@ -78,7 +78,9 @@ with --allow-no-backup to switch without a configuration snapshot
 ## 交互式升级
 
 希望交互选择读取渠道、解析最新或指定 stable 版本并在执行前确认时，使用
-[`lkit update`](update.md)。update 在前端固定并确认精确版本、具体来源与安装现场，随后提交同一 switch 操作，
+[`lkit update`](update.md)。交互 switch 和 update 共用升级预览，由用户确认精确版本、具体来源、
+构建身份与本次前端。仅在目标更高且选用第三方前端时临时读取该前端包检查兼容性。
+无法预览时，用户可取消或明确选择本次使用仓库自带页面。确认后提交同一 switch 操作，
 复用本命令的完整流水线；执行时不重新解析 latest。
 
 ## 进度、取消与恢复

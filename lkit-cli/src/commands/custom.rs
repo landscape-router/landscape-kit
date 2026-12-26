@@ -155,6 +155,7 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
         }
         let switch = SwitchRequest {
             official_frontend: false,
+            approval: None,
             state_identity: installation_identity(&state)?,
             from_version: state.active_version,
             target: m.version.clone(),

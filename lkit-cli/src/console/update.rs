@@ -40,30 +40,11 @@ fn resolve_update_from_console(
         )
         .build()
         .map_err(|error| format!("build update resolve runtime: {error}"))?;
-    let mut resolved = runtime
-        .block_on(resolve_update_target(&state, repository, &target))
-        .map_err(|e| e.to_string())?;
-    let inspection =
-        crate::deployment::legality::inspect_backend(&root, &state).map_err(|e| e.to_string())?;
-    let (status, _) = runtime.block_on(crate::deployment::legality::evaluate_with_probe(
-        &inspection,
-        &resolved.current,
-        crate::workflows::install::architecture_from_state(&state),
-        crate::deployment::legality::probe_enabled(false),
-    ));
-    if !status.is_official() {
-        resolved.backend_warning = Some(format!(
-            "Enter replaces the {} backend with {}.",
-            status.label(),
-            resolved.target
-        ));
-    }
-    resolved.frontend_warning = crate::frontend::compatibility_warning(
-        "active",
-        &root.canonical.join("current/static"),
-        &resolved.target,
-    );
-    Ok(resolved)
+    runtime
+        .block_on(resolve_update_target(
+            &root, &state, repository, &target, false,
+        ))
+        .map_err(|e| e.to_string())
 }
 /// Update 面板的仓库来源选择,选项顺序与命令模式 `lkit update` 的渠道列表一致。
 /// Current 只在 `config.toml` 存在且有效时提供。
@@ -405,11 +386,14 @@ impl ConsoleApp {
     pub(crate) fn handle_update_key(&mut self, key: KeyEvent) -> Option<Option<ConsoleAction>> {
         if let Some(r) = &mut self.update.confirming {
             match key.code {
-                KeyCode::Char('f' | 'F') if r.frontend_warning.is_some() => {
+                KeyCode::Char('f' | 'F') if r.frontend_warning().is_some() => {
                     r.official_frontend = !r.official_frontend;
                     return Some(None);
                 }
                 KeyCode::Enter => {
+                    if r.needs_frontend_choice() {
+                        return Some(None);
+                    }
                     let action = self.update_action();
                     self.update.confirming = None;
                     return Some(Some(action));
@@ -606,7 +590,7 @@ impl ConsoleApp {
             accept_service_change: false,
             allow_no_backup: false,
             console_confirmed: true,
-            confirmed,
+            confirmed: confirmed.map(Box::new),
             #[cfg(feature = "test-support")]
             test_runtime: crate::console::test_runtime_path(),
         });
@@ -726,8 +710,62 @@ pub(crate) fn render_update_confirmation(frame: &mut Frame<'_>, app: &mut Consol
     };
     let screen = frame.area();
     let width = 76.min(screen.width.saturating_sub(2));
-    let warnings = resolved.backend_warning.is_some() || resolved.frontend_warning.is_some();
-    let height = (if warnings { 15 } else { 8 }).min(screen.height.saturating_sub(2));
+    let wrap = |text: &str| super::render::capped_wrap(text, width.saturating_sub(2));
+    let mut lines = Vec::new();
+    let plan = crate::tr!(
+        crate::keys::CONSOLE_UPDATE_CONFIRM_PLAN,
+        current = resolved.current,
+        target = resolved.target
+    );
+    for field in [
+        Some(plan),
+        Some(resolved.repository_location().to_string()),
+        resolved.backend_asset_summary(),
+        Some(format!("Frontend · {}", resolved.frontend_name())),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        lines.extend(wrap(&field).into_iter().map(Line::raw));
+    }
+    let note_position = lines.len();
+    let frontend_warning = resolved.frontend_warning();
+    for warning in [resolved.backend_warning.as_deref(), frontend_warning]
+        .into_iter()
+        .flatten()
+    {
+        lines.extend(
+            wrap(warning)
+                .into_iter()
+                .map(|row| Line::styled(row, Style::default().fg(Color::Yellow))),
+        );
+    }
+    if frontend_warning.is_some() {
+        lines.push(Line::raw(format!(
+            "F  Use release frontend this time  [{}]",
+            if resolved.official_frontend { "x" } else { " " }
+        )));
+    }
+    // At 72×18 reserve the last row for the action even with both warnings.
+    // The generic explanation and spacer use the remaining space.
+    let rows = usize::from(screen.height.saturating_sub(4));
+    let note = super::widgets::wrap_to_width(
+        width.saturating_sub(2),
+        &crate::tr!(crate::keys::CONSOLE_UPDATE_CONFIRM_NOTE),
+    );
+    if lines.len() + note.len() < rows {
+        lines.splice(
+            note_position..note_position,
+            note.into_iter().map(Line::raw),
+        );
+    }
+    if lines.len() + 1 < rows {
+        lines.push(Line::raw(""));
+    }
+    lines.push(dialog_hint_line(app));
+    let height = (lines.len() as u16 + 2)
+        .max(11)
+        .min(screen.height.saturating_sub(2));
     let area = Rect::new(
         screen.x + screen.width.saturating_sub(width) / 2,
         screen.y + screen.height.saturating_sub(height) / 2,
@@ -735,39 +773,13 @@ pub(crate) fn render_update_confirmation(frame: &mut Frame<'_>, app: &mut Consol
         height,
     );
     super::render::begin_dialog(frame, area);
-    let mut lines = vec![
-        Line::raw(crate::tr!(
-            crate::keys::CONSOLE_UPDATE_CONFIRM_PLAN,
-            current = resolved.current,
-            target = resolved.target
-        )),
-        Line::raw(resolved.repository_location()),
-        Line::raw(crate::tr!(crate::keys::CONSOLE_UPDATE_CONFIRM_NOTE)),
-    ];
-    for warning in [&resolved.backend_warning, &resolved.frontend_warning]
-        .into_iter()
-        .flatten()
-    {
-        lines.push(Line::styled(
-            warning.clone(),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    if resolved.frontend_warning.is_some() {
-        lines.push(Line::raw(format!(
-            "F  Use release frontend this time  [{}]",
-            if resolved.official_frontend { "x" } else { " " }
-        )));
-    }
-    lines.push(Line::raw(""));
-    lines.push(dialog_hint_line(app));
     frame.render_widget(
         Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
             .block(Block::bordered().title(crate::tr!(crate::keys::CONSOLE_UPDATE_CONFIRM_TITLE))),
         area,
     );
 }
+
 pub(crate) fn render_uninstall(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: Rect) {
     let focused = app.focus == Focus::Panel;
     if !matches!(app.snapshot, Snapshot::Installed { .. }) {

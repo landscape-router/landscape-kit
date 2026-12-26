@@ -395,8 +395,12 @@ impl ConsoleApp {
         } else if self.menu() == Menu::Frontend && self.focus == Focus::Panel {
             "↑↓ Select   Enter Preview / Apply   D Remove   Esc Back".into()
         } else if self.menu() == Menu::Update && self.focus == Focus::Panel {
-            if self.update.confirming.is_some() {
-                crate::tr!(crate::keys::CONSOLE_UPDATE_HINT_CONFIRM)
+            if let Some(plan) = &self.update.confirming {
+                if plan.needs_frontend_choice() {
+                    crate::tr!(crate::keys::CONSOLE_UPDATE_HINT_FRONTEND)
+                } else {
+                    crate::tr!(crate::keys::CONSOLE_UPDATE_HINT_CONFIRM)
+                }
             } else if self.update.resolving.is_some() {
                 crate::tr!(crate::keys::CONSOLE_UPDATE_HINT_RESOLVING)
             } else if self.update.editing {

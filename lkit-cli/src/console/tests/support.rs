@@ -247,12 +247,17 @@ pub(crate) fn update_ready_app() -> ConsoleApp {
 }
 
 pub(crate) fn resolved(current: &str, target: &str) -> ResolvedUpdate {
+    let current = semver::Version::parse(current).unwrap();
+    let target = semver::Version::parse(target).unwrap();
     ResolvedUpdate {
         backend_warning: None,
         frontend_warning: None,
+        frontend_preview_unavailable: false,
         official_frontend: false,
-        current: semver::Version::parse(current).unwrap(),
-        target: semver::Version::parse(target).unwrap(),
+        frontend_name: None,
+        approval: (target > current).then(crate::workflows::switch::approval::test_approval),
+        current,
+        target,
         install_root: "/fixture/landscape".into(),
         state_identity: "a".repeat(64),
         repository: crate::deployment::plan::RepositoryChoice::Http(

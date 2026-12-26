@@ -25,6 +25,7 @@ use std::os::{
 use std::path::PathBuf;
 
 pub(crate) const SWITCH_CAPABILITY: &str = "switch-v2.pid";
+pub(crate) const SWITCH_APPROVAL_CAPABILITY: &str = "switch-v3.pid";
 pub(crate) const MIGRATE_CAPABILITY: &str = "migrate-v2.pid";
 pub(crate) const ASSET_CAPABILITY: &str = "asset-repair-v3.pid";
 pub(crate) const BINARY_CAPABILITY: &str = "asset-repair-v4.pid";
@@ -120,6 +121,8 @@ pub(crate) struct SwitchRequest {
     pub no_probe: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub official_frontend: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::workflows::switch::approval::RepositoryApproval>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,7 +479,21 @@ fn submit_request(
     submit_operation(root, kind, assets, None)
 }
 fn validate_switch(args: &SwitchRequest) -> Result<(), InstallError> {
-    crate::deployment::plan::TargetVersion::parse(&args.target)?;
+    use crate::deployment::plan::{RepositoryChoice, TargetVersion};
+    let target = TargetVersion::parse(&args.target)?;
+    if let Some(approval) = &args.approval {
+        let from = lkit_repository::parse_deploy_version(&args.from_version)
+            .map_err(|e| error(e.to_string()))?;
+        if !matches!(target, TargetVersion::Version(version) if version > from && version.to_string() == args.target)
+            || matches!(args.repository, None | Some(RepositoryChoice::Mirror))
+            || args.official_frontend
+        {
+            return Err(error(
+                "planned switch requires an exact upgrade, repository and frontend decision",
+            ));
+        }
+        approval.validate()?;
+    }
     validate_request(
         Kind::Binary,
         Some(&AssetRequest {
@@ -487,6 +504,14 @@ fn validate_switch(args: &SwitchRequest) -> Result<(), InstallError> {
             replace_sha256: None,
         }),
     )
+}
+
+fn switch_capability(args: &SwitchRequest) -> &'static str {
+    if args.approval.is_some() {
+        SWITCH_APPROVAL_CAPABILITY
+    } else {
+        SWITCH_CAPABILITY
+    }
 }
 fn submit_operation(
     root: String,
@@ -1148,7 +1173,7 @@ pub(crate) async fn submit_switch_and_wait(
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("switch requires root"));
     }
-    let capability = SWITCH_CAPABILITY;
+    let capability = switch_capability(&args);
     crate::daemon::require_capability(capability)?;
     let root =
         state::discover_landscape_root()?.ok_or_else(|| error("no Landscape installation"))?;
@@ -1289,9 +1314,13 @@ pub(crate) async fn submit_confirmed_switch_and_wait(
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("update requires root"));
     }
-    crate::daemon::require_capability(SWITCH_CAPABILITY)?;
+    if args.approval.is_none() {
+        return Err(error("missing switch approval"));
+    }
+    let capability = switch_capability(&args);
+    crate::daemon::require_capability(capability)?;
     let record = submit_operation(root, Kind::Switch, None, Some(args))?;
-    wait_for_result(record, SWITCH_CAPABILITY, full_screen).await
+    wait_for_result(record, capability, full_screen).await
 }
 pub(crate) fn set_message(id: &str, message: &str) -> Result<(), InstallError> {
     let _guard = queue_lock()?;

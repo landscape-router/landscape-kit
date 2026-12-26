@@ -503,17 +503,24 @@ impl FrontendChange {
 /// 解析激活的自定义前端源。返回 `Ok(None)` 表示官方前端（段缺失、无 source 或
 /// 激活 `official`）；否则返回激活的 source。段损坏时阻断报错。
 pub(crate) fn resolve_active_frontend() -> Result<Option<FrontendSource>, InstallError> {
-    let Some(section) = load_frontend()? else {
-        return Ok(None);
-    };
+    Ok(load_frontend()?.and_then(active_frontend))
+}
+
+pub(crate) fn active_frontend_snapshot() -> Result<(String, Option<FrontendSource>), InstallError> {
+    let section = load_frontend()?.unwrap_or_default();
+    let fingerprint = frontend_fingerprint(&section)?;
+    Ok((fingerprint, active_frontend(section)))
+}
+
+fn active_frontend(section: FrontendSection) -> Option<FrontendSource> {
     let active = section.active.as_deref().unwrap_or(FRONTEND_OFFICIAL);
     if active == FRONTEND_OFFICIAL {
-        return Ok(None);
+        return None;
     }
-    Ok(section
+    section
         .sources
         .into_iter()
-        .find(|source| source.id == active))
+        .find(|source| source.id == active)
 }
 
 /// 宽容版本:配置缺失、损坏或没有激活的自定义源时一律返回 `None`,绝不阻断。

@@ -88,6 +88,7 @@ const CAPABILITIES: &[&str] = &[
     crate::daemon_operations::custom::CAPABILITY,
     crate::daemon_operations::bootstrap::CAPABILITY,
     crate::daemon_operations::SWITCH_CAPABILITY,
+    crate::daemon_operations::SWITCH_APPROVAL_CAPABILITY,
     crate::daemon_operations::MIGRATE_CAPABILITY,
     crate::daemon_operations::ASSET_CAPABILITY,
     crate::daemon_operations::BINARY_CAPABILITY,
@@ -614,6 +615,10 @@ mod tests {
         assert!(require_capability("service-repair-v1.pid").is_ok());
         for (old, new) in [
             ("switch-v1.pid", crate::daemon_operations::SWITCH_CAPABILITY),
+            (
+                crate::daemon_operations::SWITCH_CAPABILITY,
+                crate::daemon_operations::SWITCH_APPROVAL_CAPABILITY,
+            ),
             (
                 "migrate-v1.pid",
                 crate::daemon_operations::MIGRATE_CAPABILITY,
