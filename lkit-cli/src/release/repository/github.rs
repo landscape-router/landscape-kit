@@ -13,26 +13,74 @@ use super::{
 pub(crate) const DEFAULT_REPOSITORY: &str = "ThisSeanZhang/landscape";
 
 const API_ROOT: &str = "https://api.github.com";
+const GITHUB_WEB_ROOT: &str = "https://github.com/";
 const USER_AGENT_VALUE: &str = concat!("lkit/", env!("CARGO_PKG_VERSION"));
 
 pub(crate) struct GithubRepository {
     repository: String,
+    location: String,
+    proxy_prefix: Option<String>,
     client: DownloadClient,
     token: Option<String>,
 }
 
+pub(crate) struct GithubLocation {
+    pub(crate) repository: String,
+    pub(crate) location: String,
+    pub(crate) proxy_prefix: Option<String>,
+}
+
+/// 将仓库位置格式化为用户可见 URL：`owner/repo` 补全为 GitHub URL，其余原样返回。
+pub(crate) fn web_url(location: &str) -> String {
+    if location.contains("://") {
+        location.to_string()
+    } else {
+        format!("{GITHUB_WEB_ROOT}{location}")
+    }
+}
+
 impl GithubRepository {
     pub(crate) fn new(repository: &str) -> Result<Self, RepositoryError> {
-        validate_repository_name(repository)?;
+        let parsed = parse_github_location(repository)?;
         let client = DownloadClient::new()?;
-        let token = std::env::var("GITHUB_TOKEN")
-            .ok()
-            .filter(|value| !value.is_empty());
+        // 反代前缀由用户指定，不把 GITHUB_TOKEN 暴露给第三方反代主机。
+        let token = if parsed.proxy_prefix.is_some() {
+            None
+        } else {
+            std::env::var("GITHUB_TOKEN")
+                .ok()
+                .filter(|value| !value.is_empty())
+        };
         Ok(Self {
-            repository: repository.to_string(),
+            repository: parsed.repository,
+            location: parsed.location,
+            proxy_prefix: parsed.proxy_prefix,
             client,
             token,
         })
+    }
+
+    fn api_url(&self, path: &str) -> Result<Url, RepositoryError> {
+        let direct = format!("{API_ROOT}/{path}");
+        let raw = match &self.proxy_prefix {
+            Some(prefix) => format!("{prefix}{direct}"),
+            None => direct,
+        };
+        let url = Url::parse(&raw).map_err(RepositoryError::InvalidUrl)?;
+        validate_network_url(&url)?;
+        Ok(url)
+    }
+
+    fn asset_url(&self, raw: &str) -> Result<Url, RepositoryError> {
+        let canonical = Url::parse(raw).map_err(RepositoryError::InvalidUrl)?;
+        validate_github_download_url(&canonical, &self.repository)?;
+        let Some(prefix) = &self.proxy_prefix else {
+            return Ok(canonical);
+        };
+        let url =
+            Url::parse(&format!("{prefix}{canonical}")).map_err(RepositoryError::InvalidUrl)?;
+        validate_network_url(&url)?;
+        Ok(url)
     }
 }
 
@@ -42,11 +90,7 @@ impl GithubRepository {
         architecture: Architecture,
     ) -> Result<Option<Release>, RepositoryError> {
         let headers = github_headers(self.token.as_deref())?;
-        let url = Url::parse(&format!(
-            "{API_ROOT}/repos/{}/releases/latest",
-            self.repository
-        ))
-        .map_err(RepositoryError::InvalidUrl)?;
+        let url = self.api_url(&format!("repos/{}/releases/latest", self.repository))?;
         let Some((_, body)) = self.client.get_metadata(url, headers.clone(), true).await? else {
             return Ok(None);
         };
@@ -86,7 +130,7 @@ impl GithubRepository {
     }
 
     pub(crate) fn location(&self) -> &str {
-        &self.repository
+        &self.location
     }
 
     /// 解析该前端源 latest release 的 `static.zip` 资产（静态-only：不要求
@@ -94,11 +138,7 @@ impl GithubRepository {
     /// 摘要按清单严格解析。
     pub(crate) async fn latest_static_archive(&self) -> Result<Asset, RepositoryError> {
         let headers = github_headers(self.token.as_deref())?;
-        let url = Url::parse(&format!(
-            "{API_ROOT}/repos/{}/releases/latest",
-            self.repository
-        ))
-        .map_err(RepositoryError::InvalidUrl)?;
+        let url = self.api_url(&format!("repos/{}/releases/latest", self.repository))?;
         let Some((_, body)) = self.client.get_metadata(url, headers.clone(), true).await? else {
             return Err(RepositoryError::InvalidRelease(format!(
                 "frontend repository {} has no latest release",
@@ -142,9 +182,7 @@ impl GithubRepository {
         let static_archive = find("static.zip")?;
         let checksum_asset = find("SHASUM256sum.txt")?;
 
-        let checksum_url = Url::parse(&checksum_asset.browser_download_url)
-            .map_err(RepositoryError::InvalidUrl)?;
-        validate_github_download_url(&checksum_url, &self.repository)?;
+        let checksum_url = self.asset_url(&checksum_asset.browser_download_url)?;
         let Some((_, body)) = self
             .client
             .get_metadata(checksum_url, headers.clone(), false)
@@ -159,9 +197,7 @@ impl GithubRepository {
             )
         })?;
 
-        let static_url = Url::parse(&static_archive.browser_download_url)
-            .map_err(RepositoryError::InvalidUrl)?;
-        validate_github_download_url(&static_url, &self.repository)?;
+        let static_url = self.asset_url(&static_archive.browser_download_url)?;
         Asset::checked(
             static_url,
             static_sha.clone(),
@@ -195,11 +231,7 @@ impl GithubRepository {
         headers: &HeaderMap,
         tag: &str,
     ) -> Result<Option<GithubRelease>, RepositoryError> {
-        let url = Url::parse(&format!(
-            "{API_ROOT}/repos/{}/releases/tags/{tag}",
-            self.repository
-        ))
-        .map_err(RepositoryError::InvalidUrl)?;
+        let url = self.api_url(&format!("repos/{}/releases/tags/{tag}", self.repository))?;
         match self.client.get_metadata(url, headers.clone(), true).await? {
             None => Ok(None),
             Some((_, body)) => serde_json::from_slice(&body)
@@ -240,9 +272,7 @@ impl GithubRepository {
                 ))
             })?;
 
-        let checksum_url = Url::parse(&checksum_asset.browser_download_url)
-            .map_err(RepositoryError::InvalidUrl)?;
-        validate_github_download_url(&checksum_url, &self.repository)?;
+        let checksum_url = self.asset_url(&checksum_asset.browser_download_url)?;
         let Some((_, body)) = self
             .client
             .get_metadata(checksum_url, headers.clone(), false)
@@ -262,12 +292,8 @@ impl GithubRepository {
             )
         })?;
 
-        let webserver_url =
-            Url::parse(&webserver.browser_download_url).map_err(RepositoryError::InvalidUrl)?;
-        validate_github_download_url(&webserver_url, &self.repository)?;
-        let static_url = Url::parse(&static_archive.browser_download_url)
-            .map_err(RepositoryError::InvalidUrl)?;
-        validate_github_download_url(&static_url, &self.repository)?;
+        let webserver_url = self.asset_url(&webserver.browser_download_url)?;
+        let static_url = self.asset_url(&static_archive.browser_download_url)?;
 
         Ok(Release {
             version: version.clone(),
@@ -307,6 +333,87 @@ fn github_headers(token: Option<&str>) -> Result<HeaderMap, RepositoryError> {
         headers.insert(AUTHORIZATION, value);
     }
     Ok(headers)
+}
+
+pub(crate) fn parse_github_location(input: &str) -> Result<GithubLocation, RepositoryError> {
+    const MARKER: &str = "https://github.com/";
+    let input = input.trim();
+    if !input.contains("://") {
+        validate_repository_name(input)?;
+        return Ok(GithubLocation {
+            repository: input.to_string(),
+            location: input.to_string(),
+            proxy_prefix: None,
+        });
+    }
+    let Some(index) = input.find(MARKER) else {
+        return Err(RepositoryError::InvalidRelease(
+            "GitHub repository must use owner/repo format, a GitHub URL, or a reverse-proxy-prefixed GitHub URL".into(),
+        ));
+    };
+    let prefix = &input[..index];
+    let canonical = &input[index..];
+    let canonical_url = Url::parse(canonical).map_err(RepositoryError::InvalidUrl)?;
+    let repository = parse_github_repository_url(&canonical_url)?;
+    if prefix.is_empty() {
+        let location = format!("{MARKER}{repository}");
+        return Ok(GithubLocation {
+            repository,
+            location,
+            proxy_prefix: None,
+        });
+    }
+    let proxy_url = Url::parse(prefix).map_err(RepositoryError::InvalidUrl)?;
+    validate_network_url(&proxy_url)?;
+    if proxy_url.scheme() != "https"
+        || !proxy_url.username().is_empty()
+        || proxy_url.password().is_some()
+        || proxy_url.query().is_some()
+        || proxy_url.fragment().is_some()
+    {
+        return Err(RepositoryError::UnsafeUrl(
+            "GitHub reverse-proxy prefix must be an HTTPS URL without credentials, query, or fragment".into(),
+        ));
+    }
+    let mut proxy_prefix = proxy_url.as_str().to_string();
+    if !proxy_prefix.ends_with('/') {
+        proxy_prefix.push('/');
+    }
+    let location = format!("{proxy_prefix}{MARKER}{repository}");
+    Ok(GithubLocation {
+        repository,
+        location,
+        proxy_prefix: Some(proxy_prefix),
+    })
+}
+
+fn parse_github_repository_url(url: &url::Url) -> Result<String, RepositoryError> {
+    validate_network_url(url)?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(RepositoryError::UnsafeUrl(
+            "GitHub repository URL must be https://github.com/owner/repo".into(),
+        ));
+    }
+    let path = url.path().strip_prefix('/').unwrap_or(url.path());
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let mut parts = path.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let name = parts.next().unwrap_or_default();
+    if parts.next().is_some() {
+        return Err(RepositoryError::InvalidRelease(
+            "GitHub repository URL must use https://github.com/owner/repo format".into(),
+        ));
+    }
+    let repository = format!("{owner}/{name}");
+    validate_repository_name(&repository)?;
+    Ok(repository)
 }
 
 fn validate_repository_name(repository: &str) -> Result<(), RepositoryError> {
@@ -545,5 +652,108 @@ mod tests {
             Url::parse("https://github.com/other/repo/releases/download/v1.2.3/static.zip")
                 .unwrap();
         assert!(validate_github_download_url(&wrong_repository, "owner/repo").is_err());
+    }
+
+    #[test]
+    fn parses_github_repository_locations() {
+        let legacy = parse_github_location("owner/repo").unwrap();
+        assert_eq!(legacy.repository, "owner/repo");
+        assert_eq!(legacy.location, "owner/repo");
+        assert!(legacy.proxy_prefix.is_none());
+
+        let direct = parse_github_location("https://github.com/owner/repo/").unwrap();
+        assert_eq!(direct.repository, "owner/repo");
+        assert_eq!(direct.location, "https://github.com/owner/repo");
+        assert!(direct.proxy_prefix.is_none());
+
+        let proxied =
+            parse_github_location("https://gh-proxy.org/https://github.com/owner/repo").unwrap();
+        assert_eq!(proxied.repository, "owner/repo");
+        assert_eq!(
+            proxied.location,
+            "https://gh-proxy.org/https://github.com/owner/repo"
+        );
+        assert_eq!(
+            proxied.proxy_prefix.as_deref(),
+            Some("https://gh-proxy.org/")
+        );
+
+        let no_separator =
+            parse_github_location("https://gh-proxy.orghttps://github.com/owner/repo").unwrap();
+        assert_eq!(
+            no_separator.proxy_prefix.as_deref(),
+            Some("https://gh-proxy.org/")
+        );
+        assert_eq!(
+            no_separator.location,
+            "https://gh-proxy.org/https://github.com/owner/repo"
+        );
+
+        for invalid in [
+            "http://gh-proxy.org/https://github.com/owner/repo",
+            "https://user@gh-proxy.org/https://github.com/owner/repo",
+            "https://gh-proxy.org/?x=1/https://github.com/owner/repo",
+            "https://gh-proxy.org/#frag/https://github.com/owner/repo",
+            "https://github.com/owner/repo/releases/download/v1.2.3/static.zip",
+            "https://github.com/owner",
+            "https://github.com/owner/repo?x=1",
+            "https://example.com/owner/repo",
+        ] {
+            assert!(
+                parse_github_location(invalid).is_err(),
+                "unsafe or invalid GitHub location must be rejected: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrites_github_urls_through_the_reverse_proxy_prefix() {
+        let proxied =
+            GithubRepository::new("https://gh-proxy.org/https://github.com/owner/repo").unwrap();
+        assert_eq!(
+            proxied.location(),
+            "https://gh-proxy.org/https://github.com/owner/repo"
+        );
+        assert_eq!(
+            proxied
+                .api_url("repos/owner/repo/releases/latest")
+                .unwrap()
+                .as_str(),
+            "https://gh-proxy.org/https://api.github.com/repos/owner/repo/releases/latest"
+        );
+        assert_eq!(
+            proxied
+                .asset_url("https://github.com/owner/repo/releases/download/v1.2.3/static.zip")
+                .unwrap()
+                .as_str(),
+            "https://gh-proxy.org/https://github.com/owner/repo/releases/download/v1.2.3/static.zip"
+        );
+
+        let direct = GithubRepository::new("https://github.com/owner/repo").unwrap();
+        assert_eq!(direct.location(), "https://github.com/owner/repo");
+        assert_eq!(
+            direct
+                .api_url("repos/owner/repo/releases/latest")
+                .unwrap()
+                .as_str(),
+            "https://api.github.com/repos/owner/repo/releases/latest"
+        );
+        assert_eq!(
+            direct
+                .asset_url("https://github.com/owner/repo/releases/download/v1.2.3/static.zip")
+                .unwrap()
+                .as_str(),
+            "https://github.com/owner/repo/releases/download/v1.2.3/static.zip"
+        );
+
+        let legacy = GithubRepository::new("owner/repo").unwrap();
+        assert_eq!(legacy.location(), "owner/repo");
+        assert_eq!(web_url("owner/repo"), "https://github.com/owner/repo");
+
+        assert!(
+            proxied
+                .asset_url("https://github.com/other/repo/releases/download/v1.2.3/static.zip")
+                .is_err()
+        );
     }
 }

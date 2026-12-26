@@ -16,6 +16,11 @@ lkit self remove
 
 `upgrade` 的别名是 `update`(`lkit self update` 等价于 `lkit self upgrade`);
 顶层 `lkit update` 更新的是 landscape 托管安装,与这里的自身升级无关。
+交互控制台 Update 面板把更新目标切换到 `Landscape-kit` 时也更新 lkit 自身：
+面板解析目标版本后复用同一套确认层样式和文案，确认后以精确版本委托 `lkit self upgrade`。
+该目标的仓库 URL 默认官方 GitHub 仓库，可填写其他 GitHub 仓库 URL 或带 HTTPS 反代
+前缀的 GitHub URL；元数据、校验清单与资产下载经该前缀转发，使用第三方反代时不发送
+`GITHUB_TOKEN`。
 
 `self` 命令都不接收 `--install-dir`。
 

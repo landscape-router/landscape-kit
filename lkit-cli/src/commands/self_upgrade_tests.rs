@@ -12,6 +12,8 @@ fn source(server: &TestServer) -> UpgradeSource {
     UpgradeSource {
         api_root: source_root(&server.base).unwrap(),
         download_root: source_root(&format!("{}/downloads", server.base)).unwrap(),
+        repository: LKIT_REPOSITORY.into(),
+        proxy_prefix: None,
     }
 }
 
@@ -96,6 +98,64 @@ async fn a_newer_stable_release_remains_eligible_when_current_version_is_rc() {
     .unwrap();
     assert_eq!(candidate.unwrap().1, Version::parse("0.7.1").unwrap());
     assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn upgrade_source_rewrites_proxy_urls_and_omits_the_github_token() {
+    let source =
+        source_for_repository_url("https://gh-proxy.org/https://github.com/owner/repo").unwrap();
+    assert_eq!(source.repository, "owner/repo");
+    assert_eq!(
+        source.proxy_prefix.as_deref(),
+        Some("https://gh-proxy.org/")
+    );
+    assert_eq!(
+        source
+            .api_url("repos/owner/repo/releases/latest")
+            .unwrap()
+            .as_str(),
+        "https://gh-proxy.org/https://api.github.com/repos/owner/repo/releases/latest"
+    );
+    assert_eq!(
+        source.download_url("v1.2.3/SHA256SUMS").unwrap().as_str(),
+        "https://gh-proxy.org/https://github.com/owner/repo/releases/download/v1.2.3/SHA256SUMS"
+    );
+    assert_eq!(
+        source
+            .asset_url("https://github.com/owner/repo/releases/download/v1.2.3/lkit-x86_64")
+            .unwrap()
+            .as_str(),
+        "https://gh-proxy.org/https://github.com/owner/repo/releases/download/v1.2.3/lkit-x86_64"
+    );
+    assert!(
+        github_headers(false).unwrap().get(AUTHORIZATION).is_none(),
+        "reverse-proxy requests must not send GITHUB_TOKEN"
+    );
+
+    let direct = source_for_repository_url("https://github.com/owner/repo").unwrap();
+    assert!(direct.proxy_prefix.is_none());
+    assert_eq!(
+        direct
+            .api_url("repos/owner/repo/releases/latest")
+            .unwrap()
+            .as_str(),
+        "https://api.github.com/repos/owner/repo/releases/latest"
+    );
+    assert_eq!(
+        direct.download_url("v1.2.3/SHA256SUMS").unwrap().as_str(),
+        "https://github.com/owner/repo/releases/download/v1.2.3/SHA256SUMS"
+    );
+    assert_eq!(
+        direct
+            .asset_url("https://github.com/owner/repo/releases/download/v1.2.3/lkit-x86_64")
+            .unwrap()
+            .as_str(),
+        "https://github.com/owner/repo/releases/download/v1.2.3/lkit-x86_64"
+    );
+
+    assert!(
+        source_for_repository_url("https://gh-proxy.org/http://github.com/owner/repo").is_err()
+    );
 }
 
 #[test]

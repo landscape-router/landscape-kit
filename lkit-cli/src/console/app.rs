@@ -290,6 +290,18 @@ impl ConsoleApp {
             self.proxy.paste(value);
             return;
         }
+        if self.menu() == Menu::Update && self.focus == Focus::Panel && self.update.editing {
+            if let Some(target) = self.update.editable_value_mut() {
+                let remaining = 1024_usize.saturating_sub(target.chars().count());
+                target.extend(
+                    value
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(remaining),
+                );
+            }
+            return;
+        }
         if !self.install.editing || self.menu() != Menu::Install || self.focus != Focus::Panel {
             return;
         }
@@ -352,9 +364,9 @@ impl ConsoleApp {
         {
             crate::tr!(crate::keys::CONSOLE_HINT_CTRL_C_EXIT_EDIT)
         } else if self.menu() == Menu::Update && self.focus == Focus::Panel {
-            if self.update.confirming.is_some() {
+            if self.update.confirming.is_some() || self.update.lkit_confirming.is_some() {
                 crate::tr!(crate::keys::CONSOLE_UPDATE_HINT_CONFIRM)
-            } else if self.update.resolving.is_some() {
+            } else if self.update.resolving.is_some() || self.update.lkit_resolving.is_some() {
                 crate::tr!(crate::keys::CONSOLE_UPDATE_HINT_RESOLVING)
             } else if self.update.editing {
                 crate::tr!(crate::keys::CONSOLE_HINT_CTRL_C_EXIT_EDIT)

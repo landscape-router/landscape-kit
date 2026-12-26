@@ -87,7 +87,9 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
     if app.menu() == Menu::Backup && app.backup.create.is_some() {
         render_backup_create_progress(frame, app);
     }
-    if app.menu() == Menu::Update && app.update.confirming.is_some() {
+    if app.menu() == Menu::Update
+        && (app.update.confirming.is_some() || app.update.lkit_confirming.is_some())
+    {
         render_update_confirmation(frame, app);
     }
     if app.menu() == Menu::Mirror && app.mirror.confirming.is_some() {
