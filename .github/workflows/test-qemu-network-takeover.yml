@@ -69,8 +69,9 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           LKIT_QEMU_PREBUILT: ${{ github.workspace }}/target/release/lkit
           LKIT_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/qemu-network-artifacts
+          LKIT_QEMU_USE_HOST_RESOLVED: '1'
         run: |
-          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ARTIFACT_DIR \
+          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED \
             scripts/test-qemu-network-takeover.sh
 
       - name: Upload VM assertions and diagnostics

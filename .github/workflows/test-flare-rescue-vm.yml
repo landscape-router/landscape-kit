@@ -48,8 +48,9 @@ jobs:
           LKIT_QEMU_PREBUILT: ${{ github.workspace }}/target/release/lkit
           LKIT_QEMU_LFLARE: ${{ github.workspace }}/target/release/lflare
           LKIT_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/flare-qemu
+          LKIT_QEMU_USE_HOST_RESOLVED: '1'
         run: |
-          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_LFLARE,LKIT_QEMU_ARTIFACT_DIR \
+          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_LFLARE,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED \
             scripts/test-qemu-network-takeover.sh --flare-${{ matrix.scenario }}
       - uses: actions/upload-artifact@v7
         if: failure()
