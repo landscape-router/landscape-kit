@@ -98,7 +98,7 @@ echo "both clients authenticated"
 transfer() {
   local name=$1 port=$2 tag=$3
   echo "== $tag =="
-  docker exec "$name" bash /opt/transfer.sh "$port" 2
+  docker exec "$name" python3 /opt/connection_probe.py transfer --port "$port" --mib 2
 }
 
 echo "== concurrent transfers through both tunnels =="

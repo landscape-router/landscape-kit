@@ -80,7 +80,8 @@ transfer() {
   local rate_kib=${5:-0}
   local wait_secs=${6:-60}
   echo "== $tag =="
-  if ! docker exec "$name" bash /opt/transfer.sh "$port" "$size" "$rate_kib" "$wait_secs"; then
+  if ! docker exec "$name" python3 /opt/connection_probe.py transfer \
+    --port "$port" --mib "$size" --rate-kib "$rate_kib" --idle-secs "$wait_secs"; then
     echo "== client log tail ($name) =="
     docker logs "$name" 2>&1 | tail -30 || true
     echo "== server log tail ($SRV) =="

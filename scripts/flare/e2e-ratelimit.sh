@@ -117,7 +117,7 @@ if [ -z "$established" ]; then
   docker logs "$SRV" 2>&1 | tail -20
   exit 1
 fi
-docker exec "$CLI" bash /opt/transfer.sh 2222 1
+docker exec "$CLI" python3 /opt/connection_probe.py transfer --port 2222 --mib 1
 
 echo "== spoofed auth failures must not lock out an active session =="
 # 12 garbage AUTH_REQs sent with the legit client's own MAC (from its own
@@ -160,7 +160,7 @@ if docker logs "$SRV" 2>&1 | grep "ignored (lockout)" | grep -c "$mac" >/dev/nul
   echo "FAIL: spoofed failures locked out MAC $mac"
   exit 1
 fi
-docker exec "$CLI" bash /opt/transfer.sh 2222 1
+docker exec "$CLI" python3 /opt/connection_probe.py transfer --port 2222 --mib 1
 echo "spoofed failures did not lock out the active session"
 
 echo "ALL RATE-LIMIT E2E TESTS PASSED"

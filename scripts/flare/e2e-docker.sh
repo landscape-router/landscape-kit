@@ -20,7 +20,7 @@
 #   8. replay injection: stale DATA frames must be dropped, transfer intact
 #   9. server restart: client must reconnect and the tunnel must work again
 #
-# Usage: test/e2e-docker.sh [--loss-only]
+# Usage: scripts/flare/e2e-docker.sh [--loss-only]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -85,20 +85,31 @@ fi
 
 transfer() {
   local tag=$1
+  shift
   echo "== $tag =="
-  docker exec "$CLI" bash /opt/transfer.sh 2222 2
+  docker exec "$CLI" python3 /opt/connection_probe.py transfer --port 2222 --mib 2 "$@"
 }
 
-transfer "base transfer (no loss)"
-
-if [[ "${1:-}" == "--loss-only" ]]; then
-  exit 0
+if [[ "${1:-}" != "--loss-only" ]]; then
+  transfer "base transfer (no loss)" --half-close-after-send
 fi
 
 echo "== inject ${LOSS_PERCENT}% loss on server eth0 =="
 docker exec "$SRV" tc qdisc add dev eth0 root netem loss ${LOSS_PERCENT}%
-transfer "transfer with ${LOSS_PERCENT}% packet loss"
+if ! transfer "transfer with ${LOSS_PERCENT}% packet loss"; then
+  docker exec "$SRV" tc -s qdisc show dev eth0 >&2 || true
+  exit 1
+fi
+stats=$(docker exec "$SRV" tc -s qdisc show dev eth0)
+echo "$stats"
+if ! grep -Eq 'dropped [1-9][0-9]*,' <<<"$stats"; then
+  echo "FAIL: no packet drops observed during the loss test" >&2
+  exit 1
+fi
 docker exec "$SRV" tc qdisc del dev eth0 root
+if [[ "${1:-}" == "--loss-only" ]]; then
+  exit 0
+fi
 
 echo "== whitelist: forward to 8080 must be rejected =="
 docker run -d --name "$CLI2" --network "$NET" \

@@ -3,10 +3,11 @@
 
 import argparse
 import concurrent.futures
+import contextlib
 import http.client
+import os
 import socket
 import struct
-import sys
 import threading
 import time
 
@@ -19,19 +20,13 @@ def payload(label: int, size: int) -> bytes:
     return (seed * ((size + len(seed) - 1) // len(seed)))[:size]
 
 
-def recv_all(sock: socket.socket) -> bytes:
-    chunks = []
-    while True:
-        chunk = sock.recv(65536)
-        if not chunk:
-            return b"".join(chunks)
-        chunks.append(chunk)
-
-
 def recv_exact(sock: socket.socket, size: int) -> bytes:
     data = bytearray()
     while len(data) < size:
-        chunk = sock.recv(size - len(data))
+        try:
+            chunk = sock.recv(min(65536, size - len(data)))
+        except socket.timeout as exc:
+            raise TimeoutError(f"receive timeout after {len(data)}/{size} bytes") from exc
         if not chunk:
             raise RuntimeError(f"unexpected EOF after {len(data)}/{size} bytes")
         data.extend(chunk)
@@ -209,25 +204,55 @@ def run_idle(args: argparse.Namespace) -> None:
     print(f"idle connection OK after {args.seconds} seconds", flush=True)
 
 
-def run_pace(args: argparse.Namespace) -> None:
-    """Stream a file at a bounded rate, for use as nc's stdin producer."""
-    if args.rate_kib <= 0:
-        raise ValueError("--rate-kib must be positive")
-    rate = args.rate_kib * 1024
-    sent = 0
+def verify_transfer(
+    sock: socket.socket, expected: bytes, rate_kib: int, half_close_after_send: bool
+) -> None:
+    # Drain replies while writing. A large echo can fill both socket buffers.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        reply = pool.submit(recv_exact, sock, len(expected))
+        try:
+            started = time.monotonic()
+            sent = 0
+            while sent < len(expected):
+                if reply.done():
+                    reply.result()  # Surface an early EOF or timeout while sending.
+                chunk = expected[sent : sent + 16384]
+                sock.sendall(chunk)
+                sent += len(chunk)
+                if rate_kib:
+                    delay = started + sent / (rate_kib * 1024) - time.monotonic()
+                    if delay > 0:
+                        time.sleep(delay)
+            if half_close_after_send:
+                sock.shutdown(socket.SHUT_WR)
+            if reply.result() != expected:
+                raise RuntimeError(f"echo content mismatch ({sent} bytes)")
+        finally:
+            if not reply.done():
+                # Wake the reader if writing failed before it received the echo.
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+    # FLR-02 exercises retransmission on an open stream. FLR-01 separately
+    # requires delivery of outstanding replies after the sender's FIN.
+    if not half_close_after_send:
+        sock.shutdown(socket.SHUT_WR)
+    try:
+        if sock.recv(1):
+            raise RuntimeError(f"unexpected extra data after {sent} bytes")
+    except socket.timeout as exc:
+        raise TimeoutError(f"missing EOF after {sent} verified bytes") from exc
+
+
+def run_transfer(args: argparse.Namespace) -> None:
+    if args.mib <= 0 or args.rate_kib < 0 or args.idle_secs <= 0:
+        raise ValueError("size and timeout must be positive, rate must be nonnegative")
+    expected = os.urandom(args.mib * 1024 * 1024)
     started = time.monotonic()
-    with open(args.file, "rb") as source:
-        while True:
-            chunk = source.read(args.chunk)
-            if not chunk:
-                return
-            sys.stdout.buffer.write(chunk)
-            sys.stdout.buffer.flush()
-            sent += len(chunk)
-            deadline = started + sent / rate
-            delay = deadline - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
+    with connect(args.host, args.port) as sock:
+        sock.settimeout(args.idle_secs)
+        verify_transfer(sock, expected, args.rate_kib, args.half_close_after_send)
+    print(f"OK ({len(expected)} bytes in {time.monotonic() - started:.2f}s)", flush=True)
 
 
 def add_endpoint(parser: argparse.ArgumentParser) -> None:
@@ -278,11 +303,13 @@ def main() -> None:
     idle_parser.add_argument("--bytes", type=int, default=4096)
     idle_parser.set_defaults(run=run_idle)
 
-    pace_parser = commands.add_parser("pace")
-    pace_parser.add_argument("--file", required=True)
-    pace_parser.add_argument("--rate-kib", type=float, required=True)
-    pace_parser.add_argument("--chunk", type=int, default=16384)
-    pace_parser.set_defaults(run=run_pace)
+    transfer_parser = commands.add_parser("transfer")
+    add_endpoint(transfer_parser)
+    transfer_parser.add_argument("--mib", type=int, required=True)
+    transfer_parser.add_argument("--rate-kib", type=int, default=0)
+    transfer_parser.add_argument("--idle-secs", type=int, default=SOCKET_TIMEOUT)
+    transfer_parser.add_argument("--half-close-after-send", action="store_true")
+    transfer_parser.set_defaults(run=run_transfer)
 
     args = parser.parse_args()
     args.run(args)

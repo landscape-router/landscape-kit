@@ -9,7 +9,7 @@
 - 测试层：flare e2e（Docker L2 bridge 双容器）
 - 状态：`已覆盖`
 - 证据：[flare e2e 脚本](../../scripts/flare/e2e-docker.sh)（single-segment base transfer）、[协议规范](protocol.md)
-- 说明：2 MiB 随机数据经隧道往返，[逐字节比对](testing.md#传输完整性)输入与回传文件。
+- 说明：单条连接发送 2 MiB 随机数据后立即关闭写端，继续接收回包并[逐字节比对](testing.md#传输完整性)。
 
 ## FLR-02
 
@@ -18,7 +18,8 @@
 - 测试层：flare e2e
 - 状态：`已覆盖`
 - 证据：[flare e2e 脚本](../../scripts/flare/e2e-docker.sh)（tc netem 10% loss）
-- 说明：服务端 eth0 注入 10% 随机丢包，重传后的 2 MiB 数据与输入逐字节一致。
+- 说明：服务端 eth0 注入 10% 随机丢包，要求队列实际发生丢包。客户端保持双向连接，收齐并逐字节核对 2 MiB 回包后再关闭写端。
+- 缺口：持续丢包时，若客户端在收齐回包前半关闭，反向传输可能停滞。该组合仍需单独验证。
 
 ## FLR-03
 
@@ -102,7 +103,7 @@
 - 测试层：flare e2e
 - 状态：`已覆盖`
 - 证据：[flare e2e 脚本](../../scripts/flare/e2e-same-segment.sh)（same-segment 场景）
-- 说明：测试使用 128 KiB/s 的 paced producer 驱动 `nc`，避免把验证退化为不可重复的瞬时突发；小规模连接仍保留突发写入覆盖。
+- 说明：连接探针按 128 KiB/s 持续发送 20 MiB 随机数据，同时接收回包。小规模连接保留突发写入覆盖。
 
 ## FLR-13
 

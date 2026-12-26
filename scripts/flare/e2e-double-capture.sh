@@ -123,7 +123,7 @@ fi
 echo "double capture confirmed ($DISCOVER_LINES discover lines) with one authenticated session"
 
 echo "== transfer through the bridge-captured server =="
-if ! docker exec "$CLI" bash /opt/transfer.sh 2222 2; then
+if ! docker exec "$CLI" python3 /opt/connection_probe.py transfer --port 2222 --mib 2; then
   echo "== client log tail ($CLI) =="
   docker logs "$CLI" 2>&1 | tail -30 || true
   echo "== server log tail ($SRV) =="
