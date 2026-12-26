@@ -482,7 +482,7 @@ pub(crate) fn check_conflicts(
     state: &InstallState,
     ports: &[(Protocol, u16)],
 ) -> Result<Vec<u32>, InstallError> {
-    check_conflicts_with(canonical_root, state, ports, false)
+    check_conflicts_with(ports, |process| is_managed(process, canonical_root, state))
 }
 
 /// 与 `check_conflicts` 相同,但允许执行文件摘要漂移:用于 `--repair-binary`,
@@ -492,14 +492,41 @@ pub(crate) fn check_conflicts_relaxed(
     state: &InstallState,
     ports: &[(Protocol, u16)],
 ) -> Result<Vec<u32>, InstallError> {
-    check_conflicts_with(canonical_root, state, ports, true)
+    check_conflicts_with(ports, |process| {
+        is_managed_relaxed(process, canonical_root, state)
+    })
 }
 
-fn check_conflicts_with(
+pub(crate) fn check_replacement_conflicts(
     canonical_root: &Path,
     state: &InstallState,
     ports: &[(Protocol, u16)],
-    allow_sha_drift: bool,
+    main_pid: u32,
+    disk_sha256: &str,
+) -> Result<Vec<u32>, InstallError> {
+    check_conflicts_with(ports, |p| {
+        is_replacement_process(p, canonical_root, state, main_pid, disk_sha256)
+    })
+}
+
+fn is_replacement_process(
+    p: &Process,
+    root: &Path,
+    state: &InstallState,
+    main_pid: u32,
+    disk_sha256: &str,
+) -> bool {
+    p.pid == main_pid
+        && main_pid != 0
+        && p.exe_sha256
+            .as_deref()
+            .is_some_and(|sha| sha == disk_sha256 || sha == state.assets.webserver.sha256)
+        && is_managed_relaxed(p, root, state)
+}
+
+fn check_conflicts_with(
+    ports: &[(Protocol, u16)],
+    managed_process: impl Fn(&Process) -> bool,
 ) -> Result<Vec<u32>, InstallError> {
     let occupancy = inspect_ports(ports).map_err(|err| {
         InstallError::ProcessConflict(format!(
@@ -516,12 +543,7 @@ fn check_conflicts_with(
     let mut unidentified = Vec::new();
     for pid in occupancy.pids {
         match read_process(pid) {
-            Some(process) if is_managed(&process, canonical_root, state) => managed.push(pid),
-            Some(process)
-                if allow_sha_drift && is_managed_relaxed(&process, canonical_root, state) =>
-            {
-                managed.push(pid)
-            }
+            Some(process) if managed_process(&process) => managed.push(pid),
             _ => unidentified.push(pid),
         }
     }
@@ -737,12 +759,16 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: "a".repeat(64),
                     size: 1,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: "b".repeat(64),
                     size: 1,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status: InitStatus::Pending,
                 lock_present: false,
@@ -932,6 +958,39 @@ mod tests {
             &other_config,
             Path::new("/root/.landscape-router")
         ));
+    }
+
+    #[test]
+    fn authorized_drift_requires_managed_pid_paths_and_known_digest() {
+        let w = crate::package::Work::new().unwrap();
+        let root = &w.0;
+        let state = empty_state(root);
+        let disk = "c".repeat(64);
+        let mut p = Process {
+            pid: 23,
+            exe_link: format!("{}/releases/0.19.2/landscape-webserver", root.display()),
+            exe_sha256: Some(disk.clone()),
+            cgroup: None,
+            args: vec![
+                "landscape-webserver".into(),
+                "--config-dir".into(),
+                root.join("data").display().to_string(),
+                "--web".into(),
+                root.join("current/static").display().to_string(),
+            ],
+        };
+        let accepted = |p: &Process| is_replacement_process(p, root, &state, 23, &disk);
+        assert!(!is_managed(&p, root, &state));
+        assert!(accepted(&p));
+        p.pid = 24;
+        assert!(!accepted(&p));
+        p.pid = 23;
+        p.exe_sha256 = Some("b".repeat(64));
+        assert!(!accepted(&p));
+        p.exe_sha256 = Some(state.assets.webserver.sha256.clone());
+        assert!(accepted(&p));
+        p.args.clear();
+        assert!(!accepted(&p));
     }
 
     #[test]

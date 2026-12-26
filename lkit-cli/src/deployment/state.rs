@@ -4,7 +4,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use lkit_repository::parse_stable_version;
+use lkit_repository::parse_deploy_version;
 use serde::{Deserialize, Serialize};
 
 use super::layout;
@@ -26,10 +26,61 @@ pub(crate) struct InstallState {
     pub canonical_install_root: String,
     pub active_version: String,
     pub assets: Assets,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontend: Option<FrontendState>,
     pub initialization: InitializationState,
     pub service: ServiceState,
     pub last_transaction_id: Option<String>,
     pub committed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FrontendOrigin {
+    Official,
+    Github,
+    Http,
+    Local,
+    Package,
+    Backup,
+    Unknown,
+}
+
+impl FrontendOrigin {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::Github => "github",
+            Self::Http => "http",
+            Self::Local => "local",
+            Self::Package => "package",
+            Self::Backup => "backup",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// 最近一次应用到 `current/static/` 的实际前端身份，独立于 `config.toml` 的配置意图
+/// 和 `assets.static_archive` 的官方/基线 ZIP 身份。
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct FrontendState {
+    pub origin: FrontendOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -38,11 +89,40 @@ pub(crate) struct Assets {
     pub static_archive: ArchiveAsset,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum OfficialVerification {
+    Verified {
+        official_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    Mismatch {
+        official_sha256: String,
+    },
+    Unverified,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct WebserverAsset {
     pub architecture: StateArchitecture,
     pub sha256: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_verification: Option<OfficialVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+impl WebserverAsset {
+    /// 缺失 `official_verification` 的历史 state 始终返回 `Unverified`（绝不自动认定 `official`）。
+    pub(crate) fn effective_official_verification(&self) -> OfficialVerification {
+        self.official_verification
+            .clone()
+            .unwrap_or(OfficialVerification::Unverified)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -85,27 +165,19 @@ pub(crate) struct ServiceState {
 }
 
 pub(crate) fn load_state(root: &InstallRoot) -> Result<Option<InstallState>, InstallError> {
-    let path = layout::territory_state_path();
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(InstallError::Io(std::io::Error::new(
-                error.kind(),
-                format!("failed to read {}: {error}", path.display()),
-            )));
-        }
-    };
-    let state: InstallState = serde_json::from_slice(&bytes).map_err(|error| {
-        InstallError::CorruptedState(format!(
-            "{} is not a valid install state: {error}",
-            path.display()
-        ))
-    })?;
-    validate_state(&state)?;
-    validate_canonical_root(&state, &root.canonical)?;
-    check_current(&root.canonical, &state.active_version)?;
-    Ok(Some(state))
+    let state = read_state()?;
+    if let Some(installed) = &state {
+        validate_activation(root, installed)?;
+    }
+    Ok(state)
+}
+
+pub(crate) fn validate_activation(
+    root: &InstallRoot,
+    state: &InstallState,
+) -> Result<(), InstallError> {
+    validate_canonical_root(state, &root.canonical)?;
+    check_current(&root.canonical, &state.active_version)
 }
 
 /// 只读 lkit 地盘的状态文件并校验,不做 canonical/current 检查
@@ -190,7 +262,7 @@ pub(crate) fn validate_state(state: &InstallState) -> Result<(), InstallError> {
             state.layout_version
         )));
     }
-    if let Err(error) = parse_stable_version(&state.active_version) {
+    if let Err(error) = parse_deploy_version(&state.active_version) {
         return Err(corrupted(format!(
             "invalid active version {:?}: {error}",
             state.active_version
@@ -206,6 +278,21 @@ pub(crate) fn validate_state(state: &InstallState) -> Result<(), InstallError> {
             "webserver asset size must be greater than 0".into(),
         ));
     }
+    if let Some(verification) = &state.assets.webserver.official_verification {
+        match verification {
+            OfficialVerification::Verified {
+                official_sha256, ..
+            }
+            | OfficialVerification::Mismatch { official_sha256 } => {
+                if !is_sha256(official_sha256) {
+                    return Err(corrupted(
+                        "webserver official_sha256 must be 64 lowercase hex characters".into(),
+                    ));
+                }
+            }
+            OfficialVerification::Unverified => {}
+        }
+    }
     if !is_sha256(&state.assets.static_archive.sha256) {
         return Err(corrupted(
             "static archive sha256 must be 64 lowercase hex characters".into(),
@@ -215,6 +302,22 @@ pub(crate) fn validate_state(state: &InstallState) -> Result<(), InstallError> {
         return Err(corrupted(
             "static archive size must be greater than 0".into(),
         ));
+    }
+    if let Some(frontend) = &state.frontend {
+        if let Some(sha) = frontend.asset_sha256.as_deref()
+            && !is_sha256(sha)
+        {
+            return Err(corrupted(
+                "frontend asset_sha256 must be 64 lowercase hex characters".into(),
+            ));
+        }
+        if let Some(sha) = frontend.tree_sha256.as_deref()
+            && !is_sha256(sha)
+        {
+            return Err(corrupted(
+                "frontend tree_sha256 must be 64 lowercase hex characters".into(),
+            ));
+        }
     }
     if let Some(definition_sha256) = &state.service.definition_sha256
         && !is_sha256(definition_sha256)
@@ -304,6 +407,7 @@ fn check_current(canonical: &Path, active_version: &str) -> Result<(), InstallEr
 }
 
 pub(crate) fn write_state(_root: &InstallRoot, state: &InstallState) -> Result<(), InstallError> {
+    validate_state(state)?;
     let path = layout::territory_state_path();
     let state_dir = path.parent().ok_or_else(|| {
         InstallError::Io(std::io::Error::new(
@@ -324,6 +428,7 @@ pub(crate) fn write_state(_root: &InstallRoot, state: &InstallState) -> Result<(
     file.write_all(&bytes).map_err(InstallError::Io)?;
     file.sync_all().map_err(InstallError::Io)?;
     std::fs::rename(&tmp, &path).map_err(InstallError::Io)?;
+    std::fs::File::open(state_dir)?.sync_all()?;
     Ok(())
 }
 
@@ -339,7 +444,7 @@ fn is_sha256(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::deployment::layout;
 
@@ -380,7 +485,7 @@ mod tests {
         }
     }
 
-    fn valid_state(root: &InstallRoot) -> InstallState {
+    pub(crate) fn valid_state(root: &InstallRoot) -> InstallState {
         InstallState {
             schema_version: STATE_SCHEMA_VERSION,
             layout_version: STATE_LAYOUT_VERSION,
@@ -392,12 +497,16 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: "a".repeat(64),
                     size: 10,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: "b".repeat(64),
                     size: 20,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status: InitStatus::Complete,
                 lock_present: true,
@@ -540,6 +649,8 @@ mod tests {
             canonical: "/x".into(),
         });
         state.active_version = "0.20.0-rc.1".into();
+        assert!(validate_state(&state).is_ok());
+        state.active_version = "0.20.0+build.1".into();
         assert!(validate_state(&state).is_err());
         let mut state = valid_state(&InstallRoot {
             install_root: "/x".into(),
@@ -552,6 +663,22 @@ mod tests {
             canonical: "/x".into(),
         });
         state.assets.static_archive.size = 0;
+        assert!(validate_state(&state).is_err());
+        let mut state = valid_state(&InstallRoot {
+            install_root: "/x".into(),
+            canonical: "/x".into(),
+        });
+        state.frontend = Some(FrontendState {
+            origin: FrontendOrigin::Github,
+            source_id: Some("vista".into()),
+            location: Some("Cloud370/landscape-vista".into()),
+            resolved_tag: Some("v0.1.0".into()),
+            asset_sha256: Some("NOT_HEX".into()),
+            tree_sha256: None,
+            name: None,
+            version: None,
+            applied_at: None,
+        });
         assert!(validate_state(&state).is_err());
     }
 

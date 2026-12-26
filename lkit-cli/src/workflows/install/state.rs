@@ -134,7 +134,8 @@ pub(crate) fn verify_unit_ownership(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_switched_state(
     root: &InstallRoot,
-    release: &Release,
+    version: &semver::Version,
+    archive: ArchiveAsset,
     built: &BuiltRelease,
     previous: &InstallState,
     transaction_id: &str,
@@ -143,7 +144,7 @@ pub(crate) fn build_switched_state(
     let architecture = architecture_from_state(previous);
     let lock_present = root.canonical.join("data/landscape_init.lock").is_file();
     let service = ServiceState {
-        manager: StateServiceManager::Systemd,
+        manager: previous.service.manager,
         registered: true,
         enabled: true,
         verified: true,
@@ -155,7 +156,7 @@ pub(crate) fn build_switched_state(
         layout_version: STATE_LAYOUT_VERSION,
         install_root: root.install_root.display().to_string(),
         canonical_install_root: root.canonical.display().to_string(),
-        active_version: release.version.to_string(),
+        active_version: version.to_string(),
         assets: Assets {
             webserver: WebserverAsset {
                 architecture: match architecture {
@@ -166,12 +167,13 @@ pub(crate) fn build_switched_state(
                 },
                 sha256: built.webserver_sha256.clone(),
                 size: built.webserver_size,
+                official_verification: None,
+                build_id: None,
+                commit: None,
             },
-            static_archive: ArchiveAsset {
-                sha256: release.assets.static_archive.sha256.clone(),
-                size: release.assets.static_archive.size,
-            },
+            static_archive: archive,
         },
+        frontend: built.frontend.clone(),
         initialization: InitializationState {
             status: previous.initialization.status,
             lock_present,
@@ -194,7 +196,8 @@ pub(crate) fn architecture_from_state(state: &InstallState) -> Architecture {
 
 pub(super) fn build_state(
     root: &InstallRoot,
-    release: &Release,
+    version: &semver::Version,
+    archive: ArchiveAsset,
     architecture: Architecture,
     built: &BuiltRelease,
     activation: &UnitActivation,
@@ -210,18 +213,19 @@ pub(super) fn build_state(
         layout_version: STATE_LAYOUT_VERSION,
         install_root: root.install_root.display().to_string(),
         canonical_install_root: root.canonical.display().to_string(),
-        active_version: release.version.to_string(),
+        active_version: version.to_string(),
         assets: Assets {
             webserver: WebserverAsset {
                 architecture,
                 sha256: built.webserver_sha256.clone(),
                 size: built.webserver_size,
+                official_verification: None,
+                build_id: None,
+                commit: None,
             },
-            static_archive: ArchiveAsset {
-                sha256: release.assets.static_archive.sha256.clone(),
-                size: release.assets.static_archive.size,
-            },
+            static_archive: archive,
         },
+        frontend: built.frontend.clone(),
         initialization: activation.initialization.clone(),
         service: activation.service.clone(),
         last_transaction_id: None,
@@ -255,12 +259,16 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: "a".repeat(64),
                     size: 1,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: "b".repeat(64),
                     size: 1,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status,
                 lock_present: status == InitStatus::Complete,

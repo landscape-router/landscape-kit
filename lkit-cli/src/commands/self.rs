@@ -65,7 +65,7 @@ pub(crate) fn lkit_binary() -> PathBuf {
 }
 
 /// 全局 unit 原件目录。
-fn unit_origin_dir() -> PathBuf {
+pub(crate) fn unit_origin_dir() -> PathBuf {
     match global_dir() {
         Some(dir) => dir.join("lib/lkit"),
         None => PathBuf::from(LKIT_UNIT_ORIGIN_DIR),
@@ -576,15 +576,9 @@ async fn upgrade(runtime: &InstallRuntime, args: &UpgradeArgs) -> Result<(), Ins
     else {
         return Ok(());
     };
-    if version.cmp_precedence(&current_version()?).is_lt() {
-        if crate::deployment::state::discover_landscape_root_from_unfinished_transaction()?
-            .is_some()
-        {
-            return Err(InstallError::Preflight(
-                "finish the pending transaction before downgrading lkit".into(),
-            ));
-        }
-        upgrade_compat::ensure_downgrade_compatible()?;
+    let downgrade = version.cmp_precedence(&current_version()?).is_lt();
+    if downgrade {
+        upgrade_compat::ensure_downgrade_compatible(&version)?;
     }
     let asset_name = upgrade_asset_name(architecture);
     let asset = unique_asset(&release.assets, asset_name).ok_or_else(|| {
@@ -632,7 +626,16 @@ async fn upgrade(runtime: &InstallRuntime, args: &UpgradeArgs) -> Result<(), Ins
             .arg("--version")
             .output()
             .map_err(|error| staged_execution_error(&staged, &error))?;
-        verify_version_output(&output)?;
+        verify_version_output(&output, &version)?;
+        // The install lock protects state and transactions, but requests can
+        // be submitted during a download. Close that gap at replacement.
+        let _queue = if downgrade {
+            let guard = crate::daemon_operations::queue_lock()?;
+            upgrade_compat::inspect_operations(&version)?;
+            Some(guard)
+        } else {
+            None
+        };
         install_staged_binary(&staged, &binary)?;
         Ok::<(), InstallError>(())
     }
@@ -709,11 +712,14 @@ fn set_staged_binary_executable(staged: &Path) -> Result<(), InstallError> {
         .map_err(InstallError::Io)
 }
 
-fn verify_version_output(output: &std::process::Output) -> Result<(), InstallError> {
+fn verify_version_output(
+    output: &std::process::Output,
+    expected: &Version,
+) -> Result<(), InstallError> {
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || !stdout.trim_start().starts_with("lkit ") {
+    if !output.status.success() || stdout.trim() != format!("lkit {expected}") {
         return Err(InstallError::Repository(RepositoryError::InvalidRelease(
-            "the downloaded lkit failed its version check".into(),
+            format!("the downloaded lkit failed its version check (expected lkit {expected})"),
         )));
     }
     Ok(())
@@ -2202,14 +2208,16 @@ mod tests {
             stdout: b"lkit 0.2.0\n".to_vec(),
             stderr: Vec::new(),
         };
-        assert!(verify_version_output(&ok).is_ok());
+        let expected = Version::new(0, 2, 0);
+        assert!(verify_version_output(&ok, &expected).is_ok());
+        assert!(verify_version_output(&ok, &Version::new(0, 3, 0)).is_err());
 
         let wrong_prefix = std::process::Output {
             status: std::process::ExitStatus::default(),
             stdout: b"not lkit 0.2.0\n".to_vec(),
             stderr: Vec::new(),
         };
-        assert!(verify_version_output(&wrong_prefix).is_err());
+        assert!(verify_version_output(&wrong_prefix, &expected).is_err());
     }
 
     #[test]

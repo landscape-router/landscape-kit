@@ -1,7 +1,8 @@
 # `lkit backup`
 
-`backup` 管理可长期保留的 `.lkb` minimal 配置级备份。它与 `switch` 的职责不同：
-`switch` 只为版本升级创建自动备份，`backup` 允许用户主动创建、查看和验证备份。
+`backup` 管理可长期保留的 `.lkb` minimal 配置级备份。`backup create` 创建手工快照。
+switch、后端 repair、restore、reinit 和 uninstall 创建自动保护快照，
+统一使用[备份与回滚](../backup/lkb-and-rollback.md)规定的检查。
 
 ```text
 lkit backup create [--remark <TEXT>] [--output <PATH>]
@@ -34,8 +35,10 @@ Esc 取消，删除后自动刷新列表）；“创建备份”动作输入备�
 创建前必须满足：
 
 - 安装状态完整且当前版本与 `current` 一致；
-- 当前实例正在运行，并能通过固定配置导出 API 返回与活动版本一致的配置；
-- 当前运行二进制、`static/` 和 `geo_tmp/` 能按 `.lkb` v1 规则读取；
+- 当前实例正在运行，并能通过固定配置导出 API 返回与活动版本一致、非空且有效的 TOML；
+- 磁盘后端二进制、`static/` 和 `geo_tmp/` 能按 `.lkb` v1 规则读取（非官方 `custom`
+  与 `drifted` 状态不阻断手工取证快照，后端身份与 `drifted_at_backup` 如实写入
+  metadata 的 `backend` 对象，详见[后端合法性与官方对照](../deployment/backend-legality.md)）；
 - 当前架构为 `x86_64`、`aarch64`、`riscv64` 或 `loongarch64`。
 
 备份从运行中的受管服务导出配置。
@@ -78,7 +81,8 @@ Esc 取消，删除后自动刷新列表）；“创建备份”动作输入备�
 
 只枚举 lkit 地盘(`/root/.lkit/backups/`)下的普通 `.lkb` 文件，按 `created_at` 从新到旧
 排列。输出至少包含备份
-ID、创建时间、Landscape 版本、架构、`auto`、scope、remark 和 metadata 状态。除内容校验
+ID、创建时间、Landscape 版本、后端状态（`official` / `custom` / `drifted` / `legacy`）、
+架构、`auto`、scope、remark 和 metadata 状态。除内容校验
 外，每个条目还执行与 `show`/`verify` 相同的安全校验：必须为 root 所有、权限不宽于
 `0600` 的普通文件。损坏、权限或所有者不安全以及符号链接条目显示为 invalid 并使命令
 返回普通失败；符号链接不会被跟随。
@@ -93,8 +97,10 @@ ID、创建时间、Landscape 版本、架构、`auto`、scope、remark 和 meta
 tar.gz checksum、归档路径、条目类型和内容完整性，但不会改变安装现场。内容完整性要求
 与 restore 相同：`landscape-webserver`、`landscape_init.toml` 与 `static.zip` 必须为
 普通文件，`static/` 与 `geo_tmp/` 必须为目录；缺失任一必需条目的备份拒绝通过。
-verify 解包到随机命名的 `0700` 临时目录，解包目录与文件分别保持 `0700`/`0600`，
-不使用可预测路径，也不会在 `/tmp` 留下中间产物。
+`verify` 检查 `landscape_init.toml` 是否为非空的 UTF-8 TOML。配置声明 `version` 时，
+该值须与 metadata 的 Landscape 版本一致。错误输出不包含配置内容。
+校验和恢复共用归档遍历与路径校验。校验时流式读取归档条目和后端摘要，最多读取
+16 MiB 配置内容，避免在路由器的临时分区展开整份备份。
 
 ## `backup delete`
 
@@ -108,6 +114,7 @@ verify 解包到随机命名的 `0700` 临时目录，解包目录与文件分�
 交互模式先提示输入完整 `yes` 确认（其他输入视为取消并返回普通失败）；`--yes` 跳过
 确认；非交互模式缺少 `--yes` 视为参数错误。删除不可恢复；用户确认不能绕过事务引用保护。
 
-已有 v1 `.lkb` 始终可以 verify。所有 v1 备份都携带 `static.zip`，restore 可以从备份
+`verify` 读取 v1 `.lkb`，包括缺少 `backend` 元数据及网卡依据的历史备份。
+所有 v1 备份都携带 `static.zip`，restore 可以从备份
 内容现场计算静态资产身份（该身份不要求与任何仓库 manifest 一致；恢复后如需回到
 仓库身份，`repair static` 可恢复），不需要在 metadata 中记录仓库来源。

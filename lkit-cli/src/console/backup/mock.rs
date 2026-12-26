@@ -97,6 +97,7 @@ pub(crate) fn sample_backup_metadata() -> BackupMetadata {
             init_config: true,
             geo_cache: false,
         },
+        backend: None,
         checksum: "sha256:00".into(),
     }
 }

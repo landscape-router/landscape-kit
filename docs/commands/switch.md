@@ -7,6 +7,7 @@
 
 ```text
 lkit switch --version <VERSION> [--repository [<BASE_URL>]]
+            [--accept-custom-backend] [--no-probe]
             [--accept-service-change] [--allow-no-backup]
 ```
 
@@ -21,19 +22,39 @@ lkit switch --version <VERSION> [--repository [<BASE_URL>]]
 
 生产环境中，CLI／TUI 提交结构化操作，由常驻 daemon 直接执行。请求绑定安装根、
 当前版本与安装状态摘要，并携带目标版本、仓库选择及显式授权标志。daemon 领取后
-重新校验现场，解析一次目标版本；`latest` 的解析结果保存在操作记录中。
+重新校验现场，解析一次目标版本。交互确认替换非官方后端时，CLI 固定展示的目标版本与仓库；`latest` 的解析结果保存在操作记录中。
 SSH 断开或前端退出不终止操作，查询和重新连接不创建新的切换。事务在 stop 前写入
 `stopping`；daemon 重启后恢复未完成事务，不重放工作流。
 landscape 根从 `install-state.json` 发现，命令不接收 `--install-dir`。
 
 未指定 `--repository` 时按 显式 CLI > `config.toml` > 官方 GitHub 的优先级解析来源
 （文件缺失时官方 GitHub，损坏时报错阻断，见[配置文件](../deployment/config.md)）。
-显式指定其他仓库即表示本次切换使用该来源，不再进行第二次确认。切换成功、失败或回滚
-都不会写入或修改 `config.toml`。
+显式指定的仓库用于本次切换，不单独询问是否更换来源。切换成功、失败或回滚均保留
+`config.toml` 原样。
 
 初始化完成后，switch 不读取、比较或改写现场保留的
 `data/landscape_init.toml`。该文件内容变化或删除不需要接受参数；初始化锁缺失仍属于
 不可绕过的高危状态。
+
+## 升级合法性门槛与前端兼容提示
+
+切换到更高版本默认要求当前后端处于 `official` 状态（详见
+[后端合法性与官方对照](../deployment/backend-legality.md)）：
+
+- 若当前为 `custom (unverified)` 且未关闭探测（`[verification] auto_probe = true` 且
+  未传 `--no-probe`），升级前按需只读探测官方信任根摘要清单；磁盘哈希一致则直接按
+  官方放行；
+- 确认为非官方（`custom`、`custom (unverified)` 或 `drifted`）时默认拒绝（退出码
+  `1`，不创建事务、不下载后端）；交互模式须追加后端替换确认并输入完整 `yes`，
+  非交互与 daemon 结构化提交必须显式携带 `--accept-custom-backend`；
+- 授权替换漂移后端时，仅放行受管服务的主进程，要求执行路径与参数属于本安装，且摘要匹配旧状态锚点或本次磁盘检查结果；
+- 自动保护备份要求导出前后的受管进程和磁盘程序一致，即使版本号相同也要校验摘要；
+- 升级成功后目标资产来自受信任官方主线时提交为 `official`（门槛只生效一次）；来自
+  自定义第三方仓库的升级提交为 `custom (unverified)`；
+- 若本次将应用的第三方前端的 `frontend.json` 声明与目标后端版本不兼容，输出
+  明确兼容告警；
+- 同版本 `switch --version <CURRENT>` 要求核验为 `official`，`--accept-custom-backend` 仅授权升级。其他状态
+  直接拒绝（提示使用 `lkit repair binary` 或 `lkit custom --allow-same-version`）。
 
 ## 停止服务后的切换
 
@@ -57,7 +78,9 @@ with --allow-no-backup to switch without a configuration snapshot
 ## 交互式升级
 
 希望交互选择读取渠道、解析最新或指定 stable 版本并在执行前确认时，使用
-[`lkit update`](update.md)。update 在前端固定并确认精确版本、具体来源与安装现场，随后提交同一 switch 操作，
+[`lkit update`](update.md)。交互 switch 和 update 共用升级预览，由用户确认精确版本、具体来源、
+构建身份与本次前端。仅在目标更高且选用第三方前端时临时读取该前端包检查兼容性。
+无法预览时，用户可取消或明确选择本次使用仓库自带页面。确认后提交同一 switch 操作，
 复用本命令的完整流水线；执行时不重新解析 latest。
 
 ## 进度、取消与恢复
@@ -71,6 +94,7 @@ with --allow-no-backup to switch without a configuration snapshot
 初始化锁和后端完整性检查不可绕过。服务定义与注册由已安装后端校验。
 
 事务保存旧安装状态及服务状态，无备份切换同样保存旧状态。回滚失败保留事务与诊断
-现场，阻止后续修改并由 daemon 重试。事务已提交而操作结果未保存时，只补写结果。
+现场，阻止后续修改并由 daemon 重试。进入 `finalizing` 后中断时只补做清理与提交。
+事务已提交而操作结果未保存时，只补写结果。
 退出码为成功 `0`、一般失败 `1`、参数错误 `2`、已回滚 `5`、恢复失败 `6`、取消 `130`。
 无 `.lkb` 的回滚恢复旧版本和服务状态，但不能恢复目标进程已经修改的数据。

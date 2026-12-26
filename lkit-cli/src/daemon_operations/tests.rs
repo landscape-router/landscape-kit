@@ -3,6 +3,7 @@ use crate::deployment::root::normalize_install_root;
 
 struct Fixture {
     _guard: layout::TerritoryOverride,
+    _reader: std::fs::File,
     dir: PathBuf,
 }
 impl Fixture {
@@ -11,6 +12,7 @@ impl Fixture {
         std::fs::create_dir_all(&dir).unwrap();
         Self {
             _guard: layout::test_territory(&dir.join("territory")),
+            _reader: crate::daemon::test_queue_reader(),
             dir,
         }
     }
@@ -197,14 +199,26 @@ fn live_failure_is_terminal_and_committed_evidence_wins_over_returned_error() {
     assert_eq!(read(&second.id).unwrap().status, Status::Succeeded);
 }
 #[test]
-fn rejects_traversal_and_corrupt_records_without_claiming_other_work() {
+fn queue_skips_corrupt_and_unreadable_records_and_runs_valid_work() {
     let f = Fixture::new();
     let record = f.submit();
-    f.submit();
+    let unreadable = f.submit();
+    let valid = f.submit();
     assert!(read("../state").is_err());
     assert!(cancel("../state").is_err());
     std::fs::write(path(&record.id).unwrap(), b"broken").unwrap();
-    assert!(claim().is_err());
+    let file = path(&unreadable.id).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(file).unwrap();
+    assert!(read(&record.id).is_err());
+    assert!(
+        execute_next(|r| {
+            assert_eq!(r.id, valid.id);
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert_eq!(read(&valid.id).unwrap().status, Status::Succeeded);
 }
 
 fn asset_request() -> AssetRequest {
@@ -213,6 +227,7 @@ fn asset_request() -> AssetRequest {
         state_identity: "a".repeat(64),
         repository: None,
         official: false,
+        replace_sha256: None,
     }
 }
 fn queued_asset(f: &Fixture, kind: Kind) -> Record {
@@ -385,16 +400,102 @@ fn queued_switch(f: &Fixture, target: &str) -> Record {
         Kind::Switch,
         None,
         Some(SwitchRequest {
+            official_frontend: false,
+            approval: None,
             from_version: "1.0.0".into(),
             state_identity: "a".repeat(64),
             target: target.into(),
             repository: None,
             accept_service_change: false,
             allow_no_backup: false,
+            accept_custom_backend: false,
+            no_probe: false,
         }),
     )
     .unwrap()
 }
+fn trial_record(f: &Fixture) -> (Record, transaction::TransactionFile) {
+    let mut r = queued_switch(f, "2.0.0");
+    let root = normalize_install_root(&f.dir.join("landscape")).unwrap();
+    let mut tx = transaction::TransactionFile::new_switch(
+        &root,
+        &semver::Version::new(1, 0, 0),
+        &semver::Version::new(2, 0, 0),
+    )
+    .unwrap();
+    tx.schema_version = 15;
+    transaction::workspace::select(&mut tx);
+    tx.phase = transaction::Phase::RollingBack;
+    r.schema_version = 11;
+    r.kind = Kind::Custom;
+    r.status = Status::AwaitingConfirmation;
+    r.transaction_id = Some(tx.transaction_id.clone());
+    r.resolved_version = Some("2.0.0".into());
+    r.custom = Some(custom::CustomRequest {
+        version: "2.0.0".into(),
+        sha256: "a".repeat(64),
+        admin_user: None,
+        network: None,
+        keep_frontend: false,
+        accept_drift: false,
+        no_probe: true,
+        authorized: true,
+        allow_same_version: false,
+        trial: Some(60),
+    });
+    save(&r).unwrap();
+    (r, tx)
+}
+
+#[test]
+fn old_cli_confirmation_finishes_publication_before_the_daemon_receipt() {
+    use crate::workflows::switch;
+    let f = Fixture::new();
+    let (mut record, mut tx) = trial_record(&f);
+    let root = normalize_install_root(&f.dir.join("landscape")).unwrap();
+    tx.phase = transaction::Phase::AwaitingTrialConfirmation;
+    tx.backup = Some(transaction::BackupRef {
+        backup_id: "saved".into(),
+        path: "backups/saved.lkb".into(),
+        sha256: "d".repeat(64),
+    });
+    let target = root.canonical.join("releases/2.0.0");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("cache"), "old").unwrap();
+    let workspace = transaction::workspace::prepare(&root, &tx).unwrap();
+    let source = crate::backup::rollback::ensure_transaction_dir(&tx.transaction_id)
+        .unwrap()
+        .join("target/releases/2.0.0");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("landscape-webserver"), "candidate").unwrap();
+    switch::publish_staged(&root, &tx).unwrap();
+    crate::backup::rollback::restore_current(&root, "releases/2.0.0").unwrap();
+    assert!(workspace.join("switch-previous/cache").exists());
+    assert!(target.join(".lkit-switch-candidate").exists());
+    tx.phase = transaction::Phase::Committed;
+    f.write_tx(&tx);
+    reconcile(&mut record, None).unwrap();
+    assert_eq!(record.status, Status::Succeeded, "{:?}", record.message);
+    assert!(!workspace.join("switch-previous").exists());
+    assert!(!target.join(".lkit-switch-candidate").exists());
+    assert_eq!(
+        std::fs::read(target.join("landscape-webserver")).unwrap(),
+        b"candidate"
+    );
+}
+
+#[test]
+fn trial_rollback_failure_persists_exit_six_without_ending_recovery() {
+    let f = Fixture::new();
+    let (r, tx) = trial_record(&f);
+    record_trial_rollback_failure(&tx).unwrap();
+    let failed = read(&r.id).unwrap();
+    assert_eq!(failed.status, Status::Recovering);
+    assert_eq!(failed.exit_code, Some(6));
+    assert!(failed.message.unwrap().contains("retry"));
+    assert_eq!(failed.transaction_id, r.transaction_id);
+}
+
 #[test]
 fn switch_request_binds_resolved_target_and_rejects_wrong_transactions() {
     let f = Fixture::new();
@@ -479,6 +580,7 @@ fn switch_committed_evidence_recovers_success_without_reexecution() {
 fn restore_payload_rejects_unbound_inputs_and_queued_cancel_needs_no_backup_io() {
     let temp = std::env::temp_dir().join(format!("lkit-restore-request-{}", uuid::Uuid::now_v7()));
     let _guard = layout::test_territory(&temp);
+    let _reader = crate::daemon::test_queue_reader();
     let request = RestoreRequest {
         from_version: "1.3.0".into(),
         state_identity: "a".repeat(64),
@@ -719,6 +821,7 @@ fn uninstall_receipt_binds_keep_data_and_survives_installation_state_removal() {
     let temp =
         std::env::temp_dir().join(format!("lkit-uninstall-request-{}", uuid::Uuid::now_v7()));
     let _guard = layout::test_territory(&temp);
+    let _reader = crate::daemon::test_queue_reader();
     let root = crate::deployment::root::normalize_install_root(&temp.join("install")).unwrap();
     let request = UninstallRequest {
         from_version: "1.2.3".into(),
@@ -1123,8 +1226,57 @@ fn migration_request() -> MigrateRequest {
         repository: crate::deployment::plan::RepositoryChoice::Http(
             "https://example.invalid/".into(),
         ),
+        no_probe: false,
     }
 }
+#[test]
+fn default_switch_and_migrate_requests_round_trip_without_new_boolean_keys() {
+    let f = Fixture::new();
+    let switch = queued_switch(&f, "latest").switch.unwrap();
+    let json = serde_json::to_value(switch).unwrap();
+    for key in [
+        "accept_custom_backend",
+        "no_probe",
+        "official_frontend",
+        "approval",
+    ] {
+        assert!(json.get(key).is_none());
+    }
+    let decoded: SwitchRequest = serde_json::from_value(json).unwrap();
+    assert!(!decoded.accept_custom_backend && !decoded.no_probe && !decoded.official_frontend);
+    assert_eq!(switch_capability(&decoded), SWITCH_CAPABILITY);
+
+    let json = serde_json::to_value(migration_request()).unwrap();
+    assert!(json.get("no_probe").is_none());
+    assert!(
+        !serde_json::from_value::<MigrateRequest>(json)
+            .unwrap()
+            .no_probe
+    );
+}
+
+#[test]
+fn planned_switch_uses_a_new_capability_and_requires_an_exact_upgrade() {
+    let f = Fixture::new();
+    let mut request = queued_switch(&f, "latest").switch.unwrap();
+    request.repository = Some(crate::deployment::plan::RepositoryChoice::Http(
+        "https://example.invalid/".into(),
+    ));
+    request.approval = Some(crate::workflows::switch::approval::test_approval());
+    assert_eq!(switch_capability(&request), SWITCH_APPROVAL_CAPABILITY);
+    assert!(validate_switch(&request).is_err());
+    request.target = request.from_version.clone();
+    assert!(validate_switch(&request).is_err());
+    request.target = "100.0.0".into();
+    validate_switch(&request).unwrap();
+    request.official_frontend = true;
+    assert!(validate_switch(&request).is_err());
+    request.approval.as_mut().unwrap().frontend_sha256 = None;
+    assert!(validate_switch(&request).is_err());
+    request.official_frontend = false;
+    validate_switch(&request).unwrap();
+}
+
 #[test]
 fn migration_is_cancellable_only_while_queued_and_receipts_bind_the_target() {
     let f = Fixture::new();
@@ -1175,8 +1327,42 @@ fn migration_rejects_unbound_unit_and_foreign_payloads() {
 }
 
 #[test]
+fn submission_rechecks_the_reader_after_staging_and_leaves_no_private_input() {
+    let f = Fixture::new();
+    let root = f.dir.display().to_string();
+    let source = f.dir.join("pages.zip");
+    std::fs::write(&source, b"archive").unwrap();
+    let enqueue =
+        || frontend::submit_local_archive(root.clone(), "1.2.3".into(), "a".repeat(64), &source);
+    crate::daemon::require_capability(frontend::FRONTEND_CAPABILITY).unwrap();
+    let run = layout::territory_run_dir();
+    // The outgoing daemon still advertises its PID after the binary swap.
+    let installed = run.join("fixture-installed-lkit");
+    let staged = run.join("replacement");
+    std::fs::write(&staged, b"older lkit").unwrap();
+    std::fs::rename(&staged, &installed).unwrap();
+    assert!(
+        enqueue()
+            .unwrap_err()
+            .to_string()
+            .contains("daemon restart")
+    );
+    // A restarted old daemon lacks the new request's capability.
+    std::fs::remove_file(installed).unwrap();
+    std::fs::remove_file(run.join(frontend::FRONTEND_CAPABILITY)).unwrap();
+    assert!(enqueue().unwrap_err().to_string().contains("capability"));
+    assert!(list().unwrap().is_empty());
+    assert!(
+        std::fs::read_dir(directory())
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == "queue.lock")
+    );
+}
+
+#[test]
 fn operation_language_is_capability_gated_and_scoped_to_execution() {
     let f = Fixture::new();
+    std::fs::remove_file(layout::territory_run_dir().join("operations-v3.pid")).unwrap();
     let old = crate::i18n::with_language(crate::i18n::Language::Zh, || f.submit());
     assert!(old.language.is_none());
     assert!(
@@ -1186,8 +1372,6 @@ fn operation_language_is_capability_gated_and_scoped_to_execution() {
     );
     cancel(&old.id).unwrap();
     let pid = std::process::id().to_string();
-    let _instance = crate::daemon_supervisor::instance_lock("daemon.lock").unwrap();
-    std::fs::write(layout::territory_pidfile(), &pid).unwrap();
     std::fs::write(layout::territory_run_dir().join("operations-v3.pid"), &pid).unwrap();
     let queued = crate::i18n::with_language(crate::i18n::Language::Zh, || f.submit());
     assert_eq!(queued.language, Some(crate::i18n::Language::Zh));
@@ -1419,4 +1603,79 @@ fn persisted_legacy_network_operations_do_not_wedge_queue_while_new_submissions_
     });
     save(&corrupt).unwrap();
     assert!(read(&corrupt.id).is_err());
+}
+
+#[test]
+fn frontend_local_archive_stages_cancels_cleans_orphans_and_verifies_sha256() {
+    let f = Fixture::new();
+    let sample_zip = f.dir.join("ui.zip");
+    std::fs::write(&sample_zip, b"fake-zip-payload").unwrap();
+
+    // 1. 提交并取消：暂存 .pkg 随取消删除
+    let record = frontend::submit_local_archive(
+        f.dir.join("landscape").to_string_lossy().into_owned(),
+        "0.30.0-dev.1".into(),
+        "a".repeat(64),
+        &sample_zip,
+    )
+    .unwrap();
+    let staged = frontend::pkg_path(&record.id).unwrap();
+    assert!(staged.is_file());
+    assert_eq!(cancel(&record.id).unwrap().status, Status::Cancelled);
+    assert!(!staged.exists());
+
+    // 2. 孤儿 .pkg 被 cleanup_orphan_inputs 回收
+    let orphan_id = uuid::Uuid::now_v7().to_string();
+    let orphan_pkg = frontend::pkg_path(&orphan_id).unwrap();
+    std::fs::write(&orphan_pkg, b"orphan").unwrap();
+    reinit::cleanup_orphan_inputs().unwrap();
+    assert!(!orphan_pkg.exists());
+
+    // 3. 提交后如果暂存文件被篡改，take_staged_archive 复核 SHA-256 拒绝
+    let record2 = frontend::submit_local_archive(
+        f.dir.join("landscape").to_string_lossy().into_owned(),
+        "0.30.0-dev.1".into(),
+        "a".repeat(64),
+        &sample_zip,
+    )
+    .unwrap();
+    let staged2 = frontend::pkg_path(&record2.id).unwrap();
+    let FrontendOperationMode::LocalArchive {
+        archive_sha256,
+        archive_size,
+    } = record2.frontend.as_ref().unwrap().mode.clone()
+    else {
+        panic!("expected LocalArchive mode");
+    };
+    std::fs::write(&staged2, b"tampered-payload").unwrap();
+    let dest = f.dir.join("out.zip");
+    assert!(frontend::take_staged_archive(&record2, &archive_sha256, archive_size, &dest).is_err());
+    assert!(!dest.exists());
+}
+
+#[test]
+fn metadata_promotion_and_already_verified_noop_report_success() {
+    let f = Fixture::new();
+    queued_asset(&f, Kind::Binary);
+    let mut record = claim().unwrap().unwrap();
+    reconcile(&mut record, Some(Ok(()))).unwrap();
+    assert_eq!(record.status, Status::Succeeded);
+    queued_asset(&f, Kind::Binary);
+    let mut record = claim().unwrap().unwrap();
+    let root = normalize_install_root(&f.dir.join("landscape")).unwrap();
+    let mut tx =
+        transaction::TransactionFile::new_repair_binary(&root, &semver::Version::new(1, 2, 3))
+            .unwrap();
+    tx.schema_version = 16;
+    associate(&mut record, &tx).unwrap();
+    transaction::begin(&root, &tx).unwrap();
+    transaction::mark_phase(&root, &tx, transaction::Phase::Committed).unwrap();
+    reconcile(&mut record, None).unwrap();
+    assert_eq!(record.status, Status::Succeeded);
+    let mut bad = asset_request();
+    bad.replace_sha256 = Some("bad".into());
+    assert!(validate_request(Kind::Binary, Some(&bad)).is_err());
+    bad.replace_sha256 = Some("a".repeat(64));
+    assert!(validate_request(Kind::Static, Some(&bad)).is_err());
+    assert!(validate_request(Kind::Binary, Some(&bad)).is_ok());
 }

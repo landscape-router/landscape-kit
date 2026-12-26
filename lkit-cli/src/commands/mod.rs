@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod check;
+pub mod custom;
 pub(crate) mod existing;
 pub mod flare;
 pub mod frontend;
@@ -10,6 +11,7 @@ pub(crate) mod manage;
 pub mod migrate;
 pub mod network;
 pub mod operation;
+pub mod package;
 pub mod reconcile;
 pub mod reinit;
 pub mod repair;
@@ -61,5 +63,9 @@ pub enum Commands {
     Self_(SelfCommand),
     Flare(Flare),
     Frontend(Frontend),
+    /// Create, inspect or fetch portable Landscape releases
+    Package(package::Package),
+    /// Deploy a verified local release as root
+    Custom(custom::Custom),
     Daemon(crate::daemon::Daemon),
 }

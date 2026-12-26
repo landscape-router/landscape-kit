@@ -13,9 +13,12 @@ use super::super::plan::InstallError;
 use super::super::transaction::BackupRef;
 use super::verify_lkb;
 use super::{
-    BACKUP_ID_ATTEMPTS, BackupArchitecture, BackupContents, BackupMetadata, BackupProgress,
-    BackupScope, LKB_HEADER_LEN, LKB_MAGIC, LKB_METADATA_CAPACITY, hex, invalid_backup,
+    BACKUP_ID_ATTEMPTS, BackupArchitecture, BackupBackendMetadata, BackupContents, BackupMetadata,
+    BackupProgress, BackupScope, LKB_HEADER_LEN, LKB_MAGIC, LKB_METADATA_CAPACITY, MAX_TAR_BYTES,
+    MAX_TAR_ENTRIES, hex, invalid_backup, tar_path_parts,
 };
+use crate::network::config::SelectedInterface;
+use crate::release::artifacts::HashingReader;
 
 /// 写出时同步计算 SHA-256 与字节数的流式写入器，避免把整个归档保存在内存中。
 struct HashingWriter<W: Write> {
@@ -24,7 +27,29 @@ struct HashingWriter<W: Write> {
     bytes: u64,
 }
 
-type TarBuilder<'a> = tar::Builder<GzEncoder<HashingWriter<&'a mut File>>>;
+type TarBuilder<'a> = tar::Builder<TarSink<GzEncoder<HashingWriter<&'a mut File>>>>;
+
+// Count uncompressed tar bytes, including headers, long names and padding.
+struct TarSink<W> {
+    inner: W,
+    remaining: u64,
+    entries: usize,
+}
+
+impl<W: Write> Write for TarSink<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.remaining {
+            return Err(io::Error::other("tar expansion limit exceeded"));
+        }
+        let written = self.inner.write(buf)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 impl<W: Write> HashingWriter<W> {
     fn finish(self) -> (String, u64) {
@@ -65,6 +90,37 @@ pub(crate) fn create_backup(
     geo_tmp: &Path,
     remark: &str,
     auto: bool,
+    progress: Option<&mut dyn FnMut(BackupProgress)>,
+) -> Result<BackupRef, InstallError> {
+    create_backup_with_backend(
+        backups_dir,
+        landscape_version,
+        architecture,
+        webserver,
+        init_config,
+        static_dir,
+        geo_tmp,
+        remark,
+        auto,
+        None,
+        None,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_backup_with_backend(
+    backups_dir: &Path,
+    landscape_version: &semver::Version,
+    architecture: &str,
+    webserver: &Path,
+    init_config: &str,
+    static_dir: &Path,
+    geo_tmp: &Path,
+    remark: &str,
+    auto: bool,
+    backend: Option<BackupBackendMetadata>,
+    interfaces: Option<&[SelectedInterface]>,
     mut progress: Option<&mut dyn FnMut(BackupProgress)>,
 ) -> Result<BackupRef, InstallError> {
     validate_remark(remark)?;
@@ -83,6 +139,10 @@ pub(crate) fn create_backup(
     )?;
     let archive_tmp = tmp_dir.join(format!("archive-{}.tar.gz", Uuid::now_v7()));
     let _archive_cleanup = TmpCleanup(archive_tmp.clone());
+    #[cfg(all(target_os = "linux", not(test)))]
+    let refreshed = interfaces.map(|items| refresh_macs(items, Path::new("/sys/class/net")));
+    #[cfg(all(target_os = "linux", not(test)))]
+    let interfaces = refreshed.as_deref();
     let (tar_sha256, _) = stream_tar_gz(
         &archive_tmp,
         webserver,
@@ -90,6 +150,8 @@ pub(crate) fn create_backup(
         static_dir,
         &static_zip,
         geo_tmp,
+        backend.as_ref(),
+        interfaces,
         &mut progress,
     )?;
     let now = Utc::now();
@@ -118,6 +180,7 @@ pub(crate) fn create_backup(
                 init_config: true,
                 geo_cache: true,
             },
+            backend: backend.clone().map(Box::new),
             checksum: format!("sha256:{tar_sha256}"),
         };
         let metadata_json = serde_json::to_vec(&metadata).map_err(InstallError::StateWrite)?;
@@ -151,6 +214,20 @@ pub(crate) fn create_backup(
     ))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn refresh_macs(items: &[SelectedInterface], sys_net: &Path) -> Vec<SelectedInterface> {
+    let mut items = items.to_vec();
+    for iface in &mut items {
+        if crate::network::config::validate_iface_name(&iface.name).is_ok()
+            && let Ok(address) = std::fs::read_to_string(sys_net.join(&iface.name).join("address"))
+            && crate::network::config::validate_mac(address.trim()).is_ok()
+        {
+            iface.mac = address.trim().to_owned();
+        }
+    }
+    items
+}
+
 fn new_backup_id(created_at: DateTime<Utc>) -> String {
     let suffix = Uuid::now_v7().as_u128() as u32;
     format!("{}-{suffix:08x}", created_at.format("%Y%m%d-%H%M%S"))
@@ -158,6 +235,7 @@ fn new_backup_id(created_at: DateTime<Utc>) -> String {
 
 /// 把 tar.gz 流式写入 `archive_tmp`（`0600` 新建），压缩过程同步计算 SHA-256；
 /// 按文件数报告进度（`total` 只统计文件，目录不计入）。
+#[allow(clippy::too_many_arguments)]
 fn stream_tar_gz(
     archive_tmp: &Path,
     webserver: &Path,
@@ -165,9 +243,11 @@ fn stream_tar_gz(
     static_dir: &Path,
     static_archive_zip: &Path,
     geo_tmp: &Path,
+    backend: Option<&BackupBackendMetadata>,
+    interfaces: Option<&[SelectedInterface]>,
     progress: &mut Option<&mut dyn FnMut(BackupProgress)>,
 ) -> Result<(String, u64), InstallError> {
-    let total = count_archive_entries(static_dir, geo_tmp)?;
+    let total = count_archive_entries(static_dir, geo_tmp)? + u64::from(interfaces.is_some());
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -182,9 +262,33 @@ fn stream_tar_gz(
             hasher: Sha256::new(),
             bytes: 0,
         };
-        let encoder = GzEncoder::new(sink, Compression::default());
-        let mut builder = tar::Builder::new(encoder);
-        append_entry(&mut builder, webserver, "landscape-webserver")?;
+        let mut builder = tar::Builder::new(TarSink {
+            inner: GzEncoder::new(sink, Compression::default()),
+            remaining: MAX_TAR_BYTES,
+            // Binary, init, static.zip, the two directory roots and optional interfaces.
+            entries: 5 + usize::from(interfaces.is_some()),
+        });
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(webserver)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(invalid_backup(
+                "active backend must be a regular file".into(),
+            ));
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&meta);
+        let mut binary = HashingReader::new(file);
+        builder.append_data(&mut header, "landscape-webserver", &mut binary)?;
+        if let Some(backend) = backend
+            && binary.finish() != backend.binary_sha256
+        {
+            return Err(invalid_backup(
+                "archived binary does not match backend SHA-256".into(),
+            ));
+        }
         done += 1;
         report_archive(progress, done, total, "landscape-webserver");
         let mut header = tar::Header::new_gnu();
@@ -197,6 +301,17 @@ fn stream_tar_gz(
             .map_err(|error| invalid_backup(format!("failed to append init config: {error}")))?;
         done += 1;
         report_archive(progress, done, total, "landscape_init.toml");
+        if let Some(interfaces) = interfaces {
+            let data = serde_json::to_vec(interfaces).map_err(InstallError::StateWrite)?;
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o600);
+            header.set_size(data.len() as u64);
+            header.set_cksum();
+            builder.append_data(&mut header, "lkit-interfaces.json", data.as_slice())?;
+            done += 1;
+            report_archive(progress, done, total, "lkit-interfaces.json");
+        }
         if !static_archive_zip.is_file() {
             return Err(invalid_backup(format!(
                 "static archive {} is not a readable regular file",
@@ -232,7 +347,7 @@ fn stream_tar_gz(
             .finish()
             .map_err(|error| invalid_backup(format!("failed to finish tar: {error}")))?;
         let encoder = match builder.into_inner() {
-            Ok(encoder) => encoder,
+            Ok(sink) => sink.inner,
             Err(error) => {
                 return Err(invalid_backup(format!("failed to finalize tar: {error}")));
             }
@@ -376,6 +491,11 @@ fn append_tree(
                 invalid_backup("archive source contains a non-UTF-8 file name".into())
             })?;
             let rel_path = format!("{rel}/{name}");
+            tar_path_parts(&rel_path)?;
+            builder.get_mut().entries += 1;
+            if builder.get_ref().entries > MAX_TAR_ENTRIES {
+                return Err(invalid_backup("tar entry count limit exceeded".into()));
+            }
             let file_type = entry.file_type().map_err(InstallError::Io)?;
             if file_type.is_symlink() {
                 return Err(invalid_backup(format!("{rel_path} is a symbolic link")));
@@ -437,6 +557,20 @@ fn hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshes_only_readable_interface_evidence() {
+        let w = crate::package::Work::new().unwrap();
+        let items = ["eth0", "eth1"].map(|name| SelectedInterface {
+            name: name.into(),
+            mac: "02:01:02:03:04:05".into(),
+        });
+        std::fs::create_dir(w.0.join("eth0")).unwrap();
+        std::fs::write(w.0.join("eth0/address"), "02:01:02:03:04:06\n").unwrap();
+        let actual = refresh_macs(&items, &w.0);
+        assert_eq!(actual[0].mac, "02:01:02:03:04:06");
+        assert_eq!(actual[1], items[1]);
+    }
 
     #[test]
     fn extended_architectures_round_trip() {

@@ -13,6 +13,7 @@ use super::state::{InstallState, StateServiceManager};
 use super::transaction::{BackupRef, Phase, TransactionFile};
 use crate::daemon_operations::Stage;
 use crate::deployment::layout;
+use crate::deployment::transaction::Protocol;
 
 mod backup;
 pub(crate) mod confirmation;
@@ -25,7 +26,8 @@ pub(crate) use self::backup::check_architecture;
 use self::backup::resolve_target_backup;
 pub(crate) use self::backup::validate_backup_file;
 pub(crate) use self::rollback::{restore_previous_data, rollback_restore, write_file_atomic};
-use self::state::{build_restore_state, create_protection_backup};
+use self::state::build_restore_state;
+use crate::backup::snapshot::{self, Purpose};
 /// restore 运行参数。
 pub(crate) struct RestoreArgs {
     /// `--backup <ID>` 只解析 lkit 地盘 `backups/` 下的备份 ID。
@@ -92,9 +94,9 @@ pub(crate) fn prepare_restore(
     args: &RestoreArgs,
 ) -> Result<PreparedRestore, InstallError> {
     let (bytes, sha256) = resolve_target_backup(root, args)?;
-    let metadata = verify_lkb(&bytes)?;
+    let metadata = super::backup::verify_lkb_contents(&bytes)?;
     check_architecture(state, &metadata)?;
-    let target_version = pipeline::parse_stable_version(&metadata.landscape_version)
+    let target_version = lkit_repository::parse_deploy_version(&metadata.landscape_version)
         .map_err(|error| InstallError::InvalidBackup(format!("invalid backup version: {error}")))?;
     rollback_util::validate_release_target_dir(root, &target_version.to_string())?;
     Ok(PreparedRestore {
@@ -102,6 +104,26 @@ pub(crate) fn prepare_restore(
         sha256,
         metadata,
     })
+}
+
+fn verify_restore_identity(
+    root: &InstallRoot,
+    installed: &InstallState,
+    manager: &dyn ServiceManager,
+    expected_pid: u32,
+) -> Result<(), InstallError> {
+    super::state::validate_activation(root, installed)?;
+    pipeline::verify_current_backend(root, installed)?;
+    let running = crate::deployment::legality::verify_running_backend(
+        manager,
+        &installed.assets.webserver.sha256,
+    )?;
+    if running != expected_pid {
+        return Err(InstallError::Preflight(
+            "restored service changed during verification".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn restore_prepared<P: DocsProbe>(
@@ -120,16 +142,17 @@ async fn restore_prepared<P: DocsProbe>(
     } = prepared;
     let native = control::active();
     let is_systemd = native || state.service.manager == StateServiceManager::Systemd;
-    let from_version = pipeline::parse_stable_version(&state.active_version).map_err(|error| {
-        InstallError::CorruptedState(format!("invalid active version: {error}"))
-    })?;
-    let target_version = pipeline::parse_stable_version(&metadata.landscape_version)
+    let from_version =
+        lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+            InstallError::CorruptedState(format!("invalid active version: {error}"))
+        })?;
+    let target_version = lkit_repository::parse_deploy_version(&metadata.landscape_version)
         .map_err(|error| InstallError::InvalidBackup(format!("invalid backup version: {error}")))?;
     control::phase(Stage::Preparing)?;
     let mut transaction = TransactionFile::new_restore(root, &from_version, &target_version)?;
     crate::deployment::transaction::workspace::select(&mut transaction);
     if native {
-        transaction.schema_version = 14;
+        transaction.select_protocol(Protocol::GuardedRestore);
         transaction.restore_confirmation = Some(confirmation::prepare(
             &transaction.transaction_id,
             runtime.ok_or_else(|| {
@@ -173,20 +196,34 @@ async fn restore_prepared<P: DocsProbe>(
     transaction.restore_backup = Some(target_backup);
     super::transaction::persist(root, &transaction)?;
 
-    // 保护备份失败时保持现场不变;`--allow-no-backup` 才允许继续。
-    if let Err(error) = create_protection_backup(root, state, &mut transaction, options).await {
-        if !args.allow_no_backup {
+    match snapshot::create(
+        root,
+        state,
+        &options.export_base_url,
+        options.token,
+        &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_RESTORE),
+        Purpose::Protection {
+            manager,
+            expected_sha256: None,
+        },
+    )
+    .await
+    {
+        Ok(reference) => transaction.backup = Some(reference),
+        Err(error) if args.allow_no_backup => {
+            transaction.no_backup = true;
+            eprintln!(
+                "install: {}",
+                crate::tr!(
+                    crate::keys::RESTORE_WARNING_NO_PROTECTION_BACKUP,
+                    error = error
+                )
+            );
+        }
+        Err(error) => {
             let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
             return Err(error);
         }
-        transaction.no_backup = true;
-        eprintln!(
-            "install: {}",
-            crate::tr!(
-                crate::keys::RESTORE_WARNING_NO_PROTECTION_BACKUP,
-                error = error
-            )
-        );
     }
     super::transaction::persist(root, &transaction)?;
 
@@ -285,6 +322,8 @@ async fn restore_prepared<P: DocsProbe>(
         rollback_util::restore_current(root, &format!("releases/{target_version}"))?;
         #[cfg(feature = "test-support")]
         control::checkpoint("restore-activated")?;
+        let new_state =
+            build_restore_state(root, state, &transaction, &metadata, &restore_dir, unit_sha)?;
         if is_systemd {
             manager.register(
                 ManagedService::LandscapeRouter,
@@ -313,9 +352,16 @@ async fn restore_prepared<P: DocsProbe>(
             };
             super::health::wait_for_startup(&startup).await?;
             super::health::observe_stable(&startup).await?;
+            if runtime.is_some() {
+                super::input::verify_backup_version(
+                    &options.export_base_url,
+                    options.token,
+                    &metadata.landscape_version,
+                )
+                .await?;
+                verify_restore_identity(root, &new_state, manager, pid)?;
+            }
         }
-        let new_state =
-            build_restore_state(root, state, &transaction, &metadata, &restore_dir, unit_sha)?;
         if let Some(runtime) = runtime {
             let refreshed_deadline = confirmation::deadline(runtime)?;
             publish_awaiting_confirmation(root, &mut transaction, &new_state, refreshed_deadline)?;
@@ -437,6 +483,18 @@ pub(crate) fn confirm_plan(
     if args.console_confirmed {
         return Ok(());
     }
+    if metadata
+        .backend
+        .as_ref()
+        .is_some_and(|b| b.drifted_at_backup)
+    {
+        let risk = "This backup contains a drifted binary. Restoring it executes the changed program as root.";
+        if crate::interaction::interactive::is_non_interactive() {
+            eprintln!("{risk}");
+        } else if !confirm(&format!("{risk} Continue?"))? {
+            return Err(InstallError::UserRefused("drifted backup declined".into()));
+        }
+    }
     if crate::interaction::interactive::is_non_interactive() {
         if !args.yes {
             return Err(InstallError::ParameterUsage(
@@ -545,12 +603,16 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: webserver_sha,
                     size: webserver_size,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: static_sha,
                     size: static_size,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status: InitStatus::Complete,
                 lock_present: true,

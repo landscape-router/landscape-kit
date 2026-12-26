@@ -42,9 +42,12 @@ pub(crate) async fn run_operation(
     validate_service_definition(
         manager,
         &root.canonical,
-        &std::fs::read_to_string(origin).map_err(InstallError::Io)?,
+        &std::fs::read_to_string(&origin).map_err(InstallError::Io)?,
         runtime.test_runtime_path.is_some(),
     )?;
+    if runtime.test_runtime_path.is_none() && !manager.router_startup_protected(&origin)? {
+        return Err(InstallError::Preflight("registered service lacks the recovery startup check; run `lkit repair service` before restore".into()));
+    }
     let args = request.workflow_args();
     let prepared = prepare_restore(&root, &installed, &args)?;
     if prepared.sha256 != request.backup_sha256
@@ -119,7 +122,7 @@ fn validate_service_definition(
     test_runtime: bool,
 ) -> Result<(), InstallError> {
     manager.validate_definition(ManagedService::LandscapeRouter, definition, root)?;
-    if !test_runtime && !definition.contains("network startup-check") {
+    if !test_runtime && !crate::service::manager::has_startup_check(manager.kind(), definition) {
         return Err(InstallError::Preflight("Landscape service definition lacks the recovery startup check; run `lkit repair service` before restore".into()));
     }
     Ok(())
@@ -233,6 +236,101 @@ mod tests {
             crate::release::artifacts::hex(&Sha256::digest(&bytes))
         );
         assert_eq!(prepared.metadata.landscape_version, "1.2.3");
+        // The container checksum covers the payload, not the version in the header.
+        let mut conflicting = bytes;
+        let offset = conflicting.windows(5).position(|w| w == b"1.2.3").unwrap();
+        conflicting[offset..offset + 5].copy_from_slice(b"1.2.4");
+        assert_eq!(verify_lkb(&conflicting).unwrap().landscape_version, "1.2.4");
+        let path = layout::territory_backups_dir()
+            .join(format!("{}.lkb", args.backup_id.as_ref().unwrap()));
+        std::fs::write(path, conflicting).unwrap();
+        assert!(matches!(prepare_restore(&root, &installed, &args),
+            Err(InstallError::InvalidBackup(message)) if message.contains("landscape_init.toml")));
         assert!(!layout::territory_transactions_dir().exists());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restored_version_activation_and_running_program_must_agree() {
+        use super::super::tests::{activate_version, export_server, install_state};
+        use crate::workflows::repair::tests::FakeManager;
+        let work = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&work.0.join("territory"));
+        let root = crate::deployment::root::normalize_install_root(&work.0.join("target")).unwrap();
+        let state = install_state(&root, "1.2.3", b"restored", b"zip");
+        activate_version(&root, "1.2.3", b"restored", b"zip");
+        let server = export_server("1.2.3".into());
+        let token = || Ok("test-token".to_owned());
+        crate::workflows::input::verify_backup_version(&server.base, &token, &state.active_version)
+            .await
+            .unwrap();
+        assert!(
+            matches!(crate::workflows::input::verify_backup_version(&server.base, &token, "1.2.4").await,
+            Err(InstallError::ExportFailed(message)) if message.contains("running version"))
+        );
+        let manager = FakeManager::new(&root.canonical, state.service.manager)
+            .with_running_binary(b"restored");
+        let pid = std::process::id();
+        verify_restore_identity(&root, &state, &manager, pid).unwrap();
+        assert!(verify_restore_identity(&root, &state, &manager, 0).is_err());
+        let other =
+            FakeManager::new(&root.canonical, state.service.manager).with_running_binary(b"other");
+        assert!(verify_restore_identity(&root, &state, &other, pid).is_err());
+        activate_version(&root, "1.3.0", b"restored", b"zip");
+        assert!(verify_restore_identity(&root, &state, &manager, pid).is_err());
+    }
+    #[test]
+    fn external_and_legacy_backups_do_not_grant_official_status() {
+        use crate::deployment::state::OfficialVerification;
+        let work = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&work.0.join("territory"));
+        let root = crate::deployment::root::normalize_install_root(&work.0.join("target")).unwrap();
+        let state = super::super::tests::install_state(&root, "1.3.0", b"current", b"zip");
+        let (_, bytes) = super::super::tests::create_target_backup(&root);
+        let dir = work.0.join("unpack");
+        let mut meta = extract_lkb(&bytes, &dir).unwrap();
+        use crate::workflows::repair_snapshot::tree_digest;
+        use std::os::unix::fs::PermissionsExt;
+        let live = root.canonical.join("releases/1.2.3");
+        rollback_util::copy_tree_into(&dir, &live).unwrap();
+        let pages = live.join("static");
+        std::fs::set_permissions(&pages, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(
+            tree_digest(&pages).unwrap(),
+            tree_digest(&dir.join("static")).unwrap()
+        );
+        let tx = TransactionFile::new_restore(
+            &root,
+            &semver::Version::new(1, 3, 0),
+            &semver::Version::new(1, 2, 3),
+        )
+        .unwrap();
+        let restore = |m: &BackupMetadata| build_restore_state(&root, &state, &tx, m, &dir, None);
+        let legacy = restore(&meta).unwrap();
+        assert_eq!(
+            legacy.frontend.as_ref().unwrap().tree_sha256,
+            Some(tree_digest(&pages).unwrap())
+        );
+        assert_eq!(
+            legacy.assets.webserver.official_verification,
+            Some(OfficialVerification::Unverified)
+        );
+        let sha = legacy.assets.webserver.sha256;
+        meta.backend = Some(Box::new(crate::backup::lkb::BackupBackendMetadata {
+            binary_sha256: sha.clone(),
+            official_sha256: Some(sha),
+            drifted_at_backup: false,
+            original_anchor_sha256: None,
+        }));
+        assert_eq!(
+            restore(&meta)
+                .unwrap()
+                .assets
+                .webserver
+                .official_verification,
+            Some(OfficialVerification::Unverified)
+        );
+        meta.backend.as_mut().unwrap().binary_sha256 = "0".repeat(64);
+        assert!(restore(&meta).is_err());
     }
 }

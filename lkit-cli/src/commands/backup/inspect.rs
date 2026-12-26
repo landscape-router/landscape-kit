@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::backup::lkb::{LKB_METADATA_CAPACITY, backup_id_format_ok, verify_lkb};
+use crate::backup::lkb::{
+    LKB_METADATA_CAPACITY, backup_id_format_ok, verify_lkb, verify_lkb_contents,
+};
 use crate::deployment::plan;
 use crate::workflows::restore::validate_backup_file;
 
@@ -31,6 +33,14 @@ pub(super) fn run_show(args: &BackupShow) -> ExitCode {
     println!("backup_id: {}", metadata.backup_id);
     println!("created_at: {}", metadata.created_at);
     println!("landscape_version: {}", metadata.landscape_version);
+    println!("backend_status: {}", metadata.backend_status_label());
+    if let Some(backend) = &metadata.backend {
+        println!("backend_binary_sha256: {}", backend.binary_sha256);
+        if let Some(official) = backend.official_sha256.as_deref() {
+            println!("backend_official_sha256: {official}");
+        }
+        println!("backend_drifted_at_backup: {}", backend.drifted_at_backup);
+    }
     println!("lkit_version: {}", metadata.lkit_version);
     println!("architecture: {}", architecture_key(metadata.architecture));
     println!("hostname: {}", metadata.hostname);
@@ -62,25 +72,13 @@ pub(super) fn run_verify(args: &BackupVerify) -> ExitCode {
             return exit_code(&error);
         }
     };
-    let metadata = match verify_lkb(&bytes) {
+    let metadata = match verify_lkb_contents(&bytes) {
         Ok(metadata) => metadata,
         Err(error) => {
             eprintln!("backup: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let verify_dir =
-        std::env::temp_dir().join(format!("lkit-backup-verify-{}", uuid::Uuid::now_v7()));
-    if let Err(error) = crate::backup::lkb::create_secure_dir(&verify_dir, 0o700) {
-        eprintln!("backup: {error}");
-        return exit_code(&error);
-    }
-    if let Err(error) = crate::backup::lkb::extract_lkb(&bytes, &verify_dir) {
-        let _ = std::fs::remove_dir_all(&verify_dir);
-        eprintln!("backup: {error}");
-        return ExitCode::FAILURE;
-    }
-    let _ = std::fs::remove_dir_all(&verify_dir);
     println!(
         "backup: {}",
         crate::tr!(
@@ -212,6 +210,7 @@ mod tests {
                 init_config: true,
                 geo_cache: true,
             },
+            backend: None,
             checksum: format!("sha256:{sha256}"),
         };
         let mut bytes = Vec::new();
@@ -271,12 +270,16 @@ mod tests {
                     architecture: crate::deployment::state::StateArchitecture::X86_64,
                     sha256: "a".repeat(64),
                     size: 1,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: crate::deployment::state::ArchiveAsset {
                     sha256: "b".repeat(64),
                     size: 1,
                 },
             },
+            frontend: None,
             initialization: crate::deployment::state::InitializationState {
                 status: crate::deployment::state::InitStatus::Complete,
                 lock_present: true,
@@ -304,42 +307,41 @@ mod tests {
         (guard, territory)
     }
 
-    fn leftover_verify_dirs() -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(std::env::temp_dir())
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|path| {
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.starts_with("lkit-backup-verify-"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     #[test]
-    fn verify_cleans_up_temp_dirs_and_rejects_incomplete_archives() {
-        // 完整归档 verify 成功且不留临时解包目录。
+    fn verify_checks_config_and_rejects_incomplete_archives() {
         let (_guard, territory) = setup("verify");
         write_backup_file(
             &territory,
             &wrap(&gzip_tar(&raw_tar(&[
                 ("landscape-webserver", b'0', b"bin"),
-                ("landscape_init.toml", b'0', b"init"),
+                ("landscape_init.toml", b'0', b"version = '1.2.3'"),
                 ("static.zip", b'0', b"zip"),
                 ("static", b'5', b""),
                 ("geo_tmp", b'5', b""),
             ]))),
         );
         assert_eq!(run_verify(&verify_args()), ExitCode::SUCCESS);
-        assert!(
-            leftover_verify_dirs().is_empty(),
-            "verify must clean up its temporary extraction directory"
-        );
-        // 归档缺少必需条目 landscape_init.toml 时,verify 必须失败且不留临时目录。
+        for config in [
+            &b"# no configuration"[..],
+            &b"password = PRIVATE_CONFIGURATION"[..],
+            &b"version = '1.2.4'"[..],
+            &b"\xff"[..],
+        ] {
+            let legacy = wrap(&gzip_tar(&raw_tar(&[
+                ("landscape-webserver", b'0', b"bin"),
+                ("landscape_init.toml", b'0', config),
+                ("static.zip", b'0', b"zip"),
+                ("static", b'5', b""),
+                ("geo_tmp", b'5', b""),
+            ])));
+            assert!(verify_lkb(&legacy).is_ok());
+            let error = verify_lkb_contents(&legacy).unwrap_err();
+            assert!(error.to_string().contains("landscape_init.toml"));
+            assert!(!error.to_string().contains("PRIVATE_CONFIGURATION"));
+            write_backup_file(&territory, &legacy);
+            assert_eq!(run_verify(&verify_args()), ExitCode::FAILURE);
+        }
+        // 归档缺少必需条目 landscape_init.toml 时,verify 必须失败。
         write_backup_file(
             &territory,
             &wrap(&gzip_tar(&raw_tar(&[
@@ -350,10 +352,6 @@ mod tests {
             ]))),
         );
         assert_eq!(run_verify(&verify_args()), ExitCode::FAILURE);
-        assert!(
-            leftover_verify_dirs().is_empty(),
-            "failed verify must not leave temporary extraction directories"
-        );
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 

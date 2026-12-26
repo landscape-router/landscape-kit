@@ -1,5 +1,6 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                              Landscape: installed  daemon: not running"
@@ -7,19 +8,19 @@ expression: terminal.backend()
 "┌Navigation────────────┐┌> Backup details──────────────────────────────────────────────────────────┐"
 "│  Overview            ││Backup details                                                            │"
 "│  Install             ││                                                                          │"
-"│> Backup              ││Remark  before upgrade                                                    │"
-"│  Update              ││Backup ID  20260807-131500-ab12cd34                                       │"
-"│  Mirror              ││Created  <DATE> UTC                                          │"
-"│  Common software     ││Size  1.5 MiB                                                             │"
-"│  Reinit              ││Landscape  1.2.3                                                          │"
-"│  Download proxy      ││lkit  0.1.3                                                               │"
+"│> Backup              ││Backend  legacy                                                           │"
+"│  Update              ││Remark  before upgrade                                                    │"
+"│  Mirror              ││Backup ID  20260807-131500-ab12cd34                                       │"
+"│  Common software     ││Created  <DATE> UTC                                          │"
+"│  Reinit              ││Size  1.5 MiB                                                             │"
+"│  Download proxy      ││Landscape  1.2.3                                                          │"
+"│  Frontend            ││lkit  0.1.3                                                               │"
 "│                      ││Architecture  x86_64                                                      │"
 "│                      ││Hostname  edge                                                            │"
 "│                      ││Auto  false                                                               │"
 "│                      ││Scope  minimal                                                            │"
 "│                      ││Contents  binary=true static=true static_archive=false init_config=true   │"
 "│                      ││geo_cache=false                                                           │"
-"│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"

@@ -9,7 +9,7 @@ use crate::service::systemd::Systemd;
 use super::first_install_tests::{
     CurrentSymlinkDocs, FailSecondDocs, FakeDocs, ToggleDocs, WEBSERVER_PAYLOAD, credentials,
     export_body, load_transaction_json, none_options, repository_files, repository_files_for,
-    sha256_bytes, start_repository, temp_root, test_options, version,
+    sha256_bytes, start_repository, temp_root, test_options, version, webserver_fixture,
 };
 use super::*;
 
@@ -179,6 +179,9 @@ async fn switches_version_after_first_install() {
         target,
         &SwitchArgs {
             allow_no_backup: false,
+            accept_custom_backend: true,
+            no_probe: true,
+            provider_identity: Some((world.provider.kind(), world.provider.location().into())),
         },
         &world.systemd,
         &switch_options(&world._server.base, &health, true),
@@ -205,6 +208,15 @@ async fn switches_version_after_first_install() {
         .unwrap()
         .unwrap();
     assert_eq!(state.active_version, "1.3.0");
+    let frontend = state.frontend.as_ref().unwrap();
+    assert_eq!(
+        frontend.origin,
+        crate::deployment::state::FrontendOrigin::Http
+    );
+    assert_eq!(
+        frontend.location.as_deref(),
+        Some(world.provider.location())
+    );
     assert_eq!(state.service.manager, StateServiceManager::Systemd);
     assert!(state.service.verified);
     assert!(
@@ -240,7 +252,7 @@ async fn reuses_existing_target_release_directory_without_redownloading() {
         .unwrap();
     assert_eq!(state.active_version, "1.2.3");
 
-    // 模拟上次切换回滚后残留的目标版本目录:内容与 manifest 一致。
+    // 模拟切换前已经存在、内容与 manifest 一致的版本缓存。
     let target = world
         .provider
         .release(&semver::Version::new(1, 3, 0), Architecture::X86_64)
@@ -264,6 +276,9 @@ async fn reuses_existing_target_release_directory_without_redownloading() {
         target,
         &SwitchArgs {
             allow_no_backup: false,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
         },
         &world.systemd,
         &switch_options(&world._server.base, &health, true),
@@ -294,7 +309,7 @@ async fn reuses_existing_target_release_directory_without_redownloading() {
     assert_eq!(state.active_version, "1.3.0");
     assert_eq!(
         std::fs::read(final_dir.join("landscape-webserver")).unwrap(),
-        b"webserver 1.3.0 payload"
+        webserver_fixture(b"webserver 1.3.0 payload")
     );
 
     world.stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -337,6 +352,9 @@ async fn rejects_version_downgrade_before_transaction_or_asset_download() {
         target,
         &SwitchArgs {
             allow_no_backup: false,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
         },
         &world.systemd,
         &switch_options(&world._server.base, &health, true),
@@ -397,6 +415,9 @@ async fn switches_without_confirmation_when_systemd() {
         target,
         &SwitchArgs {
             allow_no_backup: false,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
         },
         &world.systemd,
         &switch_options(&world._server.base, &health, false),
@@ -456,6 +477,9 @@ async fn repository_override_does_not_require_a_second_confirmation() {
         target,
         &SwitchArgs {
             allow_no_backup: false,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
         },
         &first.systemd,
         &options,
@@ -582,6 +606,9 @@ async fn switches_version_with_systemd() {
         target,
         &SwitchArgs {
             allow_no_backup: false,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
         },
         &systemd,
         &switch_options(&server.base, &options, true),
@@ -723,6 +750,9 @@ async fn refuses_switch_when_stopped_service_without_allow_no_backup() {
         target,
         &SwitchArgs {
             allow_no_backup: false,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
         },
         &systemd,
         &switch_options(&server.base, &options, true),
@@ -779,6 +809,9 @@ async fn switches_stopped_service_without_backup_when_allowed() {
         target,
         &SwitchArgs {
             allow_no_backup: true,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
         },
         &systemd,
         &switch_options(&server.base, &options, true),
@@ -870,6 +903,9 @@ async fn rolls_back_stopped_service_switch_without_backup_on_health_failure() {
         target,
         &SwitchArgs {
             allow_no_backup: true,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
         },
         &systemd,
         &switch_options(&server.base, &switch_health, true),
@@ -987,6 +1023,9 @@ async fn switches_and_rolls_back_via_lkb_on_health_failure() {
         target,
         &SwitchArgs {
             allow_no_backup: false,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
         },
         &systemd,
         &switch_options(&server.base, &options, true),
@@ -1130,6 +1169,9 @@ async fn switch_rollback_failure_returns_rollback_failed_and_preserves_diagnosti
         target,
         &SwitchArgs {
             allow_no_backup: false,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
         },
         &systemd,
         &switch_options(&server.base, &options, true),
@@ -1192,6 +1234,113 @@ async fn switch_rollback_failure_returns_rollback_failed_and_preserves_diagnosti
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::remove_dir_all(&root.install_root);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rejects_switch_on_non_official_backend_without_accept_flag_zero_side_effects() {
+    let world = switch_world("e2e-switch-legality-gate");
+    install_v1(&world).await;
+    let state = super::super::state::load_state(&world.root)
+        .unwrap()
+        .unwrap();
+    // 私有测试 HTTP 仓库安装后的状态为 Unverified（非官方信任根），
+    // 未显式携带 accept_custom_backend 时必须在创建事务和下载目标资产前被阻断。
+    assert_eq!(
+        state.assets.webserver.effective_official_verification(),
+        crate::deployment::state::OfficialVerification::Unverified
+    );
+    let target = world
+        .provider
+        .release(&semver::Version::new(1, 3, 0), Architecture::X86_64)
+        .await
+        .unwrap();
+    let health = test_options();
+    let denied = switch_version(
+        &world.root,
+        &state,
+        target.clone(),
+        &SwitchArgs {
+            allow_no_backup: false,
+            accept_custom_backend: false,
+            no_probe: true,
+            ..Default::default()
+        },
+        &world.systemd,
+        &switch_options(&world._server.base, &health, true),
+    )
+    .await;
+    assert!(matches!(denied, Err(InstallError::UserRefused(_))));
+    assert!(!world.root.canonical.join("releases/1.3.0").exists());
+    assert!(
+        !world
+            ._server
+            .request_paths()
+            .contains(&"/releases/1.3.0/landscape-webserver-x86_64.zst".to_string())
+    );
+    assert!(
+        super::super::transaction::find_unfinished(&world.root)
+            .unwrap()
+            .is_none()
+    );
+
+    // 磁盘漂移（drifted）同样默认阻断，显式确认后可继续并如实标注备份。
+    std::fs::write(
+        world
+            .root
+            .canonical
+            .join("releases/1.2.3/landscape-webserver"),
+        b"manually drifted binary",
+    )
+    .unwrap();
+    let denied_drifted = switch_version(
+        &world.root,
+        &state,
+        target.clone(),
+        &SwitchArgs {
+            allow_no_backup: false,
+            accept_custom_backend: false,
+            no_probe: true,
+            ..Default::default()
+        },
+        &world.systemd,
+        &switch_options(&world._server.base, &health, true),
+    )
+    .await;
+    assert!(matches!(denied_drifted, Err(InstallError::UserRefused(_))));
+
+    let manager = crate::workflows::repair::tests::FakeManager::new(
+        &world.root.canonical,
+        StateServiceManager::Systemd,
+    )
+    .with_running_binary(b"manually drifted binary");
+    let outcome = switch_version(
+        &world.root,
+        &state,
+        target,
+        &SwitchArgs {
+            allow_no_backup: false,
+            accept_custom_backend: true,
+            no_probe: true,
+            ..Default::default()
+        },
+        &manager,
+        &switch_options(&world._server.base, &health, true),
+    )
+    .await
+    .unwrap();
+    let SwitchOutcome::Committed { backup_id, .. } = outcome else {
+        panic!("expected committed switch after accept_custom_backend, got {outcome:?}");
+    };
+    let backup_path = crate::deployment::layout::territory_backups_dir()
+        .join(format!("{}.lkb", backup_id.unwrap()));
+    let meta =
+        crate::backup::lkb::read_backup_metadata(&std::fs::read(backup_path).unwrap()).unwrap();
+    assert_eq!(meta.backend_status_label(), "drifted");
+    assert!(meta.backend.as_ref().unwrap().drifted_at_backup);
+
+    world.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&world.dir);
+    let _ = std::fs::remove_dir_all(&world.root.install_root);
 }
 
 #[test]

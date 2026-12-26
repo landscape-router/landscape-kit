@@ -173,6 +173,25 @@ fn migration_does_not_enable_a_registered_but_disabled_service() {
 }
 
 #[test]
+fn startup_check_uses_the_registered_copy_until_publication() {
+    let fixture = Fixture::new();
+    let full = std::fs::read_to_string(&fixture.origin).unwrap();
+    let legacy = full.replace("ExecStartPre=", "# ExecStartPre=");
+    std::fs::write(&fixture.origin, legacy).unwrap();
+    fixture.publish();
+    std::fs::write(&fixture.origin, &full).unwrap();
+    fixture.assert_logical_registration();
+    assert!(!registered_startup_check(&fixture.systemd, &fixture.origin).unwrap());
+    fixture.publish();
+    assert!(registered_startup_check(&fixture.systemd, &fixture.origin).unwrap());
+    let effective = format!("{full}\n# override.conf\n[Service]\nExecStartPre=\n");
+    assert!(!crate::service::manager::has_startup_check(
+        fixture.systemd.kind(),
+        &effective
+    ));
+}
+
+#[test]
 fn source_and_boot_copy_may_differ_during_repair_and_rollback() {
     let fixture = Fixture::new();
     fixture.publish();

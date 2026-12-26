@@ -1,3 +1,4 @@
+use crate::deployment::transaction::Protocol;
 use std::fs::{OpenOptions, Permissions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -17,7 +18,7 @@ pub(crate) fn rollback_migrate(
     transaction: &TransactionFile,
     manager: &dyn ServiceManager,
 ) -> Result<(), InstallError> {
-    if transaction.schema_version == 13 {
+    if transaction.uses(Protocol::Migrate) {
         return super::native::recover(root, transaction, manager);
     }
     super::super::transaction::mark_phase(root, transaction, Phase::RollingBack)?;

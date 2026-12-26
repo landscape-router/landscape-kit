@@ -1,5 +1,6 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                              Landscape: installed  daemon: not running"
@@ -13,7 +14,7 @@ expression: terminal.backend()
 "│  Common software│                                                              │ON>              │"
 "│  Reinit         │                                                              │                 │"
 "│  Download proxy │Listen devices     any                                        │ot running       │"
-"│                 │Ethertype          0x88b6                                     │daemon ]         │"
+"│  Frontend       │Ethertype          0x88b6                                     │daemon ]         │"
 "│                 │Forward ports      22,6443                                    │                 │"
 "│                 │Discovery token    <unset>                                    │                 │"
 "│                 │Discovery PSK      ********************                       │                 │"

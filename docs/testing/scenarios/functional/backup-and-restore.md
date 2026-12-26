@@ -16,7 +16,7 @@
 - 测试层：CLI fixture E2E、Rust 命令层
 - 状态：`已覆盖`
 - 证据：[backup create](../../../commands/backup.md#backup-create)、`create_writes_manual_backup_without_any_service_manager`、`create_export_failure_leaves_no_final_file`（lkit-cli/src/commands/backup/）、`read_api_token` 单测（lkit-cli/src/backup/export.rs）
-- 说明：命令层测试完整走 `backup create` 流程（导出 API、token、归档自校验），断言归档内容为导出配置而非种子文件；导出返回 500 时 `backups/` 不留任何 `.lkb`。
+- 说明：命令层覆盖导出 API、token、归档自校验和导出内容。HTTP 500、空或非法 TOML、配置或 API 版本不匹配时不发布 `.lkb`。工作流测试使用 `rejects_invalid_exports_without_publishing_a_manual_snapshot` 验证配置错误不会输出凭据。
 - 证据：[`unfinished_transactions_block_without_recovery_or_service_calls`](../../../../lkit-cli/src/commands/backup/create.rs) 验证 restore、uninstall 与等待确认的 reinit 事务阻断创建，服务管理器方法禁止调用，事务字节、state、current 和恢复现场保持不变，daemon 不在线也不代为恢复。
 
 ## BKP-03
@@ -53,8 +53,8 @@
 
 - 测试层：Rust 单元
 - 状态：`已覆盖`
-- 证据：[backup show 与 backup verify](../../../commands/backup.md#backup-show-与-backup-verify)、`rejects_backups_missing_required_entries`、`rejects_directory_entry_named_static_zip`（lkit-cli/src/backup/lkb.rs）、`verify_cleans_up_temp_dirs_and_rejects_incomplete_archives`（lkit-cli/src/commands/backup/）、`creates_verifies_and_extracts_backup`（解包目录/文件权限断言）
-- 说明：归档缺少 `landscape-webserver`、`landscape_init.toml`、`static.zip`（或非普通文件）、`static`、`geo_tmp` 任一必需条目时 verify 返回失败；解包目录与文件分别保持 `0700`/`0600`，verify 临时目录（uuid 命名）在成功与失败路径都不留残留。
+- 证据：[backup show 与 backup verify](../../../commands/backup.md#backup-show-与-backup-verify)、`rejects_backups_missing_required_entries`、`rejects_directory_entry_named_static_zip`（lkit-cli/src/backup/lkb/read.rs）、`verify_checks_config_and_rejects_incomplete_archives`（lkit-cli/src/commands/backup/）、`creates_verifies_and_extracts_backup`（解包目录/文件权限断言）
+- 说明：归档缺少 `landscape-webserver`、`landscape_init.toml`、`static.zip`（或非普通文件）、`static`、`geo_tmp` 任一必需条目时 verify 返回失败。校验和正确的历史归档仍会报告空配置、无效 UTF-8、TOML 错误或版本冲突。校验流式读取条目，不写临时解包目录。恢复时解包目录与文件的权限分别为 `0700` 和 `0600`。
 
 ## BKP-07
 
@@ -306,3 +306,34 @@
 - 状态：`已覆盖`
 - 证据：[控制台备份测试](../../../../lkit-cli/src/console/tests/backup.rs)、[备份面板](../../../../lkit-cli/src/console/backup/mod.rs)、[交互规范](../../../interaction/console.md)
 - 说明：有效的其他架构备份完整性校验通过，但恢复资格失败，不显示损坏弹框或提交恢复。恢复确认默认要求保护备份；B 显式选择失败时继续，选择同时绑定到操作请求和确认上下文，关闭后重新打开恢复确认会复位。确认层解释当前配置快照缺失和恢复后的网络确认要求。
+
+## BKP-14
+
+**非官方与漂移现场如实快照并标注 `backend` 身份**
+
+- 测试层：单元、workflow、CLI
+- 状态：`部分覆盖`
+- 证据：[`lkit backup`](../../../commands/backup.md)、[`create_writes_manual_backup_without_any_service_manager`](../../../../lkit-cli/src/commands/backup/mod.rs)、[`protection_snapshot_records_the_committed_takeover_interfaces`](../../../../lkit-cli/src/workflows/reinit.rs)、[`rejects_switch_on_non_official_backend_without_accept_flag_zero_side_effects`](../../../../lkit-cli/src/workflows/install/switch_tests.rs)
+- 缺口：控制台备份列表状态列展示与 CLI `backup create` 端到端覆盖。
+- 说明：手工快照记录漂移的磁盘后端，保护快照在漂移现场额外要求运行身份与磁盘一致。两者均写入 `backend` 对象并带上可用的接管网卡依据。`backup list` 与控制台展示 `official` / `custom` / `drifted` / `legacy` 状态。
+
+## RST-19
+
+**外部 `.lkb` 与历史 `legacy` 备份恢复不自动授予 `official`**
+
+- 测试层：单元、workflow
+- 状态：`部分覆盖`
+- 证据：`verified_restore_hash_covers_the_exact_bytes_consumed`、`restored_version_activation_and_running_program_must_agree`、`external_and_legacy_backups_do_not_grant_official_status`（lkit-cli/src/workflows/restore/native.rs）、[`lkit restore`](../../../commands/restore.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md#与-lkb-备份及历史状态的兼容规则)
+- 说明：恢复前拒绝配置版本与归档不符，恢复时核对链接、实际运行版本、进程与磁盘程序。页面摘要来自正式发布的目录。历史或外部 `.lkb` 提供 `binary_sha256` 时交叉校验，提交的 `official_verification` 记为 `unverified`，绝不凭外部 metadata 声明自动授予 `official`；恢复漂移备份前要求显式确认执行风险。
+
+## RST-20
+
+**无已提交安装空机从 `.lkb` 执行首次克隆部署与网络确认**
+
+- 测试层：单元、workflow、daemon
+- 状态：`部分覆盖`
+- 证据：[`lkit restore` 空机首次克隆部署](../../../commands/restore.md#空机首次克隆部署)
+- 证据：`bootstrap_rejects_oversized_backup_before_reading`、`backup_is_bound_to_confirmed_bytes_and_stages_only_release_assets`、`refreshes_only_readable_interface_evidence`
+- 证据：[备份校验、目录及网卡映射](../../../../lkit-cli/src/workflows/bootstrap/tests.rs)、[首次安装操作与独立确认窗口](../../../../lkit-cli/src/daemon_operations/bootstrap.rs)、[冲突服务与前镜像回滚](../../../../lkit-cli/src/workflows/install/native.rs)、[网络恢复判定](../../../../lkit-cli/src/network/recovery.rs)
+- 缺口：真实 systemd、OpenRC、SysVinit 接管、重启与管理链路重连由隔离环境验证。
+- 说明：空机 `restore --file <BACKUP.lkb>` 创建以备份为输入的首次安装事务（不伪造旧 state）；残留数据/冲突服务/无 daemon/无法验证接口映射时阻断；保存目标机原宿主网络现场并强制进入 `lkit network confirm` 窗口，确认前重启或超时在 systemd/OpenRC/SysVinit 下确定回滚。

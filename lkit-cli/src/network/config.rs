@@ -616,7 +616,7 @@ fn validate_plan_iface_name(value: &str) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn validate_mac(value: &str) -> Result<(), InstallError> {
+pub(crate) fn validate_mac(value: &str) -> Result<(), InstallError> {
     let parts: Vec<&str> = value.split(':').collect();
     if parts.len() != 6
         || parts

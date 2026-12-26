@@ -21,6 +21,9 @@ pub struct Migrate {
     /// 非交互模式确认迁移
     #[arg(long)]
     pub yes: bool,
+    /// 关闭迁移提交前的按需官方对照探测
+    #[arg(long)]
+    pub no_probe: bool,
     #[arg(long, value_name = "PATH")]
     pub install_dir: Option<PathBuf>,
     #[cfg(feature = "test-support")]
@@ -154,6 +157,7 @@ async fn run_inline(args: &Migrate, interrupt: &InterruptGuard) -> ExitCode {
         yes: args.yes,
         console_confirmed: false,
         repository: super::manage::repository_override(&args.repository),
+        no_probe: args.no_probe,
     };
     finish_outcome(
         crate::workflows::migrate::migrate_version(
@@ -275,6 +279,7 @@ mod tests {
             from: "/tmp/legacy-landscape".into(),
             repository: None,
             yes: true,
+            no_probe: false,
             install_dir: None,
             #[cfg(feature = "test-support")]
             test_runtime: None,

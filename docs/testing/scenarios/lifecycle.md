@@ -68,6 +68,7 @@ lkit switch --version 2.0.0
 - 最新事务 phase 为 `committed`；
 - active version 和 `current` 都切换到 `2.0.0`；
 - fake systemctl 报告的 MainPID 运行 `2.0.0` 后端 SHA；
-- 用户配置标记没有被 fixture 重启覆盖；
+- 切换前后磁盘上的 `landscape.toml` 内容保持不变。导出 API 的响应版本和 TOML 顶层
+  `version` 均为 `2.0.0`，并保留原来的用户配置标记；
 - 自动 `.lkb` metadata 的 `landscape_version` 为 `1.0.0`；
 - metadata 的 `auto=true`、`scope=minimal`、architecture、backup ID 和 tar checksum 均合法。

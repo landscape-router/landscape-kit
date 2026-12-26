@@ -464,12 +464,16 @@ fn pending_takeover_snapshot_is_detected_from_transaction() {
                 architecture: crate::deployment::state::StateArchitecture::X86_64,
                 sha256: "a".repeat(64),
                 size: 1,
+                official_verification: None,
+                build_id: None,
+                commit: None,
             },
             static_archive: crate::deployment::state::ArchiveAsset {
                 sha256: "b".repeat(64),
                 size: 1,
             },
         },
+        frontend: None,
         initialization: crate::deployment::state::InitializationState {
             status: crate::deployment::state::InitStatus::Complete,
             lock_present: true,
@@ -794,6 +798,7 @@ fn exit_confirmation_dims_the_underlay_but_not_the_dialog() {
 
 #[test]
 fn status_area_caps_notice_and_hints_at_two_rows_each() {
+    let _territory = DaemonTerritory::new("status-area", false);
     let _language = LanguageGuard::set(Language::En);
     let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
     let mut app = ConsoleApp::new();
@@ -812,4 +817,93 @@ fn status_area_caps_notice_and_hints_at_two_rows_each() {
     let lines: Vec<&str> = content.lines().collect();
     assert_eq!(lines.len(), 18);
     assert!(lines[13].starts_with("───"));
+}
+
+#[test]
+fn trial_screen_shows_both_builds_and_requires_an_explicit_unexpired_choice() {
+    use crate::deployment::{layout, root, state};
+    use crate::workflows::status::TrialStatus;
+
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let _language = LanguageGuard::set(Language::En);
+    let root = root::normalize_install_root(&work.0).unwrap();
+    let committed = state::tests::valid_state(&root);
+    let mut candidate = committed.clone();
+    candidate.assets.webserver.sha256 = "e".repeat(64);
+    let mut app = ConsoleApp::new();
+    app.snapshot = Snapshot::Trial(Box::new(TrialStatus {
+        id: uuid::Uuid::now_v7().to_string(),
+        committed,
+        candidate,
+        deadline: chrono::Utc::now() + chrono::Duration::minutes(10),
+        same_boot: true,
+        service_verified: true,
+        frontend_verified: true,
+    }));
+    assert!(!app.install_available());
+    let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    for label in [
+        "aaaaaaaaaaaa",
+        "eeeeeeeeeeee",
+        "Deadline",
+        "> Decide later",
+        "Keep trial build",
+        "Roll back now",
+        "F5",
+    ] {
+        assert!(content.contains(label), "{content}");
+    }
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(ConsoleAction::Quit)
+    ));
+    for _ in 0..2 {
+        app.handle_key(key(KeyCode::Down));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(ConsoleAction::Command {
+                command: Commands::Custom(_)
+            })
+        ));
+    }
+    let Snapshot::Trial(trial) = &mut app.snapshot else {
+        unreachable!()
+    };
+    trial.service_verified = false;
+    app.takeover_choice = 0;
+    app.handle_key(key(KeyCode::Down));
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("Cannot verify the running trial"));
+    assert!(!content.contains("Keep trial build"));
+    assert!(content.contains("> Roll back now"));
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(ConsoleAction::Command {
+            command: Commands::Custom(_)
+        })
+    ));
+    let Snapshot::Trial(trial) = &mut app.snapshot else {
+        unreachable!()
+    };
+    trial.service_verified = true;
+    trial.frontend_verified = false;
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("Cannot verify trial pages"));
+    assert!(!content.contains("Keep trial build"));
+    assert!(content.contains("> Roll back now"));
+    let Snapshot::Trial(trial) = &mut app.snapshot else {
+        unreachable!()
+    };
+    trial.deadline = chrono::Utc::now();
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("Waiting for rollback"));
+    assert!(!content.contains("Keep trial build"));
 }

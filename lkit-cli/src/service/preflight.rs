@@ -296,12 +296,16 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: "a".repeat(64),
                     size: 1,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: "b".repeat(64),
                     size: 1,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status: InitStatus::Pending,
                 lock_present: false,

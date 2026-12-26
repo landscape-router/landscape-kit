@@ -2,18 +2,19 @@ mod cleanup;
 mod native;
 use super::operation_control as control;
 use crate::daemon_operations::Stage;
+use crate::deployment::transaction::Protocol;
 pub(crate) use native::run_operation;
 
-use super::artifacts::WEBSERVER_BINARY;
-use super::backup;
+#[cfg(test)]
 use super::export;
 use super::health::{DocsProbe, HealthOptions};
 use super::manager::{ManagedService, ServiceManager};
 use super::pipeline;
 use super::plan::InstallError;
 use super::root::InstallRoot;
-use super::state::{InstallState, StateArchitecture, StateServiceManager};
+use super::state::{InstallState, StateServiceManager};
 use super::transaction::{Phase, TransactionFile};
+use crate::backup::snapshot::{self, Purpose};
 use crate::deployment::layout;
 
 pub(crate) use self::cleanup::{cleanup_runtime_dirs, host_network_services_masked};
@@ -57,7 +58,7 @@ pub(crate) enum UninstallOutcome {
 }
 
 /// 卸载已提交安装。确认先于事务创建;默认创建保护 `.lkb`(失败阻断,
-/// `--allow-no-backup` 显式跳过)。systemd 模式停止、disable、注销受管服务后
+/// `--allow-no-backup` 允许备份失败后继续)。systemd 模式停止、disable、注销受管服务后
 /// 删除受管内容;none 模式要求用户确认外部实例已停止。
 pub(crate) async fn uninstall_installation<P: DocsProbe>(
     root: &InstallRoot,
@@ -69,9 +70,10 @@ pub(crate) async fn uninstall_installation<P: DocsProbe>(
     validate_args(args)?;
     let native = control::active();
     let is_systemd = native || state.service.manager == StateServiceManager::Systemd;
-    let version = pipeline::parse_stable_version(&state.active_version).map_err(|error| {
-        InstallError::CorruptedState(format!("invalid active version: {error}"))
-    })?;
+    let version =
+        lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+            InstallError::CorruptedState(format!("invalid active version: {error}"))
+        })?;
     let masked_host_network = host_network_services_masked(manager);
 
     // 确认先于事务创建:拒绝或缺少 `--yes` 时不创建事务、不写任何文件。
@@ -80,7 +82,7 @@ pub(crate) async fn uninstall_installation<P: DocsProbe>(
     let mut transaction = TransactionFile::new_uninstall(root, &version)?;
     control::phase(Stage::Preparing)?;
     if native {
-        transaction.schema_version = 10;
+        transaction.select_protocol(Protocol::Uninstall);
         transaction.uninstall_keep_data = args.keep_data;
         control::associate(&transaction)?;
     }
@@ -89,20 +91,34 @@ pub(crate) async fn uninstall_installation<P: DocsProbe>(
         super::rollback::write_state_snapshot(root, &transaction.transaction_id, state)?;
     }
 
-    // 保护备份失败时保持现场不变;`--allow-no-backup` 才允许继续。
-    if let Err(error) = create_protection_backup(root, state, &mut transaction, options).await {
-        if !args.allow_no_backup {
+    match snapshot::create(
+        root,
+        state,
+        &options.export_base_url,
+        options.token,
+        &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_UNINSTALL),
+        Purpose::Protection {
+            manager,
+            expected_sha256: None,
+        },
+    )
+    .await
+    {
+        Ok(reference) => transaction.backup = Some(reference),
+        Err(error) if args.allow_no_backup => {
+            transaction.no_backup = true;
+            eprintln!(
+                "uninstall: {}",
+                crate::tr!(
+                    crate::keys::UNINSTALL_WARNING_NO_PROTECTION_BACKUP,
+                    error = error
+                )
+            );
+        }
+        Err(error) => {
             let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
             return Err(error);
         }
-        transaction.no_backup = true;
-        eprintln!(
-            "uninstall: {}",
-            crate::tr!(
-                crate::keys::UNINSTALL_WARNING_NO_PROTECTION_BACKUP,
-                error = error
-            )
-        );
     }
     super::transaction::persist(root, &transaction)?;
 
@@ -252,54 +268,6 @@ pub(crate) fn confirm_plan(
     Ok(())
 }
 
-async fn create_protection_backup<P: DocsProbe>(
-    root: &InstallRoot,
-    state: &InstallState,
-    transaction: &mut TransactionFile,
-    options: &UninstallOptions<'_, P>,
-) -> Result<(), InstallError> {
-    pipeline::check_initialization(root, state)?;
-    pipeline::verify_current_backend(root, state)?;
-    let token = (options.token)()?;
-    let exported = export::export_config(&options.export_base_url, &token).await?;
-    if exported.version != state.active_version {
-        return Err(InstallError::ExportFailed(format!(
-            "exported version {} does not match the running version {}",
-            exported.version, state.active_version
-        )));
-    }
-    let architecture = match state.assets.webserver.architecture {
-        StateArchitecture::X86_64 => "x86_64",
-        StateArchitecture::Aarch64 => "aarch64",
-        StateArchitecture::Riscv64 => "riscv64",
-        StateArchitecture::Loongarch64 => "loongarch64",
-    };
-    let version = pipeline::parse_stable_version(&state.active_version).map_err(|error| {
-        InstallError::CorruptedState(format!("invalid active version: {error}"))
-    })?;
-    let webserver = root
-        .canonical
-        .join("releases")
-        .join(&state.active_version)
-        .join(WEBSERVER_BINARY);
-    let static_dir = root.canonical.join("current/static");
-    let geo_tmp = root.canonical.join("data/geo_tmp");
-    let backup_ref = backup::create_backup(
-        &layout::territory_backups_dir(),
-        &version,
-        architecture,
-        &webserver,
-        &exported.content,
-        &static_dir,
-        &geo_tmp,
-        &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_UNINSTALL),
-        true,
-        None,
-    )?;
-    transaction.backup = Some(backup_ref);
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
 mod tests {
@@ -371,12 +339,16 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: webserver_sha,
                     size: webserver_size,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: static_sha,
                     size: static_size,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status: InitStatus::Complete,
                 lock_present: true,

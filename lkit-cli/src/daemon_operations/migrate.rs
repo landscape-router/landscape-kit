@@ -19,6 +19,8 @@ pub(crate) struct MigrateRequest {
     pub source: SourceIdentity,
     pub version: String,
     pub repository: crate::deployment::plan::RepositoryChoice,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_probe: bool,
 }
 fn validate(args: &MigrateRequest) -> Result<(), InstallError> {
     crate::workflows::install::parse_stable_version(&args.version)
@@ -66,7 +68,7 @@ pub(super) fn validate_record(record: &Record) -> Result<(), InstallError> {
 }
 pub(super) fn submit(root: String, args: MigrateRequest) -> Result<Record, InstallError> {
     validate(&args)?;
-    let _guard = queue_lock()?;
+    let _guard = submission_lock(MIGRATE_CAPABILITY)?;
     let record = Record {
         schema_version: 9,
         id: uuid::Uuid::now_v7().to_string(),
@@ -83,6 +85,9 @@ pub(super) fn submit(root: String, args: MigrateRequest) -> Result<Record, Insta
         reinit: None,
         install: None,
         migrate: Some(args),
+        bootstrap: None,
+        custom: None,
+        frontend: None,
         network_transaction: None,
         resolved_version: None,
         stage: Stage::Checking,
@@ -101,6 +106,6 @@ pub(crate) async fn submit_migrate_and_wait(
     root: String,
     args: MigrateRequest,
 ) -> Result<u8, InstallError> {
-    crate::daemon::require_capability("migrate-v1.pid")?;
-    wait_for_result(submit(root, args)?, "migrate-v1.pid", false).await
+    crate::daemon::require_capability(MIGRATE_CAPABILITY)?;
+    wait_for_result(submit(root, args)?, MIGRATE_CAPABILITY, false).await
 }

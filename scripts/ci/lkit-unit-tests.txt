@@ -1,5 +1,13 @@
 # Reviewed CLI unit test filters; system-level fixtures run separately.
 deployment::config::tests
+deployment::legality::tests
+network::config_cli::tests::bounded_package_config_output_is_limited_and_errors_are_redacted
+commands::package::tests::fetch_repackages_a_verified_cross_arch_release_for_offline_use
+commands::backup::inspect::tests
+backup::export::tests
+backup::lkb::read::tests
+backup::lkb::write::tests
+release::artifacts::tests
 commands::backup::delete::tests
 commands::backup::create::tests
 commands::backup::tests::create_writes_manual_backup_without_any_service_manager
@@ -13,6 +21,7 @@ service::manager::init_detection_tests
 service::host_systemd::tests
 service::systemd::boot::tests
 service::systemd::enablement::tests
+service::systemd::workflow_fixture::running_digest_is_stable_until_the_next_simulated_start
 service::manager::enablement::tests
 service::manager::enablement_restore_tests
 console::tests::cgroup
@@ -30,11 +39,15 @@ commands::lkit_self::upgrade_tests
 network::discovery::tests
 network::recovery::tests
 commands::update::tests
+commands::custom::tests::parses_trial_decisions_and_rejects_unprotected_swaps
 console::tests::update
+console::tests::snapshots::snapshot_update_confirm_en
 interaction::presentation::operation::tests
 console::tests::backup
 console::tests::ops
 workflows::migrate::native::tests
+workflows::migrate::tests::validates_source_directories
+workflows::migrate::tests::migrate_requires_yes_in_non_interactive
 workflows::migrate::rollback::recovery_tests
 commands::migrate::tests
 interaction::interactive::tests::durable_workflows_cannot_open_a_terminal
@@ -56,8 +69,16 @@ commands::uninstall::tests
 workflows::restore::native::tests
 workflows::restore::confirmation::tests
 interaction::presentation::screens::restore::tests
+workflows::input::tests
 workflows::switch::tests
+workflows::switch::publication::tests
+workflows::switch::approval::tests
+workflows::trial::tests
+workflows::status::tests
+console::tests::app::trial_screen_shows_both_builds_and_requires_an_explicit_unexpired_choice
 daemon_operations::tests
+daemon_operations::custom::tests
+daemon_operations::bootstrap::tests
 daemon_operations::timeline::tests
 daemon_supervisor::tests
 daemon::tests

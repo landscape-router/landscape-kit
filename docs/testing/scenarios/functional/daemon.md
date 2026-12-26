@@ -153,7 +153,7 @@
 
 - 测试层：隔离单元、CLI Fixture E2E、systemd-nspawn、Alpine/OpenRC 与 Debian/SysVinit QEMU（CI）
 - 状态：`部分覆盖`
-- 证据：[能力标识](../../../../lkit-cli/src/daemon.rs)、[退避策略](../../../../lkit-cli/src/daemon_supervisor.rs)、[进程 fixture](../../../../lkit-cli/tests/install_fixture_e2e/daemon.rs)、[systemd smoke](../../../../scripts/test-nspawn-systemd.sh)、[OpenRC 虚拟机](../../../../scripts/qemu/alpine/guest-tests.sh)、[SysVinit 虚拟机](sysvinit.md#svi-02)
+- 证据：`capability_requires_the_live_daemon_pid_and_matching_marker`、[能力标识](../../../../lkit-cli/src/daemon.rs)、[退避策略](../../../../lkit-cli/src/daemon_supervisor.rs)、[进程 fixture](../../../../lkit-cli/tests/install_fixture_e2e/daemon.rs)、[systemd smoke](../../../../scripts/test-nspawn-systemd.sh)、[OpenRC 虚拟机](../../../../scripts/qemu/alpine/guest-tests.sh)、[SysVinit 虚拟机](sysvinit.md#svi-02)
 - 说明：单元覆盖能力缺失／PID 不符、1s→3s→5s→10s 封顶、无限重试及 5 分钟稳定重置；
   fixture 覆盖实际子进程崩溃、重复封顶拉起、主动停止与退避等待中停止；
   `daemon_handles_stop_after_pid_publication_before_startup_finishes` 在 PID 已发布、
@@ -170,7 +170,7 @@
 
 - 测试层：隔离单元测试
 - 状态：`covered`
-- 证据：[操作契约](../../../service/daemon.md)、[队列测试](../../../../lkit-cli/src/daemon_operations/tests.rs)
+- 证据：`queue_skips_corrupt_and_unreadable_records_and_runs_valid_work`、[操作契约](../../../service/daemon.md)、[队列测试](../../../../lkit-cli/src/daemon_operations/tests.rs)
 - 说明：按 ID 排队，终态不重放，排队可取消，执行中拒绝取消，持有安装锁时仍能查询。
 
 ## DAE-15

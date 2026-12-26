@@ -2,12 +2,8 @@ use std::path::Path;
 
 use chrono::Utc;
 
-use super::super::artifacts::{WEBSERVER_BINARY, hash_file};
-use super::super::backup as lkb;
+use super::super::artifacts::hash_file;
 use super::super::backup::{BackupArchitecture, BackupMetadata};
-use super::super::export;
-use super::super::health::DocsProbe;
-use super::super::pipeline;
 use super::super::plan::InstallError;
 use super::super::root::InstallRoot;
 use super::super::state::{
@@ -15,56 +11,6 @@ use super::super::state::{
     STATE_SCHEMA_VERSION, ServiceState, StateArchitecture, WebserverAsset,
 };
 use super::super::transaction::TransactionFile;
-use super::RestoreOptions;
-use crate::deployment::layout;
-
-pub(super) async fn create_protection_backup<P: DocsProbe>(
-    root: &InstallRoot,
-    state: &InstallState,
-    transaction: &mut TransactionFile,
-    options: &RestoreOptions<'_, P>,
-) -> Result<(), InstallError> {
-    pipeline::check_initialization(root, state)?;
-    pipeline::verify_current_backend(root, state)?;
-    let token = (options.token)()?;
-    let exported = export::export_config(&options.export_base_url, &token).await?;
-    if exported.version != state.active_version {
-        return Err(InstallError::ExportFailed(format!(
-            "exported version {} does not match the running version {}",
-            exported.version, state.active_version
-        )));
-    }
-    let architecture = match state.assets.webserver.architecture {
-        StateArchitecture::X86_64 => "x86_64",
-        StateArchitecture::Aarch64 => "aarch64",
-        StateArchitecture::Riscv64 => "riscv64",
-        StateArchitecture::Loongarch64 => "loongarch64",
-    };
-    let version = pipeline::parse_stable_version(&state.active_version).map_err(|error| {
-        InstallError::CorruptedState(format!("invalid active version: {error}"))
-    })?;
-    let webserver = root
-        .canonical
-        .join("releases")
-        .join(&state.active_version)
-        .join(WEBSERVER_BINARY);
-    let static_dir = root.canonical.join("current/static");
-    let geo_tmp = root.canonical.join("data/geo_tmp");
-    let backup_ref = lkb::create_backup(
-        &layout::territory_backups_dir(),
-        &version,
-        architecture,
-        &webserver,
-        &exported.content,
-        &static_dir,
-        &geo_tmp,
-        &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_RESTORE),
-        true,
-        None,
-    )?;
-    transaction.backup = Some(backup_ref);
-    Ok(())
-}
 
 /// 恢复提交的 state:`repository` 沿用当前安装,`webserver` 与 `static_archive`
 /// 身份分别从解包二进制和备份内压缩包现场计算。
@@ -99,6 +45,21 @@ pub(super) fn build_restore_state(
         definition_path: Some("service/landscape-router.service".into()),
         definition_sha256: unit_sha,
     };
+    if let Some(backend) = &metadata.backend
+        && backend.binary_sha256 != webserver_sha256
+    {
+        return Err(InstallError::InvalidBackup(format!(
+            "backup backend.binary_sha256 {} does not match unpacked binary {}",
+            backend.binary_sha256, webserver_sha256
+        )));
+    }
+    // Directory permissions contribute to the digest and can differ after publication.
+    let pages = root
+        .canonical
+        .join("releases")
+        .join(&metadata.landscape_version)
+        .join("static");
+    let meta = crate::frontend::read_frontend_metadata(&pages);
     Ok(InstallState {
         schema_version: STATE_SCHEMA_VERSION,
         layout_version: STATE_LAYOUT_VERSION,
@@ -110,12 +71,29 @@ pub(super) fn build_restore_state(
                 architecture,
                 sha256: webserver_sha256,
                 size: webserver_size,
+                // 外部或历史 .lkb 不自动授予 official 身份，恢复后标为 Unverified。
+                official_verification: Some(
+                    crate::deployment::state::OfficialVerification::Unverified,
+                ),
+                build_id: None,
+                commit: None,
             },
             static_archive: ArchiveAsset {
-                sha256: static_sha256,
+                sha256: static_sha256.clone(),
                 size: static_size,
             },
         },
+        frontend: Some(crate::deployment::state::FrontendState {
+            origin: crate::deployment::state::FrontendOrigin::Backup,
+            source_id: None,
+            location: None,
+            resolved_tag: None,
+            asset_sha256: Some(static_sha256),
+            tree_sha256: Some(crate::workflows::repair_snapshot::tree_digest(&pages)?),
+            name: meta.name,
+            version: meta.version,
+            applied_at: Some(Utc::now()),
+        }),
         initialization,
         service,
         last_transaction_id: Some(transaction.transaction_id.clone()),

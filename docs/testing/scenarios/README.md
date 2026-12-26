@@ -21,18 +21,19 @@ fake systemctl 隔离外部 service manager，但资产发布与下载、文件�
 | 测试执行与故障诊断 | `TST-01` 至 `TST-03` | [test-infrastructure.md](functional/test-infrastructure.md) |
 | lkit 自发布与引导安装 | `LKR-01` 至 `LKR-04` | [lkit-release.md](functional/lkit-release.md) |
 | musl 跨架构轻量功能测试 | `MUSL-01` 至 `MUSL-05` | [musl.md](functional/musl.md) |
-| Release 发布与仓库 | `PUB-01` 至 `PUB-08` | [publish.md](functional/publish.md) |
-| Ratatui 管理控制台 | `UI-01` 至 `UI-21` | [console.md](functional/console.md) |
+| Release 发布与仓库 | `PUB-01` 至 `PUB-09` | [publish.md](functional/publish.md) |
+| Ratatui 管理控制台 | `UI-01` 至 `UI-23` | [console.md](functional/console.md) |
 | 命令行本地化 | `I18N-01` 至 `I18N-08` | [i18n.md](functional/i18n.md) |
 | 首次安装 | `INS-01` 至 `INS-05`、`INS-07` 至 `INS-21` | [install.md](functional/install.md) |
-| 手工部署迁移 | `MIG-01` 至 `MIG-12` | [migrate.md](functional/migrate.md) |
-| 版本更新 | `UP-01` 至 `UP-11` | [update.md](functional/update.md) |
-| 版本升级与切换 | `SW-01` 至 `SW-14` | [switch.md](functional/switch.md) |
-| 备份与恢复 | `BKP-01` 至 `BKP-13`、`RST-01` 至 `RST-18` | [backup-and-restore.md](functional/backup-and-restore.md) |
+| 手工部署迁移 | `MIG-01` 至 `MIG-13` | [migrate.md](functional/migrate.md) |
+| 版本更新 | `UP-01` 至 `UP-12` | [update.md](functional/update.md) |
+| 版本升级与切换 | `SW-01` 至 `SW-15` | [switch.md](functional/switch.md) |
+| 自定义验证包与后端合法性 | `CUS-01` 至 `CUS-14` | [custom.md](functional/custom.md) |
+| 备份与恢复 | `BKP-01` 至 `BKP-14`、`RST-01` 至 `RST-20` | [backup-and-restore.md](functional/backup-and-restore.md) |
 | 卸载 | `UNI-01` 至 `UNI-14` | [uninstall.md](functional/uninstall.md) |
 | 重新初始化 | `REI-01` 至 `REI-13` | [reinit.md](functional/reinit.md) |
 | 自动备份与回滚 | `RB-01` 至 `RB-08` | [rollback.md](functional/rollback.md) |
-| 修复 | `REP-01` 至 `REP-09` | [repair.md](functional/repair.md) |
+| 修复 | `REP-01` 至 `REP-11` | [repair.md](functional/repair.md) |
 | Reconcile 与事务 | `REC-01` 至 `REC-05`、`TX-01` 至 `TX-04` | [reconcile-and-transactions.md](functional/reconcile-and-transactions.md) |
 | 初始化系统与 Cgroup 准备 | `INIT-01` 至 `INIT-04` | [init.md](functional/init.md) |
 | 安全与环境检查 | `SEC-01` 至 `SEC-03`、`ENV-01` 至 `ENV-04` | [security-and-environment.md](functional/security-and-environment.md) |
@@ -40,7 +41,7 @@ fake systemctl 隔离外部 service manager，但资产发布与下载、文件�
 | 宿主网络适配 | `HNET-01` 至 `HNET-08` | [hostnet.md](functional/hostnet.md) |
 | 主机换源 | `MIR-01` 至 `MIR-13` | [mirror.md](functional/mirror.md) |
 | 常用软件安装 | `SFT-01` 至 `SFT-07` | [software.md](functional/software.md) |
-| 自定义前端 | `FE-01` 至 `FE-06` | [frontend.md](functional/frontend.md) |
+| 自定义前端 | `FE-01` 至 `FE-13` | [frontend.md](functional/frontend.md) |
 | lkit 自身生命周期 | `SS-01` 至 `SS-13` | [self.md](functional/self.md) |
 | Alpine / OpenRC 真实虚拟机 | `ALP-01` 至 `ALP-06` | [alpine.md](functional/alpine.md) |
 | Debian / SysVinit 真实虚拟机 | `SVI-01` 至 `SVI-06` | [sysvinit.md](functional/sysvinit.md) |

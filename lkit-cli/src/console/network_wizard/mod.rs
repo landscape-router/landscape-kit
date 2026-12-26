@@ -381,6 +381,12 @@ pub(crate) enum Snapshot {
         deadline: chrono::DateTime<chrono::Utc>,
         management_address: Option<String>,
     },
+    Trial(Box<crate::workflows::status::TrialStatus>),
+    Switching {
+        from: String,
+        target: String,
+        phase: crate::deployment::transaction::Phase,
+    },
     NotInstalled,
     Installed {
         version: String,
@@ -395,55 +401,38 @@ impl Snapshot {
         if !crate::console::root_access_available() {
             return Self::RootRequired;
         }
-        let result = (|| -> Result<Self, crate::deployment::plan::InstallError> {
-            // 待确认的接管安装尚未提交状态:与 `lkit network`/daemon 恢复相同,
-            // 先从已提交状态发现根,失败再从未完成事务发现(见 takeover.rs)。
-            let root = match crate::deployment::state::discover_landscape_root() {
-                Ok(Some(root)) => root,
-                _ => {
-                    match crate::deployment::state::discover_landscape_root_from_unfinished_transaction()
-                    {
-                        Ok(Some(root)) => root,
-                        _ => return Ok(Self::NotInstalled),
-                    }
-                }
-            };
-            if let Some(transaction) = crate::deployment::transaction::find_unfinished(&root)?
-                && let Some((deadline, _)) = transaction.confirmation_window()
-                && matches!(
-                    transaction.phase,
-                    crate::deployment::transaction::Phase::AwaitingNetworkConfirmation
-                        | crate::deployment::transaction::Phase::Finalizing
-                        | crate::deployment::transaction::Phase::RollingBack
-                )
-            {
-                return Ok(Self::AwaitingNetworkConfirmation {
-                    transaction_id: transaction.transaction_id.clone(),
-                    phase: transaction.phase.key(),
-                    deadline,
-                    management_address: if transaction.restore_confirmation.is_some() {
-                        Some(crate::tr!(crate::keys::RESTORE_NETWORK_ADDRESS))
-                    } else {
-                        transaction
-                            .network_takeover
-                            .as_ref()
-                            .and_then(|network| network.plan.management_address())
-                            .map(|address| address.to_string())
-                    },
-                });
-            }
-            state::load_state(&root).map(|installed| match installed {
-                None => Self::NotInstalled,
-                Some(installed) => Self::Installed {
-                    version: installed.active_version,
-                    manager: installed.service.manager.key(),
-                    initialized: installed.initialization.status == state::InitStatus::Complete,
-                },
-            })
-        })();
-        match result {
-            Ok(snapshot) => snapshot,
+        use crate::workflows::status::Deployment;
+        match Deployment::load() {
             Err(error) => Self::Unavailable(error.to_string()),
+            Ok(Deployment::Absent) => Self::NotInstalled,
+            Ok(Deployment::Trial(trial)) => Self::Trial(trial),
+            Ok(Deployment::Switching {
+                from,
+                target,
+                phase,
+            }) => Self::Switching {
+                from,
+                target,
+                phase,
+            },
+            Ok(Deployment::Network(tx)) => Self::AwaitingNetworkConfirmation {
+                transaction_id: tx.transaction_id.clone(),
+                phase: tx.phase.key(),
+                deadline: tx.confirmation_window().expect("network confirmation").0,
+                management_address: if tx.restore_confirmation.is_some() {
+                    Some(crate::tr!(crate::keys::RESTORE_NETWORK_ADDRESS))
+                } else {
+                    tx.network_takeover
+                        .as_ref()
+                        .and_then(|network| network.plan.management_address())
+                        .map(|address| address.to_string())
+                },
+            },
+            Ok(Deployment::Installed(installed)) => Self::Installed {
+                version: installed.active_version,
+                manager: installed.service.manager.key(),
+                initialized: installed.initialization.status == state::InitStatus::Complete,
+            },
         }
     }
 
@@ -453,6 +442,7 @@ impl Snapshot {
                 crate::tr!(crate::keys::CONSOLE_ROOT_REQUIRED_BADGE),
                 Color::Yellow,
             ),
+            Self::Trial(_) | Self::Switching { .. } => ("Landscape".into(), Color::Yellow),
             Self::AwaitingNetworkConfirmation { .. } => (
                 crate::tr!(crate::keys::CONSOLE_TAKEOVER_PENDING_BADGE),
                 Color::Yellow,

@@ -155,7 +155,7 @@ fn update_confirmation_builds_console_confirmed_command() {
         update.console_confirmed,
         "the console must mark the update as confirmed so no TTY prompt appears"
     );
-    assert_eq!(update.confirmed.unwrap(), resolved("1.2.3", "1.2.4"));
+    assert_eq!(*update.confirmed.unwrap(), resolved("1.2.3", "1.2.4"));
 }
 
 #[test]
@@ -177,7 +177,10 @@ fn update_dispatch_uses_resolved_context_not_mutable_form_fields() {
         else {
             panic!("expected update");
         };
-        assert_eq!(update.confirmed, Some(resolved("1.2.3", "1.2.4")));
+        assert_eq!(
+            update.confirmed.as_deref(),
+            Some(&resolved("1.2.3", "1.2.4"))
+        );
         assert_eq!(update.version.as_deref(), Some("1.2.4"));
     }
 }
@@ -219,6 +222,90 @@ fn update_confirmation_wraps_the_pipeline_note_on_narrow_terminals() {
         content.contains("automatic rollback"),
         "the update pipeline note must wrap inside the confirm dialog instead of truncating"
     );
+}
+
+#[test]
+fn narrow_update_confirmation_keeps_both_warnings_and_the_frontend_choice_visible() {
+    let _language = LanguageGuard::set(Language::En);
+    let _territory = DaemonTerritory::new("update-narrow", false);
+    let mut app = update_ready_app();
+    let mut plan = resolved("1.2.3", "1.3.0");
+    plan.repository = crate::deployment::plan::RepositoryChoice::Http(format!(
+        "https://example.com/{}/",
+        "path".repeat(80)
+    ));
+    plan.frontend_name = Some("very long frontend name ".repeat(12));
+    plan.backend_warning = Some("Replacing your custom backend".into());
+    plan.frontend_warning = Some(format!("Incompatible frontend {}", "details ".repeat(60)));
+    app.update.confirming = Some(plan);
+    let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    for text in [
+        "Replacing your custom backend",
+        "Incompatible frontend",
+        "F  Use release frontend this time  [ ]",
+        "Enter Update  Esc Cancel",
+    ] {
+        assert!(content.contains(text), "missing {text} in {content}");
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    assert!(terminal_content(&terminal).contains("F  Use release frontend this time  [x]"));
+    let Some(ConsoleAction::Command {
+        command: Commands::Update(update),
+    }) = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("expected confirmed update");
+    };
+    assert!(update.accept_custom_backend);
+    assert!(update.confirmed.unwrap().official_frontend);
+}
+
+#[test]
+fn update_with_unavailable_frontend_requires_explicit_choice() {
+    let _language = LanguageGuard::set(Language::En);
+    let _territory = DaemonTerritory::new("update-frontend-unavailable", false);
+    let mut app = update_ready_app();
+    let mut plan = resolved("1.2.3", "1.3.0");
+    plan.frontend_preview_unavailable = true;
+    plan.approval.as_mut().unwrap().frontend_sha256 = None;
+    app.update.confirming = Some(plan.clone());
+
+    let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("The configured frontend could not be previewed."));
+    assert!(content.contains("F  Use release frontend this time  [ ]"));
+    assert!(content.contains("F Use release frontend  Esc Cancel"));
+    assert!(!content.contains("Enter Update"));
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+    assert!(
+        app.update
+            .confirming
+            .as_ref()
+            .unwrap()
+            .needs_frontend_choice()
+    );
+    assert!(app.handle_key(key(KeyCode::Esc)).is_none());
+    assert!(app.update.confirming.is_none());
+
+    app.update.confirming = Some(plan);
+    assert!(app.handle_key(key(KeyCode::Char('f'))).is_none());
+    let Some(ConsoleAction::Command {
+        command: Commands::Update(update),
+    }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected update after selecting the release frontend");
+    };
+    let request = update
+        .confirmed
+        .unwrap()
+        .switch_request(false, false, false, false)
+        .unwrap();
+    assert!(!request.official_frontend);
+    assert!(request.approval.unwrap().frontend_sha256.is_none());
 }
 
 #[test]

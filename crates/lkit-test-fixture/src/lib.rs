@@ -205,8 +205,22 @@ pub fn export_response(
 
 pub fn export_response_with_content(
     config: &LandscapeFixtureConfig,
-    content: String,
+    mut content: String,
 ) -> LandscapeApiResponse<ExportInitConfigResponse> {
+    // A switch keeps the previous release's landscape.toml. Stamp the running
+    // version in the export only, without reformatting or rewriting user data.
+    #[derive(Deserialize)]
+    struct Header {
+        version: toml::Spanned<String>,
+    }
+    if let Ok(Header { version }) = toml::from_str(&content)
+        && version.get_ref() != &config.export_version
+        && semver::Version::parse(version.get_ref()).is_ok()
+    {
+        let current = toml::Value::String(config.export_version.clone());
+        content.replace_range(version.span(), &current.to_string());
+    }
+
     LandscapeApiResponse {
         data: ExportInitConfigResponse {
             filename: format!("landscape_init_v{}.toml", config.export_version),

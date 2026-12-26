@@ -1,3 +1,4 @@
+use crate::deployment::transaction::Protocol;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -156,12 +157,46 @@ pub(crate) fn require_recovery_daemon(runtime: &InstallRuntime) -> Result<(), In
         return Ok(());
     }
     let manager = runtime.service_manager.as_ref();
-    crate::daemon::require_capability("network-recovery-v1.pid")?;
-    if !manager.is_enabled(ManagedService::LkitDaemon)?
+    crate::daemon::require_current_daemon("network-recovery-v1.pid")?;
+    require_recovery_service(manager)?;
+    let service = ManagedService::LkitDaemon;
+    let origin = crate::commands::lkit_self::unit_origin_dir().join(manager.service_name(service));
+    if !matches!(manager.query_registration(service)?,
+        crate::service::manager::SystemRegistration::Symlink { target } if target == origin)
+        || (manager.kind() != crate::service::manager::ServiceManagerKind::Systemd
+            && !host_network::daemon_starts_at_boot(manager, &origin)?)
+    {
+        return Err(InstallError::Preflight(
+            "cannot verify lkit daemon startup at the default runlevel; run lkit self install"
+                .into(),
+        ));
+    }
+    manager.validate_definition(
+        service,
+        &std::fs::read_to_string(origin)?,
+        &crate::commands::lkit_self::lkit_binary(),
+    )
+}
+
+pub(crate) fn require_recovery_service(manager: &dyn ServiceManager) -> Result<(), InstallError> {
+    let startup = manager.capture_enablement(ManagedService::LkitDaemon)?;
+    startup.validate()?;
+    if !startup.enabled
+        || startup.systemd_links.as_ref().is_some_and(|links| {
+            !links.persistent.iter().any(|name| {
+                matches!(
+                    name.as_str(),
+                    "multi-user.target.wants"
+                        | "multi-user.target.requires"
+                        | "default.target.wants"
+                        | "default.target.requires"
+                )
+            })
+        })
         || !manager.is_active(ManagedService::LkitDaemon)?
     {
         return Err(InstallError::Preflight(
-            "network takeover requires an enabled, running lkit daemon; run lkit self install"
+            "automatic recovery requires an enabled, running lkit daemon; run lkit self install"
                 .into(),
         ));
     }
@@ -576,7 +611,7 @@ pub(crate) async fn rollback(
         )));
     }
     let health = runtime.health_options()?;
-    if pending.operation == transaction::Operation::Install && pending.schema_version == 12 {
+    if pending.uses(Protocol::Install) {
         crate::workflows::install::native::validate_rollback_preconditions(
             root,
             &pending,
@@ -588,7 +623,7 @@ pub(crate) async fn rollback(
     crate::workflows::operation_control::checkpoint("network-rolling-back")?;
     let result: Result<(), InstallError> = async {
         match pending.operation {
-            transaction::Operation::Install if pending.schema_version == 12 => {
+            transaction::Operation::Install if pending.uses(Protocol::Install) => {
                 crate::workflows::install::native::recover(
                     root,
                     &pending,
@@ -621,7 +656,8 @@ pub(crate) async fn rollback(
                 )));
             }
         }
-        if pending.operation == transaction::Operation::Install && pending.schema_version != 12 {
+        if pending.operation == transaction::Operation::Install && !pending.uses(Protocol::Install)
+        {
             transaction::cleanup_uncommitted_network_install(root, &pending)?;
         }
         Ok(())
@@ -641,6 +677,13 @@ pub(crate) fn verify_interfaces(
     runtime: &InstallRuntime,
 ) -> Result<(), InstallError> {
     let (interfaces, _) = super::discovery::discover(&runtime.sys_class_net, &runtime.ip_command)?;
+    verify_mapping(plan, &interfaces)
+}
+
+pub(crate) fn verify_mapping(
+    plan: &NetworkPlan,
+    interfaces: &[super::discovery::Interface],
+) -> Result<(), InstallError> {
     for selected in &plan.selected_macs {
         let current = interfaces
             .iter()
@@ -648,6 +691,17 @@ pub(crate) fn verify_interfaces(
             .ok_or_else(|| {
                 InstallError::Preflight(format!("selected interface {} disappeared", selected.name))
             })?;
+        if interfaces
+            .iter()
+            .filter(|i| i.mac.eq_ignore_ascii_case(&selected.mac))
+            .count()
+            > 1
+        {
+            return Err(InstallError::Preflight(format!(
+                "ambiguous interface MAC for {}",
+                selected.name
+            )));
+        }
         if !current.mac.eq_ignore_ascii_case(&selected.mac) {
             return Err(InstallError::Preflight(format!(
                 "selected interface {} changed MAC from {} to {}",

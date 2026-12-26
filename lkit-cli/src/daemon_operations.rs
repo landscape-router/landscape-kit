@@ -1,10 +1,18 @@
 //! Durable, typed operations executed by the daemon without an lkit child.
+pub(crate) mod bootstrap;
+pub(crate) mod custom;
+pub(crate) mod frontend;
 mod install;
 mod migrate;
 pub(crate) mod timeline;
+pub(crate) use frontend::{
+    FrontendOperationMode, FrontendOperationRequest, submit_frontend_and_wait,
+    submit_local_frontend_and_wait,
+};
 pub(crate) use install::{InstallRequest, submit_install_and_wait};
 pub(crate) use migrate::{MigrateRequest, SourceIdentity, submit_migrate_and_wait};
 pub(crate) mod reinit;
+use crate::deployment::transaction::Protocol;
 use crate::deployment::{
     layout, lock, plan::InstallError, runtime::InstallRuntime, state, transaction,
 };
@@ -15,6 +23,12 @@ use std::os::{
     unix::fs::{OpenOptionsExt, PermissionsExt},
 };
 use std::path::PathBuf;
+
+pub(crate) const SWITCH_CAPABILITY: &str = "switch-v2.pid";
+pub(crate) const SWITCH_APPROVAL_CAPABILITY: &str = "switch-v3.pid";
+pub(crate) const MIGRATE_CAPABILITY: &str = "migrate-v2.pid";
+pub(crate) const ASSET_CAPABILITY: &str = "asset-repair-v3.pid";
+pub(crate) const BINARY_CAPABILITY: &str = "asset-repair-v4.pid";
 
 fn error(message: impl Into<String>) -> InstallError {
     InstallError::Preflight(message.into())
@@ -57,6 +71,9 @@ pub(crate) enum Kind {
     Reinit,
     Install,
     Migrate,
+    Frontend,
+    Custom,
+    Bootstrap,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +98,12 @@ pub(crate) struct AssetRequest {
     pub state_identity: String,
     pub repository: Option<crate::deployment::plan::RepositoryChoice>,
     pub official: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_sha256: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +115,14 @@ pub(crate) struct SwitchRequest {
     pub repository: Option<crate::deployment::plan::RepositoryChoice>,
     pub accept_service_change: bool,
     pub allow_no_backup: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub accept_custom_backend: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_probe: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub official_frontend: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::workflows::switch::approval::RepositoryApproval>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +174,12 @@ pub(crate) struct Record {
     pub install: Option<InstallRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrate: Option<MigrateRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontend: Option<FrontendOperationRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<custom::CustomRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<crate::workflows::bootstrap::Request>,
     #[serde(default)]
     pub resolved_version: Option<String>,
     #[serde(default)]
@@ -177,7 +214,7 @@ fn request_language() -> Option<crate::i18n::Language> {
         .map(|_| crate::i18n::current())
 }
 
-fn directory() -> PathBuf {
+pub(crate) fn directory() -> PathBuf {
     layout::territory_run_dir().join("operations")
 }
 fn validate_id(id: &str) -> Result<(), InstallError> {
@@ -191,7 +228,7 @@ fn path(id: &str) -> Result<PathBuf, InstallError> {
     validate_id(id)?;
     Ok(directory().join(format!("{id}.json")))
 }
-fn queue_lock() -> Result<std::fs::File, InstallError> {
+pub(crate) fn queue_lock() -> Result<std::fs::File, InstallError> {
     let dir = directory();
     std::fs::create_dir_all(&dir).map_err(InstallError::Io)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
@@ -211,6 +248,14 @@ fn queue_lock() -> Result<std::fs::File, InstallError> {
     }
     Ok(file)
 }
+/// Only new submissions depend on the current daemon. Reading, cancelling
+/// and reconciling an existing record must still work during recovery.
+fn submission_lock(capability: &str) -> Result<std::fs::File, InstallError> {
+    let guard = queue_lock()?;
+    crate::daemon::require_current_daemon(capability)?;
+    Ok(guard)
+}
+
 fn save(record: &Record) -> Result<(), InstallError> {
     crate::workflows::repair_service::atomic_write(
         &path(&record.id)?,
@@ -219,10 +264,21 @@ fn save(record: &Record) -> Result<(), InstallError> {
     )
 }
 pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
-    let bytes = std::fs::read(path(id)?).map_err(InstallError::Io)?;
-    let record: Record = serde_json::from_slice(&bytes)
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path(id)?)?;
+    if !file.metadata()?.is_file() {
+        return Err(error("operation record must be a regular file"));
+    }
+    let record: Record = serde_json::from_reader(std::io::BufReader::new(file))
         .map_err(|e| error(format!("invalid operation record: {e}")))?;
-    if !(1..=9).contains(&record.schema_version) || record.id != id {
+    validate_record(id, record)
+}
+
+pub(crate) fn validate_record(id: &str, record: Record) -> Result<Record, InstallError> {
+    validate_id(id)?;
+    if !(1..=12).contains(&record.schema_version) || record.id != id {
         return Err(error("operation identity or schema mismatch"));
     }
     if let Some(id) = &record.transaction_id {
@@ -230,6 +286,27 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
     }
     if matches!(record.kind, Kind::Static | Kind::Binary) && record.schema_version != 2 {
         return Err(error("asset repair requires operation schema v2"));
+    }
+    if record.kind == Kind::Bootstrap {
+        bootstrap::validate(&record)?;
+        return Ok(record);
+    }
+    if record.bootstrap.is_some() || record.schema_version == 12 {
+        return Err(error("unexpected backup installation payload"));
+    }
+    if record.kind == Kind::Custom {
+        custom::validate(&record)?;
+        return Ok(record);
+    }
+    if record.custom.is_some() {
+        return Err(error("unexpected package payload"));
+    }
+    if record.kind == Kind::Frontend {
+        frontend::validate_record(&record)?;
+        return Ok(record);
+    }
+    if record.frontend.is_some() {
+        return Err(error("unexpected frontend payload"));
     }
     if record.kind == Kind::Migrate {
         migrate::validate_record(&record)?;
@@ -348,6 +425,11 @@ fn validate_request(kind: Kind, assets: Option<&AssetRequest>) -> Result<(), Ins
             }
             semver::Version::parse(&args.version)
                 .map_err(|_| error("invalid requested version"))?;
+            if let Some(digest) = &args.replace_sha256
+                && (kind != Kind::Binary || !lkit_repository::is_valid_sha256(digest))
+            {
+                return Err(error("invalid binary replacement approval"));
+            }
             if kind == Kind::Binary && args.official {
                 return Err(error("binary repair does not accept official"));
             }
@@ -375,14 +457,24 @@ fn scan_queue() -> Result<(Vec<Record>, bool), InstallError> {
     let mut has_private_inputs = false;
     for entry in entries {
         let path = entry.map_err(InstallError::Io)?.path();
-        has_private_inputs |= path.extension().is_some_and(|ext| ext == "password");
+        has_private_inputs |= path
+            .extension()
+            .is_some_and(|ext| ext == "password" || ext == "pkg")
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".pkg.tmp"));
         if path.extension().is_some_and(|ext| ext == "json") {
-            records.push(read(
-                path.file_stem()
-                    .unwrap()
-                    .to_str()
-                    .ok_or_else(|| error("invalid operation filename"))?,
-            )?);
+            let id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            match read(id) {
+                Ok(record) => records.push(record),
+                Err(_) => eprintln!(
+                    "lkit daemon: skipping unreadable or incompatible operation record {path:?}"
+                ),
+            }
         }
     }
     records.sort_by(|a, b| a.id.cmp(&b.id));
@@ -400,7 +492,21 @@ fn submit_request(
     submit_operation(root, kind, assets, None)
 }
 fn validate_switch(args: &SwitchRequest) -> Result<(), InstallError> {
-    crate::deployment::plan::TargetVersion::parse(&args.target)?;
+    use crate::deployment::plan::{RepositoryChoice, TargetVersion};
+    let target = TargetVersion::parse(&args.target)?;
+    if let Some(approval) = &args.approval {
+        let from = lkit_repository::parse_deploy_version(&args.from_version)
+            .map_err(|e| error(e.to_string()))?;
+        if !matches!(target, TargetVersion::Version(version) if version > from && version.to_string() == args.target)
+            || matches!(args.repository, None | Some(RepositoryChoice::Mirror))
+            || args.official_frontend
+        {
+            return Err(error(
+                "planned switch requires an exact upgrade, repository and frontend decision",
+            ));
+        }
+        approval.validate()?;
+    }
     validate_request(
         Kind::Binary,
         Some(&AssetRequest {
@@ -408,8 +514,25 @@ fn validate_switch(args: &SwitchRequest) -> Result<(), InstallError> {
             state_identity: args.state_identity.clone(),
             repository: args.repository.clone(),
             official: false,
+            replace_sha256: None,
         }),
     )
+}
+
+fn repair_capability(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Service => "operations-v2.pid",
+        Kind::Binary => BINARY_CAPABILITY,
+        _ => ASSET_CAPABILITY,
+    }
+}
+
+fn switch_capability(args: &SwitchRequest) -> &'static str {
+    if args.approval.is_some() {
+        SWITCH_APPROVAL_CAPABILITY
+    } else {
+        SWITCH_CAPABILITY
+    }
 }
 fn submit_operation(
     root: String,
@@ -432,7 +555,12 @@ fn submit_operation(
         }
         validate_request(kind, assets.as_ref())?;
     }
-    let _guard = queue_lock()?;
+    let _guard = submission_lock(
+        switch
+            .as_ref()
+            .map(switch_capability)
+            .unwrap_or_else(|| repair_capability(kind)),
+    )?;
     let record = Record {
         schema_version: if kind == Kind::Switch { 3 } else { 2 },
         id: uuid::Uuid::now_v7().to_string(),
@@ -450,6 +578,9 @@ fn submit_operation(
         reinit: None,
         install: None,
         migrate: None,
+        bootstrap: None,
+        custom: None,
+        frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
         revision: 1,
@@ -470,6 +601,7 @@ pub(crate) fn cancel(id: &str) -> Result<Record, InstallError> {
         Status::Cancelled => return Ok(record),
         Status::Queued => {
             reinit::remove_input(&record)?;
+            frontend::remove_pkg(&record)?;
             record.status = Status::Cancelled;
             record.stage = Stage::Finished;
             record.cancel_cleaned = true;
@@ -520,22 +652,41 @@ fn claim_kind(network: bool) -> Result<Option<Record>, InstallError> {
 fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bool {
     record.install_root == tx.canonical_install_root
         && match record.kind {
+            Kind::Custom => {
+                tx.target_version == record.resolved_version
+                    && match &record.switch {
+                        Some(s) => {
+                            tx.is_native_switch()
+                                && tx.from_version.as_ref() == Some(&s.from_version)
+                        }
+                        None => tx.uses(Protocol::Install),
+                    }
+            }
             Kind::Migrate => {
-                tx.operation == transaction::Operation::Migrate
-                    && tx.schema_version == 13
+                tx.uses(Protocol::Migrate)
                     && record
                         .migrate
                         .as_ref()
                         .is_some_and(|args| tx.target_version.as_deref() == Some(&args.version))
             }
-            Kind::Install => {
-                tx.operation == transaction::Operation::Install
-                    && tx.schema_version == 12
+            Kind::Install | Kind::Bootstrap => {
+                tx.uses(Protocol::Install)
                     && tx.target_version == record.resolved_version
+                    && record
+                        .bootstrap
+                        .as_ref()
+                        .is_none_or(|request| match &tx.network_takeover {
+                            Some(network) => {
+                                network.plan == request.network && network.boot_id.is_some()
+                            }
+                            None => matches!(
+                                tx.phase,
+                                transaction::Phase::Preparing | transaction::Phase::Failed
+                            ),
+                        })
             }
             Kind::Reinit => {
-                tx.operation == transaction::Operation::Reinit
-                    && tx.schema_version == 11
+                tx.uses(Protocol::Reinit)
                     && record
                         .reinit
                         .as_ref()
@@ -552,8 +703,7 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                     )
             }
             Kind::Switch => {
-                tx.operation == transaction::Operation::Switch
-                    && tx.schema_version == 8
+                tx.uses(Protocol::Switch)
                     && tx.from_version.as_deref()
                         == record
                             .switch
@@ -562,30 +712,25 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                     && tx.target_version == record.resolved_version
             }
             Kind::Uninstall => {
-                tx.operation == transaction::Operation::Uninstall
-                    && tx.schema_version == 10
+                tx.uses(Protocol::Uninstall)
                     && record.uninstall.as_ref().is_some_and(|args| {
                         tx.from_version.as_deref() == Some(&args.from_version)
                             && tx.uninstall_keep_data == args.keep_data
                     })
             }
             Kind::Restore => {
-                tx.operation == transaction::Operation::Restore
-                    && tx.is_native_restore()
+                tx.is_native_restore()
                     && record.restore.as_ref().is_some_and(|args| {
                         tx.from_version.as_deref() == Some(&args.from_version)
                             && tx.target_version.as_deref() == Some(&args.target_version)
                     })
             }
-            Kind::Service => tx.operation == transaction::Operation::RepairService,
-            Kind::Static => {
-                tx.operation == transaction::Operation::Repair
-                    && tx.schema_version == 7
-                    && tx.target_version.is_none()
+            Kind::Service => tx.uses(Protocol::ServiceRepair),
+            Kind::Static | Kind::Frontend => {
+                tx.uses(Protocol::AssetRepair) && tx.target_version.is_none()
             }
             Kind::Binary => {
-                tx.operation == transaction::Operation::Repair
-                    && tx.schema_version == 7
+                (tx.uses(Protocol::AssetRepair) || tx.uses(Protocol::VerifyBackend))
                     && tx.target_version.as_deref()
                         == record.assets.as_ref().map(|a| a.version.as_str())
             }
@@ -678,7 +823,10 @@ fn cleanup_cancel(
     let root = crate::deployment::root::normalize_install_root(std::path::Path::new(
         &record.install_root,
     ))?;
-    if matches!(record.kind, Kind::Switch | Kind::Install) {
+    if matches!(
+        record.kind,
+        Kind::Switch | Kind::Install | Kind::Bootstrap | Kind::Custom
+    ) {
         crate::workflows::switch::cleanup_preparing(&root, tx)?;
     } else {
         crate::workflows::repair::cleanup_preparing(&root, tx)?;
@@ -687,9 +835,32 @@ fn cleanup_cancel(
     Ok(())
 }
 
+/// Keep the transaction retryable while allowing a waiting rollback client to exit.
+pub(crate) fn record_trial_rollback_failure(
+    tx: &transaction::TransactionFile,
+) -> Result<(), InstallError> {
+    let _guard = queue_lock()?;
+    if let Some(mut record) = list()?.into_iter().find(|r| {
+        r.kind == Kind::Custom
+            && r.transaction_id.as_ref() == Some(&tx.transaction_id)
+            && matches_transaction(r, tx)
+            && !r.status.terminal()
+    }) {
+        record.status = Status::Recovering;
+        record.stage = Stage::RollingBack;
+        record.cancellable = false;
+        record.exit_code = Some(6);
+        record.message = Some("Custom rollback failed. The daemon will retry recovery.".into());
+        record.revision += 1;
+        save(&record)?;
+    }
+    Ok(())
+}
+
 /// Reconcile durable evidence, never replay the workflow after a crash.
 fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<(), InstallError> {
     reinit::remove_input(record)?;
+    frontend::remove_pkg(record)?;
     let exit_code = record.exit_code;
     {
         let _guard = queue_lock()?;
@@ -709,14 +880,37 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
         {
             cleanup_cancel(record, tx)?;
         }
+        // Older CLIs can confirm the trial without cleaning the publication.
+        // Reconcile under the installation lock before acknowledging success.
+        if let Some(tx) = &tx
+            && record.kind == Kind::Custom
+            && record
+                .custom
+                .as_ref()
+                .is_some_and(|request| request.trial.is_some())
+            && tx.phase == Phase::Committed
+            && tx.uses(Protocol::ProtectedSwitch)
+            && tx.from_version != tx.target_version
+        {
+            let root = crate::deployment::root::normalize_install_root(std::path::Path::new(
+                &record.install_root,
+            ))?;
+            crate::workflows::switch::cleanup_publication(&root, tx)?;
+        }
         Ok(tx.map(|tx| tx.phase))
     });
     use transaction::Phase;
     let rolled_back = matches!(evidence, Ok(Some(Phase::RolledBack)));
     record.status = match evidence {
         Ok(_) if record.cancel_cleaned => Status::Cancelled,
+        Ok(Some(Phase::AwaitingTrialConfirmation)) if record.kind == Kind::Custom => {
+            Status::AwaitingConfirmation
+        }
         Ok(Some(Phase::AwaitingNetworkConfirmation))
-            if matches!(record.kind, Kind::Reinit | Kind::Install | Kind::Restore) =>
+            if matches!(
+                record.kind,
+                Kind::Reinit | Kind::Install | Kind::Bootstrap | Kind::Custom | Kind::Restore
+            ) =>
         {
             Status::AwaitingConfirmation
         }
@@ -735,7 +929,7 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
         Ok(None) => match result.as_ref() {
             Some(Ok(()))
                 if record.transaction_id.is_none()
-                    && matches!(record.kind, Kind::Service | Kind::Switch) =>
+                    && matches!(record.kind, Kind::Service | Kind::Switch | Kind::Binary) =>
             {
                 Status::Succeeded
             }
@@ -762,7 +956,13 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
             _ if rolled_back => {
                 if matches!(
                     record.kind,
-                    Kind::Binary | Kind::Switch | Kind::Restore | Kind::Reinit | Kind::Migrate
+                    Kind::Binary
+                        | Kind::Custom
+                        | Kind::Bootstrap
+                        | Kind::Switch
+                        | Kind::Restore
+                        | Kind::Reinit
+                        | Kind::Migrate
                 ) {
                     5
                 } else {
@@ -843,7 +1043,10 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
         return Ok(false);
     }
     execute_next(|record| {
-        if !matches!(record.kind, Kind::Install | Kind::Migrate) {
+        if !matches!(
+            record.kind,
+            Kind::Install | Kind::Bootstrap | Kind::Migrate | Kind::Custom
+        ) {
             let root = root
                 .as_ref()
                 .ok_or_else(|| error("no Landscape installation"))?;
@@ -861,11 +1064,17 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
             .enable_all()
             .build()
             .map_err(InstallError::Io)?;
-        let code = if record.kind == Kind::Migrate {
+        let code = if record.kind == Kind::Custom {
+            if record.switch.is_some() {
+                executor.block_on(crate::workflows::switch::run_operation(runtime, record))?
+            } else {
+                executor.block_on(crate::workflows::install::run_operation(runtime, record))?
+            }
+        } else if record.kind == Kind::Migrate {
             executor.block_on(crate::workflows::migrate::native::run_operation(
                 runtime, record,
             ))?
-        } else if record.kind == Kind::Install {
+        } else if matches!(record.kind, Kind::Install | Kind::Bootstrap) {
             executor.block_on(crate::workflows::install::run_operation(runtime, record))?
         } else if record.kind == Kind::Reinit {
             executor.block_on(crate::workflows::reinit::run_operation(runtime, record))?
@@ -875,6 +1084,10 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
             executor.block_on(crate::workflows::restore::run_operation(runtime, record))?
         } else if record.kind == Kind::Switch {
             executor.block_on(crate::workflows::switch::run_operation(runtime, record))?
+        } else if record.kind == Kind::Frontend {
+            executor.block_on(crate::workflows::repair::run_frontend_operation(
+                runtime, record,
+            ))?
         } else {
             executor.block_on(crate::workflows::repair::run_assets(runtime, record))?
         };
@@ -915,6 +1128,9 @@ fn execute_record(
             record.kind,
             Kind::Static
                 | Kind::Binary
+                | Kind::Custom
+                | Kind::Bootstrap
+                | Kind::Frontend
                 | Kind::Switch
                 | Kind::Restore
                 | Kind::Uninstall
@@ -934,15 +1150,12 @@ pub(crate) async fn submit_and_wait(
     kind: Kind,
     repository: Option<crate::deployment::plan::RepositoryChoice>,
     official: bool,
+    yes: bool,
 ) -> Result<u8, InstallError> {
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("repair requires root"));
     }
-    let capability = if kind == Kind::Service {
-        "operations-v2.pid"
-    } else {
-        "asset-repair-v2.pid"
-    };
+    let capability = repair_capability(kind);
     crate::daemon::require_capability(capability)?;
     let root =
         state::discover_landscape_root()?.ok_or_else(|| error("no Landscape installation"))?;
@@ -952,7 +1165,19 @@ pub(crate) async fn submit_and_wait(
         let installed =
             state::load_state(&root)?.ok_or_else(|| error("missing installation state"))?;
         let state_identity = installation_identity(&installed)?;
+        let replace_sha256 = if kind == Kind::Binary {
+            crate::workflows::repair::replacement_approval(
+                &root,
+                &installed,
+                repository.as_ref(),
+                yes,
+            )
+            .await?
+        } else {
+            None
+        };
         Some(AssetRequest {
+            replace_sha256,
             version: installed.active_version,
             state_identity,
             repository,
@@ -970,7 +1195,7 @@ pub(crate) async fn submit_switch_and_wait(
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("switch requires root"));
     }
-    let capability = "switch-v1.pid";
+    let capability = switch_capability(&args);
     crate::daemon::require_capability(capability)?;
     let root =
         state::discover_landscape_root()?.ok_or_else(|| error("no Landscape installation"))?;
@@ -988,13 +1213,12 @@ fn validate_uninstall(args: &UninstallRequest) -> Result<(), InstallError> {
     {
         return Err(error("invalid uninstall installation identity"));
     }
-    crate::workflows::install::parse_stable_version(&args.from_version)
-        .map_err(|e| error(e.to_string()))?;
+    lkit_repository::parse_deploy_version(&args.from_version).map_err(|e| error(e.to_string()))?;
     Ok(())
 }
 fn submit_uninstall(root: String, args: UninstallRequest) -> Result<Record, InstallError> {
     validate_uninstall(&args)?;
-    let _guard = queue_lock()?;
+    let _guard = submission_lock("uninstall-v1.pid")?;
     let record = Record {
         schema_version: 5,
         id: uuid::Uuid::now_v7().to_string(),
@@ -1012,6 +1236,9 @@ fn submit_uninstall(root: String, args: UninstallRequest) -> Result<Record, Inst
         reinit: None,
         install: None,
         migrate: None,
+        bootstrap: None,
+        custom: None,
+        frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
         revision: 1,
@@ -1051,14 +1278,13 @@ fn validate_restore(args: &RestoreRequest) -> Result<(), InstallError> {
         return Err(error("invalid backup ID"));
     }
     for version in [&args.from_version, &args.target_version] {
-        crate::workflows::install::parse_stable_version(version)
-            .map_err(|e| error(e.to_string()))?;
+        lkit_repository::parse_deploy_version(version).map_err(|e| error(e.to_string()))?;
     }
     Ok(())
 }
 fn submit_restore(root: String, args: RestoreRequest) -> Result<Record, InstallError> {
     validate_restore(&args)?;
-    let _guard = queue_lock()?;
+    let _guard = submission_lock("restore-v2.pid")?;
     let record = Record {
         schema_version: 4,
         id: uuid::Uuid::now_v7().to_string(),
@@ -1076,6 +1302,9 @@ fn submit_restore(root: String, args: RestoreRequest) -> Result<Record, InstallE
         reinit: None,
         install: None,
         migrate: None,
+        bootstrap: None,
+        custom: None,
+        frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
         revision: 1,
@@ -1107,9 +1336,13 @@ pub(crate) async fn submit_confirmed_switch_and_wait(
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("update requires root"));
     }
-    crate::daemon::require_capability("switch-v1.pid")?;
+    if args.approval.is_none() {
+        return Err(error("missing switch approval"));
+    }
+    let capability = switch_capability(&args);
+    crate::daemon::require_capability(capability)?;
     let record = submit_operation(root, Kind::Switch, None, Some(args))?;
-    wait_for_result(record, "switch-v1.pid", full_screen).await
+    wait_for_result(record, capability, full_screen).await
 }
 pub(crate) fn set_message(id: &str, message: &str) -> Result<(), InstallError> {
     let _guard = queue_lock()?;
@@ -1175,7 +1408,7 @@ async fn wait_for_result(
         "install"
     } else if record.kind == Kind::Reinit {
         "reinit"
-    } else if record.kind == Kind::Restore {
+    } else if matches!(record.kind, Kind::Restore | Kind::Bootstrap) {
         "restore"
     } else {
         "update"
@@ -1335,7 +1568,7 @@ fn submit_network(
         return Err(error("invalid network operation kind"));
     }
     validate_id(&transaction_id)?;
-    let _guard = queue_lock()?;
+    let _guard = submission_lock("network-operations-v1.pid")?;
     let record = Record {
         schema_version: 6,
         id: uuid::Uuid::now_v7().to_string(),
@@ -1353,6 +1586,9 @@ fn submit_network(
         reinit: None,
         install: None,
         migrate: None,
+        bootstrap: None,
+        custom: None,
+        frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
         revision: 1,

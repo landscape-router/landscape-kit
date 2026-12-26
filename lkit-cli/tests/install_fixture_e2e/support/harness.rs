@@ -324,7 +324,7 @@ esac
             .stderr(log);
         let child = child.spawn().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !std::fs::read_to_string(self.run_dir().join("asset-repair-v2.pid"))
+        while !std::fs::read_to_string(self.run_dir().join("asset-repair-v3.pid"))
             .is_ok_and(|pid| pid.trim() == child.id().to_string())
         {
             assert!(
@@ -377,7 +377,7 @@ esac
     pub(crate) fn update_command(&self) -> Command {
         let mut command = self.command();
         command
-            .arg("update")
+            .args(["update", "--accept-custom-backend", "--no-probe"])
             .arg("--test-runtime")
             .arg(&self.runtime_config);
         command

@@ -233,12 +233,16 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: webserver_sha,
                     size: webserver_size,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: static_sha,
                     size: static_size,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status: InitStatus::Complete,
                 lock_present: true,

@@ -19,6 +19,12 @@ pub struct Restore {
     /// 外部复制的 `.lkb` 文件路径
     #[arg(long, value_name = "PATH", conflicts_with = "backup")]
     pub file: Option<PathBuf>,
+    /// Installation root for empty-host backup installation
+    #[arg(long, requires = "file")]
+    pub install_dir: Option<PathBuf>,
+    /// Authorize the imported network settings on an empty host
+    #[arg(long, requires = "file")]
+    pub accept_network_config: bool,
     /// 保护备份无法创建时继续,不产生可移植的当前配置快照
     #[arg(long)]
     pub allow_no_backup: bool,
@@ -69,8 +75,14 @@ pub async fn run(args: &Restore) -> ExitCode {
     #[cfg(feature = "test-support")]
     if let Some(path) = args.test_runtime.as_ref() {
         match InstallRuntime::test_uses_daemon(path) {
-            Ok(false) => return run_inline(args).await,
-            Ok(true) => {}
+            Ok(false)
+                if args.install_dir.is_none()
+                    && !args.accept_network_config
+                    && (args.file.is_none() || matches!(state::read_state(), Ok(Some(_)))) =>
+            {
+                return run_inline(args).await;
+            }
+            Ok(_) => {}
             Err(error) => {
                 eprintln!("restore: {error}");
                 return exit_code(&error);
@@ -103,6 +115,16 @@ async fn submit(args: &Restore) -> Result<u8, plan::InstallError> {
             true,
         )
         .await;
+    }
+    if let Some(path) = &args.file
+        && state::read_state()?.is_none()
+    {
+        return submit_bootstrap(args, path, &runtime).await;
+    }
+    if args.install_dir.is_some() || args.accept_network_config {
+        return Err(plan::InstallError::ParameterUsage(
+            "--install-dir and --accept-network-config require an empty host and --file".into(),
+        ));
     }
     let root = state::discover_landscape_root()?.ok_or_else(|| {
         plan::InstallError::ParameterUsage(crate::tr!(
@@ -323,4 +345,100 @@ fn resolve_runtime(args: &Restore) -> Result<InstallRuntime, plan::InstallError>
 #[cfg(not(feature = "test-support"))]
 fn resolve_runtime(_args: &Restore) -> Result<InstallRuntime, plan::InstallError> {
     Ok(InstallRuntime::production())
+}
+
+async fn submit_bootstrap(
+    args: &Restore,
+    path: &std::path::Path,
+    runtime: &InstallRuntime,
+) -> Result<u8, plan::InstallError> {
+    use crate::interaction::interactive;
+    use crate::network::config::{NetworkMode, WanIpv4Config};
+    use crate::workflows::bootstrap;
+    use plan::InstallError;
+    if args.allow_no_backup {
+        return Err(InstallError::ParameterUsage(
+            "--allow-no-backup requires an existing installation".into(),
+        ));
+    }
+    if interactive::is_non_interactive() && (!args.yes || !args.accept_network_config) {
+        return Err(InstallError::ParameterUsage(
+            "empty-host restore requires --yes and --accept-network-config in non-interactive mode"
+                .into(),
+        ));
+    }
+    let root = crate::deployment::root::normalize_install_root(&plan::select_install_root(
+        args.install_dir.as_deref(),
+        None,
+    )?)?;
+    bootstrap::validate_root(&root)?;
+    crate::daemon::require_capability(crate::daemon_operations::bootstrap::CAPABILITY)?;
+    crate::workflows::install::native::ensure_clean_first_install_service(
+        runtime.service_manager.as_ref(),
+    )?;
+    let backup = bootstrap::Backup::open(path, None)?;
+    let request = backup.request.clone();
+    let network = &request.network;
+    crate::network::takeover::verify_interfaces(network, runtime)?;
+    eprintln!(
+        "Restore minimal backup {} to {}. This runs Landscape {} as root (backup backend label {}, unverified).",
+        backup.id,
+        root.canonical.display(),
+        request.version,
+        backup.status
+    );
+    drop(backup);
+    eprintln!(
+        "Import the original administrator credentials, interface bindings, routes, NAT and DNS. Runtime data outside the backup is unavailable."
+    );
+    for nic in &network.selected_macs {
+        let role = if nic.name == network.wan() {
+            "WAN"
+        } else {
+            "LAN"
+        };
+        eprintln!("{role}  {} → {}  ({})", nic.name, nic.name, nic.mac);
+    }
+    let wan = match &network.mode {
+        NetworkMode::WanOnly {
+            address, gateway, ..
+        }
+        | NetworkMode::RoutedLan {
+            wan_ipv4: Some(WanIpv4Config::Static { address, gateway }),
+            ..
+        } => format!("{address} via {gateway}"),
+        NetworkMode::WanDhcp { .. }
+        | NetworkMode::RoutedLan {
+            wan_ipv4: Some(WanIpv4Config::Dhcp),
+            ..
+        } => "DHCP".into(),
+        NetworkMode::RoutedLan { wan_ipv4: None, .. } => "unconfigured".into(),
+    };
+    eprintln!(
+        "WAN IPv4 {wan} · management {}",
+        network
+            .management_address()
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|| "WAN DHCP lease".into())
+    );
+    eprintln!(
+        "After reconnecting run `lkit network confirm`. Timeout or reboot before confirmation restores the original host."
+    );
+    if !args.accept_network_config && !interactive::confirm("Authorize this network takeover?")? {
+        return Err(InstallError::UserRefused(
+            "network takeover declined".into(),
+        ));
+    }
+    if !args.yes
+        && !interactive::confirm("Trust this backup and perform the first install as root?")?
+    {
+        return Err(InstallError::UserRefused(
+            "backup installation declined".into(),
+        ));
+    }
+    crate::daemon_operations::bootstrap::submit_and_wait(
+        root.canonical.display().to_string(),
+        request,
+    )
+    .await
 }

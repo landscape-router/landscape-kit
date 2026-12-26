@@ -11,7 +11,7 @@ fn update_with_confirmation(harness: &InstallHarness, args: &[&str]) -> std::pro
     pty.master.write_all(b"yes\n").unwrap();
     let mut command = harness.command();
     command
-        .arg("update")
+        .args(["update", "--accept-custom-backend", "--no-probe"])
         .args(args)
         .arg("--repository")
         .arg(&next.base_url)
@@ -102,7 +102,7 @@ fn update_refused_confirmation_leaves_the_installation_untouched() {
     pty.master.write_all(b"no\n").unwrap();
     let mut command = harness.command();
     command
-        .arg("update")
+        .args(["update", "--accept-custom-backend", "--no-probe"])
         .arg("--repository")
         .arg(&next.base_url)
         .args(["--test-runtime"])
@@ -161,7 +161,14 @@ fn start(
     repository: Option<&str>,
 ) -> Frontend {
     let mut command = h.command();
-    command.args(["update", "--test-runtime"]).arg(runtime);
+    command
+        .args([
+            "update",
+            "--accept-custom-backend",
+            "--no-probe",
+            "--test-runtime",
+        ])
+        .arg(runtime);
     if let Some(repository) = repository {
         command.arg("--repository").arg(repository);
     }
@@ -255,6 +262,50 @@ fn update_rejects_installation_changes_during_confirmation() {
             .unwrap()
             .contains("state changed")
     );
+    assert!(
+        !next
+            .request_paths()
+            .iter()
+            .any(|p| p.ends_with(".zst") || p.ends_with("static.zip"))
+    );
+}
+
+#[test]
+fn update_rejects_changed_assets_for_the_approved_version_before_download() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("update-release-changed", "healthy", 30_000);
+    assert_success(&h.run());
+    let original = std::fs::read(h.state_path()).unwrap();
+    let files = repository_files_for("2.0.0");
+    let path = "/releases/2.0.0/manifest.json";
+    let mut manifest: serde_json::Value = serde_json::from_slice(&files[path]).unwrap();
+    let next = RepositoryServer::start(files);
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let mut pty = Pty::open();
+    let mut frontend = start(&h, &runtime, &pty, Some(&next.base_url));
+    let prompt = pty.read_until("yes", std::time::Duration::from_secs(30));
+    assert!(prompt.contains("2.0.0"), "{prompt}");
+    manifest["assets"]["static"]["sha256"] = "0".repeat(64).into();
+    next.replace_file(path, serde_json::to_vec(&manifest).unwrap());
+    pty.master.write_all(b"yes\n").unwrap();
+    assert!(!frontend.0.wait().unwrap().success());
+    let operation = records(&h).pop().unwrap();
+    assert_eq!(operation["status"], "failed");
+    assert!(operation["transaction_id"].is_null());
+    assert!(
+        operation["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed since approval"),
+        "{operation}"
+    );
+    assert_eq!(std::fs::read(h.state_path()).unwrap(), original);
+    let active = systemctl(&h.world, &["is-active", "landscape-router.service"]);
+    assert_eq!(String::from_utf8_lossy(&active.stdout).trim(), "active");
     assert!(
         !next
             .request_paths()

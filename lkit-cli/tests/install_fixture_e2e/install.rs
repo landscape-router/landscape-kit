@@ -181,14 +181,17 @@ fn corrupted_config_blocks_repository_commands_but_not_plain_reconcile() {
             String::from_utf8_lossy(&blocked.stderr)
         );
     };
-    assert_source_blocked(&["switch", "--version", VERSION], &harness.runtime_config);
+    assert_source_blocked(
+        &["switch", "--no-probe", "--version", VERSION],
+        &harness.runtime_config,
+    );
 
     let mut update_tty = Pty::open();
     update_tty.master.write_all(b"\n").unwrap();
     let blocked = harness
         .command()
         .env("LKIT_TEST_TTY", &update_tty.slave_path)
-        .arg("update")
+        .args(["update", "--accept-custom-backend", "--no-probe"])
         .arg("--test-runtime")
         .arg(&harness.runtime_config)
         .output()
@@ -423,7 +426,7 @@ fn latest_without_a_stable_channel_fails_instead_of_false_success() {
 
     let output = harness
         .command()
-        .arg("switch")
+        .args(["switch", "--accept-custom-backend", "--no-probe"])
         .arg("--version")
         .arg("latest")
         .arg("--repository")

@@ -13,8 +13,12 @@
 - 证据：[daemon repair fixture](../../../../lkit-cli/tests/install_fixture_e2e/repair.rs)、[工作流测试](../../../../lkit-cli/src/workflows/repair.rs)、[请求契约](../../../service/daemon.md#repair-请求与执行上下文)
 - 缺口：交互控制台的端到端请求一致性与安装状态变化的完整竞争矩阵。
 - 说明：请求按类型校验参数，区分仓库四种选择；不支持的操作类型或协议在入队前拒绝。
-  领取后重新核对安装根和版本，现场变化时失败。成功时验证后端身份、版本不变、
-  事务已提交及操作成功；重复查询结果不产生第二次修复。
+  领取后重新核对安装根和版本，现场变化时失败。CI 的
+  `binary_repair_rejects_running_disk_mismatch_before_download` 验证磁盘二进制被替换且与
+  运行进程不一致时，在访问第三方仓库前拒绝修复。隔离单测验证第三方修复要求当前
+  磁盘摘要授权。排队期间摘要变化时，在查询仓库前拒绝，包括磁盘恢复为第三方仓库
+  提供的安装锚点的情况。下载期间摘要变化也会阻止替换。成功时验证后端身份、版本、
+  提交事务和操作结果。重复查询结果不产生第二次修复。
 
 ## REP-02
 
@@ -76,7 +80,9 @@
 - 缺口：OpenRC／SysVinit 真实进程资产修复，以及导出、备份失败的完整故障注入矩阵。
 - 说明：无法管理实例、导出失败或保护备份失败时，在修改前终止；备份完整落盘并
   校验后才能停服务。由安装记录中的后端执行停启与健康检查，daemon 不读取终端，
-  不等待人工停止进程。修复不改变活动版本。
+  不等待人工停止进程。`repair_rejects_invalid_protection_export_before_stopping`
+  覆盖非法 TOML 且返回脱敏错误。`repair_rejects_a_foreign_executable_before_export`
+  覆盖摘要匹配但架构不符时保留原程序和运行服务。修复不改变活动版本。
 
 ## REP-07
 
@@ -114,3 +120,22 @@
   覆盖已领取未关联、关联先于事务、事务未完成、事务提交后结果未保存、事务
   损坏与归属不符。核对下载、备份、替换和服务调用次数；提交后只补写结果，不重放
   工作流。事务提交前的现场恢复分别由 REP-02、REP-04 和 REP-05 验证。
+
+## REP-10
+
+**`repair binary` 三分支转正（纯元数据转正 / 确认替换 / 非主线指引）**
+
+- 测试层：单元、workflow、daemon
+- 状态：`部分覆盖`
+- 证据：[`lkit repair`](../../../commands/repair.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md#转正与逃生路径)、`repair_binary_refuses_prerelease_version_with_guidance`、`metadata_promotion_commits_and_recovers_on_either_side_of_state_publication`（lkit-cli/src/workflows/repair.rs）、`metadata_promotion_and_already_verified_noop_report_success`（lkit-cli/src/daemon_operations/tests.rs）
+- 说明：落盘字节与受信官方摘要一致且运行进程一致时通过轻量事务证据纯元数据转正（不停服、不下载、不建 `.lkb`）；磁盘一致但运行进程为旧构建时拒绝仅改元数据；主线存在但不一致时确认后走完整替换事务；主线不存在时给出退出指引。
+
+## REP-11
+
+**`repair static` 第三方激活源解耦后端官方 Release 查询**
+
+- 测试层：单元、workflow、e2e fixture
+- 状态：`部分覆盖`
+- 证据：[`lkit repair`](../../../commands/repair.md)、[前端开发规范](../../../frontend/developer.md)、`custom_frontend_repair_static_decouples_from_backend_repo_and_supports_prerelease`（lkit-cli/src/workflows/repair.rs）
+- 缺口：e2e fixture 覆盖。
+- 说明：活动后端为 prerelease 开发版或官方后端仓库不可达时，激活第三方前端源的 `repair static` 直接拉取该前端源并原子替换，不请求后端官方 Release。

@@ -6,7 +6,7 @@ use crate::deployment::state::{InitStatus, StateServiceManager};
 use crate::release::repository::provider_for;
 use crate::workflows::install as pipeline;
 
-use super::manage::InstallRequest;
+use super::manage::{InstallRequest, RequestMode};
 
 /// 已安装环境:修复、版本切换或同版本验证。
 pub(super) async fn run(
@@ -44,9 +44,11 @@ async fn run_installed_inner(
                 "--repair-static and --repair-binary cannot be combined".into(),
             ));
         }
-        let (provider, _override) = resolve_provider(args, &plan.root)?;
-        let health = runtime.health_options()?;
         if args.repair_static {
+            let provider = crate::workflows::repair::static_provider(
+                args.repository.as_ref(),
+                args.repair_official,
+            )?;
             crate::workflows::repair::repair_static(
                 &plan.root,
                 &provider,
@@ -60,8 +62,17 @@ async fn run_installed_inner(
             );
             return Ok(ExitCode::SUCCESS);
         }
+        let (provider, _override) = resolve_provider(args, &plan.root)?;
+        let approval = crate::workflows::repair::replacement_approval(
+            &plan.root,
+            &state,
+            args.repository.as_ref(),
+            matches!(args.mode, RequestMode::RepairBinary { yes: true }),
+        )
+        .await?;
+        let health = runtime.health_options()?;
         let data_dir = plan.root.canonical.join("data");
-        let switch_options = pipeline::SwitchOptions {
+        let repair_options = crate::workflows::repair::BinaryRepairOptions {
             export_base_url: runtime.export_base_url.clone(),
             token: &(|| {
                 crate::backup::export::read_api_token(
@@ -69,7 +80,7 @@ async fn run_installed_inner(
                     runtime.managed_uid,
                 )
             }),
-            confirm: &|prompt| crate::interaction::interactive::confirm(prompt),
+            approved_sha256: approval.as_deref(),
             health: &health,
         };
         return match crate::workflows::repair::repair_binary(
@@ -77,7 +88,7 @@ async fn run_installed_inner(
             &provider,
             &state,
             runtime.service_manager.as_ref(),
-            &switch_options,
+            &repair_options,
         )
         .await
         {
@@ -129,9 +140,10 @@ async fn run_installed_inner(
         .as_deref()
         .map(plan::TargetVersion::parse)
         .transpose()?;
-    let release = if let Some(target) = version_request {
+    let release_with_provider = if let Some(target) = version_request {
         let (provider, _override) = resolve_provider(args, &plan.root)?;
-        Some(match target {
+        let identity = (provider.kind(), provider.location().to_string());
+        let release = match target {
             plan::TargetVersion::Latest => provider
                 .latest(architecture)
                 .await?
@@ -139,11 +151,19 @@ async fn run_installed_inner(
             plan::TargetVersion::Version(version) => {
                 provider.release(&version, architecture).await?
             }
-        })
+        };
+        Some((release, identity))
     } else {
         None
     };
-    if let Some(release) = release
+    let (accept_custom_backend, no_probe) = match args.mode {
+        super::manage::RequestMode::Switch {
+            accept_custom_backend,
+            no_probe,
+        } => (accept_custom_backend, no_probe),
+        _ => (false, false),
+    };
+    if let Some((release, provider_identity)) = release_with_provider
         && release.version.to_string() != state.active_version
     {
         let health_options = runtime.health_options()?;
@@ -172,6 +192,9 @@ async fn run_installed_inner(
             release,
             &pipeline::SwitchArgs {
                 allow_no_backup: args.allow_no_backup,
+                accept_custom_backend,
+                no_probe,
+                provider_identity: Some(provider_identity),
             },
             runtime.service_manager.as_ref(),
             &switch_options,
@@ -202,6 +225,12 @@ async fn run_installed_inner(
                 }
                 Ok(ExitCode::SUCCESS)
             }
+            Ok(pipeline::SwitchOutcome::AwaitingTrialConfirmation) => {
+                println!(
+                    "Trial awaiting confirmation. Run lkit custom confirm or lkit custom rollback."
+                );
+                Ok(ExitCode::SUCCESS)
+            }
             Ok(pipeline::SwitchOutcome::RolledBack { version, backup_id }) => {
                 let backup = backup_id.map_or_else(String::new, |id| {
                     crate::tr!(crate::keys::EXISTING_ROLLED_BACK_USING_BACKUP, id = id)
@@ -230,6 +259,25 @@ async fn run_installed_inner(
         };
     }
 
+    if matches!(args.mode, super::manage::RequestMode::Switch { .. }) {
+        use crate::deployment::legality;
+        let version = lkit_repository::parse_deploy_version(&state.active_version)
+            .map_err(|e| plan::InstallError::CorruptedState(e.to_string()))?;
+        let inspection = legality::inspect_backend(&plan.root, &state)?;
+        let (status, _) = legality::evaluate_with_probe(
+            &inspection,
+            &version,
+            architecture,
+            legality::probe_enabled(no_probe),
+        )
+        .await;
+        crate::workflows::switch::authorize_repository_switch(
+            status,
+            &version,
+            &version,
+            accept_custom_backend,
+        )?;
+    }
     let data = plan.root.canonical.join("data");
     if state.initialization.status == InitStatus::Pending
         && data.join("landscape_init.lock").is_file()

@@ -90,6 +90,18 @@ impl ServiceManager for Systemd {
         query_registration_at(self, self.service_name(service))
     }
 
+    fn router_startup_protected(&self, origin: &Path) -> Result<bool, InstallError> {
+        if !boot::registered_startup_check(self, origin)?
+            || unit_property(self, UNIT_NAME, "NeedDaemonReload")? != "no"
+        {
+            return Ok(false);
+        }
+        // cat includes the actual registered fragment and drop-ins in order.
+        // A later empty ExecStartPre cancels the managed check.
+        let (_, effective) = run_systemctl(self, &["cat", "--no-pager", UNIT_NAME], None)?;
+        Ok(super::manager::has_startup_check(self.kind(), &effective))
+    }
+
     fn register(&self, service: ManagedService, origin: &Path) -> Result<(), InstallError> {
         register_at(self, self.service_name(service), origin)
     }
@@ -196,6 +208,11 @@ impl ServiceManager for Systemd {
 
     fn main_pid(&self, service: ManagedService) -> Result<u32, InstallError> {
         main_pid_at(self, self.service_name(service))
+    }
+
+    #[cfg(test)]
+    fn executable_sha256(&self, pid: u32) -> Result<String, InstallError> {
+        workflow_fixture::executable_sha256(self, pid)
     }
 
     fn has_live_router_process(&self, canonical_root: &Path) -> Result<bool, InstallError> {
@@ -998,6 +1015,10 @@ pub(super) fn run_systemctl(
 ) -> Result<(std::process::ExitStatus, String), InstallError> {
     let output = systemctl_output(systemd, args)?;
     if output.status.success() {
+        #[cfg(test)]
+        if matches!(args, ["start" | "restart", UNIT_NAME]) {
+            workflow_fixture::record_start(systemd)?;
+        }
         Ok((
             output.status,
             String::from_utf8_lossy(&output.stdout).into_owned(),

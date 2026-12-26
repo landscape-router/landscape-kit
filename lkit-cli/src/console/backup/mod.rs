@@ -142,13 +142,7 @@ pub(super) fn verify_backup(path: PathBuf) -> Result<VerifiedBackup, String> {
     use sha2::{Digest, Sha256};
     crate::workflows::restore::validate_backup_file(&path).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let metadata = crate::backup::lkb::verify_lkb(&bytes).map_err(|e| e.to_string())?;
-    let verify_dir =
-        std::env::temp_dir().join(format!("lkit-backup-tui-verify-{}", uuid::Uuid::now_v7()));
-    let integrity = crate::backup::lkb::create_secure_dir(&verify_dir, 0o700)
-        .and_then(|()| crate::backup::lkb::extract_lkb(&bytes, &verify_dir));
-    let _ = std::fs::remove_dir_all(&verify_dir);
-    integrity.map_err(|e| e.to_string())?;
+    let metadata = crate::backup::lkb::verify_lkb_contents(&bytes).map_err(|e| e.to_string())?;
     let message = crate::tr!(
         crate::keys::CONSOLE_BACKUP_VERIFIED,
         backup_id = metadata.backup_id
@@ -167,7 +161,7 @@ pub(super) fn verify_backup(path: PathBuf) -> Result<VerifiedBackup, String> {
             .ok_or_else(|| "no Landscape installation".to_string())?;
         crate::workflows::restore::check_architecture(&installed, &prepared.metadata)
             .map_err(|e| e.to_string())?;
-        crate::workflows::install::parse_stable_version(&prepared.metadata.landscape_version)
+        lkit_repository::parse_deploy_version(&prepared.metadata.landscape_version)
             .map_err(|e| e.to_string())?;
         crate::commands::restore::confirmed_backup(&root, &installed, path, &prepared)
             .map_err(|e| e.to_string())

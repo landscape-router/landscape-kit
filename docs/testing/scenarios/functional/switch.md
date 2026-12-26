@@ -27,10 +27,10 @@
 
 **切换目标等于当前 active version 时不创建无意义事务**
 
-- 测试层：CLI fixture E2E
+- 测试层：单元、CLI fixture E2E
 - 状态：`已覆盖`
-- 证据：[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/switch.rs)
-- 说明：daemon 领取后解析目标，等于当前版本时验证安装并保存成功操作结果，不创建
+- 证据：`same_version_switch_requires_official_even_with_replacement_authorization`、[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/switch.rs)
+- 说明：daemon 领取后解析目标，等于当前版本时要求后端已核验为官方版本，验证安装并保存成功操作结果，不创建
   switch 事务、不重启服务。显式仓库覆盖需要下载并校验来源后端，不能将不同资产视为同版本成功。
 
 ## SW-04
@@ -100,12 +100,8 @@
 
 - 测试层：Rust workflow、Docker E2E
 - 状态：`已覆盖`
-- 证据：[下载与发布目录](../../../repository.md#下载与发布目录)、[`switch_tests.rs` 复用用例](../../../../lkit-cli/src/workflows/install/switch_tests.rs)、[Docker E2E S14](../../docker-lifecycle.md#场景)
-- 说明：`releases/<目标版本>` 残留（如上次切换失败自动回滚后）时，切换不再重复下载：
-  已有目录通过可信校验（真实目录非符号链接、后端二进制与 `static/index.html` 齐全、
-  `static.zip` 摘要与 manifest 一致、Identity 编码时二进制摘要一致）后直接复用并跳过下载；
-  不可信或残缺目录仍以 `ReleaseExists` 阻断且不修改。复用规则与首次安装
-  [INS-11](install.md#ins-11) 相同，update 入口场景见 [UP-09](update.md#up-09)。
+- 证据：[下载与发布目录](../../../repository.md#下载与发布目录)、`cached_release_with_an_old_marker_can_be_rolled_back_and_retried`（lkit-cli/src/release/artifacts.rs）、[`switch_tests.rs` 复用用例](../../../../lkit-cli/src/workflows/install/switch_tests.rs)、[Docker E2E S14](../../docker-lifecycle.md#场景)
+- 说明：切换按 [INS-11](install.md#ins-11) 校验并复用已有缓存。daemon 在事务内准备候选，回滚恢复目标目录原状，原先缺失的目录回滚后仍然缺失。Docker S14 的进程内切换使用已下载的目录重试。
 
 ## SW-12
 
@@ -121,14 +117,16 @@
 
 ## SW-13
 
-**激活与状态写入后崩溃时使用旧快照恢复**
+**切换在提交决定前后中断时按阶段恢复**
 
-- 测试层：CI fixture E2E
+- 测试层：Rust workflow、CI fixture E2E
 - 状态：`部分覆盖`
-- 证据：[daemon switch fixture](../../../../lkit-cli/tests/install_fixture_e2e/switch.rs)、[事务规则](../../../deployment/transactions-and-recovery.md#daemon-switch-事务)
+- 证据：[daemon switch fixture](../../../../lkit-cli/tests/install_fixture_e2e/switch.rs)、[事务规则](../../../deployment/transactions-and-recovery.md#daemon-switch-事务)、`finalizing_switch_retries_cleanup_without_rolling_back_or_restarting`（lkit-cli/src/backup/rollback.rs）
 - 缺口：目标目录发布中途和服务 stop 中途的强杀矩阵。
-- 说明：有 `.lkb` 和显式无备份两种路径均在 current 切换后、state 写入后强杀 daemon；
-  重启恢复旧状态、current 和服务 active 状态。无备份路径保持旧服务停止，不从新 state
+- 说明：有 `.lkb` 和显式无备份两种路径均覆盖 current 切换与 state 写入后中断。
+  启动获准前中断时保留原数据，即使恢复再次中断也不重建。进入 `verifying` 后有备份时从备份重建，
+  恢复旧状态、current 和服务 active 状态。进入 `finalizing` 后保留新版本，
+  核对状态并重试清理，完成提交。无备份路径保持旧服务停止，不从新 state
   推断旧状态，也不承诺恢复 data。服务停止后、release 发布前的强杀分别验证
   stopping 与 activating 的恢复分支。等待超时输出具体检查点和状态，脱敏日志与事务摘要
   归档为 CI artifacts，见[故障矩阵](../../reliability.md#事务故障矩阵)。
@@ -144,3 +142,13 @@
 - 说明：事务提交后结果尚未保存时强杀，只补写成功结果，不重新下载或停启服务。
   `.lkb` 损坏导致回滚失败时保持 recovering 和 rolling_back，后续修改请求保持排队；
   修复备份后恢复旧版本并报告失败、退出码 `5`。
+
+## SW-15
+
+**非官方后端按需探测与升级合法性门槛**
+
+- 测试层：单元、workflow、CLI
+- 状态：`部分覆盖`
+- 证据：`switch_requires_authorization_to_upgrade_an_unverified_backend`、`authorized_drift_requires_managed_pid_paths_and_known_digest`、[升级合法性门槛](../../../commands/switch.md#升级合法性门槛与前端兼容提示)、[后端合法性与官方对照](../../../deployment/backend-legality.md)、`rejects_switch_on_non_official_backend_without_accept_flag_zero_side_effects`（`lkit-cli/src/workflows/install/switch_tests.rs`）、`probes_official_sha256_without_downloading_binary`（`lkit-cli/src/deployment/legality.rs`）
+- 缺口：交互终端输入 `yes` 的 PTY 覆盖。
+- 说明：`unverified` 状态默认先按需只读探测官方信任根，一致则免误拦；确认为 `custom`、`unverified` 或 `drifted` 时默认拒绝（退出码 `1`，零副作用），显式 `--accept-custom-backend` 后继续；来自受信官方主线的升级提交后回到 `official`，门槛只生效一次。

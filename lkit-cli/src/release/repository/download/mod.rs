@@ -12,7 +12,9 @@ use url::Url;
 
 #[cfg(test)]
 use super::AssetEncoding;
-pub(crate) use super::archive::{MAX_DECOMPRESSED_BYTES, decompress_zstd, extract_static_archive};
+pub(crate) use super::archive::{
+    MAX_DECOMPRESSED_BYTES, decompress_zstd, extract_frontend_archive, extract_static_archive,
+};
 use super::{Asset, RepositoryError};
 use crate::interaction::presentation::DownloadProgress;
 use crate::proxy::{is_loopback_host, is_unspecified_host, is_valid_host};
