@@ -1,3 +1,4 @@
+use crate::deployment::transaction::Protocol;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -576,7 +577,7 @@ pub(crate) async fn rollback(
         )));
     }
     let health = runtime.health_options()?;
-    if pending.operation == transaction::Operation::Install && pending.schema_version == 12 {
+    if pending.uses(Protocol::Install) {
         crate::workflows::install::native::validate_rollback_preconditions(
             root,
             &pending,
@@ -588,7 +589,7 @@ pub(crate) async fn rollback(
     crate::workflows::operation_control::checkpoint("network-rolling-back")?;
     let result: Result<(), InstallError> = async {
         match pending.operation {
-            transaction::Operation::Install if pending.schema_version == 12 => {
+            transaction::Operation::Install if pending.uses(Protocol::Install) => {
                 crate::workflows::install::native::recover(
                     root,
                     &pending,
@@ -621,7 +622,8 @@ pub(crate) async fn rollback(
                 )));
             }
         }
-        if pending.operation == transaction::Operation::Install && pending.schema_version != 12 {
+        if pending.operation == transaction::Operation::Install && !pending.uses(Protocol::Install)
+        {
             transaction::cleanup_uncommitted_network_install(root, &pending)?;
         }
         Ok(())

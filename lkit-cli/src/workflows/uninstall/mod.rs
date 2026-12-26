@@ -2,6 +2,7 @@ mod cleanup;
 mod native;
 use super::operation_control as control;
 use crate::daemon_operations::Stage;
+use crate::deployment::transaction::Protocol;
 pub(crate) use native::run_operation;
 
 use super::artifacts::WEBSERVER_BINARY;
@@ -81,7 +82,7 @@ pub(crate) async fn uninstall_installation<P: DocsProbe>(
     let mut transaction = TransactionFile::new_uninstall(root, &version)?;
     control::phase(Stage::Preparing)?;
     if native {
-        transaction.schema_version = 10;
+        transaction.select_protocol(Protocol::Uninstall);
         transaction.uninstall_keep_data = args.keep_data;
         control::associate(&transaction)?;
     }

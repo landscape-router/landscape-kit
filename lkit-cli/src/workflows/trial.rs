@@ -1,6 +1,7 @@
 //! Recovery policy for custom releases. The decision and complete pending state are
 //! durable before either committing or restoring the previous release.
 use crate::backup::rollback;
+use crate::deployment::transaction::Protocol;
 use crate::deployment::{
     layout,
     plan::InstallError,
@@ -83,7 +84,7 @@ pub fn begin(
 fn read(tx: &TransactionFile) -> Result<Trial, InstallError> {
     let trial: Trial = serde_json::from_slice(&std::fs::read(dir(tx).join("trial.json"))?)?;
     state::validate_state(&trial.pending)?;
-    if tx.schema_version != 15
+    if !tx.uses(Protocol::ProtectedSwitch)
         || Some(&trial.pending.active_version) != tx.target_version.as_ref()
         || trial.pending.canonical_install_root != tx.canonical_install_root
         || trial.pending.last_transaction_id.as_ref() != Some(&tx.transaction_id)

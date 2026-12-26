@@ -1,4 +1,5 @@
 mod native;
+use crate::deployment::transaction::Protocol;
 use chrono::Utc;
 pub(crate) use native::run_operation;
 
@@ -89,7 +90,7 @@ pub(crate) async fn reinit_installation<P: DocsProbe>(
     let mut transaction = super::transaction::TransactionFile::new_reinit(root, &version)?;
     crate::deployment::transaction::workspace::select(&mut transaction);
     if super::operation_control::active() {
-        transaction.schema_version = 11;
+        transaction.select_protocol(Protocol::Reinit);
         super::operation_control::associate(&transaction)?;
     }
     super::transaction::begin(root, &transaction)?;
@@ -493,7 +494,7 @@ async fn rollback_reinit_inner_with_boot_id<P: DocsProbe>(
             snapshot.active_version
         )));
     }
-    if transaction.schema_version == 11 && snapshot.service.manager != manager.kind() {
+    if transaction.uses(Protocol::Reinit) && snapshot.service.manager != manager.kind() {
         return Err(InstallError::Preflight(
             "reinit recovery backend mismatch".into(),
         ));

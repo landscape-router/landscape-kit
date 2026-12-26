@@ -1,3 +1,4 @@
+use crate::deployment::transaction::Protocol;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
@@ -117,10 +118,8 @@ pub(crate) async fn rollback_switch_with_boot_id<P: DocsProbe>(
     boot_id: impl Fn() -> Result<String, InstallError>,
 ) -> Result<(), InstallError> {
     super::transaction::mark_phase(root, transaction, Phase::RollingBack)?;
-    let asset_repair = transaction.schema_version == 7
-        && transaction.operation == super::transaction::Operation::Repair;
-    let native_switch = matches!(transaction.schema_version, 8 | 15)
-        && transaction.operation == super::transaction::Operation::Switch;
+    let asset_repair = transaction.uses(Protocol::AssetRepair);
+    let native_switch = transaction.is_native_switch();
     let managed = asset_repair || native_switch || transaction.is_native_restore();
     let result = rollback_switch_inner(
         root,
@@ -152,7 +151,7 @@ async fn rollback_switch_inner<P: DocsProbe>(
         validate_snapshot_for_transaction(root, transaction, snapshot, systemd, managed)?;
     let releases_dir = resolve_in_root_releases_dir(root, false)?;
     validate_release_target_dir_in_releases(&releases_dir, from_version)?;
-    if transaction.restore_confirmation.is_some() || transaction.schema_version == 15 {
+    if transaction.needs_startup_guard() {
         revoke_restored_start(&tx_dir)?;
     }
     let is_systemd = managed || snapshot.service.manager == StateServiceManager::Systemd;
@@ -194,7 +193,7 @@ async fn rollback_switch_inner<P: DocsProbe>(
     move_data_aside(&root.canonical.join("data"), &workspace.join("failed-data"))?;
     let data = root.canonical.join("data");
 
-    let mut state = if transaction.schema_version == 15
+    let mut state = if transaction.uses(Protocol::ProtectedSwitch)
         && transaction.target_version == transaction.from_version
     {
         // The tree digest covers modes as well as bytes. Never rewrite the restored release.
@@ -536,7 +535,7 @@ fn permit_restored_start_with_boot_id(
     transaction: &TransactionFile,
     boot_id: impl FnOnce() -> Result<String, InstallError>,
 ) -> Result<(), InstallError> {
-    if transaction.restore_confirmation.is_some() || transaction.schema_version == 15 {
+    if transaction.needs_startup_guard() {
         let tx_dir = ensure_transaction_dir(&transaction.transaction_id)?;
         write_file_atomic(
             &tx_dir.join("restored-boot-id"),
@@ -664,7 +663,7 @@ pub(crate) async fn rollback_no_backup<P: DocsProbe>(
     health: &HealthOptions<P>,
 ) -> Result<(), InstallError> {
     validate_transaction_dir(&transaction.transaction_id)?;
-    let native_switch = matches!(transaction.schema_version, 8 | 9 | 14);
+    let native_switch = transaction.uses(Protocol::Switch) || transaction.is_native_restore();
     validate_snapshot_for_transaction(root, transaction, previous, systemd, native_switch)?;
     super::transaction::mark_phase(root, transaction, Phase::RollingBack)?;
     let is_systemd = native_switch || previous.service.manager == StateServiceManager::Systemd;

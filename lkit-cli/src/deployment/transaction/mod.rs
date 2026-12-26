@@ -26,7 +26,6 @@ pub(crate) use self::cleanup::{
 use self::file::{append_log, load_transaction_file, write_transaction};
 
 pub(crate) const TRANSACTION_SCHEMA_VERSION: u64 = 5;
-pub(crate) const MAX_TRANSACTION_SCHEMA_VERSION: u64 = 16;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +38,55 @@ pub(crate) enum Operation {
     Uninstall,
     Reinit,
     Migrate,
+}
+
+/// The on-disk version also identifies the recovery procedure. Legacy versions
+/// were shared across operations (including v6 outside service repair).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Protocol {
+    ServiceRepair,
+    AssetRepair,
+    Switch,
+    Restore,
+    Uninstall,
+    Reinit,
+    Install,
+    Migrate,
+    GuardedRestore,
+    ProtectedSwitch,
+    VerifyBackend,
+}
+
+impl Protocol {
+    fn wire(self) -> (u64, Operation) {
+        match self {
+            Self::ServiceRepair => (6, Operation::RepairService),
+            Self::AssetRepair => (7, Operation::Repair),
+            Self::Switch => (8, Operation::Switch),
+            Self::Restore => (9, Operation::Restore),
+            Self::Uninstall => (10, Operation::Uninstall),
+            Self::Reinit => (11, Operation::Reinit),
+            Self::Install => (12, Operation::Install),
+            Self::Migrate => (13, Operation::Migrate),
+            Self::GuardedRestore => (14, Operation::Restore),
+            Self::ProtectedSwitch => (15, Operation::Switch),
+            Self::VerifyBackend => (16, Operation::Repair),
+        }
+    }
+
+    const ALL: [Self; 11] = [
+        Self::ServiceRepair,
+        Self::AssetRepair,
+        Self::Switch,
+        Self::Restore,
+        Self::Uninstall,
+        Self::Reinit,
+        Self::Install,
+        Self::Migrate,
+        Self::GuardedRestore,
+        Self::ProtectedSwitch,
+        Self::VerifyBackend,
+    ];
 }
 
 impl Operation {
@@ -224,8 +272,26 @@ impl TransactionFile {
             })
     }
 
+    pub(crate) fn select_protocol(&mut self, protocol: Protocol) {
+        let (version, operation) = protocol.wire();
+        debug_assert_eq!(self.operation, operation);
+        self.schema_version = version;
+    }
+
+    pub(crate) fn uses(&self, protocol: Protocol) -> bool {
+        (self.schema_version, self.operation) == protocol.wire()
+    }
+
     pub(crate) fn is_native_restore(&self) -> bool {
-        self.operation == Operation::Restore && matches!(self.schema_version, 9 | 14)
+        self.uses(Protocol::Restore) || self.uses(Protocol::GuardedRestore)
+    }
+
+    pub(crate) fn is_native_switch(&self) -> bool {
+        self.uses(Protocol::Switch) || self.uses(Protocol::ProtectedSwitch)
+    }
+
+    pub(crate) fn needs_startup_guard(&self) -> bool {
+        self.restore_confirmation.is_some() || self.uses(Protocol::ProtectedSwitch)
     }
 
     fn next_updated_at(&self, now: DateTime<Utc>) -> DateTime<Utc> {
@@ -816,6 +882,54 @@ mod tests {
 
     fn install_transaction(root: &InstallRoot) -> TransactionFile {
         TransactionFile::new_install(root, &semver::Version::new(1, 2, 3)).unwrap()
+    }
+
+    #[test]
+    fn historic_versions_keep_their_operation_and_recovery_semantics() {
+        use Protocol::*;
+        let (_guard, territory, root) = setup("protocol");
+        let mut tx = install_transaction(&new_root(&root));
+        for version in 1..=6 {
+            tx.schema_version = version;
+            validate_transaction(&tx).unwrap();
+            assert!(!Protocol::ALL.iter().any(|profile| tx.uses(*profile)));
+        }
+        for version in [0, 17, u64::MAX] {
+            tx.schema_version = version;
+            assert!(validate_transaction(&tx).is_err());
+        }
+        for (version, operation, protocol) in [
+            (6, Operation::RepairService, ServiceRepair),
+            (7, Operation::Repair, AssetRepair),
+            (8, Operation::Switch, Switch),
+            (9, Operation::Restore, Restore),
+            (10, Operation::Uninstall, Uninstall),
+            (11, Operation::Reinit, Reinit),
+            (12, Operation::Install, Install),
+            (13, Operation::Migrate, Migrate),
+            (14, Operation::Restore, GuardedRestore),
+            (15, Operation::Switch, ProtectedSwitch),
+            (16, Operation::Repair, VerifyBackend),
+        ] {
+            tx.operation = operation;
+            tx.select_protocol(protocol);
+            let wire = serde_json::to_value(&tx).unwrap();
+            assert_eq!(wire["schema_version"], version);
+            let decoded: TransactionFile = serde_json::from_value(wire).unwrap();
+            assert!(decoded.uses(protocol));
+            assert_eq!(decoded.is_native_switch(), matches!(version, 8 | 15));
+            assert_eq!(decoded.is_native_restore(), matches!(version, 9 | 14));
+            if version > 6 {
+                tx.operation = if operation == Operation::Install {
+                    Operation::Repair
+                } else {
+                    Operation::Install
+                };
+                assert!(!tx.uses(protocol));
+                assert!(validate_transaction(&tx).is_err());
+            }
+        }
+        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 
     #[test]

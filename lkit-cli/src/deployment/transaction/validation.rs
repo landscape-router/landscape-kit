@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::super::plan::InstallError;
-use super::{MAX_TRANSACTION_SCHEMA_VERSION, Operation, Phase, RegistrationKind, TransactionFile};
+use super::{Operation, Phase, Protocol, RegistrationKind, TransactionFile};
 
 pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), InstallError> {
     if let Some(network) = &transaction.network_takeover
@@ -17,19 +17,30 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
     {
         crate::network::network_manager::validate(connections)?;
     }
-    if !(1..=MAX_TRANSACTION_SCHEMA_VERSION).contains(&transaction.schema_version) {
-        return Err(corrupted(format!(
-            "unsupported transaction schema version {}",
-            transaction.schema_version
-        )));
+    if !(1..=6).contains(&transaction.schema_version) {
+        let (_, expected) = Protocol::ALL
+            .into_iter()
+            .map(Protocol::wire)
+            .find(|(version, _)| *version == transaction.schema_version)
+            .ok_or_else(|| {
+                corrupted(format!(
+                    "unsupported transaction schema version {}",
+                    transaction.schema_version
+                ))
+            })?;
+        if transaction.operation != expected {
+            return Err(corrupted(format!(
+                "schema v{} requires {}",
+                transaction.schema_version,
+                expected.key()
+            )));
+        }
     }
-    if transaction.schema_version == 16
-        && (transaction.operation != Operation::Repair
-            || !matches!(
-                transaction.phase,
-                Phase::Preparing | Phase::Committed | Phase::Failed
-            )
-            || transaction.from_version != transaction.target_version
+    if transaction.uses(Protocol::VerifyBackend)
+        && (!matches!(
+            transaction.phase,
+            Phase::Preparing | Phase::Committed | Phase::Failed
+        ) || transaction.from_version != transaction.target_version
             || transaction
                 .target_version
                 .as_deref()
@@ -47,9 +58,8 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
             "schema v16 requires a metadata-only backend verification".into(),
         ));
     }
-    if transaction.schema_version == 15 {
-        if transaction.operation != Operation::Switch
-            || transaction.no_backup
+    if transaction.uses(Protocol::ProtectedSwitch) {
+        if transaction.no_backup
             || transaction.install_workspace.is_none()
             || transaction.phase == Phase::AwaitingNetworkConfirmation
         {
@@ -73,9 +83,8 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
     } else if transaction.phase == Phase::AwaitingTrialConfirmation {
         return Err(corrupted("trial requires a protected release swap".into()));
     }
-    if transaction.schema_version == 14 {
-        if transaction.operation != Operation::Restore || transaction.restore_confirmation.is_none()
-        {
+    if transaction.uses(Protocol::GuardedRestore) {
+        if transaction.restore_confirmation.is_none() {
             return Err(corrupted("schema v14 requires a guarded restore".into()));
         }
     } else if transaction.restore_confirmation.is_some() {
@@ -104,31 +113,8 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
     {
         return Err(corrupted("invalid restore confirmation identity".into()));
     }
-    if transaction.schema_version == 13 && transaction.operation != Operation::Migrate {
-        return Err(corrupted("schema v13 requires migrate".into()));
-    }
-    if transaction.schema_version == 12 && transaction.operation != Operation::Install {
-        return Err(corrupted("schema v12 requires install".into()));
-    }
-    if transaction.schema_version == 11 && transaction.operation != Operation::Reinit {
-        return Err(corrupted("schema v11 requires reinit".into()));
-    }
-    if transaction.schema_version == 10 && transaction.operation != Operation::Uninstall {
-        return Err(corrupted("schema v10 requires uninstall".into()));
-    }
-    if transaction.uninstall_keep_data
-        && (transaction.schema_version != 10 || transaction.operation != Operation::Uninstall)
-    {
+    if transaction.uninstall_keep_data && !transaction.uses(Protocol::Uninstall) {
         return Err(corrupted("keep-data requires native uninstall".into()));
-    }
-    if transaction.schema_version == 9 && transaction.operation != Operation::Restore {
-        return Err(corrupted("schema v9 requires restore".into()));
-    }
-    if transaction.schema_version == 8 && transaction.operation != Operation::Switch {
-        return Err(corrupted("schema v8 is reserved for daemon switch".into()));
-    }
-    if transaction.schema_version == 7 && transaction.operation != Operation::Repair {
-        return Err(corrupted("schema v7 is reserved for asset repair".into()));
     }
     if transaction.schema_version == 1 && transaction.phase == Phase::Stopping {
         return Err(corrupted(
@@ -375,8 +361,8 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
                 && transaction.target_version.is_none()
                 && transaction.previous_current.is_none()
                 && transaction.target_release.is_none();
-            if transaction.schema_version != 16
-                && (!observation || transaction.schema_version == 7)
+            if !transaction.uses(Protocol::VerifyBackend)
+                && (!observation || transaction.uses(Protocol::AssetRepair))
                 && has_backup == has_static_backup
                 && !matches!(transaction.phase, Phase::Preparing | Phase::Failed)
             {
@@ -477,7 +463,7 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
                 {
                     return Err(corrupted(format!("unsafe legacy unit backup path {path}")));
                 }
-                if transaction.schema_version == 13
+                if transaction.uses(Protocol::Migrate)
                     && unit.file_moved
                     && unit.file_sha256.as_ref().is_none_or(|hash| {
                         hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit())

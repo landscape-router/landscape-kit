@@ -1,6 +1,7 @@
 use super::*;
 use crate::daemon_operations::timeline::Step;
 use crate::daemon_operations::{Record, Stage};
+use crate::deployment::transaction::Protocol;
 use crate::deployment::{
     state as installation,
     transaction::{self, TransactionFile},
@@ -467,7 +468,7 @@ pub(crate) async fn run_operation(
     };
     let version = input.version()?;
     let mut tx = TransactionFile::new_install(&root, &version)?;
-    tx.schema_version = 12;
+    tx.select_protocol(Protocol::Install);
     control::associate(&tx)?;
     transaction::begin(&root, &tx)?;
     std::fs::create_dir_all(directory(&tx)).map_err(InstallError::Io)?;

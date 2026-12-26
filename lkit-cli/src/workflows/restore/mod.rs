@@ -13,6 +13,7 @@ use super::state::{InstallState, StateServiceManager};
 use super::transaction::{BackupRef, Phase, TransactionFile};
 use crate::daemon_operations::Stage;
 use crate::deployment::layout;
+use crate::deployment::transaction::Protocol;
 
 mod backup;
 pub(crate) mod confirmation;
@@ -130,7 +131,7 @@ async fn restore_prepared<P: DocsProbe>(
     let mut transaction = TransactionFile::new_restore(root, &from_version, &target_version)?;
     crate::deployment::transaction::workspace::select(&mut transaction);
     if native {
-        transaction.schema_version = 14;
+        transaction.select_protocol(Protocol::GuardedRestore);
         transaction.restore_confirmation = Some(confirmation::prepare(
             &transaction.transaction_id,
             runtime.ok_or_else(|| {

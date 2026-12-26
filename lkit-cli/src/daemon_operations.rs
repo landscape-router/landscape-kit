@@ -12,6 +12,7 @@ pub(crate) use frontend::{
 pub(crate) use install::{InstallRequest, submit_install_and_wait};
 pub(crate) use migrate::{MigrateRequest, SourceIdentity, submit_migrate_and_wait};
 pub(crate) mod reinit;
+use crate::deployment::transaction::Protocol;
 use crate::deployment::{
     layout, lock, plan::InstallError, runtime::InstallRuntime, state, transaction,
 };
@@ -603,27 +604,21 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                 tx.target_version == record.resolved_version
                     && match &record.switch {
                         Some(s) => {
-                            tx.operation == transaction::Operation::Switch
-                                && matches!(tx.schema_version, 8 | 15)
+                            tx.is_native_switch()
                                 && tx.from_version.as_ref() == Some(&s.from_version)
                         }
-                        None => {
-                            tx.operation == transaction::Operation::Install
-                                && tx.schema_version == 12
-                        }
+                        None => tx.uses(Protocol::Install),
                     }
             }
             Kind::Migrate => {
-                tx.operation == transaction::Operation::Migrate
-                    && tx.schema_version == 13
+                tx.uses(Protocol::Migrate)
                     && record
                         .migrate
                         .as_ref()
                         .is_some_and(|args| tx.target_version.as_deref() == Some(&args.version))
             }
             Kind::Install | Kind::Bootstrap => {
-                tx.operation == transaction::Operation::Install
-                    && tx.schema_version == 12
+                tx.uses(Protocol::Install)
                     && tx.target_version == record.resolved_version
                     && record
                         .bootstrap
@@ -639,8 +634,7 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                         })
             }
             Kind::Reinit => {
-                tx.operation == transaction::Operation::Reinit
-                    && tx.schema_version == 11
+                tx.uses(Protocol::Reinit)
                     && record
                         .reinit
                         .as_ref()
@@ -657,8 +651,7 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                     )
             }
             Kind::Switch => {
-                tx.operation == transaction::Operation::Switch
-                    && tx.schema_version == 8
+                tx.uses(Protocol::Switch)
                     && tx.from_version.as_deref()
                         == record
                             .switch
@@ -667,30 +660,25 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                     && tx.target_version == record.resolved_version
             }
             Kind::Uninstall => {
-                tx.operation == transaction::Operation::Uninstall
-                    && tx.schema_version == 10
+                tx.uses(Protocol::Uninstall)
                     && record.uninstall.as_ref().is_some_and(|args| {
                         tx.from_version.as_deref() == Some(&args.from_version)
                             && tx.uninstall_keep_data == args.keep_data
                     })
             }
             Kind::Restore => {
-                tx.operation == transaction::Operation::Restore
-                    && tx.is_native_restore()
+                tx.is_native_restore()
                     && record.restore.as_ref().is_some_and(|args| {
                         tx.from_version.as_deref() == Some(&args.from_version)
                             && tx.target_version.as_deref() == Some(&args.target_version)
                     })
             }
-            Kind::Service => tx.operation == transaction::Operation::RepairService,
+            Kind::Service => tx.uses(Protocol::ServiceRepair),
             Kind::Static | Kind::Frontend => {
-                tx.operation == transaction::Operation::Repair
-                    && tx.schema_version == 7
-                    && tx.target_version.is_none()
+                tx.uses(Protocol::AssetRepair) && tx.target_version.is_none()
             }
             Kind::Binary => {
-                tx.operation == transaction::Operation::Repair
-                    && matches!(tx.schema_version, 7 | 16)
+                (tx.uses(Protocol::AssetRepair) || tx.uses(Protocol::VerifyBackend))
                     && tx.target_version.as_deref()
                         == record.assets.as_ref().map(|a| a.version.as_str())
             }

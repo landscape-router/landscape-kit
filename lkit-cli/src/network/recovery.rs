@@ -1,4 +1,5 @@
 //! Shared daemon recovery decisions and the service startup barrier.
+use crate::deployment::transaction::Protocol;
 use crate::deployment::{
     layout,
     plan::InstallError,
@@ -84,7 +85,9 @@ pub(crate) fn startup_check_at(boot: &str, now: DateTime<Utc>) -> Result<(), Ins
         if tx.phase.is_terminal() {
             continue;
         }
-        if tx.schema_version == 15 && !crate::workflows::trial::startup_allowed(&tx, boot, now) {
+        if tx.uses(Protocol::ProtectedSwitch)
+            && !crate::workflows::trial::startup_allowed(&tx, boot, now)
+        {
             return Err(InstallError::Preflight(
                 "custom release requires recovery before startup".into(),
             ));

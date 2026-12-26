@@ -1,3 +1,4 @@
+use crate::deployment::transaction::Protocol;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -193,7 +194,7 @@ async fn prepare_migration_bound<P: DocsProbe>(
     }
     let mut transaction = super::transaction::TransactionFile::new_migrate(root, &version)?;
     if bound.is_some() {
-        transaction.schema_version = 13;
+        transaction.select_protocol(Protocol::Migrate);
         super::operation_control::associate(&transaction)?;
         super::operation_control::phase(crate::daemon_operations::Stage::Preparing)?;
     }

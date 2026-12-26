@@ -14,6 +14,7 @@ use super::state::{InstallState, StateServiceManager};
 use super::transaction::Phase;
 use crate::daemon_operations::Stage;
 use crate::deployment::layout;
+use crate::deployment::transaction::Protocol;
 
 /// 版本切换参数。
 #[derive(Default)]
@@ -171,7 +172,11 @@ pub(crate) async fn switch_input<P: DocsProbe>(
     transaction.no_backup = service_stopped;
     crate::deployment::transaction::workspace::select(&mut transaction);
     if native {
-        transaction.schema_version = if same || trial.is_some() { 15 } else { 8 };
+        transaction.select_protocol(if same || trial.is_some() {
+            Protocol::ProtectedSwitch
+        } else {
+            Protocol::Switch
+        });
         control::associate(&transaction)?;
     }
     super::transaction::begin(root, &transaction)?;
@@ -255,7 +260,7 @@ pub(crate) async fn switch_input<P: DocsProbe>(
         if native || !service_stopped {
             super::rollback::write_state_snapshot(root, &transaction.transaction_id, state)?;
         }
-        if transaction.schema_version == 15 {
+        if transaction.uses(Protocol::ProtectedSwitch) {
             super::trial::protect_activation(
                 &transaction,
                 &crate::network::takeover::current_boot_id()?,

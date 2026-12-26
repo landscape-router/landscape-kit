@@ -21,6 +21,7 @@
 //! 获取失败说明有活动命令,跳过本周期。网络接管由 daemon 监测期限与主机重启,
 //! 自动回滚未确认事务并继续已接受的提交;用户仍需显式确认。
 
+use crate::deployment::transaction::Protocol;
 use std::path::Path;
 #[cfg(feature = "test-support")]
 use std::path::PathBuf;
@@ -428,7 +429,7 @@ async fn recovery_cycle(runtime: &InstallRuntime) {
 }
 
 fn record_recovery_result(tx: &transaction::TransactionFile, failure: Option<&InstallError>) {
-    if tx.schema_version != 15
+    if !tx.uses(Protocol::ProtectedSwitch)
         || !matches!(
             tx.phase,
             transaction::Phase::AwaitingTrialConfirmation

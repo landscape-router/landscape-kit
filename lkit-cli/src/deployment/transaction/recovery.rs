@@ -5,6 +5,7 @@ use super::super::layout;
 use super::super::manager::{ManagedService, ServiceManager};
 use super::super::plan::InstallError;
 use super::super::root::InstallRoot;
+use super::Protocol;
 use super::{self as transaction, Operation, Phase, TransactionFile};
 
 pub(crate) async fn recover_interrupted<P: DocsProbe>(
@@ -15,7 +16,7 @@ pub(crate) async fn recover_interrupted<P: DocsProbe>(
 ) -> Result<(), InstallError> {
     match transaction.operation {
         Operation::Install => {
-            if transaction.schema_version == 12 {
+            if transaction.uses(Protocol::Install) {
                 return crate::workflows::install::native::recover(root, transaction, systemd);
             }
             if transaction.network_takeover.is_some()
@@ -77,7 +78,7 @@ fn recover_migrate(
     transaction: &TransactionFile,
     systemd: &dyn ServiceManager,
 ) -> Result<(), InstallError> {
-    if transaction.schema_version == 13 {
+    if transaction.uses(Protocol::Migrate) {
         return crate::workflows::migrate::native::recover(root, transaction, systemd);
     }
     match transaction.phase {
@@ -167,7 +168,7 @@ fn recover_uninstall(
             Ok(())
         }
         Phase::Prepared | Phase::Stopping | Phase::Activating => {
-            if transaction.schema_version == 10 {
+            if transaction.uses(Protocol::Uninstall) {
                 let snapshot = crate::backup::rollback::read_state_snapshot(
                     root,
                     &transaction.transaction_id,
@@ -182,7 +183,7 @@ fn recover_uninstall(
             transaction::mark_phase(root, transaction, Phase::Committed)?;
             crate::workflows::uninstall::cleanup_runtime_dirs(root)?;
             // 与正常卸载完成路径一致:最终标记后清理本根事务与日志。
-            if transaction.schema_version == 10 {
+            if transaction.uses(Protocol::Uninstall) {
                 transaction::purge_root_except(root, Some(&transaction.transaction_id))?;
             } else {
                 let _ = transaction::purge_root(root);
@@ -216,7 +217,7 @@ async fn recover_restore<P: DocsProbe>(
             ));
         }
     }
-    if transaction.schema_version == 14
+    if transaction.uses(Protocol::GuardedRestore)
         && matches!(transaction.phase, Phase::Prepared | Phase::Stopping)
     {
         return crate::workflows::restore::rollback_restore(root, transaction, systemd, health)
@@ -274,10 +275,10 @@ async fn recover_repair<P: DocsProbe>(
     systemd: &dyn ServiceManager,
     health: &HealthOptions<P>,
 ) -> Result<(), InstallError> {
-    if transaction.schema_version == 16 {
+    if transaction.uses(Protocol::VerifyBackend) {
         return crate::workflows::repair::recover_promotion(root, transaction);
     }
-    if transaction.schema_version == 7 {
+    if transaction.uses(Protocol::AssetRepair) {
         return crate::workflows::repair::recover_assets(root, transaction, systemd, health).await;
     }
     match transaction.phase {
@@ -427,7 +428,7 @@ async fn recover_switch<P: DocsProbe>(
     systemd: &dyn ServiceManager,
     health: &HealthOptions<P>,
 ) -> Result<(), InstallError> {
-    if matches!(transaction.schema_version, 8 | 15) {
+    if transaction.is_native_switch() {
         return crate::workflows::switch::recover_native(root, transaction, systemd, health).await;
     }
     match transaction.phase {

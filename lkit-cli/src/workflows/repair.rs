@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::deployment::transaction::Protocol;
 use chrono::Utc;
 
 use super::artifacts::{WEBSERVER_BINARY, hash_str};
@@ -97,7 +98,7 @@ async fn repair_static_inner(
         crate::deployment::config::resolve_active_frontend_lenient()
     };
     let mut transaction = TransactionFile::new_repair_static(root)?;
-    transaction.schema_version = 7;
+    transaction.select_protocol(Protocol::AssetRepair);
     crate::deployment::transaction::workspace::select(&mut transaction);
     control::associate(&transaction)?;
     super::transaction::begin(root, &transaction)?;
@@ -307,7 +308,7 @@ fn promote_metadata(
     let version = lkit_repository::parse_stable_version(&state.active_version)
         .map_err(crate::strict_tar::invalid)?;
     let mut tx = TransactionFile::new_repair_binary(root, &version)?;
-    tx.schema_version = 16;
+    tx.select_protocol(Protocol::VerifyBackend);
     control::associate(&tx)?;
     super::transaction::begin(root, &tx)?;
     let mut updated = state.clone();
@@ -409,7 +410,7 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
     }
 
     let mut transaction = TransactionFile::new_repair_binary(root, &active)?;
-    transaction.schema_version = 7;
+    transaction.select_protocol(Protocol::AssetRepair);
     crate::deployment::transaction::workspace::select(&mut transaction);
     control::associate(&transaction)?;
     super::transaction::begin(root, &transaction)?;
@@ -864,7 +865,7 @@ async fn apply_frontend_remote(
         ))
     })?;
     let mut transaction = TransactionFile::new_repair_static(root)?;
-    transaction.schema_version = 7;
+    transaction.select_protocol(Protocol::AssetRepair);
     crate::deployment::transaction::workspace::select(&mut transaction);
     control::associate(&transaction)?;
     super::transaction::begin(root, &transaction)?;
@@ -946,7 +947,7 @@ fn apply_frontend_local(
         ))
     })?;
     let mut transaction = TransactionFile::new_repair_static(root)?;
-    transaction.schema_version = 7;
+    transaction.select_protocol(Protocol::AssetRepair);
     crate::deployment::transaction::workspace::select(&mut transaction);
     control::associate(&transaction)?;
     super::transaction::begin(root, &transaction)?;
