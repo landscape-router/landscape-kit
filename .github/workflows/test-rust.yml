@@ -56,10 +56,11 @@ jobs:
       - name: Test the Flare client binary including TUI snapshots
         if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'landscape-flare')
         run: cargo test --locked --profile ci -p landscape-flare --bin lflare
-      - name: Check the systemctl fixture link model
+      - name: Check fixture release assets and systemctl links
         if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'lkit-test-fixture')
         run: |
-          cargo test --locked --profile ci -p lkit-test-fixture --bin lkit-test-systemctl tests::
+          cargo test --locked --profile ci -p lkit-test-fixture \
+            --bin lkit-fixture-release --bin lkit-test-systemctl tests::
       - name: Run reviewed CLI unit tests
         if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'lkit-cli')
         run: |

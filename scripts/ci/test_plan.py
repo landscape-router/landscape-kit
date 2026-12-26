@@ -30,6 +30,10 @@ class SelectionTests(unittest.TestCase):
             ('docs/testing/README.md', set(), set(), set()),
             ('crates/lkit-hostnet/src/ifupdown/edit.rs', {'rust', 'hostnet'}, set(), {'lkit-hostnet'}),
             ('crates/lkit-publish/src/lib.rs', {'rust', 'publish', 'lifecycle'}, set(), {'lkit-publish'}),
+            ('crates/lkit-test-fixture/src/bin/lkit-fixture-release.rs',
+             {'rust', 'lifecycle'}, set(), {'lkit-test-fixture'}),
+            ('crates/lkit-test-fixture/src/lib.rs', {'rust', 'fixture', 'lifecycle'},
+             plan.SHARDS, {'lkit-test-fixture', 'lkit-cli'}),
             ('lkit-cli/src/mirror/apt/parse.rs', {'rust'}, set(), {'lkit-cli'}),
             ('landscape-flare/src/tui/render.rs', {'rust'}, set(), {'landscape-flare'}),
             ('landscape-flare/src/client/session.rs', {'rust', 'flare', 'rescue', 'alpine'},
@@ -122,24 +126,33 @@ class BaselineTests(unittest.TestCase):
         with patch.object(plan, 'actions', side_effect=metadata), patch.object(plan, 'git') as git:
             git.side_effect = [self.parents, b'' if ancestor else subprocess.CalledProcessError(1, 'git')]
             with patch.object(plan, 'changes', return_value=['docs/test.md']) as changes:
-                selected, _, marker = plan.event_plan('pull_request', self.event)
+                selected, scope, marker = plan.event_plan('pull_request', self.event)
                 self.assertEqual(selected.suites, set())
                 self.assertEqual(marker, self.marker['name'])
-                return git.call_args, changes.call_args
+                return git.call_args, changes.call_args, scope
 
     def test_only_verified_previous_revision_allows_incremental_diff(self):
-        ancestor, diff = self.select_pr()
+        ancestor, diff, scope = self.select_pr()
         self.assertEqual(ancestor, call('merge-base', '--is-ancestor', self.before, self.head))
         self.assertEqual(diff, call(self.before, self.head))
+        self.assertEqual(scope, f'Incremental {self.before}..{self.head}')
+
+    def test_stale_event_base_allows_reuse_only_on_matching_actual_base(self):
+        self.event['pull_request']['base']['sha'] = 'd' * 40
+        ancestor, diff, scope = self.select_pr()
+        self.assertEqual(ancestor, call('merge-base', '--is-ancestor', self.before, self.head))
+        self.assertEqual(diff, call(self.before, self.head))
+        self.assertIn('event base differs from checkout', scope)
 
     def test_target_advanced_during_checkout_uses_actual_base_for_diff_and_marker(self):
         actual = 'd' * 40
+        metadata = [{'workflow_runs': [self.run]}, {'artifacts': [self.marker]}]
         with patch.object(plan, 'git', return_value=f'{actual} {self.head}\n'.encode()) as git, \
-             patch.object(plan, 'actions') as actions, \
+             patch.object(plan, 'actions', side_effect=metadata), \
              patch.object(plan, 'changes', return_value=['scripts/flare/e2e-docker.sh']) as changes:
-            selected, _, marker = plan.event_plan('pull_request', self.event)
+            selected, scope, marker = plan.event_plan('pull_request', self.event)
             git.assert_called_once_with('show', '-s', '--format=%P', 'HEAD')
-            actions.assert_not_called()
+            self.assertIn('no valid previous marker', scope)
             changes.assert_called_once_with(actual, 'HEAD')
             self.assertEqual(marker, 'ci-plan-v2-31-' + actual)
             self.assertEqual(selected.suites, {'flare'})
@@ -160,6 +173,7 @@ class BaselineTests(unittest.TestCase):
             {'runs': [dict(self.run, conclusion='cancelled')]},
             {'runs': [dict(self.run, conclusion=None)]},
             {'runs': [dict(self.run, head_sha=self.head)]},
+            {'runs': [dict(self.run, head_repository={'id': 3})]},
             {'runs': [dict(self.run, path='.github/workflows/test-rust.yml')]},
             {'runs': [dict(self.run, pull_requests=[{'number': 30}])]},
             {'artifacts': []}, {'artifacts': [dict(self.marker, expired=True)]},
@@ -171,13 +185,18 @@ class BaselineTests(unittest.TestCase):
                 self.assertEqual(self.select_pr(**kwargs)[1], call(self.base, 'HEAD'))
 
     def test_forks_new_prs_and_reruns_do_not_consult_prior_results(self):
+        def reason():
+            return plan.incremental_blocker(self.event, self.marker['name'])
+
         with patch.object(plan, 'actions') as actions:
             with patch.dict(self.event, action='opened'):
-                self.assertFalse(plan.previous_green(self.event, self.marker['name']))
+                self.assertEqual(reason(), 'not a PR update')
+            with patch.dict(self.event, before=''):
+                self.assertEqual(reason(), 'missing previous revision')
             with patch.dict(self.event['repository'], id=3):
-                self.assertFalse(plan.previous_green(self.event, self.marker['name']))
+                self.assertEqual(reason(), 'fork PR')
             with patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'):
-                self.assertFalse(plan.previous_green(self.event, self.marker['name']))
+                self.assertEqual(reason(), 'workflow rerun')
             actions.assert_not_called()
 
     def test_missing_metadata_or_history_never_turns_into_zero_checks(self):

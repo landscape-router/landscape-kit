@@ -190,6 +190,10 @@ def select(paths):
         if matches(path, 'landscape-flare/src/tui/* landscape-flare/src/i18n.rs landscape-flare/locales/*'):
             plan.add('', '', 'landscape-flare')
             continue
+        if path == 'crates/lkit-test-fixture/src/bin/lkit-fixture-release.rs':
+            # Only Docker lifecycle calls this binary. The install tests build their own assets.
+            plan.add('lifecycle', '', 'lkit-test-fixture')
+            continue
         matched = False
         if path.startswith('lkit-cli/src/'):
             for patterns, suites, shards in CLI:
@@ -230,14 +234,18 @@ def actions(path):
     return json.loads(data)
 
 
-def previous_green(event, marker):
-    """Only the immediately preceding, same-repository PR revision is eligible."""
+def incremental_blocker(event, marker):
+    """Explain why the preceding revision cannot be reused, or return None."""
     pr = event['pull_request']
     before = event.get('before', '')
-    if (event['action'] != 'synchronize' or not re.fullmatch('[0-9a-f]{40}', before)
-            or pr['head']['repo']['id'] != event['repository']['id']
-            or os.environ.get('GITHUB_RUN_ATTEMPT', '1') != '1'):
-        return False
+    if event['action'] != 'synchronize':
+        return 'not a PR update'
+    if not re.fullmatch('[0-9a-f]{40}', before):
+        return 'missing previous revision'
+    if pr['head']['repo']['id'] != event['repository']['id']:
+        return 'fork PR'
+    if os.environ.get('GITHUB_RUN_ATTEMPT', '1') != '1':
+        return 'workflow rerun'
     query = urlencode({'event': 'pull_request', 'head_sha': before, 'per_page': 100})
     # The new workflow may exist only on the PR branch. Query by revision
     # and match its path explicitly instead of resolving it on the default branch.
@@ -246,15 +254,20 @@ def previous_green(event, marker):
                      and run['head_sha'] == before
                      and run['head_repository']['id'] == event['repository']['id']
                      and any(p['number'] == pr['number'] for p in run['pull_requests'])), None)
-    if not previous or previous['conclusion'] != 'success':
-        return False
+    if not previous:
+        return 'no matching CI run for the previous revision'
+    if previous['conclusion'] != 'success':
+        return 'previous CI run did not succeed'
     # pull_requests[].base.sha in the runs API can change after a rebase.
     # Check the immutable plan artifact name. Never download code or results.
     artifacts = actions(f"runs/{previous['id']}/artifacts?per_page=100")['artifacts']
     if not any(a['name'] == marker and not a['expired'] for a in artifacts):
-        return False
-    git('merge-base', '--is-ancestor', before, pr['head']['sha'])
-    return True
+        return 'no valid previous marker for the checked-out base'
+    try:
+        git('merge-base', '--is-ancestor', before, pr['head']['sha'])
+    except subprocess.CalledProcessError:
+        return 'previous revision is not a verified ancestor'
+    return None
 
 
 def last_push(event):
@@ -272,6 +285,7 @@ def last_push(event):
 
 def event_plan(kind, event):
     marker = ''
+    details = ''
     if kind == 'pull_request':
         # A target-branch push can race the PR event. Bind both the diff and
         # the next run's evidence to the tree that actions/checkout tested.
@@ -282,14 +296,19 @@ def event_plan(kind, event):
             return Plan.full(), 'Cannot verify PR merge parents, full regression', ''
         if source != pr['head']['sha'] or not re.fullmatch('[0-9a-f]{40}', base):
             return Plan.full(), 'Unexpected PR merge parents, full regression', ''
-        # Older markers recorded only the event base, which can be stale.
+        # Both v2 markers use the actual checkout. A stale event base alone
+        # cannot invalidate a match or authorize reuse across target changes.
         marker = f"ci-plan-v2-{pr['number']}-{base}"
         try:
-            if base == pr['base']['sha'] and previous_green(event, marker):
+            if base != pr['base']['sha']:
+                details = ' (event base differs from checkout)'
+            reason = incremental_blocker(event, marker)
+            if reason is None:
                 before = event['before']
-                return select(changes(before, source)), f'Incremental {before}..{source}', marker
-        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
-            print('Previous run unavailable. Verifying the complete PR diff.')
+                return select(changes(before, source)), f'Incremental {before}..{source}{details}', marker
+        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            reason = f'previous revision unavailable ({type(exc).__name__})'
+        details += f' ({reason})'
         head = 'HEAD'
     elif kind == 'push':
         try:
@@ -301,7 +320,7 @@ def event_plan(kind, event):
     else:
         return Plan.full(), 'Full regression', ''
     try:
-        return select(changes(base, head)), f'{kind} {base}..{head}', marker
+        return select(changes(base, head)), f'{kind} {base}..{head}{details}', marker
     except subprocess.CalledProcessError:
         return Plan.full(), 'Base unavailable, full regression', ''
 
