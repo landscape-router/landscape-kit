@@ -713,6 +713,44 @@ pub(crate) fn authorize_repository_switch(
     )))
 }
 
+fn systemd_logical_lines(definition: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut current = String::new();
+    let mut continuing = false;
+    for raw in definition.lines() {
+        let trimmed_start = raw.trim_start();
+        if trimmed_start.starts_with('#') || trimmed_start.starts_with(';') {
+            continue;
+        }
+        let line = raw.trim_end_matches('\r');
+        let has_continuation = line.ends_with('\\');
+        let piece = if has_continuation {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+        if continuing {
+            current.push(' ');
+            current.push_str(piece.trim());
+        } else {
+            current.push_str(piece.trim());
+        }
+        if has_continuation {
+            continuing = true;
+        } else {
+            let done = std::mem::take(&mut current);
+            if !done.is_empty() {
+                logical.push(done);
+            }
+            continuing = false;
+        }
+    }
+    if !current.is_empty() {
+        logical.push(current);
+    }
+    logical
+}
+
 fn has_startup_check(kind: StateServiceManager, definition: &str) -> bool {
     let invokes_check = |command: &str, override_argv0: bool| {
         let mut words = command.split_whitespace();
@@ -726,60 +764,62 @@ fn has_startup_check(kind: StateServiceManager, definition: &str) -> bool {
     };
     let mut in_start_section = false;
     let mut required = false;
+    if kind == StateServiceManager::Systemd {
+        for line in systemd_logical_lines(definition) {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_start_section = line == "[Service]";
+            } else if in_start_section
+                && let Some((key, value)) = line.split_once('=')
+                && key.trim() == "ExecStartPre"
+            {
+                let value = value.trim();
+                if value.is_empty() {
+                    required = false;
+                    continue;
+                }
+                let command = value.trim_start_matches(['-', '+', '!', '@', ':']);
+                let prefixes = &value[..value.len() - command.len()];
+                required |=
+                    !prefixes.contains('-') && invokes_check(command, prefixes.contains('@'));
+            }
+        }
+        return required;
+    }
     for line in definition.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        match kind {
-            StateServiceManager::Systemd => {
-                if line.starts_with(';') {
-                    continue;
-                }
-                if line.starts_with('[') {
-                    in_start_section = line == "[Service]";
-                } else if in_start_section
-                    && let Some((key, value)) = line.split_once('=')
-                    && key.trim() == "ExecStartPre"
-                {
-                    let value = value.trim();
-                    if value.is_empty() {
-                        required = false;
-                        continue;
-                    }
-                    let command = value.trim_start_matches(['-', '+', '!', '@', ':']);
-                    let prefixes = &value[..value.len() - command.len()];
-                    required |=
-                        !prefixes.contains('-') && invokes_check(command, prefixes.contains('@'));
-                }
-            }
-            StateServiceManager::Openrc | StateServiceManager::Sysvinit => {
-                // Only the managed script's start path can gate the router process.
-                match (kind, line) {
-                    (StateServiceManager::Openrc, "start() {" | "start_pre() {")
-                    | (StateServiceManager::Sysvinit, "start)") => in_start_section = true,
-                    (_, "}" | ";;") => in_start_section = false,
-                    _ => {}
-                }
-                if !in_start_section {
-                    continue;
-                }
-                if line.starts_with("start-stop-daemon ") {
-                    return false;
-                }
-                let Some((command, on_failure)) = line.split_once("||") else {
-                    continue;
-                };
-                let mut words = on_failure.trim().trim_end_matches(';').split_whitespace();
-                if invokes_check(command, false)
-                    && matches!(words.next(), Some("exit" | "return"))
-                    && words
-                        .next()
-                        .is_some_and(|code| code.parse::<u8>().is_ok_and(|n| n > 0))
-                    && words.next().is_none()
-                {
-                    return true;
-                }
-            }
+        // Only the managed script's start path can gate the router process.
+        match (kind, line) {
+            (StateServiceManager::Openrc, "start() {" | "start_pre() {")
+            | (StateServiceManager::Sysvinit, "start)") => in_start_section = true,
+            (_, "}" | ";;") => in_start_section = false,
+            _ => {}
+        }
+        if !in_start_section {
+            continue;
+        }
+        if line.split_whitespace().next().is_some_and(|word| {
+            matches!(
+                word.rsplit('/').next(),
+                Some("start-stop-daemon" | "landscape-webserver")
+            )
+        }) {
+            return false;
+        }
+        let Some((command, on_failure)) = line.split_once("||") else {
+            continue;
+        };
+        let mut words = on_failure.trim().trim_end_matches(';').split_whitespace();
+        if invokes_check(command, false)
+            && matches!(words.next(), Some("exit" | "return"))
+            && words
+                .next()
+                .is_some_and(|code| code.parse::<u8>().is_ok_and(|n| n > 0))
+            && words.next().is_none()
+        {
+            return true;
         }
     }
     required
@@ -997,6 +1037,15 @@ mod tests {
         assert!(!valid(&format!(
             "[Service]\nExecStartPre={check}\nExecStartPre=  "
         )));
+        assert!(!valid(&format!(
+            "[Service]\nExecStart=/bin/true \\\nExecStartPre={check}"
+        )));
+        assert!(!valid(&format!(
+            "[Service]\nExecStart=/bin/true \\\n# comment does not break continuation\nExecStartPre={check}"
+        )));
+        assert!(valid(
+            "[Service]\nExecStartPre=/usr/local/bin/lkit \\\n  network startup-check"
+        ));
         for prefix in ["", "+", "!", "@/usr/local/bin/lkit "] {
             assert!(valid(&format!(
                 "[Service]\nExecStartPre=\nExecStartPre = {prefix}{check}\nExecStartPre=/bin/true\n[Install]\nExecStartPre="
@@ -1017,6 +1066,12 @@ mod tests {
             assert!(!valid(&format!(";;\nstop)\n{check} || {abort}")));
             assert!(!valid(&format!(
                 "start-stop-daemon --start\n{check} || {abort}"
+            )));
+            assert!(!valid(&format!(
+                "/sbin/start-stop-daemon --start\n{check} || {abort}"
+            )));
+            assert!(!valid(&format!(
+                "/opt/landscape/current/landscape-webserver\n{check} || {abort}"
             )));
             for suffix in ["", " || true", " || :", " || exit 0"] {
                 assert!(!valid(&format!("{check}{suffix}")));
