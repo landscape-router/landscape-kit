@@ -58,6 +58,8 @@
 - 测试层：Rust 事务测试、Docker E2E
 - 状态：`已覆盖`
 - 证据：[事务恢复](../../../deployment/transactions-and-recovery.md)、
+  `startup_check_uses_the_registered_copy_until_publication`（lkit-cli/src/service/systemd_boot_tests.rs）、
+  `rollback_after_launch_blocks_every_restart_until_the_old_service_is_ready`（lkit-cli/src/backup/rollback.rs）、
   Docker E2E S8（确定性 preparing 现场后 `lkit switch` 恢复并标记 failed）与
   S12（restore verifying 阶段 kill 后 `lkit reconcile` 幂等恢复并还原 `data`），
   scripts/docker/lifecycle/run-scenarios.sh

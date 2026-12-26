@@ -172,6 +172,7 @@ fn network_wizard_wan_config_edits_static_fields_and_validates() {
 
 #[test]
 fn network_wizard_confirm_requires_enter_to_start() {
+    let _territory = DaemonTerritory::new("wizard-confirm", true);
     let mut app = ConsoleApp::new();
     app.install.password = "Secret123".into();
     app.install.password_confirmation = "Secret123".into();

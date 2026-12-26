@@ -1,12 +1,17 @@
 # `lkit restore`
 
-`restore` 在一个已经存在且状态有效的安装内恢复指定 `.lkb`。它不下载仓库资产，也不受
-`switch` 的“只允许升级到更高版本”限制；目标版本由备份 metadata 决定，可以与当前版本
-相同、较低或较高。
+`restore` 支持两种模式：在已有有效安装内恢复指定 `.lkb`（不限版本方向，允许同版本、
+降级或升级），或在无已提交安装的空机上从外部 `.lkb` 执行首次克隆部署。两种模式均不
+下载仓库资产，目标版本由备份 metadata 决定。
 
 ```text
+# 已有安装恢复
 lkit restore (--backup <ID> | --file <PATH>)
              [--allow-no-backup] [--yes]
+
+# 空机首次克隆部署（无已提交安装状态时）
+lkit restore --file <PATH> [--install-dir <PATH>]
+             [--accept-network-config] [--yes]
 ```
 
 `--non-interactive` 和 `--lang` 是全局参数。交互模式必须确认当前版本、目标版本、备份 ID
@@ -19,7 +24,7 @@ CLI 返回 `0` 表示正在等待确认；用备份中的管理地址重新连�
 `lkit network confirm`，或在控制台确认。`lkit network rollback` 主动恢复原现场。
 超时或确认前整机重启由 daemon 自动回滚；仅重启 daemon 不延长期限。
 
-landscape 根从 `install-state.json` 发现，命令不接收 `--install-dir`；`--backup <ID>`
+已有安装的根从 `install-state.json` 发现，命令不接收 `--install-dir` 和 `--accept-network-config`；`--backup <ID>`
 解析 lkit 地盘备份目录中的备份，`--file <PATH>` 指向外部复制的 `.lkb`。
 
 CLI 与 TUI 负责确认，daemon 直接执行持久化 restore 操作，不启动子命令进程。
@@ -31,14 +36,50 @@ daemon 持锁后复核安装根路径、活动版本、安装状态摘要和备�
 选择项与校验结果不一致时要求重新校验。单独传 `--console-confirmed` 不构成确认，
 缺少内存上下文时返回参数错误，不能重新读取现场来替代用户已确认的内容。
 
-确认发生在事务创建之前：用户拒绝或缺少 `--yes` 时不创建事务、不写任何文件（`--file`
-也不产生暂存拷贝），服务与现场保持不变，分别返回 `1` 和 `2`。`--backup <ID>` 只接受
+确认发生在事务创建之前：用户拒绝或缺少 `--yes` 时不创建事务、不写入安装目录，
+空机校验使用的私有临时目录随校验结束删除，服务与现场保持不变，分别返回 `1` 和 `2`。`--backup <ID>` 只接受
 备份 ID 格式 `YYYYMMDD-HHMMSS-<8位小写hex>`，其他取值视为参数错误（`2`）。
+
+## 空机首次克隆部署
+
+当 lkit 地盘不存在已提交 `install-state.json` 且提供 `--file <PATH>` 时，`restore`
+在内部创建**以备份为输入的首次安装事务**（绝不伪造旧 state 复用已有安装的 Restore
+事务），复用首次安装的前置主机检查、前镜像记录与多 init 后端（systemd、OpenRC、
+SysVinit）注册能力：
+
+- 空机输入文件上限 512 MiB，页面从已校验的 `static.zip` 解压并部署，忽略并列的 `static/` 副本；
+- 要求目标安装根无残留 `current`/`data`/冲突服务，且支持该能力的运行中 daemon 已就绪
+  （无 daemon 时给出明确 `lkit self install` 引导）；
+- 交互与 `--yes` 确认必须明确告知该操作将导入 `.lkb` 内的原机 `landscape_init.toml`
+  （含原机管理员账号密码、接口绑定与路由/NAT/DNS 配置）；
+- **安全网络克隆约束**：解析备份配置的网络依赖与目标主机物理网卡，明确展示原机
+  WAN/LAN 角色、地址、管理入口与目标机接口映射；无法证明映射安全时（即使接口同名
+  `eth0`/`eth1`）拒绝自动网络接管；
+- 接管前保存目标主机自身的宿主网络现场，并强制保留独立的启动后 `lkit network confirm`
+  确认窗口（`--accept-network-config` 只授权应用配置，不替代连通性确认）；超时、确认
+  前整机重启或手工回滚均恢复目标机原宿主网络与安装前现场。
+
+空机非交互部署必须同时传入 `--yes` 和 `--accept-network-config`，拒绝 `--allow-no-backup`。
+`--yes` 授权以 root 身份执行来自可信备份的程序。管理员凭据保留在原始配置内，
+`bootstrap-v1.pid` 对应的 daemon 请求仅携带路径、版本、整文件摘要和已确认的网络计划。
+CLI 与 daemon 分别从受限普通文件读取并验证备份，daemon 持锁后核对用户确认的摘要，
+核对 ELF 架构及二进制摘要，按原样恢复静态目录、压缩包、初始配置和 Geo 缓存。
+外部备份的后端身份为 `unverified`，前端来源为 `backup`。启动健康检查与导出版本校验成功后，
+待确认状态保存在安装事务中，连通性确认通过才提交正式状态。
+
+支持静态 IPv4 或 DHCP 的单 WAN，以及由 `br_lan` 和 DHCPv4 管理的有线 LAN，
+后者的 WAN 可未配置 IPv4。每个物理接口必须在归档中的 `lkit-interfaces.json` 或
+`ifaces` 条目内携带可校验的 MAC，二者同时存在时必须一致。目标机物理接口名和唯一 MAC
+均须匹配。缺少证据、无法识别的拓扑、重复 MAC、未知接口引用或网卡变更均阻止接管；
+此时可在合适的已有安装中按普通恢复流程处理备份。
+
+备份标注 `drifted_at_backup` 时，恢复确认明确警告将以 root 身份运行漂移程序。
+非交互 `--yes` 同时确认此项风险。解包阶段在停止服务前核对实际二进制与
+`backend.binary_sha256`，历史无此字段的备份按现场重算；历史官方声明不作为授信依据。
 
 ## 恢复前检查
 
-恢复只接受已有有效 `install-state.json` 的安装，不负责空目录安装或新机器灾难重建。
-daemon 在创建恢复事务前检查服务注册归属、服务定义和恢复启动检查。systemd、OpenRC
+已有安装路径要求存在有效 `install-state.json`。daemon 在创建恢复事务前检查服务注册归属、服务定义和恢复启动检查。systemd、OpenRC
 与 SysVinit 的 Landscape 服务均须在启动前执行 `lkit network startup-check`，防止
 主机重启后运行尚未确认的配置。服务定义缺少此检查时，恢复拒绝执行并提示先运行
 [`lkit repair service`](repair.md#服务定义修复)，修复成功后重新确认恢复计划；
@@ -77,9 +118,11 @@ restore 使用全局安装事务锁，由 daemon 执行。systemd、OpenRC 和 S
 4. 原子切换 `current`，注册并启动目标 unit；
 5. 完成初始化和完整健康检查后保存待提交 state，开始网络确认窗口；确认后提交目标 state。
 
-确认窗口从本机健康检查通过后开始，时长与网络接管一致。旧 state、data 和 release
-恢复依据一直保留；恢复不重新停止或接管宿主网络服务。确认动作检查本机健康并再次
-核对截止时间，用户负责从恢复后的网络验证访问。确认决定持久化后，即使 daemon 或
+恢复前校验归档内容。配置可省略顶层 `version`，声明时必须与备份版本一致。
+本机健康检查通过后，daemon 核对活动链接、磁盘程序、运行进程和配置导出 API 返回的版本，
+全部一致才进入确认窗口，时长与网络接管一致。旧 state、data 和 release 恢复依据一直保留。
+恢复不重新停止或接管宿主网络服务。确认时复查本机健康、运行进程、活动链接与截止时间，
+用户负责从恢复后的网络验证访问。确认决定持久化后，即使 daemon 或
 主机中断也继续完成提交；未确认时恢复原 data、release、服务状态及 DNS 文件。
 该能力需要支持 `restore-v2` 的 daemon，旧 daemon 在提交前被拒绝并提示升级。
 
@@ -89,8 +132,7 @@ restore 使用全局安装事务锁，由 daemon 执行。systemd、OpenRC 和 S
 
 恢复成功后，事务目录中的旧 data 现场保留用于诊断和中断恢复。`.lkb` 不包含 SQLite
 数据文件，但包含 `landscape_init.toml`：恢复后首次启动时 Landscape 会清空并重建
-数据库（init 文件只能被同版本二进制消费；restore 的二进制与 init 文件来自同一备份，
-版本恒等），详见 [`.lkb` 备份与回滚](../backup/lkb-and-rollback.md#landscape_inittoml-与数据库重建)。
+数据库。init 文件须由同版本程序消费，详见 [`.lkb` 备份与回滚](../backup/lkb-and-rollback.md#landscape_inittoml-与数据库重建)。
 API token、日志和指标不包含，备份之后新增的数据会丢失。
 
 ## 失败与恢复
@@ -119,10 +161,12 @@ OpenRC／SysVinit 恢复注册时同时恢复并复查原 enabled 布尔值，�
 [restore 事务](../deployment/transactions-and-recovery.md#原生-restore-事务schema-v14)。
 
 恢复不得伪造成功，也不得在没有必要事实时猜测 service manager 或 `current`。
-恢复提交的 state 中：`active_version` 取备份 metadata；`webserver` 身份从解包二进制
-现场计算；`static_archive` 身份从备份内 `static.zip` 现场计算——该身份不要求与任何
-仓库 manifest 一致（备份内的 `static.zip` 是备份时从 `current/static/` 现场打包的），
-恢复内容即备份快照（含自定义前端页面）。恢复后如需回到仓库身份，运行
-`repair static`（自定义前端源激活时按激活源意图恢复）。restore 不下载仓库资产，
-不读取也不改写 `config.toml`。
+恢复提交的 state 中：`active_version` 取备份 metadata（符合 `DeployVersion`）；
+`webserver` 身份从解包二进制现场计算并与 `backend.binary_sha256` 交叉校验，
+`official_verification` 对历史无 `backend` 对象的 `.lkb` 及外部 `.lkb` 一律记录为
+`unverified`（外部备份 metadata 中的官方声明不自动授予 `official`，详见
+[后端合法性与官方对照](../deployment/backend-legality.md#与-lkb-备份及历史状态的兼容规则)）；
+`static_archive` 身份从备份内 `static.zip` 现场计算，`frontend` 记录为
+`origin = "backup"`。恢复后如需回到官方或配置前端，运行 `repair static` 或
+`repair binary`。restore 不下载仓库资产，不读取也不改写 `config.toml`。
 

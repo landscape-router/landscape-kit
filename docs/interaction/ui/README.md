@@ -96,6 +96,7 @@ header/body/footer。
 | Install | [install.md](install.md) | `console/install_form.rs`、`console/preflight.rs` |
 | Backup | [backup.md](backup.md) | `console/backup/render.rs` |
 | Update | [update.md](update.md) | `console/update.rs` |
+| Frontend | [frontend.md](frontend.md) | `console/frontend.rs` |
 | Mirror | [mirror.md](mirror.md) | `console/mirror.rs` |
 | Software | [software.md](software.md) | `console/software.rs` |
 | Reinit | [reinit.md](reinit.md) | `console/reinit.rs` |

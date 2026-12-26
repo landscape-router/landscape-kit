@@ -1,19 +1,20 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                              Landscape: installed  daemon: not running"
 "────────────────────────────────────────────────────────────────────────────────────────────────────"
 "┌Navigation────────────┐┌> Backup──────────────────────────────────────────────────────────────────┐"
 "│  Overview            ││  Create backup                                                           │"
-"│  Install             ││  Created           Size     Backup ID  Landscape  Remark                 │"
-"│> Backup              ││  <DATE>  1.5 MiB  ab12cd34   1.2.3      before upgrade         │"
-"│  Update              ││  <DATE>  3.3 MiB  feedface   0.9.0      urgent snapshot taken …│"
+"│  Install             ││  Created           Size     Backup ID  Landscape  Backend  Remark        │"
+"│> Backup              ││  <DATE>  1.5 MiB  ab12cd34   1.2.3      legacy   before upgrade│"
+"│  Update              ││  <DATE>  3.3 MiB  feedface   0.9.0      legacy   urgent snapsh…│"
 "│  Mirror              ││> 20260902-1010-broken  invalid                                           │"
 "│  Common software     ││                                                                          │"
 "│  Reinit              ││                                                                          │"
 "│  Download proxy      ││                                                                          │"
-"│                 ┌Backup corrupt────────────────────────────────────────────────┐                 │"
+"│  Frontend       ┌Backup corrupt────────────────────────────────────────────────┐                 │"
 "│                 │The full verification failed, so this backup cannot be        │                 │"
 "│                 │restored.                                                     │                 │"
 "│                 │                                                              │                 │"

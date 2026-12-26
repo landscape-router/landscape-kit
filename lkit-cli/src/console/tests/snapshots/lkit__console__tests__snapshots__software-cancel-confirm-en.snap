@@ -1,5 +1,6 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                              Landscape: installed  daemon: not running"
@@ -13,7 +14,7 @@ expression: terminal.backend()
 "│> Common software     ││                                                                          │"
 "│  Reinit         ┌Install Docker────────────────────────────────────────────────┐                 │"
 "│  Download proxy ┌Cancel installation───────────────────────────────────────────┐                 │"
-"│                 │The running package manager command is terminated; partially  │                 │"
+"│  Frontend       │The running package manager command is terminated; partially  │                 │"
 "│                 │written source files stay and are replaced on the next        │                 │"
 "│                 │attempt.                                                      │                 │"
 "│                 │                                                              │                 │"

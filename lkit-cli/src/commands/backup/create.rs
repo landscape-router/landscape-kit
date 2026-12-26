@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::backup::lkb::{BackupMetadata, BackupProgress, validate_remark, verify_lkb};
+use crate::backup::snapshot::{self, Purpose};
 use crate::deployment::layout;
 use crate::deployment::plan;
 use crate::deployment::plan::InstallError;
 use crate::deployment::root::InstallRoot;
 use crate::deployment::runtime::InstallRuntime;
 use crate::deployment::{lock, state, transaction};
-use crate::release::artifacts::WEBSERVER_BINARY;
 
 use super::BackupCreate;
 use super::discover_root;
@@ -143,49 +143,20 @@ pub(crate) async fn create_manual_backup(
             crate::keys::BACKUP_REQUIRES_EXISTING_INSTALLATION
         )));
     };
-    crate::workflows::install::check_initialization(root, &installed)?;
-    crate::workflows::install::verify_current_backend(root, &installed)?;
-    progress(BackupProgress::Exporting);
-    let token = crate::backup::export::read_api_token(
-        &root.canonical.join("data/landscape_api_token"),
-        runtime.managed_uid,
-    )?;
-    let exported = crate::backup::export::export_config(&runtime.export_base_url, &token).await?;
-    if exported.version != installed.active_version {
-        return Err(plan::InstallError::ExportFailed(format!(
-            "exported version {} does not match the running version {}",
-            exported.version, installed.active_version
-        )));
-    }
-    let version = crate::workflows::install::parse_stable_version(&installed.active_version)
-        .map_err(|error| {
-            plan::InstallError::CorruptedState(format!("invalid active version: {error}"))
-        })?;
-    let architecture = match installed.assets.webserver.architecture {
-        crate::deployment::state::StateArchitecture::X86_64 => "x86_64",
-        crate::deployment::state::StateArchitecture::Aarch64 => "aarch64",
-        crate::deployment::state::StateArchitecture::Riscv64 => "riscv64",
-        crate::deployment::state::StateArchitecture::Loongarch64 => "loongarch64",
-    };
-    let webserver = root
-        .canonical
-        .join("releases")
-        .join(&installed.active_version)
-        .join(WEBSERVER_BINARY);
-    let static_dir = root.canonical.join("current/static");
-    let geo_tmp = root.canonical.join("data/geo_tmp");
-    let backup_ref = crate::backup::lkb::create_backup(
-        &layout::territory_backups_dir(),
-        &version,
-        architecture,
-        &webserver,
-        &exported.content,
-        &static_dir,
-        &geo_tmp,
+    let backup_ref = snapshot::create(
+        root,
+        &installed,
+        &runtime.export_base_url,
+        &|| {
+            crate::backup::export::read_api_token(
+                &root.canonical.join("data/landscape_api_token"),
+                runtime.managed_uid,
+            )
+        },
         remark,
-        false,
-        Some(&mut progress),
-    )?;
+        Purpose::Manual(&mut progress),
+    )
+    .await?;
     let final_path = layout::territory_relative(&backup_ref.path);
     let metadata = verify_lkb(&std::fs::read(&final_path).map_err(plan::InstallError::Io)?)?;
     if let Some(output) = output {
@@ -557,6 +528,38 @@ mod tests {
                 assert!(matches!(error, InstallError::ParameterUsage(_)), "{error}");
                 assert!(!territory.join("backups").exists());
                 assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+            }
+            std::fs::remove_dir_all(territory.parent().unwrap()).unwrap();
+        }
+
+        #[tokio::test]
+        async fn rejects_invalid_exports_without_publishing_a_manual_snapshot() {
+            use crate::release::repository::test_server::{TestResponse, TestServer};
+
+            let (_guard, territory, directory) = setup("create-invalid-toml");
+            let root = install(&directory);
+            for (version, content) in [
+                ("1.2.3", "# no config"),
+                ("1.2.3", "password = PRIVATE_CONFIGURATION"),
+                ("1.2.3", "version = '1.2.4'"),
+                ("1.2.4", "version = '1.2.4'"),
+            ] {
+                let export = serde_json::to_vec(&serde_json::json!({
+                    "data": {
+                        "filename": format!("landscape_init_v{version}.toml"),
+                        "version": version,
+                        "content": content,
+                    }
+                }))
+                .unwrap();
+                let server = TestServer::start(move |_| TestResponse::ok(export.clone()));
+                let runtime = runtime(territory.parent().unwrap(), &server.base);
+                let error = create_manual_backup(&root, &runtime, "", None, |_| {})
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, InstallError::ExportFailed(_)));
+                assert!(!error.to_string().contains("PRIVATE_CONFIGURATION"));
+                assert!(!territory.join("backups").exists());
             }
             std::fs::remove_dir_all(territory.parent().unwrap()).unwrap();
         }

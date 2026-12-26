@@ -24,11 +24,39 @@ impl TestWorld {
             std::process::id()
         ));
         std::fs::create_dir_all(&root).unwrap();
+        Self::from_root(root)
+    }
+
+    fn from_root(root: PathBuf) -> Self {
         Self {
             systemctl_config: root.join("systemctl.json"),
             init_config: root.join("init.json"),
             root,
         }
+    }
+
+    /// Keep the same relative paths as an ordinary world so the diagnostic
+    /// exporter can recognize receipts and timelines on the second filesystem.
+    pub(crate) fn tmpfs_territory(&self) -> (PathBuf, Self) {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        assert!(super::e2e_enabled());
+        let root = PathBuf::from("/dev/shm").join(format!("lkit-crossfs-{}", uuid::Uuid::now_v7()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let world = Self::from_root(root);
+        assert_ne!(
+            std::fs::metadata(&world.root).unwrap().dev(),
+            std::fs::metadata(&self.root).unwrap().dev(),
+            "cross-filesystem coverage requires distinct filesystem device IDs"
+        );
+        let territory = world.path("territory");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&territory)
+            .unwrap();
+        (territory, world)
     }
 
     pub(crate) fn path(&self, path: &str) -> PathBuf {

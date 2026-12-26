@@ -122,7 +122,6 @@ mod tests {
     use super::super::{RestoreArgs, RestoreOptions, restore_version};
     use crate::deployment::state::write_state;
     use crate::deployment::transaction::find_unfinished;
-    use crate::service::systemd::Systemd;
 
     #[tokio::test]
     async fn rejects_malformed_backup_ids_before_creating_a_transaction() {
@@ -147,6 +146,7 @@ mod tests {
             confirm: &YES,
             health: &none_health(),
         };
+        let systemd = crate::service::systemd::workflow_fixture::new(&root.join("fake-systemd"));
         for id in [
             "../escape",
             "20260801-163000",
@@ -162,7 +162,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    restore_version(&install_root, &state, &Systemd::host(), &args, &options).await,
+                    restore_version(&install_root, &state, &systemd, &args, &options).await,
                     Err(InstallError::ParameterUsage(_))
                 ),
                 "backup id {id:?} must be rejected"

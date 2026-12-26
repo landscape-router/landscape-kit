@@ -16,11 +16,13 @@ mod interaction;
 mod keys;
 mod mirror;
 mod network;
+mod package;
 mod proxy;
 mod release;
 mod report;
 mod service;
 mod software;
+mod strict_tar;
 mod task_names;
 mod workflows;
 
@@ -147,7 +149,9 @@ async fn run_command(command: Commands, from_console: bool) -> ExitCode {
         Commands::Uninstall(args) => commands::uninstall::run(&args).await,
         Commands::Self_(args) => commands::lkit_self::run(&args).await,
         Commands::Flare(args) => commands::flare::run(&args).await,
-        Commands::Frontend(args) => commands::frontend::run(&args),
+        Commands::Frontend(args) => commands::frontend::run(&args).await,
+        Commands::Package(args) => commands::package::run(args).await,
+        Commands::Custom(args) => commands::custom::run(args).await,
         Commands::Operation(args) => commands::operation::run(&args),
         Commands::Daemon(args) => daemon::run(&args).await,
     }

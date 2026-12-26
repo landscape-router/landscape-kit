@@ -37,9 +37,13 @@ pub(crate) fn validate(file_set: &FileSet, tools: &ToolPaths) -> Result<Validati
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
 mod tests {
+    use super::support::fake_ifup;
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -85,10 +89,9 @@ mod tests {
         let dir = temp_dir("clean");
         let path = dir.join("interfaces");
         std::fs::write(&path, b"iface eth0 inet manual\n").unwrap();
-        let tool = dir.join("fake-ifup");
-        std::fs::write(&tool, b"#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let tools = ToolPaths { ifup: Some(tool) };
+        let tools = ToolPaths {
+            ifup: Some(fake_ifup(&dir, 0)),
+        };
         let result = validate(&file_set(&path), &tools).unwrap();
         assert_eq!(result, Validation::Clean);
     }
@@ -98,10 +101,9 @@ mod tests {
         let dir = temp_dir("failed");
         let path = dir.join("interfaces");
         std::fs::write(&path, b"iface eth0 inet manual\n").unwrap();
-        let tool = dir.join("fake-ifup");
-        std::fs::write(&tool, b"#!/bin/sh\necho 'ifup: bad stanza' >&2\nexit 3\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let tools = ToolPaths { ifup: Some(tool) };
+        let tools = ToolPaths {
+            ifup: Some(fake_ifup(&dir, 3)),
+        };
         let result = validate(&file_set(&path), &tools).unwrap();
         assert_eq!(
             result,

@@ -181,14 +181,17 @@ fn corrupted_config_blocks_repository_commands_but_not_plain_reconcile() {
             String::from_utf8_lossy(&blocked.stderr)
         );
     };
-    assert_source_blocked(&["switch", "--version", VERSION], &harness.runtime_config);
+    assert_source_blocked(
+        &["switch", "--no-probe", "--version", VERSION],
+        &harness.runtime_config,
+    );
 
     let mut update_tty = Pty::open();
     update_tty.master.write_all(b"\n").unwrap();
     let blocked = harness
         .command()
         .env("LKIT_TEST_TTY", &update_tty.slave_path)
-        .arg("update")
+        .args(["update", "--accept-custom-backend", "--no-probe"])
         .arg("--test-runtime")
         .arg(&harness.runtime_config)
         .output()
@@ -423,7 +426,7 @@ fn latest_without_a_stable_channel_fails_instead_of_false_success() {
 
     let output = harness
         .command()
-        .arg("switch")
+        .args(["switch", "--accept-custom-backend", "--no-probe"])
         .arg("--version")
         .arg("latest")
         .arg("--repository")
@@ -607,21 +610,7 @@ fn native_install_recovers_without_existing_state_and_keeps_the_original_operati
             }
         }
         let observer = Observer(cmd.spawn().unwrap());
-        let wait = |condition: &mut dyn FnMut() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(50);
-            while !condition() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "install timed out at {point}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        };
-        wait(&mut || {
-            h.run_dir()
-                .join(format!("test-repair-{point}.reached"))
-                .exists()
-        });
+        wait_for_checkpoint(&h, point, "install");
         let record = || -> serde_json::Value {
             std::fs::read_dir(h.run_dir().join("operations"))
                 .unwrap()
@@ -655,7 +644,11 @@ fn native_install_recovers_without_existing_state_and_keeps_the_original_operati
         std::fs::remove_file(gate).unwrap();
         let _daemon = h.spawn_daemon(&runtime);
         if takeover {
-            wait(&mut || record()["status"] == "awaiting_confirmation");
+            h.wait_for_status(
+                &before,
+                "awaiting_confirmation",
+                std::time::Duration::from_secs(50),
+            );
             assert_success(
                 &h.command()
                     .args(["network", "rollback", "--test-runtime"])
@@ -665,7 +658,11 @@ fn native_install_recovers_without_existing_state_and_keeps_the_original_operati
             );
         }
         let success = point == "install-state-written" || point == "before-result";
-        wait(&mut || record()["status"] == if success { "succeeded" } else { "failed" });
+        h.wait_for_status(
+            &before,
+            if success { "succeeded" } else { "failed" },
+            std::time::Duration::from_secs(50),
+        );
         assert_eq!(h.state_path().exists(), success);
         assert_eq!(record()["id"], before["id"]);
         assert_eq!(record()["transaction_id"], before["transaction_id"]);

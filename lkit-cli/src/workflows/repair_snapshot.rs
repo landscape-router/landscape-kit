@@ -1,6 +1,7 @@
-//! Versioned static repair preimages. All three objects are restored together.
+//! Versioned preimages for pages, baseline archive, install state and frontend configuration.
 use crate::backup::rollback;
 use crate::deployment::{
+    config::FrontendChange,
     layout,
     plan::InstallError,
     root::InstallRoot,
@@ -17,6 +18,8 @@ struct Snapshot {
     state: state::InstallState,
     archive: Option<(String, u32)>,
     static_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontend: Option<FrontendChange>,
 }
 fn failure(message: &str) -> InstallError {
     InstallError::CorruptedTransaction(message.into())
@@ -36,7 +39,8 @@ pub(crate) fn save(
     root: &InstallRoot,
     tx: &TransactionFile,
     installed: &state::InstallState,
-) -> Result<(), InstallError> {
+    frontend: Option<FrontendChange>,
+) -> Result<Option<FrontendChange>, InstallError> {
     let dir = layout::territory_transactions_dir().join(&tx.transaction_id);
     let archive = root
         .canonical
@@ -58,6 +62,7 @@ pub(crate) fn save(
     };
     let snapshot = Snapshot {
         version: 1,
+        frontend,
         state: installed.clone(),
         archive,
         static_digest: tree_digest(&dir.join("static-backup"))?,
@@ -67,7 +72,8 @@ pub(crate) fn save(
         &serde_json::to_vec(&snapshot).map_err(InstallError::StateWrite)?,
         0o600,
     )?;
-    sync_tree(&dir)
+    sync_tree(&dir)?;
+    Ok(snapshot.frontend)
 }
 pub(crate) fn restore(root: &InstallRoot, tx: &TransactionFile) -> Result<(), InstallError> {
     let dir = layout::territory_transactions_dir().join(&tx.transaction_id);
@@ -130,6 +136,9 @@ pub(crate) fn restore(root: &InstallRoot, tx: &TransactionFile) -> Result<(), In
             .map_err(InstallError::Io)?;
     }
     state::write_state(root, &snapshot.state)?;
+    if let Some(change) = snapshot.frontend {
+        change.restore()?;
+    }
     transaction::mark_phase(root, tx, Phase::RolledBack)
 }
 

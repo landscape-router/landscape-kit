@@ -429,21 +429,7 @@ fn native_network_actions_survive_observer_disconnect_and_daemon_crash() {
                 .spawn()
                 .unwrap(),
         );
-        let wait = |condition: &mut dyn FnMut() -> bool| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(50);
-            while !condition() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "network {action} timed out at {point}"
-                );
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        };
-        wait(&mut || {
-            h.run_dir()
-                .join(format!("test-repair-{point}.reached"))
-                .exists()
-        });
+        wait_for_checkpoint(&h, point, &format!("network_{action}"));
         let record = || -> serde_json::Value {
             let paths: Vec<_> = std::fs::read_dir(h.run_dir().join("operations"))
                 .unwrap()
@@ -467,7 +453,7 @@ fn native_network_actions_survive_observer_disconnect_and_daemon_crash() {
         daemon.crash();
         std::fs::remove_file(gate).unwrap();
         let _daemon = h.spawn_daemon(&runtime);
-        wait(&mut || record()["status"] == "succeeded");
+        h.wait_for_status(&before, "succeeded", Duration::from_secs(50));
         assert_eq!(record()["transaction_id"], tx["transaction_id"]);
         assert_eq!(record()["exit_code"], 0);
         assert_eq!(read_only_transaction(&h.territory)["phase"], outcome);

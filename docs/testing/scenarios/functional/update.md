@@ -97,11 +97,7 @@ update 独有的行为；事务、备份、回滚与退出码语义全部继承 
 - 测试层：Rust workflow、Docker E2E
 - 状态：`部分覆盖`
 - 证据：[下载与发布目录](../../../repository.md#下载与发布目录)、[`switch_tests.rs` 复用用例](../../../../lkit-cli/src/workflows/install/switch_tests.rs)、[Docker E2E S14](../../docker-lifecycle.md#场景)
-- 说明：`releases/<目标版本>` 残留（如上次升级失败自动回滚后）时，升级不再重复下载：
-  已有目录通过可信校验（真实目录非符号链接、后端二进制与 `static/index.html` 齐全、
-  `static.zip` 摘要与 manifest 一致、Identity 编码时二进制摘要一致）后复制到事务临时目录复用并跳过版本资产下载；
-  不可信或残缺目录仍以 `ReleaseExists` 阻断且不修改。复用规则与首次安装
-  [INS-11](install.md#ins-11) 相同，switch 复用用例见 [SW-11](switch.md#sw-11)。
+- 说明：更新沿用 [SW-11](switch.md#sw-11) 的复用与回滚规则。缓存匹配时仍校验本次预览批准的资产和前端选择。
 - 缺口：控制台 Update 面板分发入口的复用路径未单独做 E2E 断言（面板与命令共享同一 switch 流水线）。
 
 ## UP-10
@@ -128,3 +124,13 @@ update 独有的行为；事务、备份、回滚与退出码语义全部继承 
 - 说明：Ctrl+C 和前端退出只停止观察，不重新提交或隐式取消。显式取消仅在排队或下载
   阶段接受，清理完成后返回 `130`。进入 preparing 后拒绝取消；已提交事务只补写
   结果，恢复失败阻止后续修改。daemon 不可用或能力不匹配时不回退到 worker。
+
+## UP-12
+
+**非官方后端追加替换确认与第三方前端兼容提示**
+
+- 测试层：CLI、控制台、daemon、workflow
+- 状态：`部分覆盖`
+- 证据：[`lkit update`](../../../commands/update.md#交互流程)、`preview_reads_the_configured_frontend_only_for_a_real_upgrade`、`narrow_update_confirmation_keeps_both_warnings_and_the_frontend_choice_visible`、`actual_staged_bytes_and_pages_must_match_the_approved_build`、`frontend_configuration_drift_blocks_both_page_choices`、`planned_switch_uses_a_new_capability_and_requires_an_exact_upgrade`、`update_with_unavailable_frontend_requires_explicit_choice`、[同版本仓库资产变更](../../../../lkit-cli/tests/install_fixture_e2e/update.rs)（`update_rejects_changed_assets_for_the_approved_version_before_download`）
+- 缺口：跨进程更换第三方前端归档的端到端场景。
+- 说明：实际升级时检查本次候选前端的兼容性。命令行对非官方后端要求明确授权，控制台展示替换提示，出现前端告警可按 F 仅本次改用仓库页面。确认后现场、资产或前端配置变化时，停服前拒绝继续。

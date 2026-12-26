@@ -1,5 +1,6 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                              Landscape: installed  daemon: not running"
@@ -13,7 +14,7 @@ expression: terminal.backend()
 "│  Common software     ││Install root  /root/.lkit/landscape │lkit version  <VERSION>              │"
 "│  Reinit     ┌Deploy the lkit daemon────────────────────────────────────────────────┐             │"
 "│  Download pr│Discovery defaults to public on the LAN. Leave blank to keep settings.│unning       │"
-"│             │Set a key to limit discovery to clients with the same key.            │on ]         │"
+"│  Frontend   │Set a key to limit discovery to clients with the same key.            │on ]         │"
 "│             │                                                                      │             │"
 "│             │> Discovery key (optional) [                        ]                 │             │"
 "│             │  [ Start deployment ]                                                │             │"

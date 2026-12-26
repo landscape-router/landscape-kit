@@ -65,3 +65,12 @@
 - 测试层：生产 smoke
 - 状态：`待补充`
 - 说明：[公网 Smoke Test 边界](../../../repository.md#公网-smoke-test)
+
+## PUB-09
+
+**HTTP 仓库 manifest 携带 `sha256_decompressed` 与缓存复用落盘校验**
+
+- 测试层：单元、本地 HTTP 集成测试
+- 状态：`待补充`
+- 证据：[发布仓库协议](../../../repository.md#资产结构)、[后端合法性与官方对照](../../../deployment/backend-legality.md#部署来源与官方信任根分离)
+- 说明：HTTP protocol v1 后端资产支持 `sha256_decompressed` 落盘哈希声明并与解压产物严格比对；缺少该字段时缓存复用不得直接认定官方，自定义第三方仓库 manifest 不自动授予 `official`。

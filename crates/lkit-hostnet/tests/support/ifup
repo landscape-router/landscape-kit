@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+# Each test calls this script via an ifup-<status> link beside its interfaces file.
+[ "$#" -eq 3 ] || exit 64
+[ "$1" = "--no-act" ] || exit 64
+[ "$2" = "--interfaces=${0%/*}/interfaces" ] || exit 64
+[ "$3" = "--all" ] || exit 64
+
+case "${0##*/}" in
+    ifup-0) exit 0 ;;
+    ifup-2) exit 2 ;;
+    ifup-3) echo 'ifup: bad stanza' >&2; exit 3 ;;
+    *) exit 64 ;;
+esac

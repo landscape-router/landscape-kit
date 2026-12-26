@@ -17,18 +17,18 @@ CLI 级 E2E 使用 landscape fixture 作为运行中的旧实例、fake systemct
 
 **systemd 旧 unit 识别与接管**
 
-- 测试层：核心功能（E2E + 单元测试，fake systemctl）
+- 测试层：核心功能（E2E，fake systemctl）
 - 状态：`已覆盖`
-- 证据：[migrate 命令](../../../commands/migrate.md)、`migrates_in_systemd_mode_with_legacy_unit_adoption`（lkit-cli/src/workflows/migrate/tests.rs）
-- 说明：按 `ExecStart` 的 config 目录参数（`--config-dir` 或短形式 `-c`）匹配发现旧 unit → stop/disable（fake systemctl 按预置 `main.pid` 真实结束旧实例进程）→ 原件位于 `/etc/systemd/system` 时移入事务目录 → 新受管 unit 的 MainPID 指向迁移后的 release 二进制。单元测试 fixture 与旧 unit 都用真实部署常用的短形式 `-c`/`-w` 书写。
+- 证据：[migrate 命令](../../../commands/migrate.md)、`migrates_manual_deployment_through_full_cli`（lkit-cli/tests/install_fixture_e2e/migrate.rs）
+- 说明：按 `ExecStart` 的 config 目录参数（`--config-dir` 或短形式 `-c`）匹配发现旧 unit → stop/disable（fake systemctl 按预置 `main.pid` 真实结束旧实例进程）→ 原件位于 `/etc/systemd/system` 时移入事务目录 → 新受管 unit 的 MainPID 指向迁移后的 release 二进制。
 
 ## MIG-03
 
 **激活失败自动回滚并恢复旧 unit**
 
-- 测试层：核心功能（E2E + 单元测试，fake systemctl）
+- 测试层：核心功能（E2E，fake systemctl）
 - 状态：`已覆盖`
-- 证据：[migrate 命令](../../../commands/migrate.md#失败与恢复)、`migrate_rolls_back_and_restores_legacy_unit_on_activation_failure`（lkit-cli/tests/install_fixture_e2e/migrate.rs）、`systemd_mode_rolls_back_and_restores_legacy_unit_on_activation_failure`（lkit-cli/src/workflows/migrate/tests.rs）
+- 证据：[migrate 命令](../../../commands/migrate.md#失败与恢复)、`migrate_rolls_back_and_restores_legacy_unit_on_activation_failure`（lkit-cli/tests/install_fixture_e2e/migrate.rs）
 - 说明：新实例启动即退出 → 自动回滚：注销新 unit、旧 unit 文件放回原位、清理新根、事务 `rolled_back`，CLI 退出码 `5`。
 
 ## MIG-04
@@ -38,7 +38,7 @@ CLI 级 E2E 使用 landscape fixture 作为运行中的旧实例、fake systemct
 - 测试层：核心功能（单元测试）
 - 状态：`已覆盖`
 - 证据：`migrate_requires_yes_in_non_interactive`、`validates_source_directories`（lkit-cli/src/workflows/migrate/tests.rs）
-- 说明：非交互缺 `--yes` 时不创建事务；源目录必须含特征文件、必须是真实目录、不能是受管安装的 data。
+- 说明：非交互缺 `--yes` 时拒绝确认；源目录必须含特征文件、必须是真实目录、不能是受管安装的 data。
 
 ## MIG-05
 
@@ -70,10 +70,10 @@ CLI 级 E2E 使用 landscape fixture 作为运行中的旧实例、fake systemct
 
 **旧安装器普通文件 unit 的接管（所有权冲突预清）**
 
-- 测试层：核心功能（单元测试）
-- 状态：`已覆盖`
-- 证据：[migrate 命令](../../../commands/migrate.md)、`preempts_a_plain_file_legacy_unit_at_the_managed_path`、
-  `migrates_a_plain_file_legacy_unit_at_the_managed_path`（lkit-cli/src/workflows/migrate/tests.rs）
+- 测试层：核心功能（E2E）
+- 状态：`部分覆盖`
+- 证据：[migrate 命令](../../../commands/migrate.md)、`native_migration_recovers_crashes_without_replaying_the_source_operation`（lkit-cli/tests/install_fixture_e2e/migrate.rs）
+- 缺口：CI 覆盖同名普通文件在停服前中断后的恢复，完整接管成功仍需隔离验证。
 - 说明：旧安装器把 unit 以普通文件直接写入受管路径 `/etc/systemd/system/landscape-router.service`
   时，systemd 注册的所有权保护会拒绝覆盖；实例识别已确认该 unit 属于旧部署
   （`ExecStart` 匹配源目录）后，切换阶段先 `stop` + `disable` 并把文件移入事务
@@ -130,3 +130,12 @@ CLI 级 E2E 使用 landscape fixture 作为运行中的旧实例、fake systemct
 迁移 fixture 的准备等待预算包含前端源身份校验、daemon 复核与完整二进制备份，
 与生产源进程停止期限分开。运行在普通 CI 用户下的原生成功场景使用隔离 runtime，
 不因缺少 root 跳过；检查点等待失败输出持久化操作记录以区分执行失败与准备超时。
+
+## MIG-13
+
+**迁移提交前尽力官方对照与 `auto_probe` / `--no-probe` 控制**
+
+- 测试层：单元、workflow
+- 状态：`待补充`
+- 证据：[`lkit migrate`](../../../commands/migrate.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md)
+- 说明：收编手工运行实例提交前按 `auto_probe` 尽力对照受信官方源，一致提交为 `official`，不一致提交为 `custom (mismatch)`，离线或 `--no-probe` 提交为 `custom (unverified)`。

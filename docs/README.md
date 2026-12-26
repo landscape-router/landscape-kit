@@ -16,8 +16,10 @@
 - [`migrate`](commands/migrate.md)：把手工部署（非 lkit 安装格式）迁移为受管安装。
 - [`update`](commands/update.md)：交互式更新到最新或指定 stable 版本。
 - [`switch`](commands/switch.md)：切换到指定 stable 版本。
+- [`custom` / `package`](commands/custom.md)：打包、查看、离线抓取和受控部署 `.lkp` / `tar` 程序包。
+- [`frontend`](commands/frontend.md)：管理自定义前端源并一步应用 GitHub Release、HTTP 仓库或本地前端产物。
 - [`backup`](commands/backup.md)：创建、查看和验证 `.lkb` minimal 备份。
-- [`restore`](commands/restore.md)：在现有安装内从 `.lkb` 恢复版本和配置。
+- [`restore`](commands/restore.md)：从 `.lkb` 恢复已有安装或执行空机首次克隆部署。
 - [`uninstall`](commands/uninstall.md)：卸载已安装的 Landscape 并清理其安装根（lkit 地盘保留）。
 - [`self`](commands/self.md)：管理 lkit 自身——`self install` / `self upgrade` / `self remove`。
 - [`reinit`](commands/reinit.md)：备份并重建已安装配置,按新网络计划与凭据重新初始化。
@@ -32,6 +34,8 @@
 
 - [lkit 自发布与安装入口](release/lkit.md)
 - [安装布局与状态](deployment/layout-and-state.md)
+- [后端合法性与官方对照](deployment/backend-legality.md)
+- [程序验证与离线包格式（`.lkp` / `tar`）](deployment/package-format.md)
 - [配置文件（`config.toml`）](deployment/config.md)
 - [事务与中断恢复](deployment/transactions-and-recovery.md)
 - [初始化与凭据](interaction/initialization-and-credentials.md)

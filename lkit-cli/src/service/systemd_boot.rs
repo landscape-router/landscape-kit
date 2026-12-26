@@ -154,6 +154,30 @@ fn raw_registration(systemd: &Systemd) -> Result<SystemRegistration, InstallErro
     }
 }
 
+pub(super) fn registered_startup_check(
+    systemd: &Systemd,
+    origin: &Path,
+) -> Result<bool, InstallError> {
+    let SystemRegistration::Symlink { target } = raw_registration(systemd)? else {
+        return Ok(false);
+    };
+    let definition = if target == origin {
+        regular_file(origin)?
+    } else if target == copy_path(systemd, origin)? {
+        let (identity, body) = read_copy(systemd, &target)?;
+        if identity.origin != origin {
+            return Ok(false);
+        }
+        body
+    } else {
+        return Ok(false);
+    };
+    Ok(super::super::manager::has_startup_check(
+        super::ServiceManagerKind::Systemd,
+        &definition,
+    ))
+}
+
 fn check_registration(
     systemd: &Systemd,
     origin: &Path,

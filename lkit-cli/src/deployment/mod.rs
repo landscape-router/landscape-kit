@@ -4,6 +4,7 @@ pub(crate) mod bpffs;
 pub(crate) mod cgroup;
 pub(crate) mod config;
 pub(crate) mod layout;
+pub(crate) mod legality;
 pub(crate) mod lock;
 pub(crate) mod plan;
 pub(crate) mod root;

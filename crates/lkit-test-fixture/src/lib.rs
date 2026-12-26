@@ -17,6 +17,7 @@ pub const FIXTURE_CONFIG_ENV: &str = "LKIT_LANDSCAPE_FIXTURE_CONFIG";
 pub const FIXTURE_CONFIG_FILE: &str = "lkit-fixture.json";
 pub const SYSTEMCTL_CONFIG_ENV: &str = "LKIT_TEST_SYSTEMCTL_CONFIG";
 pub const INIT_CONFIG_ENV: &str = "LKIT_TEST_INIT_CONFIG";
+pub const DAEMON_CAPABILITIES_PID: &str = "test-daemon-capabilities.pid";
 pub const FIXTURE_BUILD_VERSION: Option<&str> = option_env!("LKIT_FIXTURE_BUILD_VERSION");
 
 pub mod config_cli;
@@ -205,8 +206,22 @@ pub fn export_response(
 
 pub fn export_response_with_content(
     config: &LandscapeFixtureConfig,
-    content: String,
+    mut content: String,
 ) -> LandscapeApiResponse<ExportInitConfigResponse> {
+    // A switch keeps the previous release's landscape.toml. Stamp the running
+    // version in the export only, without reformatting or rewriting user data.
+    #[derive(Deserialize)]
+    struct Header {
+        version: toml::Spanned<String>,
+    }
+    if let Ok(Header { version }) = toml::from_str(&content)
+        && version.get_ref() != &config.export_version
+        && semver::Version::parse(version.get_ref()).is_ok()
+    {
+        let current = toml::Value::String(config.export_version.clone());
+        content.replace_range(version.span(), &current.to_string());
+    }
+
     LandscapeApiResponse {
         data: ExportInitConfigResponse {
             filename: format!("landscape_init_v{}.toml", config.export_version),

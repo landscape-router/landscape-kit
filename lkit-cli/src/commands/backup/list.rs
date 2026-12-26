@@ -40,11 +40,12 @@ pub(super) fn run_list(_args: &BackupList) -> ExitCode {
         match parsed {
             Some(metadata) => {
                 println!(
-                    "{} {} {} {} auto={} scope={} remark={} status=valid",
+                    "{} {} {} {} backend={} auto={} scope={} remark={} status=valid",
                     metadata.backup_id,
                     metadata.created_at,
                     metadata.landscape_version,
                     architecture_key(metadata.architecture),
+                    metadata.backend_status_label(),
                     metadata.auto,
                     scope_key(metadata.scope),
                     metadata.remark,
@@ -207,12 +208,16 @@ mod tests {
                     architecture: crate::deployment::state::StateArchitecture::X86_64,
                     sha256: "a".repeat(64),
                     size: 1,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: crate::deployment::state::ArchiveAsset {
                     sha256: "b".repeat(64),
                     size: 1,
                 },
             },
+            frontend: None,
             initialization: crate::deployment::state::InitializationState {
                 status: crate::deployment::state::InitStatus::Complete,
                 lock_present: true,
@@ -335,6 +340,7 @@ mod tests {
                 init_config: true,
                 geo_cache: true,
             },
+            backend: None,
             checksum: format!("sha256:{sha256}"),
         };
         let mut bytes = Vec::new();

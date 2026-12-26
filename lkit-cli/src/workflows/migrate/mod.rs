@@ -1,3 +1,4 @@
+use crate::deployment::transaction::Protocol;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -66,6 +67,8 @@ pub(crate) struct MigrateArgs {
     pub console_confirmed: bool,
     /// 仅用于 static.zip 缺失时从发布仓库下载;None 按 配置 > 官方 GitHub 解析。
     pub repository: Option<RepositoryChoice>,
+    /// 关闭迁移提交前的按需官方对照探测。
+    pub no_probe: bool,
 }
 
 /// migrate 运行参数(测试可注入)。
@@ -191,7 +194,7 @@ async fn prepare_migration_bound<P: DocsProbe>(
     }
     let mut transaction = super::transaction::TransactionFile::new_migrate(root, &version)?;
     if bound.is_some() {
-        transaction.schema_version = 13;
+        transaction.select_protocol(Protocol::Migrate);
         super::operation_control::associate(&transaction)?;
         super::operation_control::phase(crate::daemon_operations::Stage::Preparing)?;
     }
@@ -591,7 +594,15 @@ async fn run_migrate_switch<P: DocsProbe>(
     ensure_not_cancelled(options)?;
 
     // ---- 提交 ----
-    let new_state = build_migrate_state(root, &transaction, &metadata, &restore_dir, unit_sha)?;
+    let new_state = build_migrate_state(
+        root,
+        &transaction,
+        &metadata,
+        &restore_dir,
+        unit_sha,
+        args.no_probe,
+    )
+    .await?;
     super::state::write_state(root, &new_state)?;
     #[cfg(feature = "test-support")]
     if bound.is_some() {
@@ -821,26 +832,54 @@ pub(crate) fn confirm_migrate<P: DocsProbe>(
 }
 
 /// 构建迁移提交后的安装状态。
-fn build_migrate_state(
+async fn build_migrate_state(
     root: &InstallRoot,
     transaction: &TransactionFile,
     metadata: &lkb::BackupMetadata,
     restore_dir: &Path,
     unit_sha: String,
+    no_probe: bool,
 ) -> Result<InstallState, InstallError> {
     let binary = restore_dir.join(WEBSERVER_BINARY);
     let (webserver_sha256, webserver_size) = hash_file(&binary)?;
     let static_zip = restore_dir.join("static.zip");
     let (static_sha256, static_size) = hash_file(&static_zip)?;
-    let architecture = match metadata.architecture {
-        lkb::BackupArchitecture::X86_64 => StateArchitecture::X86_64,
-        lkb::BackupArchitecture::Aarch64 => StateArchitecture::Aarch64,
-        lkb::BackupArchitecture::Riscv64 => StateArchitecture::Riscv64,
-        lkb::BackupArchitecture::Loongarch64 => StateArchitecture::Loongarch64,
+    let (architecture, probe_arch) = match metadata.architecture {
+        lkb::BackupArchitecture::X86_64 => (StateArchitecture::X86_64, Architecture::X86_64),
+        lkb::BackupArchitecture::Aarch64 => (StateArchitecture::Aarch64, Architecture::Aarch64),
+        lkb::BackupArchitecture::Riscv64 => (StateArchitecture::Riscv64, Architecture::Riscv64),
+        lkb::BackupArchitecture::Loongarch64 => {
+            (StateArchitecture::Loongarch64, Architecture::Loongarch64)
+        }
     };
     let version = transaction.target_version.clone().ok_or_else(|| {
         InstallError::CorruptedTransaction("migrate transaction is missing target_version".into())
     })?;
+    let probe_allowed = crate::deployment::legality::probe_enabled(no_probe);
+    let official_verification = match lkit_repository::parse_deploy_version(&version) {
+        Ok(parsed) => match crate::deployment::legality::probe_official_sha256(
+            &parsed,
+            probe_arch,
+            probe_allowed,
+        )
+        .await
+        {
+            crate::deployment::legality::ProbeOutcome::Found { sha256, source } => {
+                if sha256 == webserver_sha256 {
+                    crate::deployment::state::OfficialVerification::Verified {
+                        official_sha256: sha256,
+                        source: Some(source),
+                    }
+                } else {
+                    crate::deployment::state::OfficialVerification::Mismatch {
+                        official_sha256: sha256,
+                    }
+                }
+            }
+            _ => crate::deployment::state::OfficialVerification::Unverified,
+        },
+        Err(_) => crate::deployment::state::OfficialVerification::Unverified,
+    };
     let (initialization, service) = {
         (
             InitializationState {
@@ -869,12 +908,16 @@ fn build_migrate_state(
                 architecture,
                 sha256: webserver_sha256,
                 size: webserver_size,
+                official_verification: Some(official_verification),
+                build_id: None,
+                commit: None,
             },
             static_archive: ArchiveAsset {
                 sha256: static_sha256,
                 size: static_size,
             },
         },
+        frontend: None,
         initialization,
         service,
         last_transaction_id: Some(transaction.transaction_id.clone()),

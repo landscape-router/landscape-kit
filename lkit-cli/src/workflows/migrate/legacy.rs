@@ -9,6 +9,7 @@ use super::super::transaction::{HostServiceBefore, LegacyUnitBefore, Transaction
 use super::MigrateOptions;
 use super::rollback::move_file;
 use crate::deployment::layout;
+use crate::deployment::transaction::Protocol;
 
 /// 停止旧部署实例并返回其事务前事实。
 ///
@@ -246,7 +247,7 @@ pub(crate) fn stop_legacy_unit(
     recorded.legacy_unit = Some(saved.clone());
     super::super::transaction::persist(_root, &recorded)?;
     #[cfg(feature = "test-support")]
-    if transaction.schema_version == 13 {
+    if transaction.uses(Protocol::Migrate) {
         super::super::operation_control::checkpoint("migrate-before-stop")?;
     }
     systemd::unit_command(systemd, "stop", unit)?;

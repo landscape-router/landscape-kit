@@ -64,7 +64,7 @@ ELF 尾部加入版本标记；Linux 可执行加载不受影响，各发布版�
 
 `run-scenarios.sh` 保留 S1-S4 与 S6-S9，并新增 S10-S13：
 
-- 二进制/static repair；
+- 运行程序与磁盘不一致时拒绝二进制修复，保留 PID 和备份数量。恢复一致后验证二进制及静态资源修复（S1）；
 - 导出失败、启动即退、稳定期退出、慢启动回滚；
 - 已停止服务的默认拒绝和 `--allow-no-backup`；
 - none/systemd 迁移、latest、事务恢复与 reconcile；

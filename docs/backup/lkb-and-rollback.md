@@ -18,11 +18,9 @@
 - 保证核心配置一致，不保证恢复日志、指标、缓存状态或 API token。
 
 公开的 `lkit backup` 使用同一 v1 容器和 minimal scope。手工备份将 `auto` 设为 `false`，
-并可写入用户提供的单行 `remark`；switch、后端 repair、restore 与 reinit 创建的保护
-快照仍将 `auto` 设为 `true`，并带固定本地化备注（`switch 前自动备份`、
-`repair 前自动备份`、`restore 前自动保护备份`、`reinit 前自动备份`），使备份列表能
-区分保护快照的用途。`backup create` 不停止或重启服务，但必须在取得安装锁后从当前
-运行实例成功导出配置。
+并可写入用户提供的单行 `remark`。switch、后端 repair、restore、reinit 和 uninstall
+创建的保护快照标记 `auto: true`，固定本地化备注说明所属操作。`backup create` 取得
+安装锁后从当前运行实例导出配置，服务保持运行。
 
 每个 v1 备份的 `static.zip` 条目从当前 `current/static/` 现场打包生成（按仓库解包
 规则自校验），与归档内 `static/` 解压树同源同刻；不再读取
@@ -86,7 +84,8 @@ Accept: application/json
 - `filename`、`version`、`content` 都是必填字符串；
 - `version` 必须是规范化后与当前运行版本一致的 SemVer；
 - `filename` 必须等于 `landscape_init_v<version>.toml`，只用于一致性校验，不作为归档路径；
-- `content` 是完整 TOML 字符串，按原字节写入归档根目录的 `landscape_init.toml`；
+- 手工备份和自动保护备份要求 `content` 是最大 8 MiB 的非空 TOML 表。若含顶层
+  `version`，该值须与导出版本一致。校验通过后按原字节写入 `landscape_init.toml`；
 - 未知 data 字段允许忽略。
 
 API token 固定存放在当前 Landscape home path：
@@ -123,12 +122,13 @@ API 返回中的 `content` 才是备份归档内的 `landscape_init.toml`。不�
 
 v1 只允许 `scope: "minimal"`，不定义或接受 `full`。
 
-归档固定包含：
+归档内容如下，网卡映射为可选条目：
 
 ```text
 .
 ├── landscape-webserver
 ├── landscape_init.toml
+├── lkit-interfaces.json （可选）
 ├── static.zip
 ├── static/
 │   └── 当前实际静态页面
@@ -137,10 +137,17 @@ v1 只允许 `scope: "minimal"`，不定义或接受 `full`。
     └── site/
 ```
 
+备份写入和解包使用相同的上限。未压缩的 tar 流（含头部和填充）最多 2 GiB，
+最多 100,000 个条目，路径深度不超过 66 层，包含归档内的 `static/` 或 `geo_tmp/` 前缀。
+
 内容来源：
 
-- `landscape-webserver`：当前实际运行且通过状态摘要验证的二进制；
+- `landscape-webserver`：活动 release 的磁盘二进制。写入时对实际归档字节计算 SHA-256，与 `backend.binary_sha256` 不符则拒绝发布；
 - `landscape_init.toml`：通过导出 API 获得的完整当前运行态配置；
+- `lkit-interfaces.json`：可选的物理接口列表，每项包含 `name` 和 `mac`。手工备份和切换、
+  修复、恢复、重初始化、卸载的保护备份从本次安装最近一次已提交的网络接管事务读取列表。Linux 上优先用备份时 sysfs 中的有效 MAC，无法读取时保留原值。该条目受归档摘要保护，
+  仅用于[空机恢复](../commands/restore.md#空机首次克隆部署)时与配置和目标物理接口交叉验证；
+  无接管历史的备份仍支持已有安装内的恢复；
 - `static.zip`：备份时从 `current/static/` 现场打包的当前静态页面压缩包
   （含自校验），与 `static/` 树同源同刻；目录含非法条目时备份失败；
 - `static/`：当前实际目录，包括用户自定义页面与自定义前端；
@@ -211,6 +218,12 @@ Header：
     "init_config": true,
     "geo_cache": true
   },
+  "backend": {
+    "binary_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "official_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "drifted_at_backup": false,
+    "original_anchor_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
   "checksum": "sha256:ab12cd34ef567890ab12cd34ef567890ab12cd34ef567890ab12cd34ef567890"
 }
 ```
@@ -220,19 +233,32 @@ Header：
 - `schema_version` 固定为整数 `1`；
 - `backup_id` 格式为 `{YYYYMMDD-HHMMSS}-{8 位小写十六进制}`，其中时间部分固定使用 UTC，不使用主机本地时区；后缀由 UUID v7 的随机部分生成，不承担内容完整性校验；
 - `created_at` 为 UTC RFC 3339，并与 `backup_id` 的 UTC 时间表示同一次创建操作；
-- `landscape_version` 为规范化 SemVer；
-- `architecture` 只允许 `x86_64` 或 `aarch64`；
+- `landscape_version` 为规范化 `DeployVersion`（允许 prerelease，禁止 build metadata）；
+- `architecture` 只允许 `x86_64`、`aarch64`、`riscv64` 或 `loongarch64`；
 - `remark` 是字符串，可以为空；
 - `auto` 表示是否为安装器自动创建的升级前备份；
 - `scope` v1 只能为 `minimal`；
 - `contents` 五个已定义布尔字段必须为 true；`static_archive` 表示归档携带备份时从
   `current/static/` 现场打包的静态压缩包，用于 restore 现场计算静态资产身份；
+- `backend`（可选对象）记录备份时刻的后端身份快照：
+  - `binary_sha256`：归档内 `landscape-webserver` 的 SHA-256；
+  - `official_sha256`（可空）：备份时 state 中记录的主线对照身份（仅作历史审计声明，
+    外部 `.lkb` 不凭此字段自动授予 `official`）；
+  - `drifted_at_backup`（布尔）：备份时刻磁盘二进制是否偏离原部署锚点；
+  - `original_anchor_sha256`（可空）：备份时刻 state 中的原部署锚点 SHA-256；
+  缺失 `backend` 对象的历史 `.lkb` 在列表与详情中标注为 `legacy`；
 - 归档中的 `static.zip` 条目必须是普通文件（目录或符号链接条目拒绝），解包校验时与
   `contents.static_archive: true` 一并确认；
 - `checksum` 为 `sha256:` 加 64 位小写十六进制字符，校验偏移 1 MiB 到 EOF 的完整 tar.gz 字节；
 - 未知字段允许忽略；必填字段缺失或非法时拒绝。
 
-`checksum` 用于发现损坏，不是数字签名，不能证明来源可信。
+`checksum` 只覆盖归档体、不覆盖 metadata 自身，用于发现传输或落盘损坏，不是数字签名，
+不能证明来源或官方身份可信。
+
+手工和自动备份确认初始化文件状态，记录磁盘后端身份和已提交接管事务提供的可用网卡
+依据。手工 `lkit backup create` 可记录漂移现场，并标注 `drifted_at_backup: true`。
+所有受管服务的自动保护备份均要求导出前后均为同一受管进程，且其可执行文件摘要与磁盘一致。
+详见[后端合法性与官方对照](../deployment/backend-legality.md#升级门槛与知情确认)。
 
 ### 创建顺序与存放
 
@@ -258,8 +284,9 @@ Header：
 
 同名备份不得覆盖。自动备份和手工备份使用相同格式。v1 永久保留。
 
-在需要备份的路径中，只有 `.lkb` 完整落盘并自校验成功后，版本切换事务才能停止
-Landscape。
+需要保护备份的操作在 `.lkb` 完整落盘并自校验后才能停止 Landscape。
+`backup verify` 额外检查归档配置的 UTF-8、TOML 内容和声明版本，最多读取 16 MiB
+配置以兼容历史导出。v1 的容器校验与事务恢复仍使用原格式。
 
 事务文件只记录 `.lkb` 相对路径、backup ID 和整个 `.lkb` 文件 SHA-256，不重复复制备份内容。
 
@@ -316,8 +343,8 @@ release。目标启动并通过完整健康检查后等待网络确认，确认�
 同版本 restore 回滚时会把被替换的原 release 从事务目录移回，保证 release 内容与
 回滚前一致。恢复阶段由 daemon 按持久化操作与事务 phase 恢复规则执行，不能猜测
 缺失的 state、`current` 或 service manager。恢复提交的 state 中：
-`active_version` 取备份 metadata，`webserver` 身份从解包二进制现场计算，
-`static_archive` 身份从备份内 `static.zip` 现场计算；`config.toml` 中的仓库
+`active_version` 取经过运行程序核对的备份版本，`webserver` 和 `static_archive`
+按备份内文件校验，前端目录摘要和页面元数据从正式发布的 `static/` 读取。`config.toml` 中的仓库
 来源记录不修改、不猜测。
 
 ## 无备份切换的失败恢复
@@ -331,7 +358,9 @@ systemd 服务已经停止且用户显式指定 `--allow-no-backup` 时，事务
 
 ## `.lkb` 回滚流程
 
-systemd 环境中目标版本启动或健康检查失败时：
+切换或修复二进制时，候选尚未获准启动就发生故障，直接恢复旧程序、服务及主机设置，
+不解压备份，不移动或重建 `data`。若已放行启动，进程即使启动失败也可能写过数据库。
+此时有保护备份的受管服务按以下流程恢复。
 
 1. 将事务标记为 `rolling_back`，校验事务目录（非符号链接、位于地盘内且归属当前用户）、`releases` 目录解析结果严格位于规范安装根内（支持根内符号链接，拒绝逃逸根外）以及回滚前 `previous-state` 快照（规范安装根、活动版本与服务后端均与事务一致），受恢复屏障保护的 restore 回滚同时撤销上次尝试可能遗留的 `restored-boot-id`；
 2. 停止失败版本；

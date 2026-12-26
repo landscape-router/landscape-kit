@@ -5,7 +5,7 @@
 
 ```text
 lkit migrate --from <CONFIG_DIR> [--install-dir <PATH>]
-             [--repository [<BASE_URL>]] [--yes]
+             [--repository [<BASE_URL>]] [--no-probe] [--yes]
 ```
 
 迁移入口面向 CLI。旧部署识别及 unit 接管要求 systemd；其他服务后端在修改前拒绝。
@@ -36,7 +36,11 @@ lkit migrate --from <CONFIG_DIR> [--install-dir <PATH>]
    的 unit 执行 `mask`。旧实例为前台进程时，操作提示 PID，等待用户从另一会话手工停
    止；只有验证原进程退出才继续，等待期限沿用启动检查超时，超时失败并保留备份。
 4. 从备份重建目标 release 和新 data，写入初始化配置，注册并启动受管 Landscape。
-5. 完成启动与稳定健康检查，写入包含本次事务 ID 的安装状态并提交事务。
+5. 完成启动与稳定健康检查，写入包含本次事务 ID 的安装状态并提交事务。提交前若版本为
+   `StableVersion` 且未关闭自动探测（`[verification] auto_probe = true` 且未传
+   `--no-probe`），尽力按受信官方源对照收编二进制的落盘哈希：一致提交为 `official`，
+   不一致提交为 `custom (mismatch)`，离线或未探测提交为 `custom (unverified)`（详见
+   [后端合法性与官方对照](../deployment/backend-legality.md)）。
 
 前台进程不会由 lkit 自动重启；失败时用户可在保留的旧目录中重新启动它。受管旧 unit
 按保存的原件、运行状态和开机状态恢复。回滚失败保留 `rolling_back`，由 daemon 重试，

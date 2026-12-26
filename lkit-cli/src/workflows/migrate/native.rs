@@ -113,6 +113,7 @@ pub(crate) async fn inspect(
         source,
         version: version.to_string(),
         repository,
+        no_probe: args.no_probe,
     })
 }
 pub(super) fn verify(
@@ -172,6 +173,7 @@ pub(crate) async fn run_operation(
         yes: true,
         console_confirmed: true,
         repository: Some(args.repository.clone()),
+        no_probe: args.no_probe,
     };
     let options = MigrateOptions {
         export_base_url: runtime.export_base_url.clone(),

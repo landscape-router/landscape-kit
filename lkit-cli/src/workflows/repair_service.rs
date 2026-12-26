@@ -1,5 +1,6 @@
 //! Transactional service definition migration, without restarting Landscape.
 use crate::deployment::plan::InstallError;
+use crate::deployment::transaction::Protocol;
 use crate::deployment::{layout, root::InstallRoot, runtime::InstallRuntime, state, transaction};
 use crate::release::artifacts::hash_str;
 use crate::service::manager::{
@@ -131,8 +132,8 @@ fn repair_associated_in_boot(
         &semver::Version::parse(&installed.active_version)
             .map_err(|_| failure("invalid active version"))?,
     )?;
-    tx.schema_version = 6;
     tx.operation = Operation::RepairService;
+    tx.select_protocol(Protocol::ServiceRepair);
     tx.target_release = None;
     tx.systemd_before = Some(before.clone());
     associate(&tx)?;

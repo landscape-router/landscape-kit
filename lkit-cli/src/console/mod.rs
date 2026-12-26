@@ -4,6 +4,7 @@ mod cgroup;
 mod daemon_panel;
 mod events;
 mod flare_panel;
+mod frontend;
 mod install_form;
 mod mirror;
 mod network_wizard;

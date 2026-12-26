@@ -1,5 +1,6 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                    Landscape: installed  daemon: not running"
@@ -13,7 +14,7 @@ expression: terminal.backend()
 "│  Common software     ││Install root  /root/.lkit/landscape             │"
 "│  Reinit              ││                                                │"
 "│  Download proxy      ││lkit resident service                           │"
-"│                      ││Runs privileged tasks in the background when you│"
+"│  Frontend            ││Runs privileged tasks in the background when you│"
 "│                      ││install, update, or reinitialize Landscape from │"
 "│                      ││this console.                                   │"
 "└──────────────────────┘└────────────────────────────────────────────────┘"

@@ -20,16 +20,20 @@ pub struct Repair {
     pub target: RepairTarget,
     #[arg(long, num_args = 0..=1, value_name = "BASE_URL")]
     pub repository: Option<Option<String>>,
-    /// Restore the official frontend pages unconditionally, ignoring any configured custom frontend source
+    /// Ignore custom frontend sources and use the official repository unless --repository is given
     #[arg(long)]
     pub official: bool,
+    /// Authorize replacing the backend currently on disk
+    #[arg(long)]
+    pub yes: bool,
     #[cfg(feature = "test-support")]
     #[arg(long, value_name = "PATH", hide = true)]
     pub test_runtime: Option<PathBuf>,
 }
 
 pub async fn run(args: &Repair) -> ExitCode {
-    if (args.target == RepairTarget::Service && (args.repository.is_some() || args.official))
+    if (args.yes && args.target != RepairTarget::Binary)
+        || (args.target == RepairTarget::Service && (args.repository.is_some() || args.official))
         || (args.target == RepairTarget::Binary && args.official)
     {
         eprintln!("lkit: invalid options for repair target");
@@ -61,6 +65,7 @@ pub async fn run(args: &Repair) -> ExitCode {
             kind,
             super::manage::repository_override(&args.repository),
             args.official,
+            args.yes,
         )
         .await
         {
@@ -82,7 +87,7 @@ pub async fn run(args: &Repair) -> ExitCode {
     }
     super::manage::run_request(&InstallRequest {
         mode: if binary {
-            RequestMode::RepairBinary
+            RequestMode::RepairBinary { yes: args.yes }
         } else {
             RequestMode::RepairStatic
         },

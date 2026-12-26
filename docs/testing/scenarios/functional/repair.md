@@ -13,8 +13,14 @@
 - 证据：[daemon repair fixture](../../../../lkit-cli/tests/install_fixture_e2e/repair.rs)、[工作流测试](../../../../lkit-cli/src/workflows/repair.rs)、[请求契约](../../../service/daemon.md#repair-请求与执行上下文)
 - 缺口：交互控制台的端到端请求一致性与安装状态变化的完整竞争矩阵。
 - 说明：请求按类型校验参数，区分仓库四种选择；不支持的操作类型或协议在入队前拒绝。
-  领取后重新核对安装根和版本，现场变化时失败。成功时验证后端身份、版本不变、
-  事务已提交及操作成功；重复查询结果不产生第二次修复。
+  领取后重新核对安装根和版本，现场变化时失败。CI 的
+  `binary_repair_rejects_running_disk_mismatch_before_download` 使用
+  `lkit --non-interactive repair binary --yes`，核对入队请求中的授权摘要与磁盘文件一致。
+  若运行进程与磁盘文件不一致，daemon 仍须拒绝修复，不访问第三方仓库、不创建修复事务、
+  不改动服务或磁盘文件。隔离单测验证第三方修复要求当前
+  磁盘摘要授权。排队期间摘要变化时，在查询仓库前拒绝，包括磁盘恢复为第三方仓库
+  提供的安装锚点的情况。下载期间摘要变化也会阻止替换。成功时验证后端身份、版本、
+  提交事务和操作结果。重复查询结果不产生第二次修复。
 
 ## REP-02
 
@@ -47,11 +53,13 @@
 
 - 测试层：隔离工作流单元测试、fake manager、CI fixture e2e
 - 状态：`部分覆盖`
-- 证据：[Repair 阶段](../../../workflows/lifecycle.md#4-repair-阶段转换)、`binary_repair_rolls_back_when_activation_fails`（lkit-cli/src/workflows/repair.rs）
+- 证据：[Repair 阶段](../../../workflows/lifecycle.md#4-repair-阶段转换)、[工作流测试](../../../../lkit-cli/src/workflows/repair.rs)（`binary_repair_rolls_back_when_activation_fails`）、[daemon 崩溃恢复测试](../../../../lkit-cli/tests/install_fixture_e2e/repair.rs)（`crashed_daemon_rolls_back_binary_replacement_and_preserves_original_state`）
 - 缺口：OpenRC／SysVinit 真实进程场景的失败与恢复矩阵；三个后端的工作流使用内存 fake manager 覆盖。
-- 说明：激活或健康检查失败时，使用 `.lkb`、旧二进制及现场快照恢复；核对二进制、
-  state、服务状态和必要宿主文件，`current` 不变。事务为 `rolled_back`，操作报告
-  修复失败，CLI 返回业务退出码 `5`。
+- 说明：CI 在 `binary-before-start` 检查点核实程序已替换且尚未获准启动，确认不能取消后
+  强杀 daemon。[准备等待](../../reliability.md#事务故障矩阵)与重启后的 40 秒恢复时限分开计算。
+  同次开机在此处中断时，从快照恢复旧程序并保留原 data 目录。新程序可能已启动时，
+  使用 `.lkb` 恢复。重启后核对原操作与事务、程序、静态归档及安装状态。事务为
+  `rolled_back`，操作报告修复失败，业务退出码为 `5`。
 
 ## REP-05
 
@@ -76,7 +84,9 @@
 - 缺口：OpenRC／SysVinit 真实进程资产修复，以及导出、备份失败的完整故障注入矩阵。
 - 说明：无法管理实例、导出失败或保护备份失败时，在修改前终止；备份完整落盘并
   校验后才能停服务。由安装记录中的后端执行停启与健康检查，daemon 不读取终端，
-  不等待人工停止进程。修复不改变活动版本。
+  不等待人工停止进程。`repair_rejects_invalid_protection_export_before_stopping`
+  覆盖非法 TOML 且返回脱敏错误。`repair_rejects_a_foreign_executable_before_export`
+  覆盖摘要匹配但架构不符时保留原程序和运行服务。修复不改变活动版本。
 
 ## REP-07
 
@@ -114,3 +124,22 @@
   覆盖已领取未关联、关联先于事务、事务未完成、事务提交后结果未保存、事务
   损坏与归属不符。核对下载、备份、替换和服务调用次数；提交后只补写结果，不重放
   工作流。事务提交前的现场恢复分别由 REP-02、REP-04 和 REP-05 验证。
+
+## REP-10
+
+**`repair binary` 三分支转正（纯元数据转正 / 确认替换 / 非主线指引）**
+
+- 测试层：单元、workflow、daemon
+- 状态：`部分覆盖`
+- 证据：[`lkit repair`](../../../commands/repair.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md#转正与逃生路径)、`repair_binary_refuses_prerelease_version_with_guidance`、`metadata_promotion_commits_and_recovers_on_either_side_of_state_publication`（lkit-cli/src/workflows/repair.rs）、`metadata_promotion_and_already_verified_noop_report_success`（lkit-cli/src/daemon_operations/tests.rs）
+- 说明：落盘字节与受信官方摘要一致且运行进程一致时通过轻量事务证据纯元数据转正（不停服、不下载、不建 `.lkb`）；磁盘一致但运行进程为旧构建时拒绝仅改元数据；主线存在但不一致时确认后走完整替换事务；主线不存在时给出退出指引。
+
+## REP-11
+
+**`repair static` 第三方激活源解耦后端官方 Release 查询**
+
+- 测试层：单元、workflow、e2e fixture
+- 状态：`部分覆盖`
+- 证据：[`lkit repair`](../../../commands/repair.md)、[前端开发规范](../../../frontend/developer.md)、`custom_frontend_repair_static_decouples_from_backend_repo_and_supports_prerelease`（lkit-cli/src/workflows/repair.rs）
+- 缺口：e2e fixture 覆盖。
+- 说明：活动后端为 prerelease 开发版或官方后端仓库不可达时，激活第三方前端源的 `repair static` 直接拉取该前端源并原子替换，不请求后端官方 Release。

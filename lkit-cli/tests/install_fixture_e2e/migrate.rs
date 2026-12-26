@@ -134,7 +134,13 @@ fn migrate_command(harness: &InstallHarness, source: &Path, runtime: &Path) -> C
             &harness.world.systemctl_config,
         )
         .env("LKIT_TERRITORY", &harness.territory)
-        .args(["migrate", "--non-interactive", "--yes", "--from"])
+        .args([
+            "migrate",
+            "--non-interactive",
+            "--yes",
+            "--no-probe",
+            "--from",
+        ])
         .arg(source)
         .args(["--repository"])
         .arg(&harness.repository.base_url)
@@ -388,27 +394,8 @@ fn native_migration_recovers_crashes_without_replaying_the_source_operation() {
         let mut observer = OldInstance {
             child: migrate_command(&h, &source, &runtime).spawn().unwrap(),
         };
-        assert!(
-            wait_for(MIGRATION_SETUP_WAIT_SECS, || h
-                .run_dir()
-                .join(format!("test-repair-{point}.reached"))
-                .exists()),
-            "checkpoint {point} not reached; receipt: {:?}; service log: {}",
-            migration_record(&h),
-            h.service_log()
-        );
-        let record = || -> serde_json::Value {
-            std::fs::read_dir(h.run_dir().join("operations"))
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
-                .map(|e| {
-                    serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).unwrap())
-                        .unwrap()
-                })
-                .find(|r| r["kind"] == "migrate")
-                .unwrap()
-        };
+        wait_for_checkpoint(&h, point, "migrate");
+        let record = || migration_record(&h).unwrap();
         let before = record();
         assert!(before.get("argv").is_none());
         assert!(before.get("env").is_none());
@@ -431,11 +418,10 @@ fn native_migration_recovers_crashes_without_replaying_the_source_operation() {
         std::fs::remove_file(gate).unwrap();
         let _daemon = h.spawn_daemon(&runtime);
         let committed = matches!(point, "migrate-state-written" | "before-result");
-        assert!(
-            wait_for(40, || record()["status"]
-                == if committed { "succeeded" } else { "failed" }),
-            "receipt: {}",
-            record()
+        h.wait_for_status(
+            &before,
+            if committed { "succeeded" } else { "failed" },
+            Duration::from_secs(40),
         );
         let after = record();
         assert_eq!(after["id"], before["id"]);
@@ -450,11 +436,6 @@ fn native_migration_recovers_crashes_without_replaying_the_source_operation() {
         }
     }
 }
-
-// Includes frontend source hashing/export checks, daemon revalidation, and a
-// complete backup of the unstripped fixture binary on shared CI runners.
-// This is a test orchestration budget, not the source-stop/health deadline.
-const MIGRATION_SETUP_WAIT_SECS: u64 = 120;
 
 fn migration_record(h: &InstallHarness) -> Option<serde_json::Value> {
     std::fs::read_dir(h.run_dir().join("operations"))
@@ -499,18 +480,9 @@ fn native_migration_requires_the_unmanaged_source_to_actually_exit() {
         let mut observer = OldInstance {
             child: migrate_command(&h, &source, &runtime).spawn().unwrap(),
         };
-        let record = || -> Option<serde_json::Value> {
-            std::fs::read_dir(h.run_dir().join("operations"))
-                .ok()?
-                .filter_map(Result::ok)
-                .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
-                .filter_map(|e| {
-                    serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok()
-                })
-                .find(|r| r["kind"] == "migrate")
-        };
+        let record = || migration_record(&h);
         assert!(
-            wait_for(MIGRATION_SETUP_WAIT_SECS, || record()
+            wait_for(OPERATION_COMPLETION_TIMEOUT.as_secs(), || record()
                 .is_some_and(|r| r["stage"] == "waiting_for_source_stop")),
             "migration did not reach manual-stop stage: {:?}",
             record()

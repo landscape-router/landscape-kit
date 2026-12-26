@@ -23,8 +23,7 @@
 | Unavailable | 安装状态需要关注 | 红 |
 | AwaitingNetworkConfirmation | 网络接管待确认标题 | 黄 |
 
-首行之后为白字详情(版本 / 服务 manager / 初始化状态 / 安装根),不同快照
-展示对应字段;Unavailable 附带错误文本。
+首行之后为统一身份详情（后端版本与合法性状态 `official` / `custom` / `custom (unverified)` / `drifted` 及可选 `build_id`/`commit`、实际落盘前端来源及配置同步状态、服务 manager、初始化状态、安装根），不同快照展示对应字段；Unavailable 附带错误文本。
 
 ## 右栏:lkit 常驻服务
 

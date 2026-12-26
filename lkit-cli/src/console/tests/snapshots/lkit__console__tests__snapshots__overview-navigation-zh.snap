@@ -1,5 +1,6 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                               Landscape：未安装  lkit 常驻服务：未运行" Hidden by multi-width symbols: [(70, " "), (72, " "), (74, " "), (76, " "), (85, " "), (87, " "), (89, " "), (91, " "), (93, " "), (95, " "), (97, " "), (99, " ")]
@@ -13,7 +14,7 @@ expression: terminal.backend()
 "│  常用软件            ││                                    │lkit 常驻服务未运行                  │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " "), (68, " "), (70, " "), (72, " "), (74, " "), (76, " "), (78, " "), (80, " ")]
 "│  重新初始化          ││                                    │  [ 部署 lkit 常驻服务 ]             │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " "), (12, " "), (67, " "), (69, " "), (77, " "), (79, " "), (81, " "), (83, " ")]
 "│  下载代理            ││                                    │                                     │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " ")]
-"│                      ││                                    │                                     │"
+"│  前端                ││                                    │                                     │" Hidden by multi-width symbols: [(4, " "), (6, " ")]
 "│                      ││                                    │                                     │"
 "│                      ││                                    │                                     │"
 "│                      ││                                    │                                     │"

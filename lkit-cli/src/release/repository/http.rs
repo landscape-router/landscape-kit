@@ -254,7 +254,11 @@ fn resolve_asset(
         Err(error) => return Err(RepositoryError::InvalidUrl(error)),
     };
     validate_network_url(&url)?;
-    Asset::checked(url, asset.sha256.clone(), asset.size, encoding)
+    asset
+        .validate_decompressed_sha256()
+        .map_err(|error| protocol_error(error, "version manifest"))?;
+    Asset::checked(url, asset.sha256.clone(), asset.size, encoding)?
+        .with_decompressed_sha256(asset.sha256_decompressed.clone())
 }
 
 #[cfg(test)]

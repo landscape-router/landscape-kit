@@ -18,6 +18,8 @@ const WAN_MANAGEMENT_NAT_PORTS: [(u16, u16); 2] = [(22, 22), (6443, 6443)];
 /// lkit 网络计划固定的 LAN DHCP 租期(秒),与旧手拼路径保持一致。
 const LAN_DHCP_LEASE_SECONDS: u32 = 43_200;
 
+const CONFIG_OUTPUT_LIMIT: u64 = 4 << 20;
+
 pub(crate) fn config_cli_available(version: &semver::Version) -> bool {
     *version >= MIN_CONFIG_CLI_VERSION
 }
@@ -146,6 +148,66 @@ pub(crate) fn generate_init_config_via_cli(
     Ok(stdout.into_owned())
 }
 
+/// Package output may contain credentials. Neither stream belongs in operation records.
+pub(crate) async fn bounded_config(binary: &Path, args: &[String]) -> Result<String, InstallError> {
+    let mut child = tokio::process::Command::new(binary)
+        .arg("config")
+        .args(args)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| package_config_error())?;
+    let stdout = child.stdout.take().ok_or_else(package_config_error)?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let config = read_package_config_output(stdout).await?;
+        let status = child.wait().await.map_err(|_| package_config_error())?;
+        if status.success() {
+            Ok(config)
+        } else {
+            Err(package_config_error())
+        }
+    })
+    .await;
+    if let Ok(Ok(config)) = result {
+        return Ok(config);
+    }
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.wait().await;
+    Err(package_config_error())
+}
+
+async fn read_package_config_output(
+    stdout: impl tokio::io::AsyncRead + Unpin,
+) -> Result<String, InstallError> {
+    use tokio::io::AsyncReadExt;
+
+    let mut bytes = Vec::new();
+    stdout
+        .take(CONFIG_OUTPUT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| package_config_error())?;
+    if bytes.len() as u64 > CONFIG_OUTPUT_LIMIT {
+        return Err(package_config_error());
+    }
+    let config = String::from_utf8(bytes).map_err(|_| package_config_error())?;
+    if config.trim().is_empty() {
+        return Err(package_config_error());
+    }
+    Ok(config)
+}
+
+fn package_config_error() -> InstallError {
+    InstallError::Preflight("package config failed, timed out, or exceeded output limits".into())
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
@@ -153,6 +215,31 @@ mod tests {
 
     use super::*;
     use crate::network::config::{Ipv4Cidr, SelectedInterface};
+
+    #[tokio::test]
+    async fn bounded_package_config_output_is_limited_and_errors_are_redacted() {
+        let config = b"password = 'PRIVATE_CONFIGURATION'\n";
+        let mut output = vec![b' '; CONFIG_OUTPUT_LIMIT as usize];
+        output[..config.len()].copy_from_slice(config);
+        let allowed = read_package_config_output(output.as_slice()).await.unwrap();
+        assert_eq!(allowed.len(), output.len());
+        assert!(allowed.as_bytes().starts_with(config));
+
+        output.extend_from_slice(b"!tail");
+        let mut oversized = output.as_slice();
+        let error = read_package_config_output(&mut oversized)
+            .await
+            .unwrap_err();
+        assert_eq!(oversized, b"tail");
+        assert!(matches!(error, InstallError::Preflight(_)));
+        assert!(!error.to_string().contains("PRIVATE_CONFIGURATION"));
+
+        for invalid in [b" \n".as_slice(), b"PRIVATE_CONFIGURATION\xff".as_slice()] {
+            let error = read_package_config_output(invalid).await.unwrap_err();
+            assert!(matches!(error, InstallError::Preflight(_)));
+            assert!(!error.to_string().contains("PRIVATE_CONFIGURATION"));
+        }
+    }
 
     fn credentials() -> Credentials {
         Credentials {

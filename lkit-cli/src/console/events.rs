@@ -43,6 +43,41 @@ impl ConsoleApp {
             self.toggle_language();
             return None;
         }
+        if matches!(
+            self.snapshot,
+            Snapshot::Trial(_) | Snapshot::Switching { .. }
+        ) {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => return Some(ConsoleAction::Quit),
+                KeyCode::F(5) => *self = Self::new(),
+                KeyCode::Up | KeyCode::BackTab => {
+                    self.takeover_choice = self.takeover_choice.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    if let Snapshot::Trial(trial) = &self.snapshot {
+                        let last = if trial.can_confirm() { 2 } else { 1 };
+                        self.takeover_choice = (self.takeover_choice + 1).min(last);
+                    }
+                }
+                KeyCode::Enter if self.takeover_choice == 0 => return Some(ConsoleAction::Quit),
+                KeyCode::Enter => {
+                    if let Snapshot::Trial(trial) = &self.snapshot
+                        && trial.window_open()
+                    {
+                        return Some(ConsoleAction::Command {
+                            command: crate::commands::Commands::Custom(
+                                crate::commands::custom::Custom::trial_decision(
+                                    &trial.id,
+                                    trial.can_confirm() && self.takeover_choice == 1,
+                                ),
+                            ),
+                        });
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        }
         if self.takeover_pending() {
             return self.handle_takeover_pending_key(key);
         }
@@ -170,6 +205,16 @@ impl ConsoleApp {
         if self.menu() == Menu::Backup
             && self.focus == Focus::Panel
             && let Some(action) = self.handle_backup_key(key)
+        {
+            return action;
+        }
+        if self.menu() == Menu::Frontend
+            && self.focus == Focus::Panel
+            && matches!(
+                self.snapshot,
+                super::network_wizard::Snapshot::Installed { .. }
+            )
+            && let Some(action) = self.frontend.handle(key.code)
         {
             return action;
         }

@@ -1,19 +1,20 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                              Landscape: installed  daemon: not running"
 "────────────────────────────────────────────────────────────────────────────────────────────────────"
 "┌Navigation────────────┐┌> Backup──────────────────────────────────────────────────────────────────┐"
 "│  Overview            ││  Create backup                                                           │"
-"│  Install             ││  Created           Size     Backup ID  Landscape  Remark                 │"
-"│> Backup   ┌Confirm restore───────────────────────────────────────────────────────────┐de         │"
-"│  Update   │20260807-131500-ab12cd34  version 1.2.3. The current release will be      │hot taken …│"
+"│  Install             ││  Created           Size     Backup ID  Landscape  Backend  Remark        │"
+"│> Backup   ┌Confirm restore───────────────────────────────────────────────────────────┐ore upgrade│"
+"│  Update   │20260807-131500-ab12cd34  version 1.2.3. The current release will be      │ent snapsh…│"
 "│  Mirror   │replaced.                                                                 │           │"
 "│  Common so│This backup is a minimal configuration-level snapshot: no SQLite data file│           │"
 "│  Reinit   │(the database is re-initialized from the backup config on restore), API   │           │"
 "│  Download │token, logs, or metrics. Data created after the backup will be lost.      │           │"
-"│           │                                                                          │           │"
+"│  Frontend │                                                                          │           │"
 "│           │[ ] B: Continue if the protection backup fails                            │           │"
 "│           │A backup is always attempted. This option allows recovery if it fails,    │           │"
 "│           │without a portable snapshot of the current configuration.                 │           │"

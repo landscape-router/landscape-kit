@@ -4,7 +4,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
 
-use lkit_repository::parse_stable_version;
+use lkit_repository::parse_deploy_version;
 use reqwest::header::ACCEPT;
 use serde_json::Value;
 
@@ -12,10 +12,37 @@ use super::plan::InstallError;
 
 pub(crate) const EXPORT_PATH: &str = "/api/v1/system/config/export";
 pub(crate) const MAX_TOKEN_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_EXPORT_RESPONSE_BYTES: usize = 16 << 20;
+const MAX_EXPORT_CONTENT_BYTES: usize = 8 << 20;
 
 pub(crate) struct ExportResult {
     pub version: String,
     pub content: String,
+}
+
+impl ExportResult {
+    pub(crate) fn validate_content(&self) -> Result<(), InstallError> {
+        if self.content.len() > MAX_EXPORT_CONTENT_BYTES
+            || !valid_config_toml(&self.content, &self.version)
+        {
+            return Err(InstallError::ExportFailed(
+                "expected a non-empty TOML export (maximum 8 MiB) matching the deployed version"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// TOML parser diagnostics may include credentials, so only return validity.
+pub(crate) fn valid_config_toml(content: &str, version: &str) -> bool {
+    let Ok(document) = toml::from_str::<toml::Table>(content) else {
+        return false;
+    };
+    !document.is_empty()
+        && document
+            .get("version")
+            .is_none_or(|value| value.as_str() == Some(version))
 }
 
 pub(crate) fn read_api_token(path: &Path, required_uid: u32) -> Result<String, InstallError> {
@@ -95,7 +122,7 @@ pub(crate) async fn export_config(
             InstallError::ExportFailed(format!("failed to build HTTP client: {error}"))
         })?;
     let url = format!("{base_url}{EXPORT_PATH}");
-    let response = client
+    let mut response = client
         .get(&url)
         .bearer_auth(token)
         .header(ACCEPT, "application/json")
@@ -117,10 +144,19 @@ pub(crate) async fn export_config(
             response.status()
         )));
     }
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| InstallError::ExportFailed(format!("failed to read response: {error}")))?;
+        .map_err(|error| InstallError::ExportFailed(format!("failed to read response: {error}")))?
+    {
+        if bytes.len() + chunk.len() > MAX_EXPORT_RESPONSE_BYTES {
+            return Err(InstallError::ExportFailed(
+                "config export response exceeds 16 MiB".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     let body: Value = serde_json::from_slice(&bytes).map_err(|error| {
         InstallError::ExportFailed(format!("response is not valid JSON: {error}"))
     })?;
@@ -151,7 +187,7 @@ pub(crate) async fn export_config(
             "data.content must be a string".into(),
         ));
     };
-    let version = parse_stable_version(version).map_err(|error| {
+    let version = parse_deploy_version(version).map_err(|error| {
         InstallError::ExportFailed(format!("invalid exported version: {error}"))
     })?;
     if filename != format!("landscape_init_v{version}.toml") {
@@ -244,6 +280,31 @@ mod tests {
             .to_vec()
     }
 
+    #[test]
+    fn custom_export_requires_nonempty_valid_matching_toml() {
+        let validate = |content: &str| {
+            ExportResult {
+                version: "1.2.3".into(),
+                content: content.into(),
+            }
+            .validate_content()
+        };
+        for invalid in [
+            "",
+            "  ",
+            "# comment",
+            "password = SECRET",
+            "version = 1",
+            "version = '1.2.4'",
+        ] {
+            let err = validate(invalid).unwrap_err();
+            assert!(!err.to_string().contains("SECRET"));
+        }
+        assert!(validate(&"x".repeat((8 << 20) + 1)).is_err());
+        assert!(validate("version = '1.2.3'").is_ok());
+        assert!(validate("name = 'router'").is_ok());
+    }
+
     #[tokio::test]
     async fn exports_config_successfully() {
         let server = start_server(ok_body());
@@ -251,6 +312,40 @@ mod tests {
         assert_eq!(result.version, "1.2.3");
         assert_eq!(result.content, "version = \"1.2.3\"\n");
         assert!(server.request_paths().contains(&EXPORT_PATH.to_string()));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn fixture_export_after_switch_matches_the_running_release_and_keeps_user_config() {
+        use lkit_test_fixture::{LandscapeFixtureConfig, export_response_with_content};
+
+        let running = LandscapeFixtureConfig {
+            export_version: "2.0.0".into(),
+            ..Default::default()
+        };
+        let persisted = concat!(
+            "version = \"1.0.0\" # initial\n",
+            "[config.auth]\n",
+            "version = '1.0.0'\n",
+            "fixture_marker = 'before-2.0.0'\n",
+        );
+        let response = export_response_with_content(&running, persisted.into());
+        let server = start_server(serde_json::to_vec(&response).unwrap());
+        let result = export_config(&server.base, "token").await.unwrap();
+        assert_eq!(result.version, "2.0.0");
+        result.validate_content().unwrap();
+        assert_eq!(result.content, persisted.replacen("1.0.0", "2.0.0", 1));
+
+        for content in [
+            "name = 'router'",
+            "version = '2.0.0'",
+            "version = 1",
+            "version = 'invalid'",
+            "broken =",
+        ] {
+            let response = export_response_with_content(&running, content.into());
+            assert_eq!(response.data.content, content);
+        }
     }
 
     #[tokio::test]

@@ -22,36 +22,11 @@ pub(crate) struct InstallHarness {
     pub(crate) repository: RepositoryServer,
 }
 
-/// CI-only second filesystem: executable fixture assets stay on the ordinary
-/// test disk; metadata and portable backups use tmpfs, which may be noexec.
-pub(crate) struct TmpfsTerritory(PathBuf);
-impl Drop for TmpfsTerritory {
-    fn drop(&mut self) {
-        if std::thread::panicking()
-            && let Some(base) = std::env::var_os("LKIT_TEST_ARTIFACT_DIR")
-        {
-            let destination = PathBuf::from(base).join(self.0.file_name().unwrap());
-            let _ = lkit_test_fixture::diagnostics::export(&self.0, &destination);
-        }
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 impl InstallHarness {
-    pub(crate) fn with_tmpfs_territory(mut self) -> (Self, TmpfsTerritory) {
-        use std::os::unix::fs::MetadataExt;
-        assert!(super::e2e_enabled());
-        let directory =
-            PathBuf::from("/dev/shm").join(format!("lkit-crossfs-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let guard = TmpfsTerritory(directory.clone());
-        assert_ne!(
-            std::fs::metadata(&directory).unwrap().dev(),
-            std::fs::metadata(self.world.path("")).unwrap().dev(),
-            "cross-filesystem coverage requires distinct filesystem device IDs"
-        );
-        self.territory = directory;
+    /// Executables stay on the test disk because tmpfs may be mounted noexec.
+    pub(crate) fn with_tmpfs_territory(mut self) -> (Self, TestWorld) {
+        let (territory, guard) = self.world.tmpfs_territory();
+        self.territory = territory;
         (self, guard)
     }
 
@@ -271,32 +246,23 @@ esac
         path
     }
 
-    /// 启动常驻 daemon 子进程(测试 runtime 注入 fake systemd),等待地盘
-    /// pidfile 出现后返回;drop 时终止进程并清理 pidfile。
+    /// 启动常驻 daemon 子进程，等待本次进程发布全部操作能力。drop 时终止并回收进程。
     pub(crate) fn spawn_daemon(&self, runtime: &Path) -> DaemonGuard {
-        self.spawn_daemon_with_repair_pause(runtime, false)
-    }
-    pub(crate) fn spawn_daemon_with_repair_pause(
-        &self,
-        runtime: &Path,
-        pause: bool,
-    ) -> DaemonGuard {
-        self.spawn_daemon_with_hooks(runtime, pause, None, None)
+        self.spawn_daemon_with_hooks(runtime, None, None)
     }
     pub(crate) fn spawn_daemon_at_checkpoint(
         &self,
         runtime: &Path,
         checkpoint: &str,
     ) -> DaemonGuard {
-        self.spawn_daemon_with_hooks(runtime, false, Some(checkpoint), None)
+        self.spawn_daemon_with_hooks(runtime, Some(checkpoint), None)
     }
     pub(crate) fn spawn_daemon_with_fault(&self, runtime: &Path, point: &str) -> DaemonGuard {
-        self.spawn_daemon_with_hooks(runtime, false, None, Some(point))
+        self.spawn_daemon_with_hooks(runtime, None, Some(point))
     }
     fn spawn_daemon_with_hooks(
         &self,
         runtime: &Path,
-        pause: bool,
         checkpoint: Option<&str>,
         fault: Option<&str>,
     ) -> DaemonGuard {
@@ -306,9 +272,6 @@ esac
         }
         if let Some(checkpoint) = checkpoint {
             child.env("LKIT_TEST_REPAIR_CHECKPOINT", checkpoint);
-        }
-        if pause {
-            child.env("LKIT_TEST_PAUSE_REPAIR_VERIFY", "1");
         }
         std::fs::create_dir_all(self.run_dir()).unwrap();
         let log = std::fs::OpenOptions::new()
@@ -322,18 +285,25 @@ esac
             .arg(runtime)
             .stdout(log.try_clone().unwrap())
             .stderr(log);
-        let child = child.spawn().unwrap();
+        let mut daemon = DaemonGuard {
+            child: child.spawn().unwrap(),
+        };
+        let signal = self
+            .run_dir()
+            .join(lkit_test_fixture::DAEMON_CAPABILITIES_PID);
+        let pid = daemon.id().to_string();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !std::fs::read_to_string(self.run_dir().join("asset-repair-v2.pid"))
-            .is_ok_and(|pid| pid.trim() == child.id().to_string())
-        {
+        while !std::fs::read_to_string(&signal).is_ok_and(|value| value.trim() == pid) {
+            if let Some(status) = daemon.child.try_wait().unwrap() {
+                panic!("lkit daemon {pid} exited before publishing capabilities: {status}");
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "lkit daemon did not write its pidfile"
+                "lkit daemon {pid} did not finish publishing capabilities"
             );
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        DaemonGuard { child }
+        daemon
     }
 
     /// Wait for the new daemon to inspect the terminal receipts before checking for replay.
@@ -401,7 +371,7 @@ esac
     pub(crate) fn update_command(&self) -> Command {
         let mut command = self.command();
         command
-            .arg("update")
+            .args(["update", "--accept-custom-backend", "--no-probe"])
             .arg("--test-runtime")
             .arg(&self.runtime_config);
         command

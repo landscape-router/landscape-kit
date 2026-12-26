@@ -12,6 +12,12 @@ pub struct Switch {
     pub version: String,
     #[arg(long, num_args = 0..=1, value_name = "BASE_URL")]
     pub repository: Option<Option<String>>,
+    /// Allow replacing a non-official (`custom` / `drifted`) backend during upgrade
+    #[arg(long)]
+    pub accept_custom_backend: bool,
+    /// Disable automatic read-only official checksum probing for this command
+    #[arg(long)]
+    pub no_probe: bool,
     #[arg(long)]
     pub accept_service_change: bool,
     /// Allow switching while the managed service is stopped; no .lkb backup is
@@ -42,7 +48,10 @@ pub async fn run(args: &Switch) -> ExitCode {
     }
 
     super::manage::run_request(&InstallRequest {
-        mode: RequestMode::Switch,
+        mode: RequestMode::Switch {
+            accept_custom_backend: args.accept_custom_backend,
+            no_probe: args.no_probe,
+        },
         version: Some(args.version.clone()),
         repository: super::manage::repository_override(&args.repository),
         install_dir: None,
@@ -84,18 +93,59 @@ async fn submit(
     runtime: &crate::deployment::runtime::InstallRuntime,
 ) -> Result<u8, crate::deployment::plan::InstallError> {
     use crate::deployment::{plan::InstallError, state};
-    crate::deployment::plan::TargetVersion::parse(&args.version)?;
+    let target = crate::deployment::plan::TargetVersion::parse(&args.version)?;
     let installed = state::read_state()?
         .ok_or_else(|| InstallError::ParameterUsage("no Landscape installation".into()))?;
+    let repository = super::manage::repository_override(&args.repository);
+    let mut version = args.version.clone();
+    if let Ok(mut tty) = crate::interaction::interactive::Tty::open() {
+        let root = state::discover_landscape_root()?
+            .ok_or_else(|| InstallError::Preflight("no Landscape installation".into()))?;
+        let choice = match repository.clone() {
+            Some(choice) => choice,
+            None => crate::deployment::config::resolve_default_choice()?,
+        };
+        let mut resolved = super::update::resolve_update_target(
+            &root,
+            &installed,
+            &choice,
+            &target,
+            args.no_probe,
+        )
+        .await?;
+        version = resolved.target.to_string();
+        if resolved.target > resolved.current {
+            let accepted = resolved
+                .confirm_upgrade(args.accept_custom_backend, |prompt| tty.confirm(prompt))?
+                .ok_or_else(|| InstallError::UserRefused("switch cancelled".into()))?;
+            let request = resolved.switch_request(
+                args.accept_service_change,
+                args.allow_no_backup,
+                accepted,
+                args.no_probe,
+            )?;
+            return crate::daemon_operations::submit_confirmed_switch_and_wait(
+                runtime,
+                resolved.install_root,
+                request,
+                false,
+            )
+            .await;
+        }
+    }
     crate::daemon_operations::submit_switch_and_wait(
         runtime,
         crate::daemon_operations::SwitchRequest {
+            official_frontend: false,
+            approval: None,
             state_identity: crate::daemon_operations::installation_identity(&installed)?,
             from_version: installed.active_version,
-            target: args.version.clone(),
-            repository: super::manage::repository_override(&args.repository),
+            target: version,
+            repository,
             accept_service_change: args.accept_service_change,
             allow_no_backup: args.allow_no_backup,
+            accept_custom_backend: args.accept_custom_backend,
+            no_probe: args.no_probe,
         },
     )
     .await

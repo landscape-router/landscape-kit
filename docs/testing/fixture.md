@@ -115,7 +115,10 @@ GET /api/v1/system/config/export
 }
 ```
 
-`filename` 和 `version` 来源于 fixture 配置；健康场景的 `content` 每次从当前 `landscape.toml` 读取。
+`filename` 和 `version` 取自运行中 release 的 `export_version`。每次导出都读取当前
+`landscape.toml`。跨版本切换后，文件仍可保留初始化时的版本。若其中有合法的顶层版本号，
+fixture 只在导出响应中将它更新为运行版本，保留用户字段、嵌套版本和注释，且不回写磁盘。
+未声明版本的配置保持原样，非法 TOML 或非法版本值仍交给调用方校验。
 
 ## Landscape Fixture 配置
 

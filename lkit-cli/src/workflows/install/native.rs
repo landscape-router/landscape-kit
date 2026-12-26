@@ -1,11 +1,13 @@
 use super::*;
 use crate::daemon_operations::timeline::Step;
 use crate::daemon_operations::{Record, Stage};
+use crate::deployment::transaction::Protocol;
 use crate::deployment::{
     state as installation,
     transaction::{self, TransactionFile},
 };
 use crate::service::manager::ServiceManagerKind;
+use crate::workflows::input::ReleaseInput;
 use crate::workflows::{operation_control as control, repair_snapshot};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
@@ -351,7 +353,7 @@ fn recover_with_liveness(
     transaction::mark_phase(root, tx, Phase::RolledBack)
 }
 
-fn ensure_clean_first_install_service(
+pub(crate) fn ensure_clean_first_install_service(
     manager: &dyn ServiceManager,
 ) -> Result<crate::service::manager::ServiceBefore, InstallError> {
     if !matches!(
@@ -388,15 +390,33 @@ pub(crate) async fn run_operation(
     record: &Record,
 ) -> Result<u8, InstallError> {
     control::step(Step::CheckingInstallation);
-    let args = record
-        .install
-        .as_ref()
-        .ok_or_else(|| failure("missing install parameters"))?;
+    let (admin, network) = if let Some(request) = &record.bootstrap {
+        (None, Some(&request.network))
+    } else if let Some(a) = &record.custom {
+        (
+            Some(
+                a.admin_user
+                    .as_ref()
+                    .ok_or_else(|| failure("missing administrator"))?,
+            ),
+            a.network.as_ref(),
+        )
+    } else {
+        let args = record
+            .install
+            .as_ref()
+            .ok_or_else(|| failure("missing install parameters"))?;
+        (Some(&args.admin_user), args.network.as_ref())
+    };
     let root = crate::deployment::root::normalize_install_root(Path::new(&record.install_root))?;
     if root.canonical.to_string_lossy() != record.install_root {
         return Err(failure("install root changed since submission"));
     }
-    validate_root(&root)?;
+    if record.bootstrap.is_some() {
+        crate::workflows::bootstrap::validate_root(&root)?;
+    } else {
+        validate_root(&root)?;
+    }
     let manager = runtime.service_manager.as_ref();
     require_manager(manager)?;
     ensure_clean_first_install_service(manager)?;
@@ -406,47 +426,58 @@ pub(crate) async fn run_operation(
         &None,
         runtime,
         false,
-        args.network.is_some(),
+        network.is_some(),
     )?;
-    run_preflight(
-        &root.canonical,
-        None,
-        false,
-        runtime,
-        args.network.is_some(),
-    )?;
-    if let Some(network) = &args.network {
+    run_preflight(&root.canonical, None, false, runtime, network.is_some())?;
+    if let Some(network) = network {
         crate::network::takeover::preflight(runtime)?;
         crate::network::takeover::verify_interfaces(network, runtime)?;
         ensure_network_takeover_data_empty(&root)?;
     }
-    let password = crate::daemon_operations::reinit::take_password(record, runtime.managed_uid)?;
-    let credentials = Credentials {
-        admin_user: args.admin_user.clone(),
-        password,
+    let credentials = if let Some(admin) = admin {
+        Some(Credentials {
+            admin_user: admin.clone(),
+            password: crate::daemon_operations::reinit::take_password(record, runtime.managed_uid)?,
+        })
+    } else {
+        None
     };
     control::step(Step::ResolvingVersion);
-    let source = args.repository.clone().resolve()?;
-    let provider = crate::release::repository::provider_for(source.kind, &source.location)?;
     let architecture = Architecture::host().ok_or_else(|| failure("unsupported architecture"))?;
-    let release = match TargetVersion::parse(&args.target)? {
-        TargetVersion::Latest => provider
-            .latest(architecture)
-            .await?
-            .ok_or(InstallError::NoStableVersion)?,
-        TargetVersion::Version(version) => provider.release(&version, architecture).await?,
+    let (input, provider) = if let Some(request) = &record.bootstrap {
+        let backup = crate::workflows::bootstrap::Backup::open(&request.source, Some(request))?;
+        (ReleaseInput::Backup(Box::new(backup)), None)
+    } else if record.custom.is_some() {
+        (ReleaseInput::custom(record)?, None)
+    } else {
+        let args = record.install.as_ref().unwrap();
+        let source = args.repository.clone().resolve()?;
+        let provider = crate::release::repository::provider_for(source.kind, &source.location)?;
+        let release = match TargetVersion::parse(&args.target)? {
+            TargetVersion::Latest => provider
+                .latest(architecture)
+                .await?
+                .ok_or(InstallError::NoStableVersion)?,
+            TargetVersion::Version(version) => provider.release(&version, architecture).await?,
+        };
+        control::resolved_version(&release.version.to_string())?;
+        (
+            ReleaseInput::Repository(Box::new(release), false),
+            Some(provider),
+        )
     };
-    control::resolved_version(&release.version.to_string())?;
-    let mut tx = TransactionFile::new_install(&root, &release.version)?;
-    tx.schema_version = 12;
+    let version = input.version()?;
+    let mut tx = TransactionFile::new_install(&root, &version)?;
+    tx.select_protocol(Protocol::Install);
     control::associate(&tx)?;
     transaction::begin(&root, &tx)?;
     std::fs::create_dir_all(directory(&tx)).map_err(InstallError::Io)?;
     std::fs::set_permissions(directory(&tx), std::fs::Permissions::from_mode(0o700))
         .map_err(InstallError::Io)?;
     let result: Result<bool, InstallError> = async {
-        let built =
-            control::download(crate::workflows::switch::build_staged(&root, &tx, &release)).await?;
+        let identity = provider.as_ref().map(|p| (p.kind(), p.location()));
+        let prepared = input.stage(&root, &tx, true, identity).await?;
+        let built = prepared.built;
         control::phase(Stage::Preparing)?;
         control::step(Step::SavingRecovery);
         snapshot(&root, &tx, manager.kind())?;
@@ -454,7 +485,7 @@ pub(crate) async fn run_operation(
         let backup = format!("backups/{}/host/resolv.conf", tx.transaction_id);
         resolv::backup(manager.resolv_conf(), &layout::territory_relative(&backup))?;
         tx.resolv_conf_backup = Some(backup);
-        if let Some(network) = &args.network {
+        if let Some(network) = network {
             tx.network_takeover = Some(crate::network::takeover::prepare_transaction(
                 &tx.transaction_id,
                 network,
@@ -469,12 +500,26 @@ pub(crate) async fn run_operation(
             install_root: staged,
         };
         control::step(Step::WritingConfiguration);
-        let init = build_init_config(
-            &staged_root,
-            &release.version,
-            &credentials,
-            args.network.as_ref(),
-        )?;
+        let init = if let ReleaseInput::Backup(backup) = &input {
+            backup.init.clone()
+        } else {
+            let credentials = credentials
+                .as_ref()
+                .ok_or_else(|| failure("missing install credentials"))?;
+            if record.custom.is_some()
+                && let Some(plan) = network
+                && crate::network::config_cli::config_cli_available(&version)
+            {
+                let binary = staged_root
+                    .canonical
+                    .join(tx.target_release.as_ref().unwrap())
+                    .join(WEBSERVER_BINARY);
+                let args = crate::network::config_cli::config_subcommand_args(credentials, plan)?;
+                crate::network::config_cli::bounded_config(&binary, &args).await?
+            } else {
+                build_init_config(&staged_root, &version, credentials, network)?
+            }
+        };
         let source = staged_root
             .canonical
             .join(tx.target_release.as_ref().unwrap());
@@ -493,6 +538,9 @@ pub(crate) async fn run_operation(
         #[cfg(feature = "test-support")]
         control::checkpoint("install-published")?;
         write_init_config(&root, &init)?;
+        if let ReleaseInput::Backup(backup) = &input {
+            backup.copy_geo(&root)?;
+        }
         let unit_sha = write_unit_origin(
             &root,
             manager,
@@ -500,6 +548,9 @@ pub(crate) async fn run_operation(
             &manager.render_definition(ManagedService::LandscapeRouter, &root.canonical)?,
         )?;
         if let Some(network) = &tx.network_takeover {
+            if record.bootstrap.is_some() {
+                crate::network::takeover::verify_interfaces(&network.plan, runtime)?;
+            }
             crate::network::takeover::arm_recovery(&root, network, runtime)?;
             transaction::mark_phase(&root, &tx, Phase::Stopping)?;
             control::phase(Stage::Stopping)?;
@@ -513,7 +564,7 @@ pub(crate) async fn run_operation(
         transaction::mark_phase(&root, &tx, Phase::Activating)?;
         control::phase(Stage::Activating)?;
         control::step(Step::ActivatingRelease);
-        activate_current(&root, &release.version)?;
+        activate_current(&root, &version)?;
         #[cfg(feature = "test-support")]
         control::checkpoint("install-activated")?;
         control::step(Step::RegisteringService);
@@ -564,9 +615,36 @@ pub(crate) async fn run_operation(
                 definition_sha256: Some(unit_sha),
             },
         };
-        let mut installed = build_state(&root, &release, architecture, &built, &activation);
+        let mut installed = build_state(
+            &root,
+            &version,
+            prepared.archive,
+            architecture,
+            &built,
+            &activation,
+        );
+        if let Some(provider) = &provider {
+            installed.assets.webserver.official_verification = Some(
+                crate::deployment::legality::verification_for_deployed_release(
+                    provider,
+                    &built.webserver_sha256,
+                    built.decompressed_verified,
+                ),
+            );
+        }
+        input
+            .verify_custom(&mut installed, &runtime.export_base_url, &|| {
+                crate::backup::export::read_api_token(
+                    &data.join("landscape_api_token"),
+                    runtime.managed_uid,
+                )
+            })
+            .await?;
         installed.last_transaction_id = Some(tx.transaction_id.clone());
-        if let Some(network) = &tx.network_takeover {
+        if let Some(network) = &mut tx.network_takeover {
+            if record.bootstrap.is_some() {
+                crate::network::takeover::refresh_confirmation_deadline(network, runtime)?;
+            }
             control::step(Step::SavingPendingState);
             crate::network::takeover::write_pending_state(&root, network, &installed)?;
             transaction::mark_phase(&root, &tx, Phase::AwaitingNetworkConfirmation)?;
@@ -590,14 +668,22 @@ pub(crate) async fn run_operation(
             } else {
                 crate::keys::INSTALL_NATIVE_COMPLETE
             };
-            control::message(&crate::tr!(key, version = release.version))?;
+            control::message(&crate::tr!(key, version = version))?;
             Ok(0)
         }
         Err(error) => {
             let stored = transaction::find_unfinished(&root)?;
             if let Some(tx) = stored {
                 control::step(Step::Restoring);
-                recover(&root, &tx, manager)?;
+                let activated = matches!(tx.phase, Phase::Activating | Phase::Verifying);
+                if let Err(e) = recover(&root, &tx, manager) {
+                    control::message(&e.to_string())?;
+                    return Ok(6);
+                }
+                if activated && record.custom.is_some() {
+                    control::message(&error.to_string())?;
+                    return Ok(5);
+                }
             }
             Err(error)
         }

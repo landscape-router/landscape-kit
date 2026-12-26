@@ -1,5 +1,6 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                              Landscape: installed  daemon: not running"
@@ -13,7 +14,7 @@ expression: terminal.backend()
 "│  Common software     ││  Huawei Cloud                                                            │"
 "│  Reinit           ┌Confirm mirror switch─────────────────────────────────────┐                   │"
 "│  Download proxy   │Switch the Debian package sources to USTC? The current    │                   │"
-"│                   │sources are backed up first and can be restored here      │                   │"
+"│  Frontend         │sources are backed up first and can be restored here      │                   │"
 "│                   │later.                                                    │                   │"
 "│                   │                                                          │                   │"
 "│                   │[x] Comment out the CD-ROM source entry                   │                   │"

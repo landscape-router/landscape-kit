@@ -336,13 +336,28 @@ fn update_operation(h: &InstallHarness) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(paths[0].path()).unwrap()).unwrap()
 }
 
-fn await_console_condition(mut condition: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(45);
-    while !condition() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "console operation timed out"
-        );
+#[track_caller]
+fn wait_for_console_update(
+    h: &InstallHarness,
+    id: &str,
+    expected: &str,
+    timeout: Duration,
+    ready: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let record = update_operation(h);
+        assert_eq!(record["id"], id, "console submitted a different operation");
+        if ready(&record) {
+            return record;
+        }
+        if operation_is_terminal(&record) || std::time::Instant::now() >= deadline {
+            print_operation_diagnostics(h);
+            panic!(
+                "console update {id} did not reach {expected}: status={} stage={}",
+                record["status"], record["stage"]
+            );
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -367,7 +382,7 @@ fn console_update_submits_once_and_obeys_detach_and_cancellation_boundaries() {
         std::fs::write(
             h.config_path(),
             format!(
-                "schema_version = 1\n[repository]\nkind = \"http\"\nlocation = \"{}\"\n",
+                "schema_version = 1\n[repository]\nkind = \"http\"\nlocation = \"{}\"\n[verification]\nauto_probe = false\n",
                 next.base_url
             ),
         )
@@ -417,6 +432,10 @@ fn console_update_submits_once_and_obeys_detach_and_cancellation_boundaries() {
         terminal
             .wait_until(|screen| screen.contains("stop watching"))
             .unwrap();
+        let operation = update_operation(&h);
+        let id = operation["id"].as_str().unwrap();
+        assert_eq!(operation["switch"]["target"], "2.0.0");
+        assert_eq!(operation["switch"]["repository"]["http"], next.base_url);
         if mode == "activating" {
             wait_for_checkpoint(&h, "switch-activated", "switch");
             terminal
@@ -427,16 +446,15 @@ fn console_update_submits_once_and_obeys_detach_and_cancellation_boundaries() {
                 .wait_until(|screen| screen.contains("stopping is no longer available"))
                 .unwrap();
         } else {
-            await_console_condition(|| next.request_paths().iter().any(|p| p.ends_with(".zst")));
+            wait_for_console_update(&h, id, "binary download", Duration::from_secs(45), |_| {
+                next.request_paths().iter().any(|p| p.ends_with(".zst"))
+            });
             terminal
                 .wait_until(|screen| {
                     screen.contains("Downloading and verifying the backend binary")
                 })
                 .unwrap();
         }
-        let operation = update_operation(&h);
-        assert_eq!(operation["switch"]["target"], "2.0.0");
-        assert_eq!(operation["switch"]["repository"]["http"], next.base_url);
         if mode == "cancel" {
             terminal.send(Key::Esc).unwrap();
             terminal
@@ -455,6 +473,7 @@ fn console_update_submits_once_and_obeys_detach_and_cancellation_boundaries() {
         );
         if mode == "cancel" {
             let result = update_operation(&h);
+            assert_eq!(result["id"], id);
             assert_eq!(result["status"], "cancelled");
             assert_eq!(result["cancel_cleaned"], true);
             assert_eq!(std::fs::read(h.state_path()).unwrap(), old_state);
@@ -464,10 +483,22 @@ fn console_update_submits_once_and_obeys_detach_and_cancellation_boundaries() {
                 std::fs::remove_file(&activation_gate).unwrap();
             }
             download_gate.store(true, std::sync::atomic::Ordering::SeqCst);
-            await_console_condition(|| update_operation(&h)["status"] == "succeeded");
+            let result = wait_for_console_update(
+                &h,
+                id,
+                "successful completion",
+                OPERATION_COMPLETION_TIMEOUT,
+                |record| record["status"] == "succeeded",
+            );
+            assert_eq!(result["exit_code"], 0);
+            assert_eq!(result["cancel_requested"], false);
+            let tx = transaction_of_operation(&h.territory, "switch");
+            assert_eq!(tx["transaction_id"], result["transaction_id"]);
+            assert_eq!(tx["phase"], "committed");
+            assert_eq!(tx["target_version"], operation["switch"]["target"]);
             assert_success(
                 &h.command()
-                    .args(["operation", "status", operation["id"].as_str().unwrap()])
+                    .args(["operation", "status", id])
                     .output()
                     .unwrap(),
             );

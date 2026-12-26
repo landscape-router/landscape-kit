@@ -292,6 +292,8 @@ impl ConsoleApp {
         let command = Commands::Restore(crate::commands::restore::Restore {
             backup: Some(backup_id.to_string()),
             file: None,
+            install_dir: None,
+            accept_network_config: false,
             allow_no_backup: self.backup.allow_no_backup,
             yes: true,
             console_confirmed: true,

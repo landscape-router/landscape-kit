@@ -1,5 +1,6 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                              Landscape: installed  daemon: not running"
@@ -13,7 +14,7 @@ expression: terminal.backend()
 "│  Common so┌Confirm reinit────────────────────────────────────────────────────────────┐           │"
 "│> Reinit   │Wipe all configuration except the new credentials and the WAN/LAN plan,   │run `lkit  │"
 "│  Download │then rebuild the database with the same Landscape version.                │           │"
-"│           │                                                                          │           │"
+"│  Frontend │                                                                          │           │"
 "│           │The commit waits for `lkit network confirm`; this session may disconnect  │           │"
 "│           │and the reinit otherwise rolls back within the confirmation window.       │           │"
 "│           │                                                                          │           │"

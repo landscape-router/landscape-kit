@@ -144,13 +144,14 @@ fn append_backup_table(
         crate::tr!(crate::keys::CONSOLE_BACKUP_SIZE_LABEL),
         crate::tr!(crate::keys::CONSOLE_BACKUP_ID_LABEL),
         crate::tr!(crate::keys::CONSOLE_BACKUP_VERSION_LABEL),
+        "Backend".to_string(),
         crate::tr!(crate::keys::CONSOLE_BACKUP_REMARK_LABEL),
     ];
-    let cells: Vec<Option<(String, String, String, String)>> = rows
+    let cells: Vec<Option<[String; 5]>> = rows
         .iter()
         .map(|entry| {
             entry.metadata.as_ref().map(|metadata| {
-                (
+                [
                     metadata
                         .created_at
                         .with_timezone(&chrono::Local)
@@ -162,16 +163,17 @@ fn append_backup_table(
                         .unwrap_or_else(|| "-".into()),
                     short_backup_id(&metadata.backup_id).to_string(),
                     metadata.landscape_version.clone(),
-                )
+                    metadata.backend_status_label().to_string(),
+                ]
             })
         })
         .collect();
-    let mut widths = [0usize; 4];
-    for (column, label) in header.iter().take(4).enumerate() {
+    let mut widths = [0usize; 5];
+    for (column, label) in header.iter().take(5).enumerate() {
         widths[column] = UnicodeWidthStr::width(label.as_str());
     }
     for row in cells.iter().flatten() {
-        for (column, cell) in [&row.0, &row.1, &row.2, &row.3].iter().enumerate() {
+        for (column, cell) in row.iter().enumerate() {
             widths[column] = widths[column].max(UnicodeWidthStr::width(cell.as_str()));
         }
     }
@@ -181,11 +183,11 @@ fn append_backup_table(
 
     let mut header_cells: Vec<String> = header
         .iter()
-        .take(4)
+        .take(5)
         .enumerate()
         .map(|(column, label)| display_pad(label, widths[column]))
         .collect();
-    let remark_header = truncate_width(&header[4], remark_room);
+    let remark_header = truncate_width(&header[5], remark_room);
     if !remark_header.is_empty() {
         header_cells.push(remark_header);
     }
@@ -228,7 +230,7 @@ fn append_backup_table(
                 continue;
             }
         };
-        let mut cells: Vec<String> = [&row.0, &row.1, &row.2, &row.3]
+        let mut cells: Vec<String> = row
             .iter()
             .enumerate()
             // 与表头一致按显示宽补齐,非 ASCII 单元格不会把后续列顶歪。
@@ -263,6 +265,7 @@ fn render_backup_details(frame: &mut Frame<'_>, app: &ConsoleApp, focused: bool,
             Style::default().add_modifier(Modifier::BOLD),
         ),
         Line::raw(""),
+        Line::raw(format!("Backend  {}", metadata.backend_status_label())),
         // 备注排第一:列表行超长被截断,完整内容在这里查看。
         Line::raw(format!(
             "{}  {}",
@@ -501,7 +504,22 @@ pub(crate) fn render_backup_restore_confirmation(frame: &mut Frame<'_>, app: &mu
             Line::raw(crate::tr!(
                 crate::keys::CONSOLE_BACKUP_RESTORE_MINIMAL_SCOPE
             )),
-            Line::raw(""),
+            if metadata
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.drifted_at_backup)
+            {
+                Line::styled(
+                    if crate::i18n::current() == crate::i18n::Language::Zh {
+                        "确认将以 root 执行备份中已漂移的后端。"
+                    } else {
+                        "Confirm running this drifted backend as root."
+                    },
+                    Style::default().fg(Color::Yellow),
+                )
+            } else {
+                Line::raw("")
+            },
             Line::raw(crate::tr!(
                 crate::keys::CONSOLE_BACKUP_ALLOW_NO_BACKUP,
                 selected = if app.backup.allow_no_backup { "x" } else { " " }

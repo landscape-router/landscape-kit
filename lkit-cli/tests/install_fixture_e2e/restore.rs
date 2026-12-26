@@ -1,7 +1,7 @@
 use super::support::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(50);
 
@@ -70,13 +70,6 @@ fn confirm_command(h: &InstallHarness, runtime: &Path) -> std::process::Command 
         .args(["network", "confirm", "--test-runtime"])
         .arg(runtime);
     command
-}
-fn wait(mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + RESTORE_TIMEOUT;
-    while !condition() {
-        assert!(Instant::now() < deadline, "restore timed out");
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 #[test]
@@ -187,13 +180,10 @@ fn native_restore_recovers_after_activation_and_pending_result_loss() {
                 .spawn()
                 .unwrap(),
         );
-        wait(|| {
-            h.run_dir()
-                .join(format!("test-repair-{point}.reached"))
-                .exists()
-        });
+        wait_for_checkpoint(&h, point, "restore");
         let active = record(&h);
-        let deadline = transaction(&h)["restore_confirmation"]["confirmation_deadline"].clone();
+        assert_eq!(active["status"], "running");
+        assert_eq!(active["cancellable"], false);
         assert!(
             !h.command()
                 .args(["operation", "cancel", active["id"].as_str().unwrap()])
@@ -204,18 +194,25 @@ fn native_restore_recovers_after_activation_and_pending_result_loss() {
         );
         drop(observer);
         daemon.crash();
-        std::fs::remove_file(gate).unwrap();
-        let _daemon = h.spawn_daemon(&runtime);
+        // An expired gate must not turn an ordinary rollback into a passing crash test.
+        let interrupted = transaction(&h);
+        assert!(!h.install_root.join("data/original-marker").exists());
         let expected = if point == "before-result" {
+            assert_eq!(interrupted["phase"], "awaiting_network_confirmation");
+            assert!(interrupted["restore_confirmation"]["confirmation_deadline"].is_string());
             "awaiting_confirmation"
         } else {
+            assert_eq!(interrupted["phase"], "activating");
             "failed"
         };
+        std::fs::remove_file(gate).unwrap();
+        let _daemon = h.spawn_daemon(&runtime);
         h.wait_for_status(&active, expected, RESTORE_TIMEOUT);
         let result = record(&h);
         assert_eq!(result["transaction_id"], active["transaction_id"]);
         if point == "restore-activated" {
             assert_eq!(result["exit_code"], 5);
+            assert_eq!(transaction(&h)["phase"], "rolled_back");
             assert_eq!(
                 std::fs::read(h.install_root.join("data/original-marker")).unwrap(),
                 b"original"
@@ -227,7 +224,7 @@ fn native_restore_recovers_after_activation_and_pending_result_loss() {
             assert_eq!(transaction(&h)["phase"], "awaiting_network_confirmation");
             assert_eq!(
                 transaction(&h)["restore_confirmation"]["confirmation_deadline"],
-                deadline
+                interrupted["restore_confirmation"]["confirmation_deadline"]
             );
             assert_success(&confirm_command(&h, &runtime).output().unwrap());
             h.wait_for_status(&active, "succeeded", RESTORE_TIMEOUT);
@@ -304,17 +301,13 @@ fn accepted_restore_confirmation_finishes_after_daemon_crash() {
         let before = record(&h);
         let backups_before = std::fs::read_dir(h.backups_dir()).unwrap().count();
         let observer = Observer(confirm_command(&h, &runtime).spawn().unwrap());
-        wait(|| {
-            h.run_dir()
-                .join(format!("test-repair-{checkpoint}.reached"))
-                .exists()
-        });
-        assert_eq!(transaction(&h)["phase"], "finalizing");
+        wait_for_checkpoint(&h, checkpoint, "network_confirm");
         drop(observer);
         daemon.crash();
         std::fs::remove_file(gate).unwrap();
         // Accepted confirmation wins over a deadline crossed while daemon was down.
         let mut tx = transaction(&h);
+        assert_eq!(tx["phase"], "finalizing");
         tx["restore_confirmation"]["confirmation_deadline"] = "2000-01-01T00:00:00Z".into();
         write_json(&transaction_path(&h), &tx);
         let _daemon = h.spawn_daemon(&runtime);

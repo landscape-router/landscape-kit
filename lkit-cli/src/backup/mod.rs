@@ -3,6 +3,7 @@
 pub(crate) mod export;
 pub(crate) mod lkb;
 pub(crate) mod rollback;
+pub(crate) mod snapshot;
 
 pub(crate) use crate::deployment::{plan, root, state, transaction};
 pub(crate) use crate::release::{artifacts, repository};

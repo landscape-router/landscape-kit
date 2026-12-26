@@ -256,6 +256,7 @@ pub(crate) const CONSOLE_UPDATE_CONFIRM_TITLE: &str = "console.update_confirm_ti
 pub(crate) const CONSOLE_UPDATE_CONFIRM_PLAN: &str = "console.update_confirm_plan";
 pub(crate) const CONSOLE_UPDATE_CONFIRM_NOTE: &str = "console.update_confirm_note";
 pub(crate) const CONSOLE_UPDATE_HINT_PANEL: &str = "console.update_hint_panel";
+pub(crate) const CONSOLE_UPDATE_HINT_FRONTEND: &str = "console.update_hint_frontend";
 pub(crate) const CONSOLE_UPDATE_HINT_CONFIRM: &str = "console.update_hint_confirm";
 pub(crate) const CONSOLE_UPDATE_HINT_RESOLVING: &str = "console.update_hint_resolving";
 pub(crate) const CONSOLE_UNINSTALL_MENU: &str = "console.uninstall_menu";

@@ -66,8 +66,8 @@
 
 - 测试层：Rust 单元、Rust 集成
 - 状态：`已覆盖`
-- 证据：[适配器事务测试](../../../../crates/lkit-hostnet/src/adapter.rs)、[失败恢复全流程](../../../../crates/lkit-hostnet/tests/ifupdown_flow.rs)
-- 说明：恢复也失败时同时保留原始错误与恢复错误；外部漂移文件保持原样。
+- 证据：[适配器事务测试](../../../../crates/lkit-hostnet/src/adapter.rs)、[失败恢复全流程](../../../../crates/lkit-hostnet/tests/ifupdown_flow.rs)、[模拟 ifup](../../../../crates/lkit-hostnet/tests/support/ifup)
+- 说明：单测和流程测试共用固定的模拟程序，各用例在临时目录中通过链接名指定退出码。模拟程序核对 dry-run 参数和本用例的配置路径。校验失败时检查具体退出码和原始文件内容，恢复也失败时保留两次错误，外部漂移文件保持原样。
 
 ## HNET-08
 

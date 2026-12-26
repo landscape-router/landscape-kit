@@ -40,7 +40,12 @@ lkit 自身(CLI 二进制 `/usr/local/bin/lkit` 与常驻 daemon)不属于任何
 │   └── <transaction-id>.log
 └── run/
     ├── install.lock
-    └── lkit.pid
+    ├── config.lock
+    ├── lkit.pid
+    └── operations/
+        ├── <operation-id>.json
+        ├── <operation-id>.pkg
+        └── <operation-id>.password
 ```
 
 职责如下:
@@ -54,7 +59,10 @@ lkit 自身(CLI 二进制 `/usr/local/bin/lkit` 与常驻 daemon)不属于任何
   用于中断恢复和人工诊断；
 - `backups` 保存 `.lkb` 配置级备份;
 - `logs` 保存 lkit 安装事务日志,与 `data/logs` 中的 Landscape 日志分离;
-- `run/install.lock` 是安装锁;`run/lkit.pid` 是常驻 daemon 的 pidfile。
+- `run/install.lock` 是安装锁；`run/config.lock` 串行化 `config.toml` 读写；
+  `run/lkit.pid` 是常驻 daemon 的 pidfile；`run/operations/`（权限 `0700`）存放
+  结构化操作记录及受限私有输入文件（`0600` 的 `.password` 凭据与 `.pkg` 验证包/
+  本地前端包，受单包体积与队列总配额限制并由统一孤儿清理机制回收）。
 
 lkit 地盘及敏感文件由 `root:root` 所有。包含配置、数据库、令牌或备份的文件和目录
 不得允许非 root 用户读取或写入。lkit 地盘不支持软链接指向其他文件系统,也不得是
@@ -214,7 +222,8 @@ lkit 地盘尚不存在时,允许先创建地盘和 `run/` 再获取锁。目标
 
 `install-state.json`、事务文件、受管服务定义和 `.lkb` 最终文件必须使用目标同目录或
 同一文件系统内的临时文件,完整写入并 `fsync` 文件后通过原子 rename 提交。临时文件或
-rename 失败时保持原目标不变,不得推进事务阶段。
+rename 失败时保持原目标不变,不得推进事务阶段。`install-state.json` 替换后还须对父目录
+执行 `fsync`，同步失败时向调用方报告错误。
 
 目标 release 必须在 `releases/` 所在文件系统内的事务临时目录中完整构建并校验,再
 rename 为最终 `releases/<version>`。`current` 必须使用安装根目录内的临时软链接加原子
@@ -238,16 +247,32 @@ release 和静态目录置于该安装内工作目录，权限 `0700`；事务 J
 安装流程只消费仓库模块返回的统一发布模型,不直接依赖 GitHub Releases 或第三方静态
 仓库的元数据格式。
 
+## 双轨版本契约
+
+lkit 区分两类版本约束：
+
+- **部署版本（`DeployVersion`）**：规范 SemVer，允许 prerelease，禁止 build metadata，
+  长度不超过 64 字节。适用于 `install-state.json`、事务、`.lkb`、配置导出 API、
+  `.lkp`/`tar` 验证包以及 `switch`/`update`/`repair`/`reinit`/`restore`/`uninstall`/
+  `migrate` 的当前活动版本；
+- **主线发布版本（`StableVersion`）**：规范 stable SemVer（无 prerelease 与 build
+  metadata）。适用于官方发布仓库、HTTP protocol v1 `channels/stable.json` 与官方升级
+  目标解析。
+
+`write_state()` 写入前必须执行完整 `validate_state()` 校验，禁止落盘无法被后续命令
+加载的状态文件。
+
 ## 安装状态文件
 
 ### 位置与职责
 
-`/root/.lkit/state/install-state.json` 只保存最近一次成功提交的安装状态,不记录正在
-进行的操作。进行中状态存放在独立事务文件中。它不包含仓库来源信息;分发渠道记录在
-独立的用户可编辑 [`config.toml`](config.md) 中。除安装状态外,它还记录 landscape
-安装根目录,是所有命令发现 landscape 根的唯一条目。
+`/root/.lkit/state/install-state.json` 只保存最近一次成功提交的安装状态，不记录正在
+进行的操作。进行中状态存放在独立事务文件中。它不包含仓库来源信息；分发渠道记录在
+独立的用户可编辑 [`config.toml`](config.md) 中。除安装状态外，它还记录 landscape
+安装根目录，是所有命令发现 landscape 根的唯一条目。
 
 写入必须使用临时文件、`fsync` 和原子替换。只有目标版本通过完整验证后才更新。
+新增可选字段在默认缺省时不改变旧状态的序列化字节，避免影响升级前已排队操作的状态摘要。
 
 ### Schema v1
 
@@ -257,17 +282,35 @@ release 和静态目录置于该安装内工作目录，权限 `0700`；事务 J
   "layout_version": 2,
   "install_root": "/root/.lkit/landscape",
   "canonical_install_root": "/root/.lkit/landscape",
-  "active_version": "0.19.2",
+  "active_version": "0.29.2",
   "assets": {
     "webserver": {
       "architecture": "x86_64",
       "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-      "size": 12345678
+      "size": 12345678,
+      "official_verification": {
+        "status": "verified",
+        "official_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "source": "github:ThisSeanZhang/landscape"
+      },
+      "build_id": null,
+      "commit": null
     },
     "static_archive": {
       "sha256": "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
       "size": 2345678
     }
+  },
+  "frontend": {
+    "origin": "official",
+    "source_id": null,
+    "location": null,
+    "resolved_tag": null,
+    "asset_sha256": "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+    "tree_sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    "name": null,
+    "version": null,
+    "applied_at": "2026-08-01T16:30:00Z"
   },
   "initialization": {
     "status": "complete",
@@ -289,25 +332,41 @@ release 和静态目录置于该安装内工作目录，权限 `0700`；事务 J
 
 ### 字段规则
 
-- `schema_version` 固定为整数 `1`;
-- `layout_version` 固定为整数 `2`(双地盘布局);
-- `install_root` / `canonical_install_root` 记录 landscape 安装根目录(不再是 lkit
-  地盘);`canonical_install_root` 与当前真实目录不一致时状态损坏;
-- `active_version` 是规范化 SemVer;
-- `assets.webserver` 记录实际落盘后端的架构、大小和可信摘要;
-- `assets.static_archive` 只记录安装来源,不用于验证当前静态目录;安装时记录官方
-  `static.zip` 身份，restore 后记录备份内打包 `static.zip` 的身份（不要求与仓库
-  manifest 一致），`repair static` 官方路径可恢复为仓库身份;
-- `initialization.status` 只允许 `pending` 或 `complete`;首次安装尚未由用户启动时为 `pending`;
-- `initialization.lock_present` 是提交状态时对初始化锁的观察结果;`status: pending` 时必须为 false,`status: complete` 时必须为 true;
-- `initialization.initialized_at` 在 `pending` 时必须为 `null`,在 `complete` 时为 UTC RFC 3339;
-- `service.manager` 支持 `systemd`、`openrc`、`sysvinit`；后续操作按记录的后端校验并管理实例；
-- `registered` 表示是否已向服务管理器注册;
-- `enabled` 表示提交时是否设置为开机启动;
-- `verified` 表示最近成功事务实际启动并通过健康检查;
-- 不记录 `running`,每次执行命令时重新检查实时状态;
-- 非空的 `committed_at` 和 `initialized_at` 使用 UTC RFC 3339;
+- `schema_version` 固定为整数 `1`；
+- `layout_version` 固定为整数 `2`（双地盘布局）；
+- `install_root` / `canonical_install_root` 记录 landscape 安装根目录（不再是 lkit
+  地盘）；`canonical_install_root` 与当前真实目录不一致时状态损坏；
+- `active_version` 是规范化 `DeployVersion`（允许 prerelease，禁止 build metadata）；
+- `assets.webserver` 记录实际落盘后端的架构、大小、完整性锚点 `sha256`，以及可选的
+  `official_verification`（区分 `verified` / `mismatch` / `unverified`）、`build_id`
+  与 `commit`；历史 state 缺失 `official_verification` 时按 `unverified` 处理，不自动
+  认定为 `official`（详见[后端合法性与官方对照](backend-legality.md)）；
+- `assets.static_archive` 记录该版本基线 `static.zip` 的身份，不代表当前 `current/static/`
+  的实际前端内容；
+- `frontend`（可选）记录最近一次应用到 `current/static/` 的实际前端身份，与 `config.toml`
+  配置意图和 `assets.static_archive` 分离；`origin` 取值为 `official`、`github`、`http`、
+  `local`、`package`、`backup` 或 `unknown`。安装、切换和静态修复使用发布仓库页面时，
+  只有受信官方仓库和镜像记为 `official`，第三方来源按类型记录并保存归一化的 `location`；
+- `initialization.status` 只允许 `pending` 或 `complete`；首次安装尚未由用户启动时为 `pending`；
+- `initialization.lock_present` 是提交状态时对初始化锁的观察结果；`status: pending` 时必须为 false，`status: complete` 时必须为 true；
+- `initialization.initialized_at` 在 `pending` 时必须为 `null`，在 `complete` 时为 UTC RFC 3339；
+- `service.manager` 支持 `systemd`、`openrc`、`sysvinit`；状态构造直接绑定真实后端类型；
+- `registered` 表示是否已向服务管理器注册；
+- `enabled` 表示提交时是否设置为开机启动；
+- `verified` 表示最近成功事务实际启动并通过健康检查；
+- 不记录 `running`，每次执行命令时重新检查实时状态；
+- 非空的 `committed_at`、`initialized_at` 和 `frontend.applied_at` 使用 UTC RFC 3339；
 - 未知字段允许并忽略。
+
+### 统一身份摘要
+
+状态查询命令与控制台 Overview 面板按同一套字段展示当前运行身份卡片：
+
+- **Backend**：活动版本、合法性状态（`official` / `custom` / `custom (unverified)` /
+  `drifted`）及可选 `build_id` / `commit`；
+- **Frontend**：实际落盘前端来源（`official` / 第三方源与 `resolved_tag` / `local` /
+  `package` / `backup`）及与配置意图的一致性提示；
+- **Service**：服务后端类型（`systemd` / `openrc` / `sysvinit`）与实时状态。
 
 早期 schema v1 state(layout_version 1,单根布局)可能包含 `initialization.config_sha256`
 或 `repository` 字段。读取时把它作为未知兼容字段忽略,后续写入不再保留;这不会改变
@@ -330,6 +389,10 @@ release 和静态目录置于该安装内工作目录，权限 `0700`；事务 J
 - `initialization.status: complete` 但 `lock_present != true` 或 `initialized_at` 不是合法 UTC RFC 3339;
 - `service.manager: systemd` 但 `registered`、`enabled`、`definition_path` 或 `definition_sha256` 的组合不符合 systemd 状态规则;
 - 其他服务字段与 manager 类型或初始化字段与 status 的组合矛盾。
+
+试跑期间 `install-state.json` 保留正式版本，`current` 可指向试跑版本。只读查询按
+[试跑事务](transactions-and-recovery.md#自定义版本替换与试跑)核对候选身份，
+分别展示两份状态。同版本换包也须核对程序摘要。常规写操作仍需严格匹配正式状态。
 
 状态文件可解析但后端文件缺失或实际摘要不一致时,属于"受管资产漂移",不是状态 Schema
 损坏,应按 `lkit repair binary` 规则处理。`current` 仍位于安装根目录且仅与

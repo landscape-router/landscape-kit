@@ -348,3 +348,21 @@
   `menu_available` 挡在导航层（未安装不可进入）。
 - 缺口：Uninstall 键处理不在 `Menu::ALL` 中（侧栏隐藏的死路径），无键盘
   通路，未为它单独设门禁测试。
+
+## UI-22
+
+**控制台 Frontend 面板、Overview 统一身份卡片与备份后端状态列**
+
+- 测试层：TUI 组件
+- 状态：`部分覆盖`
+- 证据：`frontend_and_overview_reload_on_reentry`、[`console/tests/frontend.rs`](../../../../lkit-cli/src/console/tests/frontend.rs)、[Frontend 面板](../../../interaction/ui/frontend.md)、[Overview 面板](../../../interaction/ui/overview.md)、[Backup 面板](../../../interaction/ui/backup.md)
+- 说明：Overview 左栏展示后端合法性状态、可选 `build_id`/`commit` 与实际落盘前端身份；Frontend 面板支持输入 GitHub URL 一步切换（含同源安全确认）、源管理与一键切回官方；Backup 列表与详情展示 `official`/`custom`/`drifted`/`legacy` 后端状态。
+
+## UI-23
+
+**控制台 Update 面板非官方后端替换确认与前端兼容告警**
+
+- 测试层：TUI 组件
+- 状态：`部分覆盖`
+- 证据：[`console/tests/frontend.rs`](../../../../lkit-cli/src/console/tests/frontend.rs)、[Update 面板](../../../interaction/ui/update.md)
+- 说明：按需探测后仍为非官方后端时在 Update 确认层明确要求后端替换确认；激活第三方前端不兼容目标后端版本时显示警告并支持同步切回官方前端。

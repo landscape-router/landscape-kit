@@ -10,8 +10,7 @@ pub(crate) struct ReinitRequest {
     pub allow_no_backup: bool,
 }
 fn validate_common(args: &ReinitRequest) -> Result<(), InstallError> {
-    crate::workflows::install::parse_stable_version(&args.from_version)
-        .map_err(|e| error(e.to_string()))?;
+    lkit_repository::parse_deploy_version(&args.from_version).map_err(|e| error(e.to_string()))?;
     if args.state_identity.len() != 64
         || !args.state_identity.bytes().all(|c| c.is_ascii_hexdigit())
     {
@@ -53,7 +52,7 @@ pub(super) fn input_path(id: &str) -> Result<PathBuf, InstallError> {
     Ok(directory().join(format!("{id}.password")))
 }
 pub(super) fn remove_input(record: &Record) -> Result<(), InstallError> {
-    if !matches!(record.kind, Kind::Reinit | Kind::Install) {
+    if !matches!(record.kind, Kind::Reinit | Kind::Install | Kind::Custom) {
         return Ok(());
     }
     match std::fs::remove_file(input_path(&record.id)?) {
@@ -87,7 +86,7 @@ pub(super) fn submit(
     if password.len() > 4096 || password.chars().any(char::is_control) {
         return Err(error("invalid password input"));
     }
-    let _guard = queue_lock()?;
+    let _guard = submission_lock("reinit-v1.pid")?;
     let record = Record {
         schema_version: 7,
         id: uuid::Uuid::now_v7().to_string(),
@@ -105,6 +104,9 @@ pub(super) fn submit(
         reinit: Some(args),
         install: None,
         migrate: None,
+        bootstrap: None,
+        custom: None,
+        frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
         revision: 1,
@@ -140,13 +142,31 @@ pub(super) fn cleanup_orphan_inputs() -> Result<(), InstallError> {
     let _guard = queue_lock()?;
     for entry in std::fs::read_dir(directory()).map_err(InstallError::Io)? {
         let file = entry.map_err(InstallError::Io)?.path();
-        if file.extension().is_none_or(|ext| ext != "password") {
+        if file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".staging-") && n.ends_with(".pkg.tmp"))
+        {
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&file)
+                && f.try_lock().is_ok()
+            {
+                std::fs::remove_file(&file)?;
+            }
+            continue;
+        }
+        let ext = file.extension().and_then(|ext| ext.to_str());
+        if !matches!(ext, Some("password" | "pkg")) {
             continue;
         }
         let Some(id) = file.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        validate_id(id)?;
+        if validate_id(id).is_err() {
+            continue;
+        }
         match std::fs::metadata(path(id)?) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
