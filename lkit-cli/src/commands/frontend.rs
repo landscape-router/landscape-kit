@@ -781,7 +781,7 @@ fn confirm_local_frontend_trust(
     prompt_yes("Type `yes` to trust and apply this local frontend: ")
 }
 
-fn prompt_yes(prompt: &str) -> Result<(), InstallError> {
+pub(crate) fn prompt_yes(prompt: &str) -> Result<(), InstallError> {
     let mut stderr = std::io::stderr();
     write!(stderr, "{prompt}").map_err(InstallError::Io)?;
     stderr.flush().map_err(InstallError::Io)?;
@@ -797,7 +797,7 @@ fn prompt_yes(prompt: &str) -> Result<(), InstallError> {
         Ok(())
     } else {
         Err(InstallError::UserRefused(
-            "frontend switch cancelled by user".into(),
+            "operation cancelled by user".into(),
         ))
     }
 }

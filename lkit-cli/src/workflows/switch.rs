@@ -1,5 +1,6 @@
 use super::artifacts::{WEBSERVER_BINARY, build_release};
 use super::health::{self, DocsProbe, HealthOptions};
+use super::input::ReleaseInput;
 use super::manager::{ManagedService, ServiceManager};
 use super::operation_control as control;
 use super::pipeline::{
@@ -65,16 +66,36 @@ pub(crate) async fn switch_version<P: DocsProbe>(
     manager: &dyn ServiceManager,
     options: &SwitchOptions<'_, P>,
 ) -> Result<SwitchOutcome, InstallError> {
+    switch_input(
+        root,
+        state,
+        ReleaseInput::Repository(Box::new(release)),
+        args,
+        manager,
+        options,
+    )
+    .await
+}
+
+pub(crate) async fn switch_input<P: DocsProbe>(
+    root: &InstallRoot,
+    state: &InstallState,
+    input: ReleaseInput,
+    args: &SwitchArgs,
+    manager: &dyn ServiceManager,
+    options: &SwitchOptions<'_, P>,
+) -> Result<SwitchOutcome, InstallError> {
+    let version = input.version()?;
     let from_version =
         lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
             InstallError::CorruptedState(format!("invalid active version: {error}"))
         })?;
-    match release.version.cmp(&from_version) {
+    match version.cmp(&from_version) {
         std::cmp::Ordering::Less => {
             return Err(InstallError::ParameterUsage(crate::tr!(
                 crate::keys::SWITCH_DOWNGRADE_NOT_SUPPORTED,
                 from_version = from_version,
-                version = release.version
+                version = version
             )));
         }
         std::cmp::Ordering::Equal => {
@@ -133,7 +154,7 @@ pub(crate) async fn switch_version<P: DocsProbe>(
     }
 
     let transaction =
-        super::transaction::TransactionFile::new_switch(root, &from_version, &release.version)?;
+        super::transaction::TransactionFile::new_switch(root, &from_version, &version)?;
     let mut transaction = transaction;
     transaction.no_backup = service_stopped;
     crate::deployment::transaction::workspace::select(&mut transaction);
@@ -146,11 +167,8 @@ pub(crate) async fn switch_version<P: DocsProbe>(
 
     let result: Result<(), InstallError> = async {
         super::transaction::workspace::prepare(root, &transaction)?;
-        let built = if native {
-            control::download(build_staged(root, &transaction, &release)).await?
-        } else {
-            build_release(root, &release).await?
-        };
+        let prepared = input.stage(root, &transaction, native).await?;
+        let built = prepared.built;
         control::phase(Stage::Preparing)?;
         if !service_stopped {
             let token = (options.token)()?;
@@ -256,7 +274,7 @@ pub(crate) async fn switch_version<P: DocsProbe>(
             control::checkpoint("switch-before-publish")?;
             publish_staged(root, &transaction)?;
         }
-        activate_current(root, &release.version)?;
+        activate_current(root, &version)?;
         #[cfg(feature = "test-support")]
         control::checkpoint("switch-activated")?;
         if is_systemd {
@@ -291,7 +309,8 @@ pub(crate) async fn switch_version<P: DocsProbe>(
         }
         let mut new_state = build_switched_state(
             root,
-            &release,
+            &version,
+            prepared.archive,
             &built,
             state,
             &transaction.transaction_id,
@@ -312,6 +331,9 @@ pub(crate) async fn switch_version<P: DocsProbe>(
                 }
                 _ => crate::deployment::state::OfficialVerification::Unverified,
             });
+        input
+            .verify_custom(&mut new_state, &options.export_base_url, options.token)
+            .await?;
         if native {
             new_state.service.manager = state.service.manager;
         }
@@ -331,7 +353,7 @@ pub(crate) async fn switch_version<P: DocsProbe>(
         .map(|backup| backup.backup_id.clone());
     match result {
         Ok(()) => Ok(SwitchOutcome::Committed {
-            version: release.version.clone(),
+            version: version.clone(),
             backup_id,
         }),
         Err(error) => {
@@ -669,51 +691,66 @@ pub(crate) async fn run_operation(
     }
     check_initialization(&root, &installed)?;
     let inspection = crate::deployment::legality::inspect_backend(&root, &installed)?;
-    let current_version = lkit_repository::parse_deploy_version(&installed.active_version)
-        .map_err(|error| {
-            InstallError::CorruptedState(format!("invalid active version: {error}"))
-        })?;
-    let architecture = architecture_from_state(&installed);
-    let probe_allowed = crate::deployment::legality::probe_enabled(args.no_probe);
-    let (backend_status, _) = crate::deployment::legality::evaluate_with_probe(
-        &inspection,
-        &current_version,
-        architecture,
-        probe_allowed,
-    )
-    .await;
-    if !backend_status.is_official() && !args.accept_custom_backend {
-        return Err(InstallError::UserRefused(format!(
-            "current backend status is `{}` (not verified official mainline); pass `--accept-custom-backend` to replace it during upgrade, or run `lkit repair binary` first",
-            backend_status.label()
-        )));
-    }
-    let choice = match &args.repository {
-        Some(choice) => choice.clone(),
-        None => super::config::resolve_default_choice()?,
-    };
-    let spec = choice.resolve()?;
-    let provider = super::repository::provider_for(spec.kind, &spec.location)?;
-    let release = match TargetVersion::parse(&args.target)? {
-        TargetVersion::Latest => provider
-            .latest(architecture)
-            .await?
-            .ok_or(InstallError::NoStableVersion)?,
-        TargetVersion::Version(version) => provider.release(&version, architecture).await?,
-    };
-    control::resolved_version(&release.version.to_string())?;
-    if release.version.to_string() == installed.active_version {
-        crate::commands::existing::same_version_install(
-            args.accept_service_change,
-            false,
-            &root,
-            &installed,
-            args.repository.as_ref().map(|_| spec),
-            manager,
+    let (input, provider_identity) = if let Some(a) = &record.custom {
+        if inspection.status == crate::deployment::legality::BackendStatus::Drifted
+            && !a.accept_drift
+        {
+            return Err(InstallError::UserRefused(
+                "backend drift requires --accept-drift".into(),
+            ));
+        }
+        (ReleaseInput::custom(record)?, None)
+    } else {
+        let current_version = lkit_repository::parse_deploy_version(&installed.active_version)
+            .map_err(|error| {
+                InstallError::CorruptedState(format!("invalid active version: {error}"))
+            })?;
+        let architecture = architecture_from_state(&installed);
+        let probe_allowed = crate::deployment::legality::probe_enabled(args.no_probe);
+        let (backend_status, _) = crate::deployment::legality::evaluate_with_probe(
+            &inspection,
+            &current_version,
+            architecture,
+            probe_allowed,
         )
-        .await?;
-        return Ok(0);
-    }
+        .await;
+        if !backend_status.is_official() && !args.accept_custom_backend {
+            return Err(InstallError::UserRefused(format!(
+                "current backend status is `{}` (not verified official mainline); pass `--accept-custom-backend` to replace it during upgrade, or run `lkit repair binary` first",
+                backend_status.label()
+            )));
+        }
+        let choice = match &args.repository {
+            Some(choice) => choice.clone(),
+            None => super::config::resolve_default_choice()?,
+        };
+        let spec = choice.resolve()?;
+        let provider = super::repository::provider_for(spec.kind, &spec.location)?;
+        let release = match TargetVersion::parse(&args.target)? {
+            TargetVersion::Latest => provider
+                .latest(architecture)
+                .await?
+                .ok_or(InstallError::NoStableVersion)?,
+            TargetVersion::Version(version) => provider.release(&version, architecture).await?,
+        };
+        control::resolved_version(&release.version.to_string())?;
+        if release.version.to_string() == installed.active_version {
+            crate::commands::existing::same_version_install(
+                args.accept_service_change,
+                false,
+                &root,
+                &installed,
+                args.repository.as_ref().map(|_| spec),
+                manager,
+            )
+            .await?;
+            return Ok(0);
+        }
+        (
+            ReleaseInput::Repository(Box::new(release)),
+            Some((provider.kind(), provider.location().to_owned())),
+        )
+    };
     let health = runtime.health_options()?;
     let data = root.canonical.join("data");
     let options = SwitchOptions {
@@ -731,15 +768,15 @@ pub(crate) async fn run_operation(
         },
         health: &health,
     };
-    match switch_version(
+    match switch_input(
         &root,
         &installed,
-        release,
+        input,
         &SwitchArgs {
             allow_no_backup: args.allow_no_backup,
             accept_custom_backend: args.accept_custom_backend,
-            no_probe: args.no_probe,
-            provider_identity: Some((provider.kind(), provider.location().to_string())),
+            no_probe: record.custom.is_some() || args.no_probe,
+            provider_identity,
         },
         manager,
         &options,

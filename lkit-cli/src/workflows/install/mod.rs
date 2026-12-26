@@ -210,7 +210,25 @@ async fn first_install_impl<P: DocsProbe>(
         };
         health::wait_for_startup(&options).await?;
         health::observe_stable(&options).await?;
-        let state = build_state(root, &release, architecture, &built, &activation);
+        let a = &release.assets.static_archive;
+        let mut state = build_state(
+            root,
+            &release.version,
+            super::state::ArchiveAsset {
+                sha256: a.sha256.clone(),
+                size: a.size,
+            },
+            architecture,
+            &built,
+            &activation,
+        );
+        state.assets.webserver.official_verification = Some(
+            crate::deployment::legality::verification_for_deployed_release(
+                provider,
+                &built.webserver_sha256,
+                built.decompressed_verified,
+            ),
+        );
         if let Some(takeover) = transaction.network_takeover.as_ref() {
             crate::network::takeover::write_pending_state(root, takeover, &state)?;
             super::transaction::mark_phase(root, &transaction, Phase::AwaitingNetworkConfirmation)?;

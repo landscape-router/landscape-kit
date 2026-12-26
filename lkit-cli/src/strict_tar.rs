@@ -96,6 +96,15 @@ pub fn visit(
         if dir && size != 0 || size > 1 << 30 || block[157..257].iter().any(|&b| b != 0) {
             return Err(invalid("invalid tar entry size or link"));
         }
+        let hidden = |field: &[u8]| {
+            field
+                .iter()
+                .position(|&b| b == 0)
+                .is_some_and(|i| field[i..].iter().any(|&b| b != 0))
+        };
+        if hidden(&block[..100]) || header.as_ustar().is_some() && hidden(&block[345..500]) {
+            return Err(invalid("ambiguous tar entry name"));
+        }
         let path = header.path_bytes();
         let name = std::str::from_utf8(&path).map_err(invalid)?;
         let parts = lkit_repository::strict_zip_path_parts(name).map_err(invalid)?;

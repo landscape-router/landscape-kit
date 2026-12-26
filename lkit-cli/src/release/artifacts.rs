@@ -19,6 +19,7 @@ pub(crate) const WEBSERVER_BINARY: &str = "landscape-webserver";
 pub(crate) const STATIC_DIR: &str = "static";
 
 pub(crate) struct BuiltRelease {
+    pub frontend: Option<crate::deployment::state::FrontendState>,
     pub webserver_sha256: String,
     pub webserver_size: u64,
     /// 本次落盘二进制是否已对照仓库元数据完成落盘形态验证（Identity 直接验证、
@@ -58,13 +59,11 @@ pub(crate) async fn build_release(
     std::fs::create_dir_all(&releases_dir).map_err(InstallError::Io)?;
     let final_path = releases_dir.join(version.to_string());
     control::step(Step::CheckingCache);
-    if let Some(built) = reuse_existing_release(&final_path, release)? {
+    if let Some(mut built) = reuse_existing_release(&final_path, release)? {
         control::step(Step::ReusingCache);
         control::step(Step::PreparingFrontend);
-        if crate::frontend::apply_frontend(version, &final_path)
-            .await?
-            .is_none()
-        {
+        built.frontend = crate::frontend::apply_frontend(version, &final_path).await?;
+        if built.frontend.is_none() {
             crate::frontend::ensure_official_static_dir(version, &final_path)?;
         }
         return Ok(built);
@@ -76,9 +75,9 @@ pub(crate) async fn build_release(
     ));
     std::fs::create_dir(&tmp).map_err(InstallError::Io)?;
     let mut tmp_cleanup = StagingDirCleanup::new(tmp.clone());
-    let built = build_release_inner(release, &tmp).await?;
+    let mut built = build_release_inner(release, &tmp).await?;
     control::step(Step::PreparingFrontend);
-    crate::frontend::apply_frontend(version, &tmp).await?;
+    built.frontend = crate::frontend::apply_frontend(version, &tmp).await?;
     std::fs::rename(&tmp, &final_path).map_err(InstallError::Io)?;
     tmp_cleanup.disarm();
     Ok(built)
@@ -194,6 +193,7 @@ pub(crate) fn reuse_existing_release(
         }
     };
     Ok(Some(BuiltRelease {
+        frontend: None,
         webserver_sha256,
         webserver_size,
         decompressed_verified,
@@ -256,6 +256,7 @@ pub(crate) async fn fetch_webserver_asset(
         ));
     }
     Ok(BuiltRelease {
+        frontend: None,
         webserver_sha256,
         webserver_size,
         decompressed_verified: true,

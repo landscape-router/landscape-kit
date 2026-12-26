@@ -1,5 +1,6 @@
 #![allow(dead_code, unused_imports)]
 
+pub(crate) mod input;
 pub(crate) mod install;
 pub(crate) mod migrate;
 #[cfg(test)]

@@ -146,6 +146,51 @@ pub(crate) fn generate_init_config_via_cli(
     Ok(stdout.into_owned())
 }
 
+/// Package output may contain credentials. Neither stream belongs in operation records.
+pub(crate) async fn bounded_config(binary: &Path, args: &[String]) -> Result<String, InstallError> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: u64 = 4 << 20;
+    let fail = || {
+        InstallError::Preflight(
+            "package config failed, timed out, or exceeded output limits".into(),
+        )
+    };
+    let mut child = tokio::process::Command::new(binary)
+        .arg("config")
+        .args(args)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| fail())?;
+    let mut output = child.stdout.take().ok_or_else(fail)?.take(LIMIT + 1);
+    let mut bytes = Vec::new();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        output.read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > LIMIT {
+            return Ok::<_, std::io::Error>(false);
+        }
+        Ok(child.wait().await?.success())
+    })
+    .await;
+    if !matches!(result, Ok(Ok(true))) {
+        if let Some(pid) = child.id() {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        let _ = child.wait().await;
+        return Err(fail());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| fail())?;
+    if text.trim().is_empty() {
+        return Err(fail());
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;

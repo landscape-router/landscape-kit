@@ -70,9 +70,10 @@ pub(crate) async fn reinit_installation<P: DocsProbe>(
     options: &ReinitOptions<'_, P>,
     runtime: &InstallRuntime,
 ) -> Result<ReinitOutcome, InstallError> {
-    let version = pipeline::parse_stable_version(&state.active_version).map_err(|error| {
-        InstallError::CorruptedState(format!("invalid active version: {error}"))
-    })?;
+    let version =
+        lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+            InstallError::CorruptedState(format!("invalid active version: {error}"))
+        })?;
 
     let definition =
         std::fs::read_to_string(root.canonical.join("service/landscape-router.service"))
@@ -418,7 +419,7 @@ fn build_reinit_state(
 }
 
 fn version_from_state(state: &InstallState) -> Result<semver::Version, InstallError> {
-    pipeline::parse_stable_version(&state.active_version)
+    lkit_repository::parse_deploy_version(&state.active_version)
         .map_err(|error| InstallError::CorruptedState(format!("invalid active version: {error}")))
 }
 

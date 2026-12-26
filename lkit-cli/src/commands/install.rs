@@ -81,7 +81,7 @@ async fn run_inline(args: &Install) -> ExitCode {
     super::manage::run_request(&args.request(args.network_plan.clone())).await
 }
 impl Install {
-    fn request(&self, network_plan: Option<NetworkPlan>) -> InstallRequest {
+    pub(crate) fn request(&self, network_plan: Option<NetworkPlan>) -> InstallRequest {
         InstallRequest {
             mode: RequestMode::Install,
             version: self.version.clone(),

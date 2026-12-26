@@ -117,6 +117,7 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
     let frontend_capability =
         layout::territory_run_dir().join(crate::daemon_operations::frontend::FRONTEND_CAPABILITY);
     write_pidfile(&frontend_capability)?;
+    write_pidfile(&layout::territory_run_dir().join(crate::daemon_operations::custom::CAPABILITY))?;
     #[cfg(feature = "test-support")]
     crate::workflows::operation_control::checkpoint("daemon-starting")?;
 

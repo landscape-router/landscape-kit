@@ -1,4 +1,5 @@
 //! Durable, typed operations executed by the daemon without an lkit child.
+pub(crate) mod custom;
 pub(crate) mod frontend;
 mod install;
 mod migrate;
@@ -63,6 +64,7 @@ pub(crate) enum Kind {
     Install,
     Migrate,
     Frontend,
+    Custom,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +157,8 @@ pub(crate) struct Record {
     pub migrate: Option<MigrateRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontend: Option<FrontendOperationRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<custom::CustomRequest>,
     #[serde(default)]
     pub resolved_version: Option<String>,
     #[serde(default)]
@@ -234,7 +238,7 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
     let bytes = std::fs::read(path(id)?).map_err(InstallError::Io)?;
     let record: Record = serde_json::from_slice(&bytes)
         .map_err(|e| error(format!("invalid operation record: {e}")))?;
-    if !(1..=10).contains(&record.schema_version) || record.id != id {
+    if !(1..=11).contains(&record.schema_version) || record.id != id {
         return Err(error("operation identity or schema mismatch"));
     }
     if let Some(id) = &record.transaction_id {
@@ -242,6 +246,13 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
     }
     if matches!(record.kind, Kind::Static | Kind::Binary) && record.schema_version != 2 {
         return Err(error("asset repair requires operation schema v2"));
+    }
+    if record.kind == Kind::Custom {
+        custom::validate(&record)?;
+        return Ok(record);
+    }
+    if record.custom.is_some() {
+        return Err(error("unexpected package payload"));
     }
     if record.kind == Kind::Frontend {
         frontend::validate_record(&record)?;
@@ -394,7 +405,13 @@ fn scan_queue() -> Result<(Vec<Record>, bool), InstallError> {
     let mut has_private_inputs = false;
     for entry in entries {
         let path = entry.map_err(InstallError::Io)?.path();
-        has_private_inputs |= path.extension().is_some_and(|ext| ext == "password");
+        has_private_inputs |= path
+            .extension()
+            .is_some_and(|ext| ext == "password" || ext == "pkg")
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".pkg.tmp"));
         if path.extension().is_some_and(|ext| ext == "json") {
             records.push(read(
                 path.file_stem()
@@ -469,6 +486,7 @@ fn submit_operation(
         reinit: None,
         install: None,
         migrate: None,
+        custom: None,
         frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
@@ -541,6 +559,20 @@ fn claim_kind(network: bool) -> Result<Option<Record>, InstallError> {
 fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bool {
     record.install_root == tx.canonical_install_root
         && match record.kind {
+            Kind::Custom => {
+                tx.target_version == record.resolved_version
+                    && match &record.switch {
+                        Some(s) => {
+                            tx.operation == transaction::Operation::Switch
+                                && tx.schema_version == 8
+                                && tx.from_version.as_ref() == Some(&s.from_version)
+                        }
+                        None => {
+                            tx.operation == transaction::Operation::Install
+                                && tx.schema_version == 12
+                        }
+                    }
+            }
             Kind::Migrate => {
                 tx.operation == transaction::Operation::Migrate
                     && tx.schema_version == 13
@@ -699,7 +731,7 @@ fn cleanup_cancel(
     let root = crate::deployment::root::normalize_install_root(std::path::Path::new(
         &record.install_root,
     ))?;
-    if matches!(record.kind, Kind::Switch | Kind::Install) {
+    if matches!(record.kind, Kind::Switch | Kind::Install | Kind::Custom) {
         crate::workflows::switch::cleanup_preparing(&root, tx)?;
     } else {
         crate::workflows::repair::cleanup_preparing(&root, tx)?;
@@ -711,6 +743,7 @@ fn cleanup_cancel(
 /// Reconcile durable evidence, never replay the workflow after a crash.
 fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<(), InstallError> {
     reinit::remove_input(record)?;
+    frontend::remove_pkg(record)?;
     let exit_code = record.exit_code;
     {
         let _guard = queue_lock()?;
@@ -737,7 +770,10 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
     record.status = match evidence {
         Ok(_) if record.cancel_cleaned => Status::Cancelled,
         Ok(Some(Phase::AwaitingNetworkConfirmation))
-            if matches!(record.kind, Kind::Reinit | Kind::Install | Kind::Restore) =>
+            if matches!(
+                record.kind,
+                Kind::Reinit | Kind::Install | Kind::Custom | Kind::Restore
+            ) =>
         {
             Status::AwaitingConfirmation
         }
@@ -783,7 +819,12 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
             _ if rolled_back => {
                 if matches!(
                     record.kind,
-                    Kind::Binary | Kind::Switch | Kind::Restore | Kind::Reinit | Kind::Migrate
+                    Kind::Binary
+                        | Kind::Custom
+                        | Kind::Switch
+                        | Kind::Restore
+                        | Kind::Reinit
+                        | Kind::Migrate
                 ) {
                     5
                 } else {
@@ -864,7 +905,7 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
         return Ok(false);
     }
     execute_next(|record| {
-        if !matches!(record.kind, Kind::Install | Kind::Migrate) {
+        if !matches!(record.kind, Kind::Install | Kind::Migrate | Kind::Custom) {
             let root = root
                 .as_ref()
                 .ok_or_else(|| error("no Landscape installation"))?;
@@ -882,7 +923,13 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
             .enable_all()
             .build()
             .map_err(InstallError::Io)?;
-        let code = if record.kind == Kind::Migrate {
+        let code = if record.kind == Kind::Custom {
+            if record.switch.is_some() {
+                executor.block_on(crate::workflows::switch::run_operation(runtime, record))?
+            } else {
+                executor.block_on(crate::workflows::install::run_operation(runtime, record))?
+            }
+        } else if record.kind == Kind::Migrate {
             executor.block_on(crate::workflows::migrate::native::run_operation(
                 runtime, record,
             ))?
@@ -940,6 +987,7 @@ fn execute_record(
             record.kind,
             Kind::Static
                 | Kind::Binary
+                | Kind::Custom
                 | Kind::Frontend
                 | Kind::Switch
                 | Kind::Restore
@@ -1014,8 +1062,7 @@ fn validate_uninstall(args: &UninstallRequest) -> Result<(), InstallError> {
     {
         return Err(error("invalid uninstall installation identity"));
     }
-    crate::workflows::install::parse_stable_version(&args.from_version)
-        .map_err(|e| error(e.to_string()))?;
+    lkit_repository::parse_deploy_version(&args.from_version).map_err(|e| error(e.to_string()))?;
     Ok(())
 }
 fn submit_uninstall(root: String, args: UninstallRequest) -> Result<Record, InstallError> {
@@ -1038,6 +1085,7 @@ fn submit_uninstall(root: String, args: UninstallRequest) -> Result<Record, Inst
         reinit: None,
         install: None,
         migrate: None,
+        custom: None,
         frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
@@ -1078,8 +1126,7 @@ fn validate_restore(args: &RestoreRequest) -> Result<(), InstallError> {
         return Err(error("invalid backup ID"));
     }
     for version in [&args.from_version, &args.target_version] {
-        crate::workflows::install::parse_stable_version(version)
-            .map_err(|e| error(e.to_string()))?;
+        lkit_repository::parse_deploy_version(version).map_err(|e| error(e.to_string()))?;
     }
     Ok(())
 }
@@ -1103,6 +1150,7 @@ fn submit_restore(root: String, args: RestoreRequest) -> Result<Record, InstallE
         reinit: None,
         install: None,
         migrate: None,
+        custom: None,
         frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
@@ -1381,6 +1429,7 @@ fn submit_network(
         reinit: None,
         install: None,
         migrate: None,
+        custom: None,
         frontend: None,
         resolved_version: None,
         stage: Stage::Checking,

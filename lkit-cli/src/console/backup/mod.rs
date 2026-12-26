@@ -167,7 +167,7 @@ pub(super) fn verify_backup(path: PathBuf) -> Result<VerifiedBackup, String> {
             .ok_or_else(|| "no Landscape installation".to_string())?;
         crate::workflows::restore::check_architecture(&installed, &prepared.metadata)
             .map_err(|e| e.to_string())?;
-        crate::workflows::install::parse_stable_version(&prepared.metadata.landscape_version)
+        lkit_repository::parse_deploy_version(&prepared.metadata.landscape_version)
             .map_err(|e| e.to_string())?;
         crate::commands::restore::confirmed_backup(&root, &installed, path, &prepared)
             .map_err(|e| e.to_string())

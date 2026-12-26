@@ -48,7 +48,7 @@ lkit package fetch --version <STABLE_SEMVER> [--arch <ARCH>]
 ```text
 lkit custom <PACKAGE_FILE>
             [--install-dir <PATH>]
-            [--admin-user <NAME>] [--password-file <PATH>]
+            [--admin-user <NAME>] [--password-file <PATH>] [--takeover-network]
             [--repository [<BASE_URL>]] [--no-probe]
             [--expect-sha256 <HEX>]
             [--allow-same-version] [--keep-frontend]
@@ -72,7 +72,7 @@ lkit custom rollback
 1. CLI 在本地完成整包严格校验（格式、资源上限、SHA-256、ELF 本机架构匹配、内层 `static.zip` 校验）；
 2. 向用户完整展示即将执行的程序身份：版本、`build_id`/`commit`、架构、整包 SHA-256、后端 SHA-256 与前端来源，并明确告知以 root 身份执行的风险边界（自定义程序可能修改系统状态，自动回滚仅保障受管文件、服务与网络快照）；
 3. 交互模式须显式确认，非交互模式须提供 `--yes`（推荐配合 `--expect-sha256`）；
-4. 调用包内 `config` 子命令时强制执行超时、输出体积上限，并禁止将密码、完整 TOML、API token 或未脱敏 stderr 写入操作记录、日志与 TUI。
+4. 调用包内 `config` 子命令时限制执行时间为 30 秒、标准输出为 4 MiB，并禁止将密码、完整 TOML、API token 或未脱敏 stderr 写入操作记录、日志与 TUI。
 
 ### CLI → daemon 私有输入交接
 

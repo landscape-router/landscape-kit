@@ -94,7 +94,7 @@ pub(crate) fn prepare_restore(
     let (bytes, sha256) = resolve_target_backup(root, args)?;
     let metadata = verify_lkb(&bytes)?;
     check_architecture(state, &metadata)?;
-    let target_version = pipeline::parse_stable_version(&metadata.landscape_version)
+    let target_version = lkit_repository::parse_deploy_version(&metadata.landscape_version)
         .map_err(|error| InstallError::InvalidBackup(format!("invalid backup version: {error}")))?;
     rollback_util::validate_release_target_dir(root, &target_version.to_string())?;
     Ok(PreparedRestore {
@@ -120,10 +120,11 @@ async fn restore_prepared<P: DocsProbe>(
     } = prepared;
     let native = control::active();
     let is_systemd = native || state.service.manager == StateServiceManager::Systemd;
-    let from_version = pipeline::parse_stable_version(&state.active_version).map_err(|error| {
-        InstallError::CorruptedState(format!("invalid active version: {error}"))
-    })?;
-    let target_version = pipeline::parse_stable_version(&metadata.landscape_version)
+    let from_version =
+        lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+            InstallError::CorruptedState(format!("invalid active version: {error}"))
+        })?;
+    let target_version = lkit_repository::parse_deploy_version(&metadata.landscape_version)
         .map_err(|error| InstallError::InvalidBackup(format!("invalid backup version: {error}")))?;
     control::phase(Stage::Preparing)?;
     let mut transaction = TransactionFile::new_restore(root, &from_version, &target_version)?;

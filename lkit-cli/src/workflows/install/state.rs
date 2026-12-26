@@ -134,7 +134,8 @@ pub(crate) fn verify_unit_ownership(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_switched_state(
     root: &InstallRoot,
-    release: &Release,
+    version: &semver::Version,
+    archive: ArchiveAsset,
     built: &BuiltRelease,
     previous: &InstallState,
     transaction_id: &str,
@@ -155,7 +156,7 @@ pub(crate) fn build_switched_state(
         layout_version: STATE_LAYOUT_VERSION,
         install_root: root.install_root.display().to_string(),
         canonical_install_root: root.canonical.display().to_string(),
-        active_version: release.version.to_string(),
+        active_version: version.to_string(),
         assets: Assets {
             webserver: WebserverAsset {
                 architecture: match architecture {
@@ -170,12 +171,9 @@ pub(crate) fn build_switched_state(
                 build_id: None,
                 commit: None,
             },
-            static_archive: ArchiveAsset {
-                sha256: release.assets.static_archive.sha256.clone(),
-                size: release.assets.static_archive.size,
-            },
+            static_archive: archive,
         },
-        frontend: None,
+        frontend: built.frontend.clone(),
         initialization: InitializationState {
             status: previous.initialization.status,
             lock_present,
@@ -198,7 +196,8 @@ pub(crate) fn architecture_from_state(state: &InstallState) -> Architecture {
 
 pub(super) fn build_state(
     root: &InstallRoot,
-    release: &Release,
+    version: &semver::Version,
+    archive: ArchiveAsset,
     architecture: Architecture,
     built: &BuiltRelease,
     activation: &UnitActivation,
@@ -214,7 +213,7 @@ pub(super) fn build_state(
         layout_version: STATE_LAYOUT_VERSION,
         install_root: root.install_root.display().to_string(),
         canonical_install_root: root.canonical.display().to_string(),
-        active_version: release.version.to_string(),
+        active_version: version.to_string(),
         assets: Assets {
             webserver: WebserverAsset {
                 architecture,
@@ -224,12 +223,9 @@ pub(super) fn build_state(
                 build_id: None,
                 commit: None,
             },
-            static_archive: ArchiveAsset {
-                sha256: release.assets.static_archive.sha256.clone(),
-                size: release.assets.static_archive.size,
-            },
+            static_archive: archive,
         },
-        frontend: None,
+        frontend: built.frontend.clone(),
         initialization: activation.initialization.clone(),
         service: activation.service.clone(),
         last_transaction_id: None,

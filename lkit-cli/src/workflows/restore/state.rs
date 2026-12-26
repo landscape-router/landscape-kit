@@ -40,9 +40,10 @@ pub(super) async fn create_protection_backup<P: DocsProbe>(
         StateArchitecture::Riscv64 => "riscv64",
         StateArchitecture::Loongarch64 => "loongarch64",
     };
-    let version = pipeline::parse_stable_version(&state.active_version).map_err(|error| {
-        InstallError::CorruptedState(format!("invalid active version: {error}"))
-    })?;
+    let version =
+        lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+            InstallError::CorruptedState(format!("invalid active version: {error}"))
+        })?;
     let webserver = root
         .canonical
         .join("releases")

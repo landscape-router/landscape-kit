@@ -69,9 +69,10 @@ pub(crate) async fn uninstall_installation<P: DocsProbe>(
     validate_args(args)?;
     let native = control::active();
     let is_systemd = native || state.service.manager == StateServiceManager::Systemd;
-    let version = pipeline::parse_stable_version(&state.active_version).map_err(|error| {
-        InstallError::CorruptedState(format!("invalid active version: {error}"))
-    })?;
+    let version =
+        lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+            InstallError::CorruptedState(format!("invalid active version: {error}"))
+        })?;
     let masked_host_network = host_network_services_masked(manager);
 
     // 确认先于事务创建:拒绝或缺少 `--yes` 时不创建事务、不写任何文件。
@@ -274,9 +275,10 @@ async fn create_protection_backup<P: DocsProbe>(
         StateArchitecture::Riscv64 => "riscv64",
         StateArchitecture::Loongarch64 => "loongarch64",
     };
-    let version = pipeline::parse_stable_version(&state.active_version).map_err(|error| {
-        InstallError::CorruptedState(format!("invalid active version: {error}"))
-    })?;
+    let version =
+        lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+            InstallError::CorruptedState(format!("invalid active version: {error}"))
+        })?;
     let webserver = root
         .canonical
         .join("releases")

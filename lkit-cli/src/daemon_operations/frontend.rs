@@ -124,7 +124,7 @@ pub(super) fn pkg_path(id: &str) -> Result<PathBuf, InstallError> {
 }
 
 pub(super) fn remove_pkg(record: &Record) -> Result<(), InstallError> {
-    if record.kind != Kind::Frontend {
+    if !matches!(record.kind, Kind::Frontend | Kind::Custom) {
         return Ok(());
     }
     match std::fs::remove_file(pkg_path(&record.id)?) {
@@ -138,14 +138,17 @@ pub(super) fn remove_pkg(record: &Record) -> Result<(), InstallError> {
 
 /// 在不持有 `queue.lock` 的情况下把本地前端包独占复制到私有队列目录，计算
 /// 最终落盘字节的 SHA-256 与大小，返回临时路径与校验身份。
-fn stage_archive_unlocked(source: &Path) -> Result<(PathBuf, String, u64), InstallError> {
+pub(super) fn stage_archive_unlocked(
+    source: &Path,
+    limit: u64,
+) -> Result<(PathBuf, String, u64, std::fs::File), InstallError> {
     let dir = directory();
     std::fs::create_dir_all(&dir).map_err(InstallError::Io)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
         .map_err(InstallError::Io)?;
     let mut input = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(source)
         .map_err(InstallError::Io)?;
     let meta = input.metadata().map_err(InstallError::Io)?;
@@ -155,15 +158,16 @@ fn stage_archive_unlocked(source: &Path) -> Result<(PathBuf, String, u64), Insta
             source.display()
         )));
     }
-    if meta.len() == 0 || meta.len() > MAX_STAGED_FRONTEND_ARCHIVE_BYTES {
+    if meta.len() == 0 || meta.len() > limit {
         return Err(InstallError::ParameterUsage(format!(
-            "frontend archive size {} exceeds limit {}",
+            "archive size {} exceeds limit {}",
             meta.len(),
-            MAX_STAGED_FRONTEND_ARCHIVE_BYTES
+            limit
         )));
     }
 
     let tmp = dir.join(format!(".staging-{}.pkg.tmp", uuid::Uuid::now_v7()));
+    let guard = queue_lock()?;
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -171,6 +175,8 @@ fn stage_archive_unlocked(source: &Path) -> Result<(PathBuf, String, u64), Insta
         .open(&tmp)
         .map_err(InstallError::Io)?;
 
+    output.lock()?;
+    drop(guard);
     let result = (|| -> Result<(String, u64), InstallError> {
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
@@ -181,9 +187,9 @@ fn stage_archive_unlocked(source: &Path) -> Result<(PathBuf, String, u64), Insta
                 break;
             }
             total = total.saturating_add(n as u64);
-            if total > MAX_STAGED_FRONTEND_ARCHIVE_BYTES {
+            if total > limit {
                 return Err(InstallError::ParameterUsage(format!(
-                    "frontend archive exceeds maximum staged size {MAX_STAGED_FRONTEND_ARCHIVE_BYTES}"
+                    "archive exceeds maximum staged size {limit}"
                 )));
             }
             hasher.update(&buf[..n]);
@@ -194,7 +200,7 @@ fn stage_archive_unlocked(source: &Path) -> Result<(PathBuf, String, u64), Insta
     })();
 
     match result {
-        Ok((sha, size)) => Ok((tmp, sha, size)),
+        Ok((sha, size)) => Ok((tmp, sha, size, output)),
         Err(err) => {
             let _ = std::fs::remove_file(&tmp);
             Err(err)
@@ -202,7 +208,7 @@ fn stage_archive_unlocked(source: &Path) -> Result<(PathBuf, String, u64), Insta
     }
 }
 
-fn check_queue_pkg_quota(additional_bytes: u64) -> Result<(), InstallError> {
+pub(super) fn check_queue_pkg_quota(additional_bytes: u64) -> Result<(), InstallError> {
     let mut used: u64 = 0;
     for entry in std::fs::read_dir(directory()).map_err(InstallError::Io)? {
         let path = entry.map_err(InstallError::Io)?.path();
@@ -297,7 +303,8 @@ pub(crate) fn submit_local_archive(
     state_identity: String,
     source_zip: &Path,
 ) -> Result<Record, InstallError> {
-    let (staged_tmp, archive_sha256, archive_size) = stage_archive_unlocked(source_zip)?;
+    let (staged_tmp, archive_sha256, archive_size, _lease) =
+        stage_archive_unlocked(source_zip, MAX_STAGED_FRONTEND_ARCHIVE_BYTES)?;
     let args = FrontendOperationRequest {
         version,
         state_identity,
@@ -346,6 +353,7 @@ fn build_record(root: String, args: FrontendOperationRequest) -> Record {
         reinit: None,
         install: None,
         migrate: None,
+        custom: None,
         frontend: Some(args),
         resolved_version: None,
         stage: Stage::Checking,

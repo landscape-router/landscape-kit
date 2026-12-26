@@ -10,8 +10,7 @@ pub(crate) struct ReinitRequest {
     pub allow_no_backup: bool,
 }
 fn validate_common(args: &ReinitRequest) -> Result<(), InstallError> {
-    crate::workflows::install::parse_stable_version(&args.from_version)
-        .map_err(|e| error(e.to_string()))?;
+    lkit_repository::parse_deploy_version(&args.from_version).map_err(|e| error(e.to_string()))?;
     if args.state_identity.len() != 64
         || !args.state_identity.bytes().all(|c| c.is_ascii_hexdigit())
     {
@@ -53,7 +52,7 @@ pub(super) fn input_path(id: &str) -> Result<PathBuf, InstallError> {
     Ok(directory().join(format!("{id}.password")))
 }
 pub(super) fn remove_input(record: &Record) -> Result<(), InstallError> {
-    if !matches!(record.kind, Kind::Reinit | Kind::Install) {
+    if !matches!(record.kind, Kind::Reinit | Kind::Install | Kind::Custom) {
         return Ok(());
     }
     match std::fs::remove_file(input_path(&record.id)?) {
@@ -105,6 +104,7 @@ pub(super) fn submit(
         reinit: Some(args),
         install: None,
         migrate: None,
+        custom: None,
         frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
@@ -141,6 +141,21 @@ pub(super) fn cleanup_orphan_inputs() -> Result<(), InstallError> {
     let _guard = queue_lock()?;
     for entry in std::fs::read_dir(directory()).map_err(InstallError::Io)? {
         let file = entry.map_err(InstallError::Io)?.path();
+        if file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".staging-") && n.ends_with(".pkg.tmp"))
+        {
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&file)
+                && f.try_lock().is_ok()
+            {
+                std::fs::remove_file(&file)?;
+            }
+            continue;
+        }
         let ext = file.extension().and_then(|ext| ext.to_str());
         if !matches!(ext, Some("password" | "pkg")) {
             continue;
