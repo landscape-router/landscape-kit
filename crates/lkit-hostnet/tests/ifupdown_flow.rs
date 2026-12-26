@@ -5,6 +5,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod support;
+use support::fake_ifup;
+
 use lkit_hostnet::FileSources;
 use lkit_hostnet::{
     EditOutcome, EditPlan, FileSet, HostNetError, HostNetworkAdapter, Manifest, ToolPaths,
@@ -16,19 +19,6 @@ fn temp_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn fake_ifup(root: &Path, exit_code: i32) -> PathBuf {
-    let tool = root.join("fake-ifup");
-    std::fs::write(
-        &tool,
-        format!(
-            "#!/bin/sh\n[ \"$#\" -eq 3 ] || exit 64\n[ \"$1\" = \"--no-act\" ] || exit 64\ncase \"$2\" in --interfaces=*) ;; *) exit 64;; esac\n[ \"$3\" = \"--all\" ] || exit 64\nexit {exit_code}\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-    tool
 }
 
 struct Rootfs {
@@ -163,10 +153,13 @@ fn validation_failure_then_restore_leaves_original_content() {
         ifup: Some(fake_ifup(&fs.dir, 2)),
     };
     let validation = adapter.validate(&file_set, &tools).unwrap();
-    assert!(matches!(
+    assert_eq!(
         validation,
-        Validation::Failed { exit: Some(2), .. }
-    ));
+        Validation::Failed {
+            exit: Some(2),
+            stderr: String::new()
+        }
+    );
 
     adapter.restore(&manifest).unwrap();
     assert_eq!(std::fs::read(&fs.interfaces).unwrap(), fs.original_main);
@@ -285,7 +278,10 @@ fn transactional_entry_restores_after_validation_failure() {
             &tools,
         )
         .unwrap_err();
-    assert!(matches!(error, HostNetError::ValidationFailed { .. }));
+    assert!(
+        matches!(error, HostNetError::ValidationFailed { exit: Some(2), .. }),
+        "unexpected validation error: {error:?}"
+    );
     assert_eq!(std::fs::read(&fs.interfaces).unwrap(), fs.original_main);
     assert_eq!(std::fs::read(&fs.fragment).unwrap(), fs.original_fragment);
 }
