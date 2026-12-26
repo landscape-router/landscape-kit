@@ -10,7 +10,10 @@ mod repo;
 mod transactions;
 pub(crate) mod world;
 
-pub(crate) use self::checkpoints::{print_operation_diagnostics, wait_for_checkpoint};
+pub(crate) use self::checkpoints::{
+    OPERATION_COMPLETION_TIMEOUT, operation_is_terminal, print_operation_diagnostics,
+    wait_for_checkpoint,
+};
 pub(crate) use self::harness::{InstallHarness, write_valid_state_at};
 pub(crate) use self::ports::TestPorts;
 pub(crate) use self::pty::{Pty, attach_pty};

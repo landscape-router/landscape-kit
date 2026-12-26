@@ -1,6 +1,17 @@
 use super::InstallHarness;
 use std::time::{Duration, Instant};
 
+// Includes hashing the debug binary, downloading it, compressing the protection
+// backup and checking service health. Gate and crash recovery deadlines are separate.
+pub(crate) const OPERATION_COMPLETION_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(crate) fn operation_is_terminal(record: &serde_json::Value) -> bool {
+    matches!(
+        record["status"].as_str(),
+        Some("succeeded" | "failed" | "cancelled" | "interrupted")
+    )
+}
+
 pub(crate) fn print_operation_diagnostics(h: &InstallHarness) {
     // Read evidence directly: a stuck CLI must not block timeout diagnostics.
     // TestWorld exports bounded, redacted logs during panic cleanup.
@@ -28,10 +39,7 @@ pub(crate) fn print_operation_diagnostics(h: &InstallHarness) {
 
 #[track_caller]
 pub(crate) fn wait_for_checkpoint(h: &InstallHarness, name: &str, operation_kind: &str) {
-    // Late checkpoints include queueing, hashing the debug binary, downloading,
-    // compressing its protection backup, and health checks. The gate's own
-    // timeout starts only after the reached marker is written.
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + OPERATION_COMPLETION_TIMEOUT;
     loop {
         if h.run_dir()
             .join(format!("test-repair-{name}.reached"))
@@ -51,10 +59,7 @@ pub(crate) fn wait_for_checkpoint(h: &InstallHarness, name: &str, operation_kind
                 && let Ok(bytes) = std::fs::read(&path)
                 && let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes)
                 && record["kind"] == operation_kind
-                && matches!(
-                    record["status"].as_str(),
-                    Some("succeeded" | "failed" | "cancelled" | "interrupted")
-                )
+                && operation_is_terminal(&record)
             {
                 print_operation_diagnostics(h);
                 panic!(
