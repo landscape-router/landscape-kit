@@ -336,6 +336,30 @@ esac
         DaemonGuard { child }
     }
 
+    /// Wait for the new daemon to inspect the terminal receipts before checking for replay.
+    #[track_caller]
+    pub(crate) fn restart_with_terminal_queue(&self, runtime: &Path) -> DaemonGuard {
+        let marker = self.run_dir().join("test-repair-terminal-queue.reached");
+        if marker.try_exists().unwrap() {
+            std::fs::remove_file(&marker).unwrap();
+        }
+        let mut daemon = self.spawn_daemon_at_checkpoint(runtime, "terminal-queue");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(status) = daemon.child.try_wait().unwrap() {
+                panic!("daemon exited while checking the terminal queue: {status}");
+            }
+            if marker.is_file() {
+                return daemon;
+            }
+            if std::time::Instant::now() >= deadline {
+                super::print_operation_diagnostics(self);
+                panic!("restarted daemon did not observe a terminal queue");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     pub(crate) fn run(&self) -> Output {
         self.command()
             .args([
@@ -440,7 +464,7 @@ esac
     }
 }
 
-/// 测试期间运行的 lkit 常驻 daemon:drop 时以 SIGTERM 请求退出并回收进程。
+/// 正常结束时以 SIGTERM 请求退出。断言失败时立即终止，保留失败现场。
 pub(crate) struct DaemonGuard {
     child: std::process::Child,
 }
@@ -458,8 +482,13 @@ impl DaemonGuard {
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
-            unsafe {
-                libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+            if std::thread::panicking() {
+                // A paused operation cannot shut down gracefully until its gate expires.
+                let _ = self.child.kill();
+            } else {
+                unsafe {
+                    libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+                }
             }
             let _ = self.child.wait();
         }

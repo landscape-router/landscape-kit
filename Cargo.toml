@@ -60,6 +60,23 @@ uuid = "1"
 zip = { version = "2", default-features = false }
 zstd = "0.13"
 
+# Share test dependencies between the CLI, fixture runners and release checks.
+# Keep the workspace in debug mode. Repeated backup and integrity checks spend
+# most of their CPU time in these small dependencies.
+[profile.ci]
+inherits = "dev"
+debug = 0
+incremental = false
+
+[profile.ci.package.miniz_oxide]
+opt-level = 3
+
+[profile.ci.package.crc32fast]
+opt-level = 3
+
+[profile.ci.package."sha2@0.11"]
+opt-level = 3
+
 [profile.dist]
 inherits = "release"
 opt-level = "z"

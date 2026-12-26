@@ -15,11 +15,6 @@ concurrency:
   group: fixture-e2e-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
-  CARGO_INCREMENTAL: '0'
-
 jobs:
   build:
     name: Build fixture e2e binaries
@@ -32,13 +27,13 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: cli-test-nodebug
+          shared-key: cli-test-ci
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Compile fixture e2e test and helper binaries
         run: |
           set -euo pipefail
           mkdir -p ci-artifacts
-          cargo test --locked -p lkit-cli --features test-support \
+          cargo test --locked --profile ci -p lkit-cli --features test-support \
             --test install_fixture_e2e --no-run --message-format=json-render-diagnostics \
             > ci-artifacts/cargo-build.json
           test_binary=$(jq -r \
@@ -47,7 +42,7 @@ jobs:
             | tail -n 1)
           test -n "$test_binary"
           test_binary_rel="deps/$(basename "$test_binary")"
-          test -f "target/debug/$test_binary_rel"
+          test -f "target/ci/$test_binary_rel"
           printf '%s\n' "$test_binary_rel" > ci-artifacts/test-binary-path
       - name: Check that the shards cover every compiled fixture test
         id: inventory
@@ -56,14 +51,18 @@ jobs:
         run: |
           python3 scripts/ci/run-test-selection.py --list-only --fixture-matrix "$SELECTED" \
             --report ci-artifacts/fixture-inventory.json -- \
-            "target/debug/$(cat ci-artifacts/test-binary-path)"
+            "target/ci/$(cat ci-artifacts/test-binary-path)"
           echo "shards=$(jq -c .matrix ci-artifacts/fixture-inventory.json)" >> "$GITHUB_OUTPUT"
       - name: Package compiled fixture e2e binaries
         run: |
           set -eu
           test_binary=$(cat ci-artifacts/test-binary-path)
+          # This is the asset installed, backed up and checked by every scenario.
+          # Keep the CLI and the test binary intact for failure backtraces.
+          strip --strip-unneeded target/ci/lkit-landscape-fixture
+          stat --format='Fixture webserver: %s bytes' target/ci/lkit-landscape-fixture
           tar --zstd -cf ci-artifacts/fixture-e2e-binaries.tar.zst \
-            -C target/debug \
+            -C target/ci \
             "$test_binary" \
             lkit lkit-landscape-fixture lkit-test-systemctl lkit-test-init
       - name: Upload compiled fixture e2e binaries
@@ -94,15 +93,17 @@ jobs:
           path: ci-artifacts
       - name: Restore compiled fixture e2e binaries
         run: |
-          mkdir -p target/debug
-          tar --zstd -xf ci-artifacts/fixture-e2e-binaries.tar.zst -C target/debug
+          mkdir -p target/ci
+          tar --zstd -xf ci-artifacts/fixture-e2e-binaries.tar.zst -C target/ci
       - name: Run ${{ matrix.domain }} fixture e2e tests
         env:
           LKIT_E2E: "1"
+          # Every scenario takes the same process-wide E2E_LOCK.
+          RUST_TEST_THREADS: "1"
           LKIT_TEST_WORLD_DIR: ${{ runner.temp }}/fixture-worlds
           LKIT_TEST_ARTIFACT_DIR: ${{ runner.temp }}/fixture-diagnostics
         run: |
-          test_binary=$(find target/debug/deps -maxdepth 1 -type f -name 'install_fixture_e2e-*' -perm -111 | sort | tail -n 1)
+          test_binary=$(find target/ci/deps -maxdepth 1 -type f -name 'install_fixture_e2e-*' -perm -111 | sort | tail -n 1)
           test -n "$test_binary"
           python3 scripts/ci/run-test-selection.py \
             --fixture-domain '${{ matrix.domain }}' \
@@ -111,8 +112,8 @@ jobs:
       - name: Collect remaining fixture worlds
         if: always()
         run: |
-          if [[ -x target/debug/lkit-test-systemctl && -d "${{ runner.temp }}/fixture-worlds" ]]; then
-            target/debug/lkit-test-systemctl --collect-diagnostics \
+          if [[ -x target/ci/lkit-test-systemctl && -d "${{ runner.temp }}/fixture-worlds" ]]; then
+            target/ci/lkit-test-systemctl --collect-diagnostics \
               "${{ runner.temp }}/fixture-worlds" "${{ runner.temp }}/fixture-diagnostics"
           fi
       - name: Upload fixture diagnostics

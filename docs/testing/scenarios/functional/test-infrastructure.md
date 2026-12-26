@@ -15,9 +15,9 @@
 
 - 测试层：临时目录单元、CI fixture
 - 状态：`部分覆盖`
-- 证据：[脱敏与边界测试](../../../../lkit-cli/src/fixture_diagnostics_tests.rs)、[panic 与清理场景](../../../../lkit-cli/tests/install_fixture_e2e/fault_matrix.rs)、[fixture CI](../../../../.github/workflows/test-fixture-e2e.yml)
+- 证据：[脱敏与边界测试](../../../../lkit-cli/src/fixture_diagnostics_tests.rs)、[panic 与清理场景](../../../../lkit-cli/tests/install_fixture_e2e/fault_matrix.rs)、[等待失败时回收暂停的 daemon](../../../../lkit-cli/tests/install_fixture_e2e/daemon.rs)、[fixture CI](../../../../.github/workflows/test-fixture-e2e.yml)
 - 缺口：runner 强制终止时无法保证完成归档；收尾扫描是尽力执行。
-- 说明：验证敏感字段不导出、日志敏感行替换、不跟随符号链接、损坏／超大文件处理以及 panic 后归档与目录清理。
+- 说明：验证敏感字段不导出、日志敏感行替换、不跟随符号链接、损坏／超大文件处理以及 panic 后归档与目录清理。操作进入非预期终态时立即报告并回收暂停中的测试进程。
 
 ## TST-03
 

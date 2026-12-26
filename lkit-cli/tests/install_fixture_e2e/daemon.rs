@@ -424,3 +424,46 @@ fn daemon_handles_stop_after_pid_publication_before_startup_finishes() {
     assert!(!h.run_dir().join("lkit.pid").exists());
     assert!(!h.run_dir().join("operations-v3.pid").exists());
 }
+
+#[test]
+fn unexpected_terminal_status_reaps_a_paused_daemon_without_waiting_for_the_gate() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("daemon-failed-wait", "healthy", 30_000);
+    let operations = h.run_dir().join("operations");
+    std::fs::create_dir_all(&operations).unwrap();
+    let gate = h.run_dir().join("test-repair-daemon-starting.gate");
+    std::fs::write(&gate, b"pause").unwrap();
+    let daemon = h.spawn_daemon_at_checkpoint(&h.daemon_runtime(), "daemon-starting");
+    let pid = daemon.id();
+    wait_for(
+        || {
+            h.run_dir()
+                .join("test-repair-daemon-starting.reached")
+                .is_file()
+        },
+        "daemon did not pause at startup",
+    );
+
+    // A failed operation cannot become successful. Neither the status wait
+    // nor unwinding through DaemonGuard should consume the remaining budget.
+    let id = uuid::Uuid::now_v7();
+    let failed = serde_json::json!({"id": id.to_string(), "status": "failed", "stage": "finished"});
+    super::support::write_json(&operations.join(format!("{id}.json")), &failed);
+    let started = Instant::now();
+    let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _daemon = daemon;
+        h.wait_for_status(&failed, "succeeded", Duration::from_secs(30));
+    }))
+    .expect_err("an unexpected terminal status must fail the test");
+    let message = error.downcast_ref::<String>().unwrap();
+    assert!(
+        message.contains("ended early") && message.contains(&id.to_string()),
+        "{message}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(gate.is_file());
+    assert!(!process_alive(pid), "paused daemon was not reaped");
+}

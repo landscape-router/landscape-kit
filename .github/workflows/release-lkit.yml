@@ -20,10 +20,6 @@ jobs:
     name: Verify release source
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
     outputs:
       version: ${{ steps.version.outputs.version }}
 
@@ -56,17 +52,17 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: cli-test-nodebug
+          shared-key: cli-test-ci
           save-if: false
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Build workspace
-        run: cargo build --locked
+        run: cargo build --locked --profile ci
 
       - name: Run Rust tests (fixture E2E runs in parallel shards)
-        run: cargo test --locked --features test-support
+        run: cargo test --locked --profile ci --features test-support
 
       - name: Check installer scripts
         run: |

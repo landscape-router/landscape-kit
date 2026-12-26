@@ -303,7 +303,7 @@ fn disconnected_update_download_can_be_cancelled_and_observed_after_restart() {
             .output()
             .unwrap(),
     );
-    wait_until(|| records(&h)[0]["status"] == "cancelled");
+    h.wait_for_status(&operation, "cancelled", std::time::Duration::from_secs(45));
     let result = records(&h).pop().unwrap();
     assert_eq!(result["exit_code"], 130);
     assert_eq!(result["cancel_cleaned"], true);
@@ -311,8 +311,7 @@ fn disconnected_update_download_can_be_cancelled_and_observed_after_restart() {
     let requests = next.request_paths();
     gate.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(daemon);
-    let _daemon = h.spawn_daemon(&runtime);
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    let _daemon = h.restart_with_terminal_queue(&runtime);
     assert_eq!(records(&h), vec![result]);
     assert_eq!(next.request_paths(), requests);
 }
@@ -351,7 +350,11 @@ fn update_operations_recover_after_frontend_and_daemon_exit() {
         std::fs::remove_file(gate).unwrap();
         let _daemon = h.spawn_daemon(&runtime);
         let committed = point == "before-result";
-        wait_until(|| records(&h)[0]["status"] == if committed { "succeeded" } else { "failed" });
+        h.wait_for_status(
+            &operation,
+            if committed { "succeeded" } else { "failed" },
+            std::time::Duration::from_secs(45),
+        );
         let result = records(&h).pop().unwrap();
         assert_eq!(result["transaction_id"], operation["transaction_id"]);
         assert_eq!(result["exit_code"], if committed { 0 } else { 5 });

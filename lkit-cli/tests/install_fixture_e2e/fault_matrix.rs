@@ -89,8 +89,7 @@ fn install_and_switch_boundary_errors_restore_the_original_state() {
             );
         }
         daemon.crash();
-        let _daemon = h.spawn_daemon(&runtime);
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        let _daemon = h.restart_with_terminal_queue(&runtime);
         let after = h.command().args(["operation", "list"]).output().unwrap();
         assert_success(&after);
         let after: Vec<serde_json::Value> = serde_json::from_slice(&after.stdout).unwrap();

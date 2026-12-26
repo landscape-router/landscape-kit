@@ -3,6 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(50);
+
 struct Observer(std::process::Child);
 impl Drop for Observer {
     fn drop(&mut self) {
@@ -70,7 +72,7 @@ fn confirm_command(h: &InstallHarness, runtime: &Path) -> std::process::Command 
     command
 }
 fn wait(mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(50);
+    let deadline = Instant::now() + RESTORE_TIMEOUT;
     while !condition() {
         assert!(Instant::now() < deadline, "restore timed out");
         std::thread::sleep(Duration::from_millis(50));
@@ -97,7 +99,8 @@ fn native_restore_commits_without_repository_downloads() {
             .output()
             .unwrap(),
     );
-    assert_eq!(record(&h)["status"], "awaiting_confirmation");
+    let pending = record(&h);
+    assert_eq!(pending["status"], "awaiting_confirmation");
     let tx = transaction(&h);
     assert_eq!(tx["schema_version"], 14);
     assert_eq!(tx["phase"], "awaiting_network_confirmation");
@@ -127,7 +130,7 @@ fn native_restore_commits_without_repository_downloads() {
     assert_eq!(std::fs::read(h.state_path()).unwrap(), old_state);
 
     assert_success(&confirm_command(&h, &runtime).output().unwrap());
-    wait(|| record(&h)["status"] == "succeeded");
+    h.wait_for_status(&pending, "succeeded", RESTORE_TIMEOUT);
     assert_eq!(transaction(&h)["phase"], "committed");
     let installed: serde_json::Value =
         serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
@@ -208,7 +211,7 @@ fn native_restore_recovers_after_activation_and_pending_result_loss() {
         } else {
             "failed"
         };
-        wait(|| record(&h)["status"] == expected);
+        h.wait_for_status(&active, expected, RESTORE_TIMEOUT);
         let result = record(&h);
         assert_eq!(result["transaction_id"], active["transaction_id"]);
         if point == "restore-activated" {
@@ -227,7 +230,7 @@ fn native_restore_recovers_after_activation_and_pending_result_loss() {
                 deadline
             );
             assert_success(&confirm_command(&h, &runtime).output().unwrap());
-            wait(|| record(&h)["status"] == "succeeded");
+            h.wait_for_status(&active, "succeeded", RESTORE_TIMEOUT);
             assert_eq!(record(&h)["exit_code"], 0);
         }
     }
@@ -252,7 +255,8 @@ fn unconfirmed_restore_timeout_restores_original_data_and_committed_state() {
             .output()
             .unwrap(),
     );
-    assert_eq!(record(&h)["status"], "awaiting_confirmation");
+    let pending = record(&h);
+    assert_eq!(pending["status"], "awaiting_confirmation");
     assert!(!h.install_root.join("data/original-marker").exists());
     let mut tx = transaction(&h);
     tx["restore_confirmation"]["confirmation_deadline"] = "2000-01-01T00:00:00Z".into();
@@ -260,7 +264,7 @@ fn unconfirmed_restore_timeout_restores_original_data_and_committed_state() {
     let temporary = path.with_extension("expired.tmp");
     write_json(&temporary, &tx);
     std::fs::rename(temporary, path).unwrap();
-    wait(|| record(&h)["status"] == "failed");
+    h.wait_for_status(&pending, "failed", RESTORE_TIMEOUT);
     assert_eq!(record(&h)["exit_code"], 5);
     assert_eq!(transaction(&h)["phase"], "rolled_back");
     assert_eq!(
@@ -314,7 +318,7 @@ fn accepted_restore_confirmation_finishes_after_daemon_crash() {
         tx["restore_confirmation"]["confirmation_deadline"] = "2000-01-01T00:00:00Z".into();
         write_json(&transaction_path(&h), &tx);
         let _daemon = h.spawn_daemon(&runtime);
-        wait(|| record(&h)["status"] == "succeeded");
+        h.wait_for_status(&before, "succeeded", RESTORE_TIMEOUT);
         assert_eq!(record(&h)["transaction_id"], before["transaction_id"]);
         assert_eq!(record(&h)["exit_code"], 0);
         assert_eq!(transaction(&h)["phase"], "committed");

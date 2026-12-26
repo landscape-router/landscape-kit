@@ -210,8 +210,7 @@ fn repairs_assets_directly_in_daemon_and_keeps_terminal_results_across_restart()
         }
         let requests = h.repository.request_paths();
         drop(daemon);
-        let _daemon = h.spawn_daemon(&runtime);
-        std::thread::sleep(Duration::from_secs(3));
+        let _daemon = h.restart_with_terminal_queue(&runtime);
         assert_eq!(records(&h), vec![operation]);
         assert_eq!(
             h.repository.request_paths(),
@@ -292,8 +291,7 @@ fn disconnected_asset_downloads_can_be_cancelled_or_recovered_without_replay() {
             let requests = server.request_paths();
             gate.0.store(true, Ordering::SeqCst);
             drop(daemon);
-            let _daemon = h.spawn_daemon(&runtime);
-            std::thread::sleep(Duration::from_secs(3));
+            let _daemon = h.restart_with_terminal_queue(&runtime);
             assert_eq!(records(&h)[0], result);
             assert_eq!(server.request_paths(), requests);
         }
@@ -521,7 +519,7 @@ fn static_crash_windows_restore_pages_archive_and_state_together() {
             std::fs::remove_file(gate).unwrap();
             let requests = h.repository.request_paths();
             let daemon = h.spawn_daemon(&runtime);
-            wait_until(|| records(&h)[0]["status"] == "failed");
+            h.wait_for_status(&operation, "failed", Duration::from_secs(40));
             let result = records(&h).pop().unwrap();
             assert_eq!(result["exit_code"], 1);
             assert_eq!(transaction(&h, &result)["phase"], "rolled_back");
@@ -534,8 +532,7 @@ fn static_crash_windows_restore_pages_archive_and_state_together() {
                 "static repair must not restart service"
             );
             drop(daemon);
-            let _daemon = h.spawn_daemon(&runtime);
-            std::thread::sleep(Duration::from_secs(3));
+            let _daemon = h.restart_with_terminal_queue(&runtime);
             assert_eq!(records(&h), vec![result]);
             assert_eq!(h.repository.request_paths(), requests);
         }
@@ -570,13 +567,12 @@ fn committed_repairs_recover_missing_results_without_replaying_side_effects() {
         daemon.crash();
         std::fs::remove_file(gate).unwrap();
         let daemon = h.spawn_daemon(&runtime);
-        wait_until(|| records(&h)[0]["status"] == "succeeded");
+        h.wait_for_status(&operation, "succeeded", Duration::from_secs(40));
         let result = records(&h).pop().unwrap();
         assert_eq!(result["exit_code"], 0);
         assert_eq!(result["transaction_id"], operation["transaction_id"]);
         drop(daemon);
-        let _daemon = h.spawn_daemon(&runtime);
-        std::thread::sleep(Duration::from_secs(3));
+        let _daemon = h.restart_with_terminal_queue(&runtime);
         assert_eq!(records(&h), vec![result]);
         assert_eq!(std::fs::read(&asset).unwrap(), original);
         assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
@@ -644,7 +640,7 @@ fn failed_static_rollback_blocks_mutations_and_resumes_after_filesystem_repair()
     let destination = asset.parent().unwrap();
     std::fs::write(destination, b"filesystem obstruction").unwrap();
     let mut daemon = h.spawn_daemon(&runtime);
-    wait_until(|| operation_by_id(&h, id)["status"] == "recovering");
+    h.wait_for_status(&operation, "recovering", Duration::from_secs(40));
     assert_eq!(transaction(&h, &operation)["phase"], "rolling_back");
     let preimage = h
         .transactions_dir()
@@ -659,7 +655,7 @@ fn failed_static_rollback_blocks_mutations_and_resumes_after_filesystem_repair()
         b"filesystem obstruction"
     );
     std::fs::remove_file(destination).unwrap();
-    wait_until(|| operation_by_id(&h, id)["status"] == "failed");
+    h.wait_for_status(&operation, "failed", Duration::from_secs(40));
     assert_eq!(transaction(&h, &operation)["phase"], "rolled_back");
     assert_eq!(std::fs::read(asset).unwrap(), b"tampered asset");
     assert_eq!(std::fs::read(archive).unwrap(), old_archive);
@@ -711,7 +707,7 @@ fn failed_cancellation_cleanup_survives_restart_and_resumes_without_download() {
                 .output()
                 .unwrap(),
         );
-        wait_until(|| operation_by_id(&h, id)["status"] == "recovering");
+        h.wait_for_status(&operation, "recovering", Duration::from_secs(40));
         assert_eq!(operation_by_id(&h, id)["cancel_cleaned"], false);
         assert_eq!(transaction(&h, &operation)["phase"], "preparing");
         drop(frontend);
@@ -724,7 +720,7 @@ fn failed_cancellation_cleanup_survives_restart_and_resumes_without_download() {
         std::fs::remove_file(&dir).unwrap();
         std::fs::rename(saved, &dir).unwrap();
         drop(lock);
-        wait_until(|| operation_by_id(&h, id)["status"] == "cancelled");
+        h.wait_for_status(&operation, "cancelled", Duration::from_secs(40));
         let result = operation_by_id(&h, id);
         assert_eq!(result["cancel_cleaned"], true);
         assert_eq!(result["exit_code"], 130);
