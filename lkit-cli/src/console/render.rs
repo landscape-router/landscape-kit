@@ -43,6 +43,13 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
         }
         return;
     }
+    if matches!(
+        app.snapshot,
+        Snapshot::Trial(_) | Snapshot::Switching { .. }
+    ) {
+        super::frontend::render_deployment(frame, app);
+        return;
+    }
     if app.takeover_pending() {
         render_pending_takeover(frame, app);
         return;
@@ -443,6 +450,7 @@ fn overview_landscape_lines(app: &ConsoleApp) -> Vec<Line<'static>> {
                 root = app.install.install_dir
             )),
         ],
+        Snapshot::Trial(_) | Snapshot::Switching { .. } => vec![],
         Snapshot::AwaitingNetworkConfirmation { .. } => vec![Line::styled(
             crate::tr!(crate::keys::CONSOLE_TAKEOVER_PENDING_TITLE),
             Style::default().fg(Color::Yellow),

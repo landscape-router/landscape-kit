@@ -411,10 +411,8 @@ fn queued_switch(f: &Fixture, target: &str) -> Record {
     )
     .unwrap()
 }
-#[test]
-fn trial_rollback_failure_persists_exit_six_without_ending_recovery() {
-    let f = Fixture::new();
-    let mut r = queued_switch(&f, "2.0.0");
+fn trial_record(f: &Fixture) -> (Record, transaction::TransactionFile) {
+    let mut r = queued_switch(f, "2.0.0");
     let root = normalize_install_root(&f.dir.join("landscape")).unwrap();
     let mut tx = transaction::TransactionFile::new_switch(
         &root,
@@ -443,6 +441,50 @@ fn trial_rollback_failure_persists_exit_six_without_ending_recovery() {
         trial: Some(60),
     });
     save(&r).unwrap();
+    (r, tx)
+}
+
+#[test]
+fn old_cli_confirmation_finishes_publication_before_the_daemon_receipt() {
+    use crate::workflows::switch;
+    let f = Fixture::new();
+    let (mut record, mut tx) = trial_record(&f);
+    let root = normalize_install_root(&f.dir.join("landscape")).unwrap();
+    tx.phase = transaction::Phase::AwaitingTrialConfirmation;
+    tx.backup = Some(transaction::BackupRef {
+        backup_id: "saved".into(),
+        path: "backups/saved.lkb".into(),
+        sha256: "d".repeat(64),
+    });
+    let target = root.canonical.join("releases/2.0.0");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("cache"), "old").unwrap();
+    let workspace = transaction::workspace::prepare(&root, &tx).unwrap();
+    let source = crate::backup::rollback::ensure_transaction_dir(&tx.transaction_id)
+        .unwrap()
+        .join("target/releases/2.0.0");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("landscape-webserver"), "candidate").unwrap();
+    switch::publish_staged(&root, &tx).unwrap();
+    crate::backup::rollback::restore_current(&root, "releases/2.0.0").unwrap();
+    assert!(workspace.join("switch-previous/cache").exists());
+    assert!(target.join(".lkit-switch-candidate").exists());
+    tx.phase = transaction::Phase::Committed;
+    f.write_tx(&tx);
+    reconcile(&mut record, None).unwrap();
+    assert_eq!(record.status, Status::Succeeded, "{:?}", record.message);
+    assert!(!workspace.join("switch-previous").exists());
+    assert!(!target.join(".lkit-switch-candidate").exists());
+    assert_eq!(
+        std::fs::read(target.join("landscape-webserver")).unwrap(),
+        b"candidate"
+    );
+}
+
+#[test]
+fn trial_rollback_failure_persists_exit_six_without_ending_recovery() {
+    let f = Fixture::new();
+    let (r, tx) = trial_record(&f);
     record_trial_rollback_failure(&tx).unwrap();
     let failed = read(&r.id).unwrap();
     assert_eq!(failed.status, Status::Recovering);

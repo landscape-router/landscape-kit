@@ -16,6 +16,9 @@ use crate::daemon_operations::Stage;
 use crate::deployment::layout;
 use crate::deployment::transaction::Protocol;
 
+mod publication;
+pub(crate) use publication::{publish_staged, rollback_staged};
+
 /// 版本切换参数。
 #[derive(Default)]
 pub(crate) struct SwitchArgs {
@@ -31,6 +34,7 @@ pub(crate) struct SwitchArgs {
 
 #[derive(Debug)]
 pub(crate) enum SwitchOutcome {
+    AwaitingTrialConfirmation,
     Committed {
         version: semver::Version,
         backup_id: Option<String>,
@@ -193,6 +197,7 @@ pub(crate) async fn switch_input<P: DocsProbe>(
     }
     super::transaction::begin(root, &transaction)?;
     let mut activated = false;
+    let mut finalizing = false;
 
     let result: Result<(), InstallError> = async {
         super::transaction::workspace::prepare(root, &transaction)?;
@@ -394,9 +399,16 @@ pub(crate) async fn switch_input<P: DocsProbe>(
         super::state::write_state(root, &new_state)?;
         #[cfg(feature = "test-support")]
         control::checkpoint("switch-state-written")?;
-        super::transaction::mark_phase(root, &transaction, Phase::Committed)?;
-        super::trial::cleanup(root, &transaction);
-        Ok(())
+        if native {
+            // Once the decision is durable the saved directory can be discarded.
+            // If persisting it fails, let recovery read the last durable phase.
+            finalizing = true;
+            super::transaction::mark_phase(root, &transaction, Phase::Finalizing)?;
+            #[cfg(feature = "test-support")]
+            control::checkpoint("switch-finalizing")?;
+            cleanup_publication(root, &transaction)?;
+        }
+        super::transaction::mark_phase(root, &transaction, Phase::Committed)
     }
     .await;
 
@@ -405,15 +417,19 @@ pub(crate) async fn switch_input<P: DocsProbe>(
         .as_ref()
         .map(|backup| backup.backup_id.clone());
     match result {
+        Ok(()) if trial.is_some() => Ok(SwitchOutcome::AwaitingTrialConfirmation),
         Ok(()) => Ok(SwitchOutcome::Committed {
             version: version.clone(),
             backup_id,
         }),
         Err(error) => {
+            if finalizing {
+                return Err(error);
+            }
             if is_systemd && activated {
                 control::phase(Stage::RollingBack)?;
-                if transaction.backup.is_some() {
-                    match super::rollback::rollback_switch(
+                let result = if transaction.backup.is_some() {
+                    super::rollback::rollback_switch(
                         root,
                         &transaction,
                         state,
@@ -421,27 +437,8 @@ pub(crate) async fn switch_input<P: DocsProbe>(
                         options.health,
                     )
                     .await
-                    {
-                        Ok(()) => Ok(SwitchOutcome::RolledBack {
-                            version: from_version,
-                            backup_id,
-                        }),
-                        Err(rollback_error) => {
-                            eprintln!(
-                                "install: {}",
-                                crate::tr!(
-                                    crate::keys::SWITCH_ROLLBACK_FAILED,
-                                    rollback_error = rollback_error
-                                )
-                            );
-                            Ok(SwitchOutcome::RollbackFailed {
-                                version: from_version,
-                                reason: error.to_string(),
-                            })
-                        }
-                    }
                 } else {
-                    match super::rollback::rollback_no_backup(
+                    super::rollback::rollback_no_backup(
                         root,
                         &transaction,
                         state,
@@ -449,24 +446,24 @@ pub(crate) async fn switch_input<P: DocsProbe>(
                         options.health,
                     )
                     .await
-                    {
-                        Ok(()) => Ok(SwitchOutcome::RolledBack {
+                };
+                match result {
+                    Ok(()) => Ok(SwitchOutcome::RolledBack {
+                        version: from_version,
+                        backup_id,
+                    }),
+                    Err(rollback_error) => {
+                        eprintln!(
+                            "install: {}",
+                            crate::tr!(
+                                crate::keys::SWITCH_ROLLBACK_FAILED,
+                                rollback_error = rollback_error
+                            )
+                        );
+                        Ok(SwitchOutcome::RollbackFailed {
                             version: from_version,
-                            backup_id,
-                        }),
-                        Err(rollback_error) => {
-                            eprintln!(
-                                "install: {}",
-                                crate::tr!(
-                                    crate::keys::SWITCH_ROLLBACK_FAILED,
-                                    rollback_error = rollback_error
-                                )
-                            );
-                            Ok(SwitchOutcome::RollbackFailed {
-                                version: from_version,
-                                reason: error.to_string(),
-                            })
-                        }
+                            reason: error.to_string(),
+                        })
                     }
                 }
             } else {
@@ -551,10 +548,15 @@ pub(crate) async fn build_staged(
             let version = release.version.to_string();
             let existing = releases.join(&version);
             if super::artifacts::reuse_existing_release(&existing, release)?.is_some() {
-                super::rollback::copy_tree_into(
-                    &existing,
-                    &staged.canonical.join("releases").join(version),
-                )?;
+                let copy = staged.canonical.join("releases").join(version);
+                super::rollback::copy_tree_into(&existing, &copy)?;
+                // A cache can predate daemon cleanup. Never carry another
+                // transaction's marker into a new publication or edit the cache.
+                match std::fs::remove_file(copy.join(publication::CANDIDATE_MARKER)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         Err(InstallError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -562,37 +564,15 @@ pub(crate) async fn build_staged(
     }
     super::artifacts::build_release_with_policy(&staged, release, official).await
 }
-fn publish_staged(
+
+pub(crate) fn cleanup_publication(
     root: &InstallRoot,
     tx: &super::transaction::TransactionFile,
 ) -> Result<(), InstallError> {
-    let target = tx
-        .target_release
-        .as_ref()
-        .ok_or_else(|| InstallError::CorruptedTransaction("missing switch target".into()))?;
-    let source = layout::territory_transactions_dir()
-        .join(&tx.transaction_id)
-        .join("target")
-        .join(target);
-    // Publish on the installation filesystem, even when territory is a different mount.
-    let staging = root
-        .canonical
-        .join("releases")
-        .join(format!(".switch-{}.tmp", tx.transaction_id));
-    super::rollback::copy_tree_into(&source, &staging)?;
-    super::repair_snapshot::sync_tree(&staging)?;
-    let destination = root.canonical.join(target);
-    if destination.exists() {
-        let previous = root
-            .canonical
-            .join("releases")
-            .join(format!(".switch-{}.previous", tx.transaction_id));
-        std::fs::rename(&destination, previous).map_err(InstallError::Io)?;
+    if tx.from_version == tx.target_version {
+        return super::trial::cleanup_original(root, tx);
     }
-    std::fs::rename(&staging, &destination).map_err(InstallError::Io)?;
-    std::fs::File::open(destination.parent().unwrap())
-        .and_then(|dir| dir.sync_all())
-        .map_err(InstallError::Io)
+    publication::cleanup_publication(root, tx)
 }
 /// Strict cleanup: no live release is changed before activation, including caches.
 pub(crate) fn cleanup_preparing(
@@ -608,6 +588,27 @@ pub(crate) fn cleanup_preparing(
     }
     super::transaction::mark_phase(root, tx, Phase::Failed)
 }
+fn switch_state_matches(
+    root: &InstallRoot,
+    tx: &super::transaction::TransactionFile,
+    manager: StateServiceManager,
+) -> Result<bool, InstallError> {
+    let Some(state) = super::state::read_state()? else {
+        return Ok(false);
+    };
+    if state.last_transaction_id.as_ref() != Some(&tx.transaction_id) {
+        return Ok(false);
+    }
+    if tx.target_version.as_ref() != Some(&state.active_version) || state.service.manager != manager
+    {
+        return Err(InstallError::CorruptedState(
+            "switch commit identity mismatch".into(),
+        ));
+    }
+    super::state::validate_activation(root, &state)?;
+    Ok(true)
+}
+
 pub(crate) async fn recover_native<P: DocsProbe>(
     root: &InstallRoot,
     tx: &super::transaction::TransactionFile,
@@ -634,7 +635,19 @@ pub(crate) async fn recover_native<P: DocsProbe>(
             write_restored_enablement(root, tx)?;
             cleanup_preparing(root, tx)
         }
-        Phase::Finalizing if tx.schema_version == 15 => super::trial::finalize(root, tx),
+        Phase::Finalizing => {
+            if switch_state_matches(root, tx, manager.kind())? {
+                cleanup_publication(root, tx)?;
+                super::transaction::mark_phase(root, tx, Phase::Committed)
+            } else if tx.uses(Protocol::ProtectedSwitch) {
+                // Trial confirmation persists the decision before the new state.
+                super::trial::finalize(root, tx)
+            } else {
+                Err(InstallError::CorruptedState(
+                    "missing switch state during finalization".into(),
+                ))
+            }
+        }
         Phase::AwaitingTrialConfirmation
         | Phase::Activating
         | Phase::Verifying
@@ -1020,7 +1033,7 @@ pub(crate) async fn run_operation(
     )
     .await?
     {
-        SwitchOutcome::Committed { .. } => Ok(0),
+        SwitchOutcome::Committed { .. } | SwitchOutcome::AwaitingTrialConfirmation => Ok(0),
         SwitchOutcome::RolledBack { .. } => Ok(5),
         SwitchOutcome::RollbackFailed { .. } => Ok(6),
     }

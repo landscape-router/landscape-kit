@@ -165,27 +165,19 @@ pub(crate) struct ServiceState {
 }
 
 pub(crate) fn load_state(root: &InstallRoot) -> Result<Option<InstallState>, InstallError> {
-    let path = layout::territory_state_path();
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(InstallError::Io(std::io::Error::new(
-                error.kind(),
-                format!("failed to read {}: {error}", path.display()),
-            )));
-        }
-    };
-    let state: InstallState = serde_json::from_slice(&bytes).map_err(|error| {
-        InstallError::CorruptedState(format!(
-            "{} is not a valid install state: {error}",
-            path.display()
-        ))
-    })?;
-    validate_state(&state)?;
-    validate_canonical_root(&state, &root.canonical)?;
-    check_current(&root.canonical, &state.active_version)?;
-    Ok(Some(state))
+    let state = read_state()?;
+    if let Some(installed) = &state {
+        validate_activation(root, installed)?;
+    }
+    Ok(state)
+}
+
+pub(crate) fn validate_activation(
+    root: &InstallRoot,
+    state: &InstallState,
+) -> Result<(), InstallError> {
+    validate_canonical_root(state, &root.canonical)?;
+    check_current(&root.canonical, &state.active_version)
 }
 
 /// 只读 lkit 地盘的状态文件并校验,不做 canonical/current 检查
@@ -452,7 +444,7 @@ fn is_sha256(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::deployment::layout;
 
@@ -493,7 +485,7 @@ mod tests {
         }
     }
 
-    fn valid_state(root: &InstallRoot) -> InstallState {
+    pub(crate) fn valid_state(root: &InstallRoot) -> InstallState {
         InstallState {
             schema_version: STATE_SCHEMA_VERSION,
             layout_version: STATE_LAYOUT_VERSION,

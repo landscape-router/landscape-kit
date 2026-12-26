@@ -264,6 +264,7 @@ fn daemon_switch_recovers_activation_and_commit_crashes_with_or_without_backup()
         "switch-before-publish",
         "switch-activated",
         "switch-state-written",
+        "switch-finalizing",
         "before-result",
     ] {
         for no_backup in [false, true] {
@@ -292,10 +293,12 @@ fn daemon_switch_recovers_activation_and_commit_crashes_with_or_without_backup()
                     .status
                     .success()
             );
-            let committed = point == "before-result";
+            let committed = matches!(point, "switch-finalizing" | "before-result");
             assert_eq!(
                 transaction(&h, &operation)["phase"],
-                if committed {
+                if point == "switch-finalizing" {
+                    "finalizing"
+                } else if committed {
                     "committed"
                 } else if point == "switch-stopped" {
                     "stopping"
@@ -328,6 +331,12 @@ fn daemon_switch_recovers_activation_and_commit_crashes_with_or_without_backup()
             );
             assert_eq!(result["transaction_id"], operation["transaction_id"]);
             if committed {
+                assert_eq!(transaction(&h, &result)["phase"], "committed");
+                assert!(
+                    !h.install_root
+                        .join("current/.lkit-switch-candidate")
+                        .exists()
+                );
                 assert_eq!(snapshot_state(&h), target_state);
                 assert_eq!(
                     service_mutations(&h),

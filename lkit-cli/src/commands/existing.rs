@@ -225,6 +225,12 @@ async fn run_installed_inner(
                 }
                 Ok(ExitCode::SUCCESS)
             }
+            Ok(pipeline::SwitchOutcome::AwaitingTrialConfirmation) => {
+                println!(
+                    "Trial awaiting confirmation. Run lkit custom confirm or lkit custom rollback."
+                );
+                Ok(ExitCode::SUCCESS)
+            }
             Ok(pipeline::SwitchOutcome::RolledBack { version, backup_id }) => {
                 let backup = backup_id.map_or_else(String::new, |id| {
                     crate::tr!(crate::keys::EXISTING_ROLLED_BACK_USING_BACKUP, id = id)

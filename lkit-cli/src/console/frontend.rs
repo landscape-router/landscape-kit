@@ -123,7 +123,11 @@ impl Panel {
         }
         self.loaded = true;
         let result = (|| -> Result<(), InstallError> {
-            self.deployed = state::read_state()?.and_then(|s| s.frontend);
+            self.deployed = match crate::workflows::status::Deployment::load()? {
+                crate::workflows::status::Deployment::Installed(installed) => installed.frontend,
+                crate::workflows::status::Deployment::Trial(trial) => trial.candidate.frontend,
+                _ => None,
+            };
             self.fingerprint = config::frontend_section_fingerprint()?;
             self.section = config::load_frontend()?.unwrap_or_default();
             Ok(())
@@ -336,10 +340,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
     let focused = app.focus == Focus::Panel;
     let active = p.section.active.as_deref().unwrap_or("official");
     let deployed = p.deployed.as_ref();
-    let matches = deployed.is_some_and(|f| {
-        f.source_id.as_deref() == Some(active)
-            || f.origin == state::FrontendOrigin::Official && active == "official"
-    });
+    let matches = deployed.is_some_and(|f| p.section.matches_deployed(f));
     let mut lines = vec![
         Line::raw(format!(
             "{}  {}",
@@ -468,4 +469,95 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
     }
     frame.render_widget(paragraph, inside);
     frame.render_widget(Paragraph::new(hint), footer);
+}
+
+pub(super) fn render_deployment(frame: &mut Frame<'_>, app: &ConsoleApp) {
+    use super::network_wizard::Snapshot;
+    let mut lines = vec![Line::raw("")];
+    let title = match &app.snapshot {
+        Snapshot::Trial(trial) => {
+            for (title, state) in [
+                (tr("Committed", "正式版本"), &trial.committed),
+                (tr("Trial", "试跑版本"), &trial.candidate),
+            ] {
+                lines.push(Line::raw(format!(
+                    "{title}  {}   SHA-256 {}",
+                    state.active_version,
+                    short(Some(&state.assets.webserver.sha256)),
+                )));
+                lines.push(Line::raw(format!(
+                    "  {}  {}",
+                    tr("Frontend", "前端"),
+                    label(state.frontend.as_ref())
+                )));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(format!(
+                "{}  {}",
+                tr("Deadline", "确认截止时间"),
+                trial.deadline.to_rfc3339()
+            )));
+            if trial.window_open() {
+                lines.push(Line::raw(if trial.service_verified {
+                    tr(
+                        "Without confirmation the original build will be restored.",
+                        "到期未确认将自动恢复原版本。",
+                    )
+                } else {
+                    tr(
+                        "Cannot verify the running trial. Refresh or roll back.",
+                        "无法核实试跑服务，请刷新或回滚。",
+                    )
+                }));
+                lines.push(Line::raw(""));
+                for (i, choice) in [
+                    Some(tr("Decide later", "稍后决定")),
+                    trial
+                        .service_verified
+                        .then(|| tr("Keep trial build", "保留试跑版本")),
+                    Some(tr("Roll back now", "立即回滚")),
+                ]
+                .into_iter()
+                .flatten()
+                .enumerate()
+                {
+                    lines.push(if app.takeover_choice == i {
+                        Line::styled(format!("> {choice}"), Style::default().fg(Color::Yellow))
+                    } else {
+                        Line::raw(format!("  {choice}"))
+                    });
+                }
+                lines.push(Line::raw(tr(
+                    "↑/↓ Select   Enter Apply",
+                    "↑/↓ 选择   Enter 执行",
+                )));
+            } else {
+                lines.push(Line::raw(tr(
+                    "Trial expired or host restarted. Waiting for rollback.",
+                    "试跑已到期或主机已重启，等待回滚。",
+                )));
+            }
+            tr("Custom build trial", "自定义版本试跑")
+        }
+        Snapshot::Switching {
+            from,
+            target,
+            phase,
+        } => {
+            lines.push(Line::raw(format!("{from} → {target}  ({})", phase.key())));
+            lines.push(Line::raw(tr(
+                "Wait for the daemon to finish before making changes.",
+                "请等后台完成切换或恢复，再进行其他变更。",
+            )));
+            tr("Switch in progress", "版本切换中")
+        }
+        _ => return,
+    };
+    lines.push(Line::raw(tr("F5 Refresh   Esc Exit", "F5 刷新   Esc 退出")));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(title))
+            .wrap(Wrap { trim: false }),
+        frame.area(),
+    );
 }

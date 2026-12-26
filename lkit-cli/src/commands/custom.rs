@@ -23,13 +23,15 @@ enum Action {
     Confirm,
     Rollback,
 }
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Default, clap::Args)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub struct Custom {
     #[arg(value_name = "PACKAGE_FILE")]
     file: Option<PathBuf>,
     #[command(subcommand)]
     action: Option<Action>,
+    #[arg(skip)]
+    expected_trial: Option<String>,
     #[arg(long, conflicts_with = "allow_no_backup")]
     allow_same_version: bool,
     #[arg(long,value_parser=crate::workflows::trial::duration,conflicts_with="allow_no_backup")]
@@ -59,6 +61,19 @@ pub struct Custom {
     #[arg(long)]
     yes: bool,
 }
+impl Custom {
+    pub(crate) fn trial_decision(id: &str, confirm: bool) -> Self {
+        Self {
+            action: Some(if confirm {
+                Action::Confirm
+            } else {
+                Action::Rollback
+            }),
+            expected_trial: Some(id.into()),
+            ..Self::default()
+        }
+    }
+}
 pub async fn run(args: Custom) -> ExitCode {
     match submit(args).await {
         Ok(code) => ExitCode::from(code),
@@ -75,7 +90,11 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
         ));
     }
     if let Some(action) = a.action {
-        return crate::workflows::trial::decide(matches!(action, Action::Confirm)).await;
+        return crate::workflows::trial::decide(
+            matches!(action, Action::Confirm),
+            a.expected_trial.as_deref(),
+        )
+        .await;
     }
     let file = a
         .file

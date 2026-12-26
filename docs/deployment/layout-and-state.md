@@ -390,6 +390,10 @@ lkit 区分两类版本约束：
 - `service.manager: systemd` 但 `registered`、`enabled`、`definition_path` 或 `definition_sha256` 的组合不符合 systemd 状态规则;
 - 其他服务字段与 manager 类型或初始化字段与 status 的组合矛盾。
 
+试跑期间 `install-state.json` 保留正式版本，`current` 可指向试跑版本。只读查询按
+[试跑事务](transactions-and-recovery.md#自定义版本替换与试跑)核对候选身份，
+分别展示两份状态。同版本换包也须核对程序摘要。常规写操作仍需严格匹配正式状态。
+
 状态文件可解析但后端文件缺失或实际摘要不一致时,属于"受管资产漂移",不是状态 Schema
 损坏,应按 `lkit repair binary` 规则处理。`current` 仍位于安装根目录且仅与
 `active_version` 不一致时属于"激活状态漂移",应阻断并结合事务记录诊断,不得自行选择

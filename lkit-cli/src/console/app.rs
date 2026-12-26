@@ -110,7 +110,10 @@ impl ConsoleApp {
     pub(super) fn install_available(&self) -> bool {
         !matches!(
             self.snapshot,
-            Snapshot::Installed { .. } | Snapshot::AwaitingNetworkConfirmation { .. }
+            Snapshot::Installed { .. }
+                | Snapshot::AwaitingNetworkConfirmation { .. }
+                | Snapshot::Trial(_)
+                | Snapshot::Switching { .. }
         )
     }
 
@@ -166,7 +169,12 @@ impl ConsoleApp {
     }
 
     pub(super) fn update(&mut self) {
-        if self.takeover_pending() {
+        if self.takeover_pending()
+            || matches!(
+                self.snapshot,
+                Snapshot::Trial(_) | Snapshot::Switching { .. }
+            )
+        {
             return;
         }
         if self.menu() == Menu::Frontend && !matches!(self.snapshot, Snapshot::RootRequired) {

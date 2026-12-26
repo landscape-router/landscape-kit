@@ -42,8 +42,8 @@
 
 - 测试层：单元、workflow、e2e fixture
 - 状态：`部分覆盖`
-- 证据：[双轨版本契约](../../../deployment/layout-and-state.md#双轨版本契约)、[`lkit custom`](../../../commands/custom.md#已安装分支受控切换与同版本验证)、`stages_prerelease_offline_and_preserves_live_pages_only_by_policy`、`approval_digest_and_private_staging_are_bound_to_request`
-- 说明：支持从 stable 升级到 prerelease（如 `0.29.2 -> 0.30.0-dev.42`）及再升回更高 stable；部署后 `backup`、`restore`、`update`、`reconcile`、`repair`、`uninstall` 均可正常加载与执行；低于当前版本直接返回参数错误 `2`。
+- 证据：[双轨版本契约](../../../deployment/layout-and-state.md#双轨版本契约)、[`lkit custom`](../../../commands/custom.md#已安装分支受控切换与同版本验证)、`stages_prerelease_offline_and_preserves_live_pages_only_by_policy`、`approval_digest_and_private_staging_are_bound_to_request`、`cross_version_no_backup_rollback_restores_missing_target`（lkit-cli/src/backup/rollback.rs）
+- 说明：支持从 stable 升级到 prerelease（如 `0.29.2 -> 0.30.0-dev.42`）及再升回更高 stable；部署后 `backup`、`restore`、`update`、`reconcile`、`repair`、`uninstall` 均可正常加载与执行；低于当前版本直接返回参数错误 `2`。无备份切换失败时恢复原 `current` 和服务状态，原本缺失的目标目录恢复为缺失。
 
 ## CUS-06
 
@@ -79,8 +79,8 @@
 
 - 测试层：单元、workflow
 - 状态：`部分覆盖`
-- 证据：[后端合法性与官方对照](../../../deployment/backend-legality.md#部署来源与官方信任根分离)、`trust_root_separation_rejects_third_party_repositories`
-- 说明：自定义第三方 GitHub / HTTP 仓库提供的资产提交后记为 `custom (unverified)` 而非 `official`；默认官方 GitHub 与受信官方镜像（含有效 `sha256_decompressed`）校验一致时提交为 `official`；HTTP 缓存复用缺少解压摘要时不得直接复用并授信。
+- 证据：[后端合法性与官方对照](../../../deployment/backend-legality.md#部署来源与官方信任根分离)、`trust_root_separation_rejects_third_party_repositories`、`staged_zstd_without_disk_digest_downloads_instead_of_copying_cache`、`matching_digest_does_not_bypass_webserver_architecture_check`（lkit-cli/src/release/artifacts.rs）
+- 说明：自定义第三方 GitHub / HTTP 仓库提供的资产提交后记为 `custom (unverified)`；默认官方 GitHub 与受信官方镜像的合法性由仓库来源与通过验证的构建共同确定。缓存须核对落盘摘要与 ELF 架构。HTTP Zstd 缺少解压摘要时重新下载并校验，原目标目录在激活前保持原样。
 
 ## CUS-10
 
@@ -122,8 +122,8 @@
 
 **`--trial` 试跑确认窗口、`custom confirm` 与超时/重启自动回滚**
 
-- 测试层：workflow、daemon、e2e fixture
+- 测试层：workflow、控制台、daemon、e2e fixture
 - 状态：`部分覆盖`
-- 证据：[试跑确认窗口](../../../commands/custom.md#试跑确认窗口--trial)、`trial_rollback_failure_persists_exit_six_without_ending_recovery`、`trial_startup_guard_checks_boot_expiry_and_rollback_permit`、`trial_deadline_is_exclusive_and_boot_bound`（lkit-cli/src/workflows/trial.rs）、`parses_trial_decisions_and_rejects_unprotected_swaps`（lkit-cli/src/commands/custom.rs）
+- 证据：[试跑确认窗口](../../../commands/custom.md#试跑确认窗口--trial)、`old_cli_confirmation_finishes_publication_before_the_daemon_receipt`、`trial_rollback_failure_persists_exit_six_without_ending_recovery`、`trial_startup_guard_checks_boot_expiry_and_rollback_permit`、`trial_deadline_is_exclusive_and_boot_bound`（lkit-cli/src/workflows/trial.rs）、`parses_trial_decisions_and_rejects_unprotected_swaps`（lkit-cli/src/commands/custom.rs）、`trial_is_read_only_and_distinguishes_builds_even_for_the_same_version`（lkit-cli/src/workflows/status.rs）、`trial_screen_shows_both_builds_and_requires_an_explicit_unexpired_choice`（lkit-cli/src/console/tests/app.rs）、`cross_version_trial_restores_the_target_cache_on_rollback_retry`（lkit-cli/src/backup/rollback.rs）、`prepublication_and_interrupted_renames_restore_the_cache`、`committed_publication_removes_only_the_saved_cache_and_is_retryable`、`legacy_rollback_restores_only_when_publication_can_be_proven`、`rollback_preserves_a_foreign_directory_and_the_saved_cache`（lkit-cli/src/workflows/switch/publication.rs）
 - 缺口：真实服务与守护进程的中断、重启和健康检查场景由集成测试验证。
-- 说明：携带 `--trial` 启动验证通过后进入 `awaiting_trial_confirmation`；执行 `lkit custom confirm` 正式提交；超时、确认前重启或 `lkit custom rollback` 由 daemon 自动回滚至上一个稳定版本与保护 `.lkb`。
+- 说明：携带 `--trial` 且启动验证通过后进入 `awaiting_trial_confirmation`。状态查询和控制台用摘要区分同版本的正式与候选构建。控制台默认稍后决定，确认和回滚绑定当次试跑。`lkit custom confirm` 提交候选并清理保存的目标缓存。超时、确认前重启或 `lkit custom rollback` 由 daemon 恢复上一个稳定版本、保护 `.lkb` 与目标版本目录原状；目录移动中断或服务重启失败后可重试。

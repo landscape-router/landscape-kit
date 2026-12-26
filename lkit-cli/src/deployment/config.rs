@@ -97,6 +97,32 @@ pub(crate) struct FrontendSection {
     pub sources: Vec<FrontendSource>,
 }
 
+impl FrontendSection {
+    /// Compare the recorded deployment with the active selection, without resolving
+    /// a moving remote tag. Reusing an alias alone does not establish a match.
+    pub(crate) fn matches_deployed(&self, deployed: &super::state::FrontendState) -> bool {
+        use super::state::FrontendOrigin;
+        let active = self.active.as_deref().unwrap_or(FRONTEND_OFFICIAL);
+        if active == FRONTEND_OFFICIAL {
+            return deployed.origin == FrontendOrigin::Official;
+        }
+        self.sources
+            .iter()
+            .find(|source| source.id == active)
+            .is_some_and(|source| {
+                let origin = match source.kind {
+                    RepositorySourceKind::Github => FrontendOrigin::Github,
+                    RepositorySourceKind::Http => FrontendOrigin::Http,
+                };
+                deployed.origin == origin
+                    && deployed.source_id.as_deref() == Some(active)
+                    && deployed.location.as_ref() == Some(&source.location)
+                    && (source.tag.is_none() || source.tag == deployed.resolved_tag)
+                    && (source.pin_sha256.is_none() || source.pin_sha256 == deployed.asset_sha256)
+            })
+    }
+}
+
 /// 界面偏好 section,目前只用于语言预设。与仓库来源不同,这里的值是宽容读取:
 /// 缺失、损坏或不受支持都不阻断命令。
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -1986,6 +2012,24 @@ token = "old-token"
             Some("landscape-vista.zip")
         );
         assert_eq!(loaded.sources[0].pin_sha256.as_deref(), Some(pin.as_str()));
+
+        let mut pages = crate::deployment::state::FrontendState {
+            origin: crate::deployment::state::FrontendOrigin::Github,
+            source_id: loaded.active.clone(),
+            location: Some(loaded.sources[0].location.clone()),
+            resolved_tag: loaded.sources[0].tag.clone(),
+            asset_sha256: Some(pin.clone()),
+            tree_sha256: None,
+            name: None,
+            version: None,
+            applied_at: None,
+        };
+        assert!(loaded.matches_deployed(&pages));
+        pages.asset_sha256 = Some("b".repeat(64));
+        assert!(!loaded.matches_deployed(&pages));
+        pages.asset_sha256 = Some(pin);
+        pages.location = Some("other/repository".into());
+        assert!(!loaded.matches_deployed(&pages));
 
         // tag 与 prerelease 互斥
         std::fs::write(

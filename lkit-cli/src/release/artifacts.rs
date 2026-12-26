@@ -495,6 +495,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_release_with_an_old_marker_can_be_rolled_back_and_retried() {
+        use crate::deployment::transaction::{self, Protocol, TransactionFile};
+        use crate::workflows::switch;
+        let (root, _guard) = temp_root("reuse-after-trial");
+        let target = root.canonical.join("releases/1.2.3");
+        let zip = valid_static_zip(b"release pages");
+        write_trusted_dir(&target, BINARY.as_slice(), &zip);
+        let marker = target.join(".lkit-switch-candidate");
+        std::fs::write(&marker, "old").unwrap();
+        let release = release(
+            asset("http://127.0.0.1/binary", BINARY.as_slice()),
+            asset("http://127.0.0.1/static.zip", &zip),
+        );
+        std::fs::create_dir_all(root.canonical.join("releases/1.0.0")).unwrap();
+        crate::backup::rollback::restore_current(&root, "releases/1.0.0").unwrap();
+        for retry in [false, true] {
+            let mut tx =
+                TransactionFile::new_switch(&root, &semver::Version::new(1, 0, 0), &version())
+                    .unwrap();
+            tx.select_protocol(Protocol::ProtectedSwitch);
+            transaction::workspace::select(&mut tx);
+            transaction::workspace::prepare(&root, &tx).unwrap();
+            switch::build_staged(&root, &tx, &release, true)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&marker).unwrap(), b"old");
+            switch::publish_staged(&root, &tx).unwrap();
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), tx.transaction_id);
+            crate::backup::rollback::restore_current(&root, "releases/1.2.3").unwrap();
+            if retry {
+                switch::cleanup_publication(&root, &tx).unwrap();
+                assert!(!marker.exists());
+            } else {
+                switch::rollback_staged(&root, &tx).unwrap();
+                assert_eq!(std::fs::read(&marker).unwrap(), b"old");
+            }
+        }
+        std::fs::remove_dir_all(root.canonical).unwrap();
+    }
+
+    #[tokio::test]
     async fn staged_zstd_without_disk_digest_downloads_instead_of_copying_cache() {
         use crate::deployment::transaction::TransactionFile;
         use crate::release::repository::test_server::{TestResponse, TestServer};

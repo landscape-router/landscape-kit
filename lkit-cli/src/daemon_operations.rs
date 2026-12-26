@@ -829,6 +829,23 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
         {
             cleanup_cancel(record, tx)?;
         }
+        // Older CLIs can confirm the trial without cleaning the publication.
+        // Reconcile under the installation lock before acknowledging success.
+        if let Some(tx) = &tx
+            && record.kind == Kind::Custom
+            && record
+                .custom
+                .as_ref()
+                .is_some_and(|request| request.trial.is_some())
+            && tx.phase == Phase::Committed
+            && tx.uses(Protocol::ProtectedSwitch)
+            && tx.from_version != tx.target_version
+        {
+            let root = crate::deployment::root::normalize_install_root(std::path::Path::new(
+                &record.install_root,
+            ))?;
+            crate::workflows::switch::cleanup_publication(&root, tx)?;
+        }
         Ok(tx.map(|tx| tx.phase))
     });
     use transaction::Phase;

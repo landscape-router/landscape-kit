@@ -87,6 +87,7 @@ daemon 原生重初始化与迁移的 operation 分别为 `reinit` 和 `migrate`
 - `activating`；
 - `verifying`；
 - `awaiting_network_confirmation`；
+- `awaiting_trial_confirmation`；
 - `finalizing`；
 - `rolling_back`；
 - `committed`；
@@ -426,19 +427,27 @@ binary 备份完成后保存旧状态、服务事实和必要宿主文件；替�
 
 ### daemon switch 事务
 
-schema v8 专用于 daemon 直接执行的 switch，包括 update 在前端确认后提交的切换。操作 schema v3 记录解析后的目标版本，
-事务关联同时核对安装根、from_version 和目标版本。状态快照无论是否创建 `.lkb` 都在
-prepared 前持久化；恢复依据是该快照，不能读取可能已经写成目标版本的现场 state。
+daemon 的普通切换使用事务 v8，受保护的同版本替换及试跑使用 v15。操作记录中的
+原版本、目标版本和安装根须与事务一致。两种事务都在 `prepared` 前保存旧安装状态，
+即使服务已停止且本次获准跳过保护备份，也要保留状态快照。
 
-资产在 `transactions/<id>/target/` 内准备；可信的已有目标 release 先复制进该目录，
-自定义前端仅应用到副本。preparing 的取消或失败严格清理事务目录，不删除已有 release。
-prepared／stopping 先恢复服务和宿主快照，恢复成功后才终结事务。activating 前关闭取消，
-目标 release 在安装文件系统上复制、同步、发布，然后切换 current。已有目标目录在
-发布时保留为 `releases/.switch-<id>.previous`；发布临时目录与事务目录用于诊断。
-
-activating／verifying／rolling_back 按旧状态快照回滚；systemd、OpenRC、SysVinit 共用
-服务快照恢复。旧版本静态目录和归档保留，`.lkb` 用于恢复二进制及初始化数据。
-无备份回滚不恢复 data。恢复失败保持非终态、保留证据并阻止后续修改。
+- **准备。** 在 `transactions/<id>/target/` 中准备候选。可复用的目标目录先复制到
+  事务目录，前端只写入副本。下载取消和准备失败不改变已有版本目录。若已进入
+  `prepared` 或 `stopping`，先恢复原服务和主机状态。
+- **跨版本发布。** 在安装盘工作区写入 `switch-publication.json`，记录目标原本缺失
+  或其目录树摘要。将已有目标移至 `switch-previous`，再将带事务标记
+  `.lkit-switch-candidate` 的 `switch-candidate` 移到目标位置。最后切换 `current`。
+- **回滚。** 在 `activating`、`verifying` 或 `rolling_back` 中断都按旧快照恢复。
+  即使已写入新安装状态，`verifying` 也没有完成提交。回滚将 `current` 指回原版本，
+  核对候选标记与旧目录摘要，恢复目标目录原状。目标原本缺失时只移除本次候选。
+  缺少发布记录的历史事务根据 `.switch-<id>.previous`、活动链接与暂存内容核对归属，
+  旧试跑中页面可能被改写。若当前链接和事务专有的旧目录能证明已发布，先把候选
+  移回事务专有的临时位置，再恢复原目录。归属不明的目录保留。无保护备份时不恢复 data。恢复失败保留非终态并阻止后续修改。
+- **提交。** 普通切换在写入安装状态后将 `finalizing` 决定持久化，再清理原目标缓存
+  与候选标记，最后标记 `committed`。在清理中断时，恢复流程核对事务 ID、安装根、
+  目标版本、服务管理器与 `current`，继续清理并提交，不再停启服务。旧 CLI 已确认
+  的跨版本试跑由 daemon 在补写回执前完成清理。未结束的切换需由支持该发布流程的
+  daemon 完成恢复，`self upgrade` 禁止在有未结束事务时降级。
 
 ### 原生 restore 事务（Schema v14）
 
@@ -553,8 +562,10 @@ schema v13 的 `migrate` 事务由 daemon 执行。源目录和目标根互不�
 
 ## 自定义版本替换与试跑
 
-带保护备份的同版本替换和试跑使用 schema 15 的 Switch 事务。安装盘工作目录保存整套
+同版本替换时，安装盘工作目录保存整套
 `replaced-release`，事务目录内的 `original-release.sha256` 绑定替换前目录树。
 `trial.json` 保存待提交状态、启动标识与截止时间，`awaiting_trial_confirmation`
-期间阻止其他生命周期修改。确认决策持久化为 `finalizing` 后可幂等完成提交。
+期间阻止其他生命周期修改。状态查询验证原安装与快照、候选事务身份、当前链接和
+候选后端摘要。试跑确认先持久化 `finalizing` 决定，再写入候选安装状态并清理工作区。
+恢复时若状态已写入，只补清理和事务提交。
 超时、启动标识不符或主动回滚时，daemon 恢复整套 release、保护备份与原服务状态。

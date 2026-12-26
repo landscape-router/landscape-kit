@@ -92,6 +92,7 @@ CLI 提交携带整包 SHA-256 的结构化请求；daemon 领取后在同一已
 
 已有已提交安装时，landscape 根从 `install-state.json` 发现（不接受 `--install-dir`、`--admin-user`、`--password-file`）：
 
+- **构建身份**由 ELF 架构与落盘后端 SHA-256 确定。同一版本的自定义包也从本次授权的包准备候选。
 - **版本方向规则**（按 `DeployVersion` SemVer 比较）：
   - **更高版本**（含 prerelease，如 `0.29.2 -> 0.30.0-dev.42`）：默认允许，复用跨版本切换流水线；
   - **相同版本**（如开发阶段反复编译重刷）：默认拒绝，须显式指定 `--allow-same-version`（或交互确认）进入**同版本完整 release 替换事务**；
@@ -101,6 +102,8 @@ CLI 提交携带整包 SHA-256 的结构化请求；daemon 领取后在同一已
   - 激活前持久化旧 release 的完整恢复位置与资产身份，通过同文件系统 `RENAME_EXCHANGE`（不支持时走带恢复标记的多步 rename）原子交换整个 `releases/<version>`；
   - 失败回滚恢复**整套原始二进制、基线 ZIP 与静态树**，仅提交后清理旧目录；
   - **首版禁止 `--allow-same-version` 与 `--allow-no-backup` 组合**。
+- **跨版本目标目录**在事务内准备，激活时暂存原有的目标版本目录。切换失败或试跑回滚后，
+  有原目录则原样恢复，无原目录则恢复为缺失。提交后清理事务保存的旧目标目录。
 - **静态页优先级**：
   - 包内含 `static.zip`：默认应用包内前端；显式指定 `--keep-frontend` 时保留当前实际运行页面（重新打包为新版本本地非官方基线 `static.zip`）；
   - 包内不含 `static.zip`：沿用当前实际静态树快照并重新打包为新版本本地非官方基线 `static.zip`，如实记录来源，不伪装官方 ZIP；
@@ -121,6 +124,11 @@ systemd 的 `[Service]` 中须有未被清空且不忽略失败的 `ExecStartPre
 1. 目标版本通过健康检查与版本契约校验后不立即提交，而是写入 pending 状态并进入 `awaiting_trial_confirmation`，CLI 返回 `0` 并输出确认命令与截止时间；
 2. 开发者在窗口内实测转发、DNS、Web UI 与管理连通性后执行 `lkit custom confirm`完成提交；
 3. 若新包导致断网失联、整机重启或窗口超时，daemon 自动使用保护 `.lkb` 与完整 release 恢复依据回滚到上一个稳定版本；用户也可主动运行 `lkit custom rollback` 立即回滚。
+
+通过 `lkit frontend status` 或打开控制台查看正式版本和试跑版本的程序摘要、
+待确认前端和截止时间。控制台的操作绑定屏幕所示试跑事务。候选程序或原安装状态
+与记录不一致时拒绝确认，可执行 `lkit custom rollback`。服务已停止或运行身份无法核实时，
+控制台保留立即回滚入口，禁止保留候选。
 
 激活前持久化启动标识。激活、验证阶段跨重启及确认窗口过期时禁止启动候选版本。
 回滚期间仅在旧版本与数据均恢复、`restored-boot-id` 与本次开机匹配时才允许服务启动。

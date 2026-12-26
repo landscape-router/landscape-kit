@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]
-struct Trial {
-    boot: String,
-    deadline: DateTime<Utc>,
-    pending: InstallState,
+pub(super) struct Trial {
+    pub(super) boot: String,
+    pub(super) deadline: DateTime<Utc>,
+    pub(super) pending: InstallState,
 }
 fn dir(tx: &TransactionFile) -> PathBuf {
     layout::territory_transactions_dir().join(&tx.transaction_id)
@@ -93,6 +93,36 @@ fn read(tx: &TransactionFile) -> Result<Trial, InstallError> {
     }
     Ok(trial)
 }
+/// Validate both sides of a trial, even when the release paths are identical.
+pub(super) fn inspect(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+    committed: &InstallState,
+) -> Result<Trial, InstallError> {
+    let trial = read(tx)?;
+    if committed.canonical_install_root != tx.canonical_install_root
+        || tx.from_version.as_ref() != Some(&committed.active_version)
+        || trial.pending.service.manager != committed.service.manager
+        || committed.last_transaction_id.as_ref() == Some(&tx.transaction_id)
+        || committed != &rollback::read_state_snapshot(root, &tx.transaction_id)?
+    {
+        return Err(InstallError::CorruptedTransaction(
+            "trial baseline does not match the committed installation".into(),
+        ));
+    }
+    state::validate_activation(root, &trial.pending)?;
+    if crate::deployment::legality::inspect_backend(root, &trial.pending)?.status
+        == crate::deployment::legality::BackendStatus::Drifted
+        || std::fs::read_link(root.canonical.join("current"))?
+            != std::path::Path::new(tx.target_release.as_deref().unwrap_or_default())
+    {
+        return Err(InstallError::ActivationDrift(
+            "trial deployment changed, run lkit custom rollback".into(),
+        ));
+    }
+    Ok(trial)
+}
+
 fn expired(saved: &str, deadline: DateTime<Utc>, boot: &str, now: DateTime<Utc>) -> bool {
     boot != saved || now >= deadline
 }
@@ -102,15 +132,25 @@ pub fn active(tx: &TransactionFile, boot: &str, now: DateTime<Utc>) -> bool {
 pub fn finalize(root: &InstallRoot, tx: &TransactionFile) -> Result<(), InstallError> {
     let trial = read(tx)?;
     state::write_state(root, &trial.pending)?;
+    super::switch::cleanup_publication(root, tx)?;
     transaction::mark_phase(root, tx, Phase::Committed)?;
-    cleanup(root, tx);
     Ok(())
 }
-pub fn cleanup(root: &InstallRoot, tx: &TransactionFile) {
-    if tx.schema_version == 15
-        && let Ok(path) = transaction::workspace::directory(root, tx)
-    {
-        let _ = std::fs::remove_dir_all(path.join("replaced-release"));
+pub(super) fn cleanup_original(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+) -> Result<(), InstallError> {
+    let workspace = transaction::workspace::directory(root, tx)?;
+    let replaced = workspace.join("replaced-release");
+    match std::fs::symlink_metadata(&replaced) {
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(replaced)?,
+        Ok(_) => return Err(invalid("saved original release is not a real directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    match rollback::sync_directory(&workspace) {
+        Err(InstallError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 const ROLLBACK_FAILURE: &str = "rollback-failed.txt";
@@ -156,7 +196,21 @@ fn rollback_outcome(tx: &TransactionFile) -> Result<Option<u8>, InstallError> {
     }
 }
 
-pub async fn decide(confirm: bool) -> Result<u8, InstallError> {
+pub(super) fn verify_service(pending: &InstallState) -> Result<(), InstallError> {
+    let manager = crate::deployment::runtime::InstallRuntime::production().service_manager;
+    if manager.kind() != pending.service.manager
+        || !manager.is_active(ManagedService::LandscapeRouter)?
+    {
+        return Err(invalid("trial deployment changed or stopped"));
+    }
+    crate::deployment::legality::verify_running_backend(
+        manager.as_ref(),
+        &pending.assets.webserver.sha256,
+    )?;
+    Ok(())
+}
+
+pub async fn decide(confirm: bool, expected_id: Option<&str>) -> Result<u8, InstallError> {
     crate::daemon::require_capability(crate::daemon_operations::custom::CAPABILITY)?;
     let id = {
         let _guard = crate::deployment::lock::acquire_install_lock()?;
@@ -164,23 +218,14 @@ pub async fn decide(confirm: bool) -> Result<u8, InstallError> {
         let tx = transaction::find_unfinished(&root)?
             .filter(|t| t.phase == Phase::AwaitingTrialConfirmation)
             .ok_or_else(|| invalid("no pending custom trial"))?;
+        if expected_id.is_some_and(|expected| expected != tx.transaction_id) {
+            return Err(invalid("pending trial changed, review it again"));
+        }
         if confirm {
-            let pending = read(&tx)?.pending;
-            let manager = crate::deployment::runtime::InstallRuntime::production().service_manager;
-            if manager.kind() != pending.service.manager
-                || !manager.is_active(ManagedService::LandscapeRouter)?
-                || crate::deployment::legality::inspect_backend(&root, &pending)?.status
-                    == crate::deployment::legality::BackendStatus::Drifted
-                || std::fs::read_link(root.canonical.join("current"))?
-                    != std::path::Path::new(tx.target_release.as_ref().unwrap())
-            {
-                return Err(invalid("trial deployment changed or stopped"));
-            }
-            crate::deployment::legality::verify_running_backend(
-                manager.as_ref(),
-                &pending.assets.webserver.sha256,
-            )?;
-            if !active(&tx, &current_boot_id()?, Utc::now()) {
+            let committed = state::read_state()?.ok_or_else(|| invalid("no installation"))?;
+            let trial = inspect(&root, &tx, &committed)?;
+            verify_service(&trial.pending)?;
+            if expired(&trial.boot, trial.deadline, &current_boot_id()?, Utc::now()) {
                 return Err(invalid("trial has expired"));
             }
             transaction::mark_phase(&root, &tx, Phase::Finalizing)?;

@@ -116,9 +116,10 @@ repair 使用[daemon 操作管理](../service/daemon.md)的结构化请求与持
 
 ### 7. 成功提交
 
-1. 原子写入新的 `install-state.json`；记录 `verified: true`；
-2. 保留旧版本和 `.lkb`；
-3. 将事务标记为 `committed`；
+1. 普通切换写入新安装状态后持久化 `finalizing`。试跑保留正式状态等用户确认，
+   确认时先持久化 `finalizing`，再写入候选状态。
+2. 保留旧版本与保护备份，清理本次发布临时保存的目标缓存或同版本原目录。
+3. 将事务标记为 `committed`。
 4. 释放安装锁；
 5. 输出版本、目录、服务状态、管理地址、备份 ID 和主机 warning。
 

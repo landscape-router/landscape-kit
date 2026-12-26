@@ -67,6 +67,10 @@ workflows::restore::native::tests
 workflows::restore::confirmation::tests
 interaction::presentation::screens::restore::tests
 workflows::switch::tests
+workflows::switch::publication::tests
+workflows::trial::tests
+workflows::status::tests
+console::tests::app::trial_screen_shows_both_builds_and_requires_an_explicit_unexpired_choice
 daemon_operations::tests
 daemon_operations::timeline::tests
 daemon_supervisor::tests

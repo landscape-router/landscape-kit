@@ -864,12 +864,8 @@ fn select(args: &FrontendSelect) -> Result<(), InstallError> {
         }
         Ok(())
     })?;
-    if args.id == FRONTEND_OFFICIAL {
-        println!("frontend: switched to the official frontend");
-        return Ok(());
-    }
     println!(
-        "frontend: activated source {:?}; run `lkit repair static` or `lkit frontend use {}` to apply immediately",
+        "frontend: configured {:?}. Deployed pages are unchanged. Run `lkit frontend use {}` to apply now.",
         args.id, args.id
     );
     Ok(())
@@ -947,59 +943,88 @@ fn status() -> Result<(), InstallError> {
             source.location
         );
     }
-    if let Ok(Some(installed)) = state::read_state() {
-        if let Some(deployed) = installed.frontend {
+    use crate::workflows::status::Deployment;
+    let (installed, in_trial) = match Deployment::load()? {
+        Deployment::Absent => return Ok(()),
+        Deployment::Network(tx) => {
+            println!("deployment: {} (lkit network status)", tx.phase.key());
+            return Ok(());
+        }
+        Deployment::Switching {
+            from,
+            target,
+            phase,
+        } => {
+            println!("deployment: {from} -> {target} ({})", phase.key());
+            return Ok(());
+        }
+        Deployment::Trial(trial) => {
             println!(
-                "deployed: origin={}{}{}{}{} tree_sha256={} applied_at={}",
-                deployed.origin.key(),
-                deployed
-                    .source_id
-                    .as_deref()
-                    .map(|id| format!(" source_id={id}"))
-                    .unwrap_or_default(),
-                deployed
-                    .location
-                    .as_deref()
-                    .map(|loc| format!(" location={loc}"))
-                    .unwrap_or_default(),
-                deployed
-                    .resolved_tag
-                    .as_deref()
-                    .map(|tag| format!(" tag={tag}"))
-                    .unwrap_or_default(),
-                deployed
-                    .asset_sha256
-                    .as_deref()
-                    .map(|sha| format!(" sha256={sha}"))
-                    .unwrap_or_default(),
-                deployed.tree_sha256.as_deref().unwrap_or("-"),
-                deployed
-                    .applied_at
-                    .map(|t| t.to_rfc3339())
-                    .unwrap_or_else(|| "-".into()),
+                "committed: {} sha256={}",
+                trial.committed.active_version, trial.committed.assets.webserver.sha256
             );
-            let intent_matches = if active == FRONTEND_OFFICIAL {
-                deployed.origin == state::FrontendOrigin::Official
-            } else {
-                section
-                    .sources
-                    .iter()
-                    .find(|s| s.id == active)
-                    .is_some_and(|s| {
-                        deployed.source_id.as_deref() == Some(active)
-                            && deployed.location.as_ref() == Some(&s.location)
-                            && (s.tag.is_none() || s.tag == deployed.resolved_tag)
-                            && (s.pin_sha256.is_none() || s.pin_sha256 == deployed.asset_sha256)
-                    })
-            };
-            if !intent_matches {
+            println!(
+                "trial: {} sha256={} deadline={}",
+                trial.candidate.active_version,
+                trial.candidate.assets.webserver.sha256,
+                trial.deadline.to_rfc3339()
+            );
+            if trial.can_confirm() {
                 println!(
-                    "frontend: deployed static pages differ from configured intent; run `lkit repair static` or `lkit frontend use {active}` to synchronize"
+                    "Run `lkit custom confirm` to keep this build or `lkit custom rollback` to revert."
+                );
+            } else if trial.window_open() {
+                println!(
+                    "Cannot verify the running trial. Check the service or run `lkit custom rollback`."
+                );
+            } else {
+                println!("Trial expired or the host restarted. Waiting for rollback.");
+            }
+            (Box::new(trial.candidate), true)
+        }
+        Deployment::Installed(installed) => (installed, false),
+    };
+    if let Some(deployed) = installed.frontend {
+        println!(
+            "deployed: origin={}{}{}{}{} tree_sha256={} applied_at={}",
+            deployed.origin.key(),
+            deployed
+                .source_id
+                .as_deref()
+                .map(|id| format!(" source_id={id}"))
+                .unwrap_or_default(),
+            deployed
+                .location
+                .as_deref()
+                .map(|loc| format!(" location={loc}"))
+                .unwrap_or_default(),
+            deployed
+                .resolved_tag
+                .as_deref()
+                .map(|tag| format!(" tag={tag}"))
+                .unwrap_or_default(),
+            deployed
+                .asset_sha256
+                .as_deref()
+                .map(|sha| format!(" sha256={sha}"))
+                .unwrap_or_default(),
+            deployed.tree_sha256.as_deref().unwrap_or("-"),
+            deployed
+                .applied_at
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| "-".into()),
+        );
+        if !section.matches_deployed(&deployed) {
+            if in_trial {
+                println!("Trial pages differ from the configured source.");
+            } else {
+                println!(
+                    "Deployed pages differ from the configured source. Run `lkit frontend use {active}` to synchronize."
                 );
             }
-        } else {
-            println!("deployed: unrecorded (legacy state; run `lkit repair static` to refresh)");
         }
+    } else {
+        println!("deployed: unrecorded (legacy state)");
     }
     Ok(())
 }

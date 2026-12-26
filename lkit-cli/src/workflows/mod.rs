@@ -10,6 +10,7 @@ pub(crate) mod reinit;
 pub(crate) mod repair;
 pub(crate) mod repair_service;
 pub(crate) mod restore;
+pub(crate) mod status;
 pub(crate) mod switch;
 pub(crate) mod trial;
 pub(crate) mod uninstall;

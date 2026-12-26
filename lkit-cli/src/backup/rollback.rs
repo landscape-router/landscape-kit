@@ -257,7 +257,14 @@ async fn rollback_switch_inner<P: DocsProbe>(
         std::fs::read(restore_dir.join("landscape_init.toml")).map_err(InstallError::Io)?;
     write_file_atomic(&data.join("landscape_init.toml"), &init_config, 0o600)?;
 
-    restore_current(root, &format!("releases/{from_version}"))?;
+    if managed
+        && transaction.operation == super::transaction::Operation::Switch
+        && transaction.target_version != transaction.from_version
+    {
+        crate::workflows::switch::rollback_staged(root, transaction)?;
+    } else {
+        restore_current(root, &format!("releases/{from_version}"))?;
+    }
 
     if is_systemd {
         let unit_origin = root.canonical.join("service/landscape-router.service");
@@ -699,7 +706,11 @@ pub(crate) async fn rollback_no_backup<P: DocsProbe>(
             "no-backup switch transaction is missing previous_current".into(),
         )
     })?;
-    restore_current(root, previous_current)?;
+    if native_switch && transaction.operation == super::transaction::Operation::Switch {
+        crate::workflows::switch::rollback_staged(root, transaction)?;
+    } else {
+        restore_current(root, previous_current)?;
+    }
 
     if is_systemd && was_active {
         crate::workflows::restore::confirmation::permit_restored_start(transaction)?;
@@ -3008,6 +3019,194 @@ mod tests {
         );
         assert!(manager.calls.lock().unwrap().is_empty());
         fixture.assert_live_state_untouched(&workspace);
+    }
+
+    #[tokio::test]
+    async fn finalizing_switch_retries_cleanup_without_rolling_back_or_restarting() {
+        use crate::deployment::transaction;
+        use crate::workflows::switch;
+        let f = RollbackFixture::new("switch-finalize");
+        let manager = MemoryService::new(&f.dir, true, true);
+        let mut tx = TransactionFile::new_switch(
+            &f.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        tx.select_protocol(Protocol::Switch);
+        tx.no_backup = true;
+        tx.systemd_before = Some(f.service_before(false, false));
+        transaction::workspace::select(&mut tx);
+        transaction::begin(&f.root, &tx).unwrap();
+        let workspace = transaction::workspace::prepare(&f.root, &tx).unwrap();
+        let staged = ensure_transaction_dir(&tx.transaction_id)
+            .unwrap()
+            .join("target/releases/2.0.0");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("landscape-webserver"), b"candidate").unwrap();
+        switch::publish_staged(&f.root, &tx).unwrap();
+        let mut target = f.snapshot.clone();
+        target.active_version = "2.0.0".into();
+        target.assets.webserver.sha256 = hash_str("candidate");
+        target.assets.webserver.size = 9;
+        target.last_transaction_id = Some(tx.transaction_id.clone());
+        state::write_state(&f.root, &target).unwrap();
+        transaction::mark_phase(&f.root, &tx, Phase::Finalizing).unwrap();
+        let pending = transaction::find_unfinished(&f.root).unwrap().unwrap();
+        let marker = f.dir.join("current/.lkit-switch-candidate");
+        std::fs::write(&marker, "foreign").unwrap();
+        assert!(
+            transaction::recover_interrupted(&f.root, &pending, &manager, &fast_health())
+                .await
+                .is_err()
+        );
+        assert!(workspace.join("switch-previous").is_dir());
+        assert_eq!(
+            transaction::find_unfinished(&f.root)
+                .unwrap()
+                .unwrap()
+                .phase,
+            Phase::Finalizing
+        );
+        std::fs::write(&marker, &tx.transaction_id).unwrap();
+        transaction::recover_interrupted(&f.root, &pending, &manager, &fast_health())
+            .await
+            .unwrap();
+        assert!(transaction::find_unfinished(&f.root).unwrap().is_none());
+        assert!(!marker.exists());
+        assert!(!workspace.join("switch-previous").exists());
+        assert_eq!(state::load_state(&f.root).unwrap(), Some(target));
+        assert!(manager.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cross_version_trial_restores_the_target_cache_on_rollback_retry() {
+        use crate::deployment::transaction;
+        use crate::workflows::{repair_snapshot::tree_digest, switch};
+
+        let fixture = RollbackFixture::new("cross-version-trial-retry");
+        let manager = MemoryService::new(&fixture.dir, true, true);
+        let from = semver::Version::new(1, 2, 3);
+        let target = semver::Version::new(2, 0, 0);
+        let mut tx = TransactionFile::new_switch(&fixture.root, &from, &target).unwrap();
+        tx.schema_version = 15;
+        tx.backup = Some(fixture.create_lkb(
+            "original",
+            &from,
+            b"live-1.2.3-binary",
+            "version = \"1.2.3\"\n",
+        ));
+        tx.systemd_before = Some(fixture.service_before(true, true));
+        transaction::workspace::select(&mut tx);
+        transaction::begin(&fixture.root, &tx).unwrap();
+        let workspace = transaction::workspace::prepare(&fixture.root, &tx).unwrap();
+        let candidate = ensure_transaction_dir(&tx.transaction_id)
+            .unwrap()
+            .join("target/releases/2.0.0");
+        let cache = fixture.dir.join("releases/2.0.0");
+        for (directory, content) in [(&candidate, b"rejected"), (&cache, b"original")] {
+            std::fs::create_dir_all(directory.join("static")).unwrap();
+            std::fs::write(directory.join("landscape-webserver"), content).unwrap();
+            std::fs::write(directory.join("static.zip"), content).unwrap();
+            std::fs::write(directory.join("static/index.html"), content).unwrap();
+        }
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let cache_digest = tree_digest(&cache).unwrap();
+        restore_current(&fixture.root, "releases/1.2.3").unwrap();
+        transaction::mark_phase(&fixture.root, &tx, Phase::Activating).unwrap();
+        switch::publish_staged(&fixture.root, &tx).unwrap();
+        restore_current(&fixture.root, "releases/2.0.0").unwrap();
+        transaction::mark_phase(&fixture.root, &tx, Phase::AwaitingTrialConfirmation).unwrap();
+        // A failed trial can modify files within its own release directory.
+        std::fs::write(cache.join("static/index.html"), b"modified during trial").unwrap();
+
+        for fail in [true, false] {
+            manager.fail_start.store(fail, Ordering::SeqCst);
+            let result = rollback_switch_with_boot_id(
+                &fixture.root,
+                &tx,
+                &fixture.snapshot,
+                &manager,
+                &fast_health(),
+                || Ok("restored".into()),
+            )
+            .await;
+            if fail {
+                assert!(matches!(result, Err(InstallError::Systemd(_))));
+                assert_eq!(
+                    transaction::find_unfinished(&fixture.root)
+                        .unwrap()
+                        .unwrap()
+                        .phase,
+                    Phase::RollingBack
+                );
+            } else {
+                result.unwrap();
+                assert!(
+                    transaction::find_unfinished(&fixture.root)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            assert_eq!(tree_digest(&cache).unwrap(), cache_digest);
+            assert!(!workspace.join("switch-candidate").exists());
+            assert!(!workspace.join("switch-previous").exists());
+            assert_eq!(
+                std::fs::read_link(fixture.dir.join("current")).unwrap(),
+                PathBuf::from("releases/1.2.3")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_version_no_backup_rollback_restores_missing_target() {
+        use crate::deployment::transaction;
+        use crate::workflows::switch;
+
+        let fixture = RollbackFixture::new("cross-version-without-backup");
+        let manager = MemoryService::new(&fixture.dir, false, false);
+        let mut tx = TransactionFile::new_switch(
+            &fixture.root,
+            &semver::Version::new(1, 2, 3),
+            &semver::Version::new(2, 0, 0),
+        )
+        .unwrap();
+        tx.schema_version = 8;
+        tx.no_backup = true;
+        tx.systemd_before = Some(fixture.service_before(false, false));
+        transaction::workspace::select(&mut tx);
+        transaction::begin(&fixture.root, &tx).unwrap();
+        transaction::workspace::prepare(&fixture.root, &tx).unwrap();
+        let candidate = ensure_transaction_dir(&tx.transaction_id)
+            .unwrap()
+            .join("target/releases/2.0.0");
+        std::fs::create_dir_all(&candidate).unwrap();
+        std::fs::write(candidate.join("landscape-webserver"), b"rejected").unwrap();
+        std::fs::remove_dir(fixture.dir.join("releases/2.0.0")).unwrap();
+        restore_current(&fixture.root, "releases/1.2.3").unwrap();
+        transaction::mark_phase(&fixture.root, &tx, Phase::Activating).unwrap();
+        switch::publish_staged(&fixture.root, &tx).unwrap();
+        restore_current(&fixture.root, "releases/2.0.0").unwrap();
+
+        rollback_no_backup(
+            &fixture.root,
+            &tx,
+            &fixture.snapshot,
+            &manager,
+            &fast_health(),
+        )
+        .await
+        .unwrap();
+        assert!(!fixture.dir.join("releases/2.0.0").exists());
+        assert_eq!(
+            std::fs::read_link(fixture.dir.join("current")).unwrap(),
+            PathBuf::from("releases/1.2.3")
+        );
+        assert_eq!(
+            std::fs::read(fixture.dir.join("data/live-marker")).unwrap(),
+            b"keep-live-data"
+        );
+        assert!(!manager.is_active(ManagedService::LandscapeRouter).unwrap());
     }
 
     #[tokio::test]
