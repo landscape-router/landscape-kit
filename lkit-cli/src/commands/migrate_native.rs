@@ -27,6 +27,7 @@ async fn submit(args: &Migrate) -> Result<u8, plan::InstallError> {
         yes: args.yes,
         console_confirmed: false,
         repository: super::super::manage::repository_override(&args.repository),
+        no_probe: args.no_probe,
     };
     let request = crate::workflows::migrate::native::inspect(&runtime, &workflow).await?;
     crate::workflows::migrate::native::validate_root(&root, &request.source.source)?;

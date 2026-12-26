@@ -19,6 +19,8 @@ pub(crate) struct MigrateRequest {
     pub source: SourceIdentity,
     pub version: String,
     pub repository: crate::deployment::plan::RepositoryChoice,
+    #[serde(default)]
+    pub no_probe: bool,
 }
 fn validate(args: &MigrateRequest) -> Result<(), InstallError> {
     crate::workflows::install::parse_stable_version(&args.version)

@@ -150,6 +150,7 @@
 **非官方后端按需探测与升级合法性门槛**
 
 - 测试层：单元、workflow、CLI
-- 状态：`待补充`
-- 证据：[升级合法性门槛](../../../commands/switch.md#升级合法性门槛与前端兼容提示)、[后端合法性与官方对照](../../../deployment/backend-legality.md)
+- 状态：`部分覆盖`
+- 证据：[升级合法性门槛](../../../commands/switch.md#升级合法性门槛与前端兼容提示)、[后端合法性与官方对照](../../../deployment/backend-legality.md)、`rejects_switch_on_non_official_backend_without_accept_flag_zero_side_effects`（`lkit-cli/src/workflows/install/switch_tests.rs`）、`probes_official_sha256_without_downloading_binary`（`lkit-cli/src/deployment/legality.rs`）
+- 缺口：交互终端输入 `yes` 的 PTY 覆盖与真实 daemon E2E 链路。
 - 说明：`unverified` 状态默认先按需只读探测官方信任根，一致则免误拦；确认为 `custom`、`unverified` 或 `drifted` 时默认拒绝（退出码 `1`，零副作用），显式 `--accept-custom-backend` 后继续；来自受信官方主线的升级提交后回到 `official`，门槛只生效一次。

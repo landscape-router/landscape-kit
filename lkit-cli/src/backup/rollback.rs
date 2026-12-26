@@ -1921,6 +1921,9 @@ fn build_restored_state(
                 architecture: state_architecture(architecture),
                 sha256: webserver_sha256,
                 size: webserver_size,
+                official_verification: snapshot.assets.webserver.official_verification.clone(),
+                build_id: snapshot.assets.webserver.build_id.clone(),
+                commit: snapshot.assets.webserver.commit.clone(),
             },
             static_archive: state::ArchiveAsset {
                 sha256: static_sha256,
@@ -2427,6 +2430,9 @@ mod tests {
                     architecture: state::StateArchitecture::X86_64,
                     sha256: webserver_sha256,
                     size: webserver_size,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: state::ArchiveAsset {
                     sha256: "a".repeat(64),
@@ -2603,6 +2609,9 @@ mod tests {
                         architecture: state::StateArchitecture::X86_64,
                         sha256: "b".repeat(64),
                         size: 16,
+                        official_verification: None,
+                        build_id: None,
+                        commit: None,
                     },
                     static_archive: state::ArchiveAsset {
                         sha256: "a".repeat(64),

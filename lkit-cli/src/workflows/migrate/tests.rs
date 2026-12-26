@@ -285,6 +285,7 @@ fn migrate_args(source: &Path) -> MigrateArgs {
         yes: true,
         console_confirmed: false,
         repository: None,
+        no_probe: true,
     }
 }
 
@@ -379,6 +380,7 @@ async fn migrate_requires_yes_in_non_interactive() {
         yes: false,
         console_confirmed: false,
         repository: None,
+        no_probe: true,
     };
     assert!(matches!(
         migrate_version(&install_root, &systemd, &args, &options).await,

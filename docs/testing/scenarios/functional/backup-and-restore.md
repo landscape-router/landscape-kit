@@ -312,8 +312,9 @@
 **非官方与漂移现场如实快照并标注 `backend` 身份**
 
 - 测试层：单元、workflow、CLI
-- 状态：`待补充`
-- 证据：[`.lkb` 备份与回滚](../../../backup/lkb-and-rollback.md#backupmetadata-schema-v1)、[`lkit backup`](../../../commands/backup.md)
+- 状态：`部分覆盖`
+- 证据：[`.lkb` 备份与回滚](../../../backup/lkb-and-rollback.md#backupmetadata-schema-v1)、[`lkit backup`](../../../commands/backup.md)、`classifies_backup_backend_labels_for_legacy_official_custom_and_drifted`（`lkit-cli/src/backup/lkb/mod.rs`）、`rejects_switch_on_non_official_backend_without_accept_flag_zero_side_effects`（`lkit-cli/src/workflows/install/switch_tests.rs`）
+- 缺口：控制台备份列表状态列展示与 CLI `backup create` 端到端覆盖。
 - 说明：`custom` 与 `drifted` 状态下手工 `backup create` 正常打包并写入 `backend` 对象（含 `binary_sha256`、`official_sha256`、`drifted_at_backup`、`original_anchor_sha256`）；`backup list` 与控制台展示 `official` / `custom` / `drifted` / `legacy` 状态。
 
 ## RST-19

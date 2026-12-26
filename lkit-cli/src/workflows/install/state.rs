@@ -166,6 +166,9 @@ pub(crate) fn build_switched_state(
                 },
                 sha256: built.webserver_sha256.clone(),
                 size: built.webserver_size,
+                official_verification: None,
+                build_id: None,
+                commit: None,
             },
             static_archive: ArchiveAsset {
                 sha256: release.assets.static_archive.sha256.clone(),
@@ -217,6 +220,9 @@ pub(super) fn build_state(
                 architecture,
                 sha256: built.webserver_sha256.clone(),
                 size: built.webserver_size,
+                official_verification: None,
+                build_id: None,
+                commit: None,
             },
             static_archive: ArchiveAsset {
                 sha256: release.assets.static_archive.sha256.clone(),
@@ -257,6 +263,9 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: "a".repeat(64),
                     size: 1,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: "b".repeat(64),

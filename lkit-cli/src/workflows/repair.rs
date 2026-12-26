@@ -222,8 +222,61 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
     options: &SwitchOptions<'_, P>,
 ) -> Result<RepairOutcome, InstallError> {
     let architecture = architecture_from_state(state);
-    let active = parse_active_version(state)?;
+    let active = lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+        InstallError::CorruptedState(format!(
+            "invalid active version {:?}: {error}",
+            state.active_version
+        ))
+    })?;
+    if !active.pre.is_empty() || !active.build.is_empty() {
+        return Err(InstallError::UserRefused(format!(
+            "active version {active} is a non-mainline prerelease build and cannot be promoted in place; upgrade with `lkit update --accept-custom-backend`, restore an official `.lkb` backup, or reinstall"
+        )));
+    }
     pipeline::check_initialization(root, state)?;
+
+    // 分支 1：先检查磁盘二进制是否已与受信官方摘要逐字节一致；若一致则执行纯元数据转正
+    // （通过轻量事务记录更新 state，不下载、不停服、不创建 `.lkb`）。
+    let inspection = crate::deployment::legality::inspect_backend(root, state)?;
+    if crate::deployment::legality::is_trusted_official_source(provider.kind(), provider.location())
+        && let Ok(official_release) = provider.release(&active, architecture).await
+    {
+        let official_disk_sha = match official_release.assets.webserver.encoding {
+            super::repository::AssetEncoding::Identity => {
+                Some(official_release.assets.webserver.sha256.as_str())
+            }
+            super::repository::AssetEncoding::Zstd => official_release
+                .assets
+                .webserver
+                .sha256_decompressed
+                .as_deref(),
+        };
+        if let Some(official_sha) = official_disk_sha
+            && inspection.disk_sha256 == official_sha
+        {
+            crate::deployment::legality::verify_running_backend(manager, official_sha)?;
+            if inspection.status == crate::deployment::legality::BackendStatus::Official {
+                return Ok(RepairOutcome::Committed);
+            }
+            let mut transaction = TransactionFile::new_repair_binary(root, &active)?;
+            transaction.schema_version = 7;
+            control::associate(&transaction)?;
+            super::transaction::begin(root, &transaction)?;
+            let mut new_state = state.clone();
+            new_state.assets.webserver.sha256 = inspection.disk_sha256.clone();
+            new_state.assets.webserver.size = inspection.disk_size;
+            new_state.assets.webserver.official_verification =
+                Some(crate::deployment::state::OfficialVerification::Verified {
+                    official_sha256: official_sha.to_string(),
+                    source: Some(format!("{}:{}", provider.kind().key(), provider.location())),
+                });
+            new_state.last_transaction_id = Some(transaction.transaction_id.clone());
+            new_state.committed_at = Some(Utc::now());
+            super::state::write_state(root, &new_state)?;
+            super::transaction::mark_phase(root, &transaction, Phase::Committed)?;
+            return Ok(RepairOutcome::Committed);
+        }
+    }
 
     let mut transaction = TransactionFile::new_repair_binary(root, &active)?;
     transaction.schema_version = 7;
@@ -245,7 +298,16 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
         })
         .await?;
         control::phase(Stage::Preparing)?;
-        verify_backend_identity(&built, state)?;
+        // 若当前已是已验证官方后端，则拒绝从不同摘要的第三方来源静默切换；
+        // 若当前为 custom / unverified / drifted，允许用主线下载产物替换转正。
+        if inspection.status == crate::deployment::legality::BackendStatus::Official
+            || !crate::deployment::legality::is_trusted_official_source(
+                provider.kind(),
+                provider.location(),
+            )
+        {
+            verify_backend_identity(&built, state)?;
+        }
         let current_binary = root
             .canonical
             .join("releases")
@@ -263,7 +325,8 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
         }
         let static_dir = root.canonical.join("current/static");
         let geo_tmp = root.canonical.join("data/geo_tmp");
-        let backup_ref = backup::create_backup(
+        let backend_meta = crate::deployment::legality::build_backup_backend_metadata(root, state)?;
+        let backup_ref = backup::create_backup_with_backend(
             &layout::territory_backups_dir(),
             &active,
             architecture.key(),
@@ -273,6 +336,7 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
             &geo_tmp,
             &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_REPAIR),
             true,
+            Some(backend_meta),
             None,
         )?;
         transaction.backup = Some(backup_ref);
@@ -340,8 +404,17 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
             health_wait_and_observe(&startup).await?;
         }
         let mut new_state = state.clone();
-        new_state.assets.webserver.sha256 = built.webserver_sha256;
+        new_state.assets.webserver.sha256 = built.webserver_sha256.clone();
         new_state.assets.webserver.size = built.webserver_size;
+        new_state.assets.webserver.build_id = None;
+        new_state.assets.webserver.commit = None;
+        new_state.assets.webserver.official_verification = Some(
+            crate::deployment::legality::verification_for_deployed_release(
+                provider,
+                &built.webserver_sha256,
+                built.decompressed_verified,
+            ),
+        );
         new_state.service.definition_sha256 = unit_sha;
         new_state.service.verified = true;
         new_state.service.enabled = transaction.systemd_before.as_ref().unwrap().enabled_now()?;
@@ -1170,6 +1243,9 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: webserver_sha,
                     size: webserver_size,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: static_sha.into(),
@@ -2206,5 +2282,47 @@ mod tests {
         assert_eq!(deployed.asset_sha256.as_deref(), Some(fe_sha.as_str()));
         assert!(deployed.tree_sha256.is_some());
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn repair_binary_refuses_prerelease_version_with_guidance() {
+        let root =
+            std::env::temp_dir().join(format!("lkit-repair-prerelease-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let territory = root.join("territory");
+        std::fs::create_dir_all(&territory).unwrap();
+        let _guard = layout::test_territory(&territory);
+        let install_root = InstallRoot {
+            install_root: root.join("install"),
+            canonical: root.join("install"),
+        };
+        let mut state = install_state(
+            &install_root,
+            StateServiceManager::Systemd,
+            InitStatus::Complete,
+            &"a".repeat(64),
+            10,
+        );
+        state.active_version = "0.30.0-dev.1".into();
+        let provider = provider_for(ProviderKind::Http, "http://127.0.0.1:1/unused/").unwrap();
+        let manager = crate::service::systemd::workflow_fixture::new(&root);
+        let health = super::super::health::HealthOptions {
+            docs: FakeDocs,
+            ports: Vec::new(),
+            startup_timeout: std::time::Duration::from_secs(1),
+            stable_duration: std::time::Duration::from_millis(10),
+        };
+        let options = SwitchOptions {
+            export_base_url: "http://127.0.0.1:1".into(),
+            token: &|| Ok("tok".into()),
+            confirm: &|_| Ok(false),
+            health: &health,
+        };
+        let err = repair_binary(&install_root, &provider, &state, &manager, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, InstallError::UserRefused(_)));
+        assert!(err.to_string().contains("prerelease"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

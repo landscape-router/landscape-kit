@@ -98,6 +98,10 @@ pub(crate) struct SwitchRequest {
     pub repository: Option<crate::deployment::plan::RepositoryChoice>,
     pub accept_service_change: bool,
     pub allow_no_backup: bool,
+    #[serde(default)]
+    pub accept_custom_backend: bool,
+    #[serde(default)]
+    pub no_probe: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -129,9 +129,10 @@ async fn run_installed_inner(
         .as_deref()
         .map(plan::TargetVersion::parse)
         .transpose()?;
-    let release = if let Some(target) = version_request {
+    let release_with_provider = if let Some(target) = version_request {
         let (provider, _override) = resolve_provider(args, &plan.root)?;
-        Some(match target {
+        let identity = (provider.kind(), provider.location().to_string());
+        let release = match target {
             plan::TargetVersion::Latest => provider
                 .latest(architecture)
                 .await?
@@ -139,11 +140,12 @@ async fn run_installed_inner(
             plan::TargetVersion::Version(version) => {
                 provider.release(&version, architecture).await?
             }
-        })
+        };
+        Some((release, identity))
     } else {
         None
     };
-    if let Some(release) = release
+    if let Some((release, provider_identity)) = release_with_provider
         && release.version.to_string() != state.active_version
     {
         let health_options = runtime.health_options()?;
@@ -172,6 +174,9 @@ async fn run_installed_inner(
             release,
             &pipeline::SwitchArgs {
                 allow_no_backup: args.allow_no_backup,
+                accept_custom_backend: false,
+                no_probe: false,
+                provider_identity: Some(provider_identity),
             },
             runtime.service_manager.as_ref(),
             &switch_options,

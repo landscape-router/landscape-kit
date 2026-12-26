@@ -574,6 +574,8 @@ impl ConsoleApp {
         let command = Commands::Update(crate::commands::update::Update {
             version: confirmed.as_ref().map(|r| r.target.to_string()),
             repository: None,
+            accept_custom_backend: false,
+            no_probe: false,
             accept_service_change: false,
             allow_no_backup: false,
             console_confirmed: true,

@@ -10,12 +10,18 @@ use crate::deployment::plan::{self, RepositoryChoice, TargetVersion};
 use crate::deployment::state;
 use crate::release::repository::provider_for;
 
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args)]
 pub struct Update {
     #[arg(long, value_name = "VERSION")]
     pub version: Option<String>,
     #[arg(long, num_args = 0..=1, value_name = "BASE_URL")]
     pub repository: Option<Option<String>>,
+    /// Allow replacing a non-official (`custom` / `drifted`) backend during upgrade
+    #[arg(long)]
+    pub accept_custom_backend: bool,
+    /// Disable automatic read-only official checksum probing for this command
+    #[arg(long)]
+    pub no_probe: bool,
     #[arg(long)]
     pub accept_service_change: bool,
     /// Allow updating while the managed service is stopped; no .lkb backup is
@@ -113,6 +119,40 @@ async fn run_update(
         std::cmp::Ordering::Greater => {}
     }
     eprintln!("update: {}", resolved.repository_location());
+    // 若当前后端为非官方或漂移，按需先只读探测官方清单；仍非官方时追加后端替换确认。
+    let mut accept_custom_backend = args.accept_custom_backend;
+    let inspection = crate::deployment::legality::inspect_backend(&normalized, &state)?;
+    let arch = crate::workflows::install::architecture_from_state(&state);
+    let probe_allowed = crate::deployment::legality::probe_enabled(args.no_probe);
+    let (backend_status, _) = crate::deployment::legality::evaluate_with_probe(
+        &inspection,
+        &resolved.current,
+        arch,
+        probe_allowed,
+    )
+    .await;
+    if !backend_status.is_official() && !accept_custom_backend {
+        eprintln!(
+            "update: current backend status is `{}` (not verified official mainline); upgrading will replace it with Landscape {}",
+            backend_status.label(),
+            resolved.target
+        );
+        let replace_ok = tty.confirm(
+            "Current backend is not an official build; type `yes` to replace it with the target release",
+        )?;
+        if !replace_ok {
+            println!("install: {}", crate::tr!(crate::keys::UPDATE_CANCELLED));
+            return Ok(ExitCode::FAILURE);
+        }
+        accept_custom_backend = true;
+    }
+    // 检查当前运行前端是否声明不兼容目标后端版本。
+    let live_static = normalized.canonical.join("current/static");
+    if let Some(warning) =
+        crate::frontend::compatibility_warning("active frontend", &live_static, &resolved.target)
+    {
+        eprintln!("{warning}");
+    }
     let accepted = tty.confirm(&crate::tr!(
         crate::keys::UPDATE_CONFIRM_UPDATE,
         current = resolved.current,
@@ -122,7 +162,9 @@ async fn run_update(
         println!("install: {}", crate::tr!(crate::keys::UPDATE_CANCELLED));
         return Ok(ExitCode::FAILURE);
     }
-    execute_confirmed(args, &resolved).await
+    let mut confirmed_args = args.clone();
+    confirmed_args.accept_custom_backend = accept_custom_backend;
+    execute_confirmed(&confirmed_args, &resolved).await
 }
 
 /// 解析出的当前与目标版本。比较规则与 `lkit update` 命令一致。
@@ -165,7 +207,7 @@ pub(crate) async fn resolve_update_target(
             .ok_or(plan::InstallError::NoStableVersion)?,
         TargetVersion::Version(version) => provider.release(version, architecture).await?,
     };
-    let current = lkit_repository::parse_stable_version(&state.active_version)
+    let current = lkit_repository::parse_deploy_version(&state.active_version)
         .map_err(|_| plan::InstallError::CorruptedState("invalid active version".into()))?;
     Ok(ResolvedUpdate {
         current,
@@ -211,6 +253,8 @@ impl ResolvedUpdate {
             repository: Some(self.repository.clone()),
             accept_service_change: args.accept_service_change,
             allow_no_backup: args.allow_no_backup,
+            accept_custom_backend: args.accept_custom_backend,
+            no_probe: args.no_probe,
         })
     }
 }
@@ -296,6 +340,8 @@ mod tests {
         Update {
             version: Some("latest".into()),
             repository: Some(Some("https://other.example/".into())),
+            accept_custom_backend: false,
+            no_probe: false,
             accept_service_change: true,
             allow_no_backup: false,
             console_confirmed: false,

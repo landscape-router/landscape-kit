@@ -99,6 +99,14 @@ pub(super) fn build_restore_state(
         definition_path: Some("service/landscape-router.service".into()),
         definition_sha256: unit_sha,
     };
+    if let Some(backend) = &metadata.backend
+        && backend.binary_sha256 != webserver_sha256
+    {
+        return Err(InstallError::InvalidBackup(format!(
+            "backup backend.binary_sha256 {} does not match unpacked binary {}",
+            backend.binary_sha256, webserver_sha256
+        )));
+    }
     Ok(InstallState {
         schema_version: STATE_SCHEMA_VERSION,
         layout_version: STATE_LAYOUT_VERSION,
@@ -110,6 +118,12 @@ pub(super) fn build_restore_state(
                 architecture,
                 sha256: webserver_sha256,
                 size: webserver_size,
+                // 外部或历史 .lkb 不自动授予 official 身份，恢复后标为 Unverified。
+                official_verification: Some(
+                    crate::deployment::state::OfficialVerification::Unverified,
+                ),
+                build_id: None,
+                commit: None,
             },
             static_archive: ArchiveAsset {
                 sha256: static_sha256.clone(),

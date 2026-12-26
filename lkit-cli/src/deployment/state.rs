@@ -89,11 +89,40 @@ pub(crate) struct Assets {
     pub static_archive: ArchiveAsset,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum OfficialVerification {
+    Verified {
+        official_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    Mismatch {
+        official_sha256: String,
+    },
+    Unverified,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct WebserverAsset {
     pub architecture: StateArchitecture,
     pub sha256: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_verification: Option<OfficialVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+impl WebserverAsset {
+    /// 缺失 `official_verification` 的历史 state 始终返回 `Unverified`（绝不自动认定 `official`）。
+    pub(crate) fn effective_official_verification(&self) -> OfficialVerification {
+        self.official_verification
+            .clone()
+            .unwrap_or(OfficialVerification::Unverified)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -256,6 +285,21 @@ pub(crate) fn validate_state(state: &InstallState) -> Result<(), InstallError> {
         return Err(corrupted(
             "webserver asset size must be greater than 0".into(),
         ));
+    }
+    if let Some(verification) = &state.assets.webserver.official_verification {
+        match verification {
+            OfficialVerification::Verified {
+                official_sha256, ..
+            }
+            | OfficialVerification::Mismatch { official_sha256 } => {
+                if !is_sha256(official_sha256) {
+                    return Err(corrupted(
+                        "webserver official_sha256 must be 64 lowercase hex characters".into(),
+                    ));
+                }
+            }
+            OfficialVerification::Unverified => {}
+        }
     }
     if !is_sha256(&state.assets.static_archive.sha256) {
         return Err(corrupted(
@@ -460,6 +504,9 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: "a".repeat(64),
                     size: 10,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: "b".repeat(64),

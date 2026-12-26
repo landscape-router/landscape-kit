@@ -15,9 +15,16 @@ use crate::daemon_operations::Stage;
 use crate::deployment::layout;
 
 /// 版本切换参数。
+#[derive(Default)]
 pub(crate) struct SwitchArgs {
     /// 允许在受管服务已停止时切换:不导出配置快照、不创建 `.lkb`。
     pub allow_no_backup: bool,
+    /// 允许在升级期间替换非官方（`custom` / `drifted`）后端。
+    pub accept_custom_backend: bool,
+    /// 关闭本次升级前的按需官方对照探测。
+    pub no_probe: bool,
+    /// 目标发布来源（用于判定提交后的 `official_verification`；缺失时记为 `Unverified`）。
+    pub provider_identity: Option<(super::repository::ProviderKind, String)>,
 }
 
 #[derive(Debug)]
@@ -58,9 +65,10 @@ pub(crate) async fn switch_version<P: DocsProbe>(
     manager: &dyn ServiceManager,
     options: &SwitchOptions<'_, P>,
 ) -> Result<SwitchOutcome, InstallError> {
-    let from_version = parse_stable_version(&state.active_version).map_err(|error| {
-        InstallError::CorruptedState(format!("invalid active version: {error}"))
-    })?;
+    let from_version =
+        lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+            InstallError::CorruptedState(format!("invalid active version: {error}"))
+        })?;
     match release.version.cmp(&from_version) {
         std::cmp::Ordering::Less => {
             return Err(InstallError::ParameterUsage(crate::tr!(
@@ -78,11 +86,31 @@ pub(crate) async fn switch_version<P: DocsProbe>(
     }
     let architecture = architecture_from_state(state);
     check_initialization(root, state)?;
-    verify_current_backend(root, state)?;
+    let inspection = crate::deployment::legality::inspect_backend(root, state)?;
+    let probe_allowed = crate::deployment::legality::probe_enabled(args.no_probe);
+    let (backend_status, _) = crate::deployment::legality::evaluate_with_probe(
+        &inspection,
+        &from_version,
+        architecture,
+        probe_allowed,
+    )
+    .await;
+    if !backend_status.is_official() && !args.accept_custom_backend {
+        return Err(InstallError::UserRefused(format!(
+            "current backend status is `{}` (not verified official mainline); pass `--accept-custom-backend` to replace it during upgrade, or run `lkit repair binary` first",
+            backend_status.label()
+        )));
+    }
 
     let native = control::active();
     let is_systemd = native || state.service.manager == StateServiceManager::Systemd;
     let service_stopped = is_systemd && !manager.is_active(ManagedService::LandscapeRouter)?;
+    if native
+        && !service_stopped
+        && inspection.status == crate::deployment::legality::BackendStatus::Drifted
+    {
+        crate::deployment::legality::verify_running_backend(manager, &inspection.disk_sha256)?;
+    }
     if service_stopped && !args.allow_no_backup {
         return Err(InstallError::ServiceNotRunning(
             "the managed service is stopped; start it with `systemctl start landscape-router.service` and retry, or re-run with --allow-no-backup to switch without a configuration snapshot"
@@ -140,7 +168,9 @@ pub(crate) async fn switch_version<P: DocsProbe>(
                 .join(WEBSERVER_BINARY);
             let static_dir = root.canonical.join("current/static");
             let geo_tmp = root.canonical.join("data/geo_tmp");
-            let backup_ref = super::backup::create_backup(
+            let backend_meta =
+                crate::deployment::legality::build_backup_backend_metadata(root, state)?;
+            let backup_ref = super::backup::create_backup_with_backend(
                 &layout::territory_backups_dir(),
                 &from_version,
                 architecture.key(),
@@ -150,6 +180,7 @@ pub(crate) async fn switch_version<P: DocsProbe>(
                 &geo_tmp,
                 &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_SWITCH),
                 true,
+                Some(backend_meta),
                 None,
             )?;
             transaction.backup = Some(backup_ref);
@@ -266,6 +297,21 @@ pub(crate) async fn switch_version<P: DocsProbe>(
             &transaction.transaction_id,
             unit_sha,
         );
+        new_state.assets.webserver.official_verification =
+            Some(match args.provider_identity.as_ref() {
+                Some((kind, location))
+                    if built.decompressed_verified
+                        && crate::deployment::legality::is_trusted_official_source(
+                            *kind, location,
+                        ) =>
+                {
+                    crate::deployment::state::OfficialVerification::Verified {
+                        official_sha256: built.webserver_sha256.clone(),
+                        source: Some(format!("{}:{location}", kind.key())),
+                    }
+                }
+                _ => crate::deployment::state::OfficialVerification::Unverified,
+            });
         if native {
             new_state.service.manager = state.service.manager;
         }
@@ -622,14 +668,32 @@ pub(crate) async fn run_operation(
         ));
     }
     check_initialization(&root, &installed)?;
-    verify_current_backend(&root, &installed)?;
+    let inspection = crate::deployment::legality::inspect_backend(&root, &installed)?;
+    let current_version = lkit_repository::parse_deploy_version(&installed.active_version)
+        .map_err(|error| {
+            InstallError::CorruptedState(format!("invalid active version: {error}"))
+        })?;
+    let architecture = architecture_from_state(&installed);
+    let probe_allowed = crate::deployment::legality::probe_enabled(args.no_probe);
+    let (backend_status, _) = crate::deployment::legality::evaluate_with_probe(
+        &inspection,
+        &current_version,
+        architecture,
+        probe_allowed,
+    )
+    .await;
+    if !backend_status.is_official() && !args.accept_custom_backend {
+        return Err(InstallError::UserRefused(format!(
+            "current backend status is `{}` (not verified official mainline); pass `--accept-custom-backend` to replace it during upgrade, or run `lkit repair binary` first",
+            backend_status.label()
+        )));
+    }
     let choice = match &args.repository {
         Some(choice) => choice.clone(),
         None => super::config::resolve_default_choice()?,
     };
     let spec = choice.resolve()?;
     let provider = super::repository::provider_for(spec.kind, &spec.location)?;
-    let architecture = architecture_from_state(&installed);
     let release = match TargetVersion::parse(&args.target)? {
         TargetVersion::Latest => provider
             .latest(architecture)
@@ -673,6 +737,9 @@ pub(crate) async fn run_operation(
         release,
         &SwitchArgs {
             allow_no_backup: args.allow_no_backup,
+            accept_custom_backend: args.accept_custom_backend,
+            no_probe: args.no_probe,
+            provider_identity: Some((provider.kind(), provider.location().to_string())),
         },
         manager,
         &options,
@@ -708,6 +775,9 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: "a".repeat(64),
                     size: 5,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: "b".repeat(64),

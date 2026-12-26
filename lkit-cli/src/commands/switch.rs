@@ -12,6 +12,12 @@ pub struct Switch {
     pub version: String,
     #[arg(long, num_args = 0..=1, value_name = "BASE_URL")]
     pub repository: Option<Option<String>>,
+    /// Allow replacing a non-official (`custom` / `drifted`) backend during upgrade
+    #[arg(long)]
+    pub accept_custom_backend: bool,
+    /// Disable automatic read-only official checksum probing for this command
+    #[arg(long)]
+    pub no_probe: bool,
     #[arg(long)]
     pub accept_service_change: bool,
     /// Allow switching while the managed service is stopped; no .lkb backup is
@@ -96,6 +102,8 @@ async fn submit(
             repository: super::manage::repository_override(&args.repository),
             accept_service_change: args.accept_service_change,
             allow_no_backup: args.allow_no_backup,
+            accept_custom_backend: args.accept_custom_backend,
+            no_probe: args.no_probe,
         },
     )
     .await

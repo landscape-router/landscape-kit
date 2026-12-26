@@ -144,7 +144,8 @@ pub(crate) async fn create_manual_backup(
         )));
     };
     crate::workflows::install::check_initialization(root, &installed)?;
-    crate::workflows::install::verify_current_backend(root, &installed)?;
+    let backend_meta =
+        crate::deployment::legality::build_backup_backend_metadata(root, &installed)?;
     progress(BackupProgress::Exporting);
     let token = crate::backup::export::read_api_token(
         &root.canonical.join("data/landscape_api_token"),
@@ -157,8 +158,8 @@ pub(crate) async fn create_manual_backup(
             exported.version, installed.active_version
         )));
     }
-    let version = crate::workflows::install::parse_stable_version(&installed.active_version)
-        .map_err(|error| {
+    let version =
+        lkit_repository::parse_deploy_version(&installed.active_version).map_err(|error| {
             plan::InstallError::CorruptedState(format!("invalid active version: {error}"))
         })?;
     let architecture = match installed.assets.webserver.architecture {
@@ -174,7 +175,7 @@ pub(crate) async fn create_manual_backup(
         .join(WEBSERVER_BINARY);
     let static_dir = root.canonical.join("current/static");
     let geo_tmp = root.canonical.join("data/geo_tmp");
-    let backup_ref = crate::backup::lkb::create_backup(
+    let backup_ref = crate::backup::lkb::create_backup_with_backend(
         &layout::territory_backups_dir(),
         &version,
         architecture,
@@ -184,6 +185,7 @@ pub(crate) async fn create_manual_backup(
         &geo_tmp,
         remark,
         false,
+        Some(backend_meta),
         Some(&mut progress),
     )?;
     let final_path = layout::territory_relative(&backup_ref.path);

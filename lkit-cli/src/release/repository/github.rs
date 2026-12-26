@@ -340,13 +340,55 @@ impl GithubRepository {
         }
     }
 
+    /// 只读查询指定 stable 版本后端在官方 Release `SHASUM256sum.txt` 中声明的
+    /// 落盘原始二进制 SHA-256（仅读取元数据，不下载二进制）。
+    /// 返回 `Ok(None)` 表示该版本或架构不在该仓库存在。
+    pub(crate) async fn official_webserver_sha256(
+        &self,
+        version: &Version,
+        architecture: Architecture,
+    ) -> Result<Option<String>, RepositoryError> {
+        if !version.pre.is_empty() || !version.build.is_empty() {
+            return Ok(None);
+        }
+        let headers = github_headers(self.token.as_deref())?;
+        let release = match self.release_by_tag(&headers, version).await {
+            Ok(release) => release,
+            Err(RepositoryError::VersionUnavailable { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if release.draft || release.prerelease {
+            return Ok(None);
+        }
+        let asset_name = webserver_asset_name(architecture);
+        let Some(checksum_asset) = unique_asset(&release.assets, "SHASUM256sum.txt", version)?
+        else {
+            return Err(RepositoryError::InvalidRelease(format!(
+                "release {version} is missing SHASUM256sum.txt"
+            )));
+        };
+        let checksum_url = Url::parse(&checksum_asset.browser_download_url)
+            .map_err(RepositoryError::InvalidUrl)?;
+        self.check_download_url(&checksum_url)?;
+        let Some((_, body)) = self
+            .client
+            .get_metadata(checksum_url, headers, false)
+            .await?
+        else {
+            unreachable!("required metadata does not return None");
+        };
+        let checksums = parse_checksums(&body)?;
+        Ok(checksums.get(asset_name).cloned())
+    }
+
     async fn fetch_tag(
         &self,
         headers: &HeaderMap,
         tag: &str,
     ) -> Result<Option<GithubRelease>, RepositoryError> {
         let url = Url::parse(&format!(
-            "{API_ROOT}/repos/{}/releases/tags/{tag}",
+            "{}/repos/{}/releases/tags/{tag}",
+            self.api_root(),
             self.repository
         ))
         .map_err(RepositoryError::InvalidUrl)?;
@@ -365,12 +407,7 @@ impl GithubRepository {
         version: &Version,
         architecture: Architecture,
     ) -> Result<Release, RepositoryError> {
-        let asset_name = match architecture {
-            Architecture::X86_64 => "landscape-webserver-x86_64",
-            Architecture::Aarch64 => "landscape-webserver-aarch64",
-            Architecture::Riscv64 => "landscape-webserver-riscv64-static",
-            Architecture::Loongarch64 => "landscape-webserver-loongarch64-static",
-        };
+        let asset_name = webserver_asset_name(architecture);
         let webserver = unique_asset(&release.assets, asset_name, version)?.ok_or_else(|| {
             RepositoryError::MissingArchitecture {
                 version: version.clone(),
@@ -436,6 +473,15 @@ impl GithubRepository {
                 )?,
             },
         })
+    }
+}
+
+fn webserver_asset_name(architecture: Architecture) -> &'static str {
+    match architecture {
+        Architecture::X86_64 => "landscape-webserver-x86_64",
+        Architecture::Aarch64 => "landscape-webserver-aarch64",
+        Architecture::Riscv64 => "landscape-webserver-riscv64-static",
+        Architecture::Loongarch64 => "landscape-webserver-loongarch64-static",
     }
 }
 

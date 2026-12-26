@@ -221,6 +221,9 @@ mod tests {
                     architecture: StateArchitecture::X86_64,
                     sha256: webserver_sha,
                     size: webserver_size,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: ArchiveAsset {
                     sha256: static_sha,

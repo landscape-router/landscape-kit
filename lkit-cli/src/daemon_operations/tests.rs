@@ -391,6 +391,8 @@ fn queued_switch(f: &Fixture, target: &str) -> Record {
             repository: None,
             accept_service_change: false,
             allow_no_backup: false,
+            accept_custom_backend: false,
+            no_probe: false,
         }),
     )
     .unwrap()
@@ -1123,6 +1125,7 @@ fn migration_request() -> MigrateRequest {
         repository: crate::deployment::plan::RepositoryChoice::Http(
             "https://example.invalid/".into(),
         ),
+        no_probe: false,
     }
 }
 #[test]

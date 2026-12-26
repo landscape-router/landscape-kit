@@ -13,8 +13,9 @@ use super::super::plan::InstallError;
 use super::super::transaction::BackupRef;
 use super::verify_lkb;
 use super::{
-    BACKUP_ID_ATTEMPTS, BackupArchitecture, BackupContents, BackupMetadata, BackupProgress,
-    BackupScope, LKB_HEADER_LEN, LKB_MAGIC, LKB_METADATA_CAPACITY, hex, invalid_backup,
+    BACKUP_ID_ATTEMPTS, BackupArchitecture, BackupBackendMetadata, BackupContents, BackupMetadata,
+    BackupProgress, BackupScope, LKB_HEADER_LEN, LKB_MAGIC, LKB_METADATA_CAPACITY, hex,
+    invalid_backup,
 };
 
 /// 写出时同步计算 SHA-256 与字节数的流式写入器，避免把整个归档保存在内存中。
@@ -65,6 +66,35 @@ pub(crate) fn create_backup(
     geo_tmp: &Path,
     remark: &str,
     auto: bool,
+    progress: Option<&mut dyn FnMut(BackupProgress)>,
+) -> Result<BackupRef, InstallError> {
+    create_backup_with_backend(
+        backups_dir,
+        landscape_version,
+        architecture,
+        webserver,
+        init_config,
+        static_dir,
+        geo_tmp,
+        remark,
+        auto,
+        None,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_backup_with_backend(
+    backups_dir: &Path,
+    landscape_version: &semver::Version,
+    architecture: &str,
+    webserver: &Path,
+    init_config: &str,
+    static_dir: &Path,
+    geo_tmp: &Path,
+    remark: &str,
+    auto: bool,
+    backend: Option<BackupBackendMetadata>,
     mut progress: Option<&mut dyn FnMut(BackupProgress)>,
 ) -> Result<BackupRef, InstallError> {
     validate_remark(remark)?;
@@ -118,6 +148,7 @@ pub(crate) fn create_backup(
                 init_config: true,
                 geo_cache: true,
             },
+            backend: backend.clone().map(Box::new),
             checksum: format!("sha256:{tar_sha256}"),
         };
         let metadata_json = serde_json::to_vec(&metadata).map_err(InstallError::StateWrite)?;

@@ -21,6 +21,10 @@ pub(crate) const STATIC_DIR: &str = "static";
 pub(crate) struct BuiltRelease {
     pub webserver_sha256: String,
     pub webserver_size: u64,
+    /// 本次落盘二进制是否已对照仓库元数据完成落盘形态验证（Identity 直接验证、
+    /// 新下载解压验证、或携带 `sha256_decompressed` 的缓存复用验证）。
+    /// 当复用未携带 `sha256_decompressed` 的 Zstd 缓存目录时为 `false`，禁止据此授予 `official`。
+    pub decompressed_verified: bool,
 }
 
 struct StagingDirCleanup {
@@ -171,14 +175,28 @@ pub(crate) fn reuse_existing_release(
     }
     let (webserver_sha256, webserver_size) = hash_regular_file(&binary, &release.version)?;
     let webserver = &release.assets.webserver;
-    if webserver.encoding == AssetEncoding::Identity
-        && (webserver_sha256 != webserver.sha256 || webserver_size != webserver.size)
-    {
-        return Err(InstallError::ReleaseExists(release.version.to_string()));
-    }
+    let decompressed_verified = match webserver.encoding {
+        AssetEncoding::Identity => {
+            if webserver_sha256 != webserver.sha256 || webserver_size != webserver.size {
+                return Err(InstallError::ReleaseExists(release.version.to_string()));
+            }
+            true
+        }
+        AssetEncoding::Zstd => {
+            if let Some(expected) = webserver.sha256_decompressed.as_deref() {
+                if webserver_sha256 != expected {
+                    return Err(InstallError::ReleaseExists(release.version.to_string()));
+                }
+                true
+            } else {
+                false
+            }
+        }
+    };
     Ok(Some(BuiltRelease {
         webserver_sha256,
         webserver_size,
+        decompressed_verified,
     }))
 }
 
@@ -227,9 +245,20 @@ pub(crate) async fn fetch_webserver_asset(
     }
     set_mode(&webserver_binary, 0o755)?;
     let (webserver_sha256, webserver_size) = hash_file(&webserver_binary)?;
+    if let Some(expected) = webserver.sha256_decompressed.as_deref()
+        && webserver_sha256 != expected
+    {
+        let _ = std::fs::remove_file(&webserver_binary);
+        return Err(InstallError::Repository(
+            super::repository::RepositoryError::ChecksumParse(format!(
+                "decompressed webserver sha256 {webserver_sha256} does not match manifest sha256_decompressed {expected}"
+            )),
+        ));
+    }
     Ok(BuiltRelease {
         webserver_sha256,
         webserver_size,
+        decompressed_verified: true,
     })
 }
 
@@ -269,7 +298,7 @@ pub(crate) fn hash_file(path: &Path) -> Result<(String, u64), InstallError> {
     hash_reader(file)
 }
 
-fn hash_reader(file: std::fs::File) -> Result<(String, u64), InstallError> {
+pub(crate) fn hash_reader(file: std::fs::File) -> Result<(String, u64), InstallError> {
     let mut reader = std::io::BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];

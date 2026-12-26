@@ -31,6 +31,14 @@ pub(super) fn run_show(args: &BackupShow) -> ExitCode {
     println!("backup_id: {}", metadata.backup_id);
     println!("created_at: {}", metadata.created_at);
     println!("landscape_version: {}", metadata.landscape_version);
+    println!("backend_status: {}", metadata.backend_status_label());
+    if let Some(backend) = &metadata.backend {
+        println!("backend_binary_sha256: {}", backend.binary_sha256);
+        if let Some(official) = backend.official_sha256.as_deref() {
+            println!("backend_official_sha256: {official}");
+        }
+        println!("backend_drifted_at_backup: {}", backend.drifted_at_backup);
+    }
     println!("lkit_version: {}", metadata.lkit_version);
     println!("architecture: {}", architecture_key(metadata.architecture));
     println!("hostname: {}", metadata.hostname);
@@ -212,6 +220,7 @@ mod tests {
                 init_config: true,
                 geo_cache: true,
             },
+            backend: None,
             checksum: format!("sha256:{sha256}"),
         };
         let mut bytes = Vec::new();
@@ -271,6 +280,9 @@ mod tests {
                     architecture: crate::deployment::state::StateArchitecture::X86_64,
                     sha256: "a".repeat(64),
                     size: 1,
+                    official_verification: None,
+                    build_id: None,
+                    commit: None,
                 },
                 static_archive: crate::deployment::state::ArchiveAsset {
                     sha256: "b".repeat(64),

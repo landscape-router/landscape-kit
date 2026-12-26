@@ -4,7 +4,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
 
-use lkit_repository::parse_stable_version;
+use lkit_repository::parse_deploy_version;
 use reqwest::header::ACCEPT;
 use serde_json::Value;
 
@@ -151,7 +151,7 @@ pub(crate) async fn export_config(
             "data.content must be a string".into(),
         ));
     };
-    let version = parse_stable_version(version).map_err(|error| {
+    let version = parse_deploy_version(version).map_err(|error| {
         InstallError::ExportFailed(format!("invalid exported version: {error}"))
     })?;
     if filename != format!("landscape_init_v{version}.toml") {

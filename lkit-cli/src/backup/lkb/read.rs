@@ -4,7 +4,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
-use lkit_repository::{parse_stable_version, zip_path_parts};
+use lkit_repository::{parse_deploy_version, zip_path_parts};
 use sha2::{Digest, Sha256};
 
 use super::super::plan::InstallError;
@@ -255,11 +255,32 @@ fn validate_metadata(metadata: &BackupMetadata) -> Result<(), InstallError> {
             "checksum must be sha256: followed by 64 lowercase hex characters".into(),
         ));
     }
-    if let Err(error) = parse_stable_version(&metadata.landscape_version) {
+    if let Err(error) = parse_deploy_version(&metadata.landscape_version) {
         return Err(invalid_backup(format!(
             "invalid landscape version {:?}: {error}",
             metadata.landscape_version
         )));
+    }
+    if let Some(backend) = &metadata.backend {
+        if !is_sha256(&backend.binary_sha256) {
+            return Err(invalid_backup(
+                "backup backend.binary_sha256 must be 64 lowercase hex characters".into(),
+            ));
+        }
+        if let Some(official) = backend.official_sha256.as_deref()
+            && !is_sha256(official)
+        {
+            return Err(invalid_backup(
+                "backup backend.official_sha256 must be 64 lowercase hex characters".into(),
+            ));
+        }
+        if let Some(anchor) = backend.original_anchor_sha256.as_deref()
+            && !is_sha256(anchor)
+        {
+            return Err(invalid_backup(
+                "backup backend.original_anchor_sha256 must be 64 lowercase hex characters".into(),
+            ));
+        }
     }
     if !valid_backup_id(&metadata.backup_id, &metadata.created_at) {
         return Err(invalid_backup(format!(
@@ -616,6 +637,7 @@ mod tests {
                 init_config: true,
                 geo_cache: true,
             },
+            backend: None,
             checksum: format!("sha256:{sha256}"),
         };
         let mut bytes = Vec::new();
@@ -715,6 +737,7 @@ mod tests {
                 init_config: true,
                 geo_cache: true,
             },
+            backend: None,
             checksum: format!("sha256:{sha256}"),
         };
         let mut bytes = Vec::new();
@@ -781,6 +804,7 @@ mod tests {
                     init_config: true,
                     geo_cache: true,
                 },
+                backend: None,
                 checksum: format!("sha256:{sha256}"),
             };
             let mut bytes = Vec::new();
