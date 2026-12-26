@@ -33,22 +33,6 @@ pub(crate) fn associate(tx: &TransactionFile) -> Result<(), InstallError> {
 pub(crate) fn phase(phase: crate::daemon_operations::Stage) -> Result<(), InstallError> {
     if let Some(id) = id() {
         crate::daemon_operations::set_stage(&id, phase)?;
-        #[cfg(feature = "test-support")]
-        if phase == crate::daemon_operations::Stage::Verifying
-            && std::env::var_os("LKIT_TEST_PAUSE_REPAIR_VERIFY").is_some()
-        {
-            let gate =
-                crate::deployment::layout::territory_run_dir().join("test-repair-verify-gate");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while gate.exists() {
-                if std::time::Instant::now() >= deadline {
-                    return Err(InstallError::Preflight(
-                        "fixture repair pause timed out".into(),
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        }
     }
     Ok(())
 }

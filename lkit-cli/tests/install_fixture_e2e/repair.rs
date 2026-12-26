@@ -1,6 +1,6 @@
 use super::support::{
-    E2E_LOCK, InstallHarness, RepositoryServer, TestPorts, e2e_enabled, repository_files, sha256,
-    wait_for_checkpoint,
+    E2E_LOCK, InstallHarness, RepositoryServer, TestPorts, e2e_enabled, operation_is_terminal,
+    repository_files, sha256, wait_for_checkpoint,
 };
 use std::{
     os::{
@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[track_caller]
 fn wait_until(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(40);
     while !ready() {
@@ -422,39 +423,30 @@ fn crashed_daemon_rolls_back_binary_replacement_and_preserves_original_state() {
     let h = InstallHarness::new("repair-activation-crash", "healthy", 30_000);
     assert_success(&h.run());
     let original_state = std::fs::read(h.state_path()).unwrap();
-    let binary = h.install_root.join("current/landscape-webserver");
-    let original_binary = std::fs::read(&binary).unwrap();
+    let current = h.install_root.join("current");
+    let original_release = std::fs::read_link(&current).unwrap();
+    let (binary, original_binary) = prepare_asset(&h, "binary");
+    let original_inode = std::fs::metadata(&binary).unwrap().ino();
+    let data = h.install_root.join("data");
+    let data_inode = std::fs::metadata(&data).unwrap().ino();
     let archive = h.install_root.join("current/static.zip");
     let original_archive = std::fs::read(&archive).unwrap();
     let runtime = h.daemon_runtime();
-    let gate = h.run_dir().join("test-repair-verify-gate");
-    std::fs::write(&gate, b"pause after replacement").unwrap();
-    let mut daemon = h.spawn_daemon_with_repair_pause(&runtime, true);
-    let frontend = Frontend(
-        h.command()
-            .args([
-                "repair",
-                "binary",
-                "--repository",
-                &h.repository.base_url,
-                "--test-runtime",
-            ])
-            .arg(&runtime)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    wait_until(|| {
-        records(&h)
-            .first()
-            .is_some_and(|r| r["stage"] == "verifying")
-    });
+    let checkpoint = "binary-before-start";
+    let gate = checkpoint_gate(&h, checkpoint);
+    let mut daemon = h.spawn_daemon_at_checkpoint(&runtime, checkpoint);
+    let frontend = start_repair(&h, &runtime, "binary", &h.repository.base_url);
+    wait_for_checkpoint(&h, checkpoint, "repair_binary");
     let operation = records(&h).pop().unwrap();
+    let id = operation["id"].as_str().unwrap();
+    assert_eq!(operation["status"], "running");
+    assert_eq!(operation["stage"], "verifying");
     assert_eq!(operation["cancellable"], false);
+    // The pinned replacement has the same bytes as the original executable.
+    assert_ne!(std::fs::metadata(&binary).unwrap().ino(), original_inode);
     assert!(
         !h.command()
-            .args(["operation", "cancel", operation["id"].as_str().unwrap()])
+            .args(["operation", "cancel", id])
             .output()
             .unwrap()
             .status
@@ -462,23 +454,23 @@ fn crashed_daemon_rolls_back_binary_replacement_and_preserves_original_state() {
     );
     drop(frontend);
     daemon.crash();
+    // A rollback caused by an expired gate must not pass as crash recovery.
+    let interrupted = transaction(&h, &operation);
+    assert_eq!(interrupted["phase"], "activating");
+    assert!(interrupted["pending_start_boot_id"].is_string());
     std::fs::remove_file(gate).unwrap();
     let _daemon = h.spawn_daemon(&runtime);
-    wait_until(|| records(&h)[0]["status"] == "failed");
-    let result = records(&h).pop().unwrap();
+    wait_until(|| operation_is_terminal(&operation_by_id(&h, id)));
+    let result = operation_by_id(&h, id);
+    assert_eq!(result["status"], "failed", "{result}");
     assert_eq!(result["exit_code"], 5);
+    assert_eq!(result["transaction_id"], operation["transaction_id"]);
+    assert_eq!(transaction(&h, &result)["phase"], "rolled_back");
+    assert_eq!(std::fs::read_link(&current).unwrap(), original_release);
+    assert_eq!(std::fs::metadata(&data).unwrap().ino(), data_inode);
     assert_eq!(std::fs::read(&binary).unwrap(), original_binary);
     assert_eq!(std::fs::read(&archive).unwrap(), original_archive);
     assert_eq!(std::fs::read(h.state_path()).unwrap(), original_state);
-    let tx: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(h.transactions_dir().join(format!(
-            "{}.json",
-            result["transaction_id"].as_str().unwrap()
-        )))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(tx["phase"], "rolled_back");
 }
 
 fn service_mutations(h: &InstallHarness) -> Vec<Vec<String>> {

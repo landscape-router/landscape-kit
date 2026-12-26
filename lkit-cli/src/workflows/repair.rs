@@ -545,6 +545,8 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
 
         {
             control::phase(Stage::Verifying)?;
+            #[cfg(feature = "test-support")]
+            control::checkpoint("binary-before-start")?;
             transaction.permit_candidate_start(root)?;
             manager.start(ManagedService::LandscapeRouter)?;
             let pid = manager.main_pid(ManagedService::LandscapeRouter)?;

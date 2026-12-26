@@ -273,29 +273,21 @@ esac
 
     /// 启动常驻 daemon 子进程，等待本次进程发布全部操作能力。drop 时终止并回收进程。
     pub(crate) fn spawn_daemon(&self, runtime: &Path) -> DaemonGuard {
-        self.spawn_daemon_with_repair_pause(runtime, false)
-    }
-    pub(crate) fn spawn_daemon_with_repair_pause(
-        &self,
-        runtime: &Path,
-        pause: bool,
-    ) -> DaemonGuard {
-        self.spawn_daemon_with_hooks(runtime, pause, None, None)
+        self.spawn_daemon_with_hooks(runtime, None, None)
     }
     pub(crate) fn spawn_daemon_at_checkpoint(
         &self,
         runtime: &Path,
         checkpoint: &str,
     ) -> DaemonGuard {
-        self.spawn_daemon_with_hooks(runtime, false, Some(checkpoint), None)
+        self.spawn_daemon_with_hooks(runtime, Some(checkpoint), None)
     }
     pub(crate) fn spawn_daemon_with_fault(&self, runtime: &Path, point: &str) -> DaemonGuard {
-        self.spawn_daemon_with_hooks(runtime, false, None, Some(point))
+        self.spawn_daemon_with_hooks(runtime, None, Some(point))
     }
     fn spawn_daemon_with_hooks(
         &self,
         runtime: &Path,
-        pause: bool,
         checkpoint: Option<&str>,
         fault: Option<&str>,
     ) -> DaemonGuard {
@@ -305,9 +297,6 @@ esac
         }
         if let Some(checkpoint) = checkpoint {
             child.env("LKIT_TEST_REPAIR_CHECKPOINT", checkpoint);
-        }
-        if pause {
-            child.env("LKIT_TEST_PAUSE_REPAIR_VERIFY", "1");
         }
         std::fs::create_dir_all(self.run_dir()).unwrap();
         let log = std::fs::OpenOptions::new()

@@ -53,11 +53,13 @@
 
 - 测试层：隔离工作流单元测试、fake manager、CI fixture e2e
 - 状态：`部分覆盖`
-- 证据：[Repair 阶段](../../../workflows/lifecycle.md#4-repair-阶段转换)、`binary_repair_rolls_back_when_activation_fails`（lkit-cli/src/workflows/repair.rs）
+- 证据：[Repair 阶段](../../../workflows/lifecycle.md#4-repair-阶段转换)、[工作流测试](../../../../lkit-cli/src/workflows/repair.rs)（`binary_repair_rolls_back_when_activation_fails`）、[daemon 崩溃恢复测试](../../../../lkit-cli/tests/install_fixture_e2e/repair.rs)（`crashed_daemon_rolls_back_binary_replacement_and_preserves_original_state`）
 - 缺口：OpenRC／SysVinit 真实进程场景的失败与恢复矩阵；三个后端的工作流使用内存 fake manager 覆盖。
-- 说明：激活或健康检查失败时，使用 `.lkb`、旧二进制及现场快照恢复；核对二进制、
-  state、服务状态和必要宿主文件，`current` 不变。事务为 `rolled_back`，操作报告
-  修复失败，CLI 返回业务退出码 `5`。
+- 说明：CI 在 `binary-before-start` 检查点核实程序已替换且尚未获准启动，确认不能取消后
+  强杀 daemon。[准备等待](../../reliability.md#事务故障矩阵)与重启后的 40 秒恢复时限分开计算。
+  同次开机在此处中断时，从快照恢复旧程序并保留原 data 目录。新程序可能已启动时，
+  使用 `.lkb` 恢复。重启后核对原操作与事务、程序、静态归档及安装状态。事务为
+  `rolled_back`，操作报告修复失败，业务退出码为 `5`。
 
 ## REP-05
 
