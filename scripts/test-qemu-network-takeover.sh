@@ -14,10 +14,23 @@ if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   exit 2
 fi
 
+qemu_use_host_resolved=false
+case "${LKIT_QEMU_USE_HOST_RESOLVED:-0}" in
+  0) ;;
+  1) qemu_use_host_resolved=true ;;
+  *)
+    echo "LKIT_QEMU_USE_HOST_RESOLVED must be 0 or 1 (got: ${LKIT_QEMU_USE_HOST_RESOLVED})" >&2
+    exit 2
+    ;;
+esac
+
 required_commands=(
   curl dpkg-deb ip jq mke2fs mmdebstrap python3 qemu-img qemu-system-x86_64
   scp sha256sum ssh ssh-keygen timeout
 )
+if [[ $qemu_use_host_resolved == true ]]; then
+  required_commands+=(mount unshare)
+fi
 for command_name in "${required_commands[@]}"; do
   command -v "$command_name" >/dev/null 2>&1 || {
     echo "$command_name is required for the QEMU network takeover test" >&2
@@ -41,8 +54,127 @@ active_installation_disk=
 active_scenario=
 active_boot=0
 active_wan_up=true
+host_resolved_stub=/run/systemd/resolve/stub-resolv.conf
+qemu_bind_host_resolved=false
+qemu_resolver_mode=host-default
+# Variables are expanded inside the private mount namespace wrapper.
+# shellcheck disable=SC2016
+qemu_resolver_wrapper_script='
+mount --bind "$1" /etc/resolv.conf
+mount -o remount,bind,ro /etc/resolv.conf
+shift
+exec "$@"
+'
 landscape_version=$(jq -r .version "$repo_root/scripts/qemu/network/landscape-release.json")
 cp "$repo_root/scripts/qemu/network/landscape-release.json" "$artifact_dir/landscape-release.json"
+
+read_resolv_nameservers() {
+  local path=$1
+  local key=
+  local value=
+  local result=
+  [[ -f $path && -r $path ]] || return 0
+  while IFS=$' \t' read -r key value _ || [[ -n $key ]]; do
+    value=${value%$'\r'}
+    value=${value%%#*}
+    value=${value%%;*}
+    if [[ $key == nameserver && -n $value ]]; then
+      if [[ -n $result ]]; then
+        result+=,$value
+      else
+        result=$value
+      fi
+    fi
+  done <"$path"
+  printf '%s' "$result"
+}
+
+configure_qemu_host_resolver() {
+  local host_resolv_target=
+  local stub_target=
+  local host_nameservers=
+  local stub_nameservers=
+  host_resolv_target=$(readlink -f /etc/resolv.conf 2>/dev/null || true)
+  stub_target=$(readlink -f "$host_resolved_stub" 2>/dev/null || true)
+  host_nameservers=$(read_resolv_nameservers /etc/resolv.conf)
+  stub_nameservers=$(read_resolv_nameservers "$host_resolved_stub")
+
+  if [[ $qemu_use_host_resolved == true ]]; then
+    if [[ ! -f $host_resolved_stub || ! -r $host_resolved_stub || ! -s $host_resolved_stub ]]; then
+      qemu_resolver_mode=error-missing-stub
+    elif [[ -z $stub_nameservers ]]; then
+      qemu_resolver_mode=error-stub-without-nameserver
+    elif [[ /etc/resolv.conf -ef $host_resolved_stub ]]; then
+      qemu_bind_host_resolved=false
+      qemu_resolver_mode=already-host-resolved-stub
+    elif [[ ! -f /etc/resolv.conf ]]; then
+      qemu_resolver_mode=error-missing-host-resolv
+    else
+      qemu_bind_host_resolved=true
+      qemu_resolver_mode=private-mount-namespace-bind
+    fi
+  fi
+
+  {
+    printf 'LKIT_QEMU_USE_HOST_RESOLVED=%s\n' "${LKIT_QEMU_USE_HOST_RESOLVED:-0}"
+    printf 'mode=%s\n' "$qemu_resolver_mode"
+    printf 'host_resolv_realpath=%s\n' "${host_resolv_target:-<unresolved>}"
+    printf 'host_resolv_nameservers=%s\n' "${host_nameservers:-<none>}"
+    printf 'host_resolved_stub=%s\n' "$host_resolved_stub"
+    printf 'host_resolved_stub_realpath=%s\n' "${stub_target:-<unresolved>}"
+    printf 'host_resolved_stub_nameservers=%s\n' "${stub_nameservers:-<none>}"
+    echo '== /etc/resolv.conf =='
+    if [[ -f /etc/resolv.conf && -r /etc/resolv.conf ]]; then
+      cat /etc/resolv.conf
+    else
+      echo '<unreadable or missing>'
+    fi
+    echo "== $host_resolved_stub =="
+    if [[ -f $host_resolved_stub && -r $host_resolved_stub ]]; then
+      cat "$host_resolved_stub"
+    else
+      echo '<unreadable or missing>'
+    fi
+    if command -v resolvectl >/dev/null 2>&1; then
+      echo '== host resolvectl status =='
+      resolvectl status 2>&1 || true
+    fi
+  } >"$artifact_dir/host-resolver.log"
+
+  echo "QEMU host resolver: mode=$qemu_resolver_mode host_resolv=${host_nameservers:-none} stub=${stub_nameservers:-none}"
+
+  case "$qemu_resolver_mode" in
+    host-default|already-host-resolved-stub)
+      return 0
+      ;;
+    private-mount-namespace-bind)
+      # Verify the private mount namespace and read-only bind mount before
+      # building or downloading the guest rootfs.
+      # shellcheck disable=SC2016
+      if ! unshare --mount --propagation private -- bash -ceu "$qemu_resolver_wrapper_script" \
+        qemu-resolver-wrapper "$host_resolved_stub" \
+        bash -ceu 'test /etc/resolv.conf -ef "$1" && grep -Eq "^[[:space:]]*nameserver[[:space:]]+[^[:space:]#;]+" /etc/resolv.conf' \
+        qemu-resolver-probe "$host_resolved_stub" \
+        >>"$artifact_dir/host-resolver.log" 2>&1; then
+        echo "LKIT_QEMU_USE_HOST_RESOLVED=1 failed private mount namespace probe; see $artifact_dir/host-resolver.log" >&2
+        exit 2
+      fi
+      return 0
+      ;;
+    error-missing-stub)
+      echo "LKIT_QEMU_USE_HOST_RESOLVED=1 requires readable non-empty $host_resolved_stub" >&2
+      exit 2
+      ;;
+    error-stub-without-nameserver)
+      echo "LKIT_QEMU_USE_HOST_RESOLVED=1 requires at least one nameserver in $host_resolved_stub" >&2
+      exit 2
+      ;;
+    error-missing-host-resolv)
+      echo "LKIT_QEMU_USE_HOST_RESOLVED=1 requires /etc/resolv.conf to resolve to an existing regular file" >&2
+      exit 2
+      ;;
+  esac
+}
 
 cleanup_vm() {
   if [[ -n $active_qemu_pid ]]; then
@@ -66,6 +198,8 @@ cleanup() {
   rm -rf "$test_root"
 }
 trap cleanup EXIT
+
+configure_qemu_host_resolver
 
 if [[ -n ${LKIT_QEMU_PREBUILT:-} ]]; then
   lkit_binary=$(realpath "$LKIT_QEMU_PREBUILT")
@@ -391,43 +525,74 @@ assert_confirmed_wan_plan() {
 start_qemu() {
   active_boot=$((active_boot + 1))
   active_qmp=$test_root/$active_scenario-$active_boot.qmp
-  qemu-system-x86_64 \
-    -name "lkit-$active_scenario" \
-    -machine q35,accel=kvm \
-    -cpu host \
-    -smp 2 \
-    -m 4096 \
-    -kernel "$kernel" \
-    -initrd "$initrd" \
-    -append 'root=/dev/vda rw console=ttyS0 systemd.log_target=console' \
-    -drive "file=$active_disk,format=raw,if=virtio,cache=writeback" \
-    -drive "file=$active_installation_disk,format=raw,if=virtio,cache=writeback" \
-    -netdev "user,id=wan,ipv4=on,ipv6=on,hostfwd=tcp:127.0.0.1:${active_ssh_port}-:22" \
-    -device virtio-net-pci,netdev=wan,mac=52:54:00:12:34:01 \
-    -netdev "tap,id=lan,ifname=$active_tap,script=no,downscript=no" \
-    -device virtio-net-pci,netdev=lan,mac=52:54:00:12:34:02 \
-    -display none \
-    -monitor none \
-    -S \
-    -qmp "unix:$active_qmp,server=on,wait=off" \
-    -serial stdio \
-    >"$artifact_dir/$active_scenario-boot-$active_boot-serial.log" 2>&1 &
+  local serial_log=$artifact_dir/$active_scenario-boot-$active_boot-serial.log
+  local -a qemu_cmd=(
+    qemu-system-x86_64
+    -name "lkit-$active_scenario"
+    -machine "q35,accel=kvm"
+    -cpu host
+    -smp 2
+    -m 4096
+    -kernel "$kernel"
+    -initrd "$initrd"
+    -append 'root=/dev/vda rw console=ttyS0 systemd.log_target=console'
+    -drive "file=$active_disk,format=raw,if=virtio,cache=writeback"
+    -drive "file=$active_installation_disk,format=raw,if=virtio,cache=writeback"
+    -netdev "user,id=wan,ipv4=on,ipv6=on,hostfwd=tcp:127.0.0.1:${active_ssh_port}-:22"
+    -device "virtio-net-pci,netdev=wan,mac=52:54:00:12:34:01"
+    -netdev "tap,id=lan,ifname=$active_tap,script=no,downscript=no"
+    -device "virtio-net-pci,netdev=lan,mac=52:54:00:12:34:02"
+    -display none
+    -monitor none
+    -S
+    -qmp "unix:$active_qmp,server=on,wait=off"
+    -serial stdio
+  )
+  if [[ $qemu_bind_host_resolved == true ]]; then
+    # Bind-mount the host systemd-resolved stub resolver read-only inside a
+    # private mount namespace so libslirp never forwards guest DNS to a
+    # host-loopback egress proxy resolver while leaving the host untouched.
+    # Omit --fork so exec preserves active_qemu_pid as the QEMU process PID.
+    unshare --mount --propagation private -- bash -ceu "$qemu_resolver_wrapper_script" \
+      qemu-resolver-wrapper "$host_resolved_stub" "${qemu_cmd[@]}" \
+      >"$serial_log" 2>&1 &
+  else
+    "${qemu_cmd[@]}" >"$serial_log" 2>&1 &
+  fi
   active_qemu_pid=$!
   # Configure carrier while guest CPUs are paused. A cold restart must not
   # briefly reconnect WAN during an offline recovery acceptance scenario.
-  python3 - "$active_qmp" "$active_wan_up" <<'PY'
+  python3 - "$active_qmp" "$active_wan_up" "$active_qemu_pid" "$serial_log" <<'PY'
 import json
 import socket
 import sys
 import time
+
+qmp_path, wan_up, qemu_pid, serial_log = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+
+def qemu_exited(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("State:"):
+                    parts = line.split()
+                    return len(parts) >= 2 and parts[1] in ("Z", "X")
+    except FileNotFoundError:
+        return True
+    return False
+
 deadline = time.monotonic() + 10
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
     monitor.settimeout(10)
     while True:
         try:
-            monitor.connect(sys.argv[1])
+            monitor.connect(qmp_path)
             break
         except (FileNotFoundError, ConnectionRefusedError):
+            if qemu_exited(qemu_pid):
+                raise RuntimeError(
+                    f"QEMU process {qemu_pid} exited before opening QMP socket {qmp_path}; see {serial_log}"
+                )
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.1)
@@ -435,7 +600,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
     assert 'QMP' in json.loads(stream.readline())
     for command in [
         {'execute': 'qmp_capabilities'},
-        {'execute': 'set_link', 'arguments': {'name': 'wan', 'up': sys.argv[2] == 'true'}},
+        {'execute': 'set_link', 'arguments': {'name': 'wan', 'up': wan_up == 'true'}},
         {'execute': 'cont'},
     ]:
         stream.write(json.dumps(command).encode() + b'\n')
@@ -445,6 +610,99 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
                 assert 'return' in reply and 'error' not in reply, reply
                 break
 PY
+}
+
+verify_guest_github_dns() {
+  local scenario=$1
+  local attempt=
+  local ahosts=
+  local resolvectl_out=
+  local resolved_summary=
+  local check_status=0
+
+  for attempt in 1 2 3; do
+    ahosts=$(wan_ssh 'timeout 10 getent ahosts api.github.com' 2>/dev/null || true)
+    resolvectl_out=$(wan_ssh 'timeout 10 resolvectl query api.github.com' 2>&1 || true)
+    check_status=0
+    resolved_summary=$(
+      python3 - "$ahosts" <<'PY'
+import ipaddress
+import sys
+
+addresses = []
+seen = set()
+for line in sys.argv[1].splitlines():
+    parts = line.split()
+    if not parts:
+        continue
+    addr = parts[0]
+    if addr not in seen:
+        seen.add(addr)
+        addresses.append(addr)
+
+if not addresses:
+    print("empty")
+    sys.exit(2)
+
+bad = []
+for addr in addresses:
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        print(f"invalid:{addr}")
+        sys.exit(4)
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if (
+        ip.is_loopback
+        or ip.is_unspecified
+        or (mapped is not None and (mapped.is_loopback or mapped.is_unspecified))
+    ):
+        bad.append(addr)
+
+if bad:
+    print(",".join(addresses))
+    sys.exit(3)
+
+print(",".join(addresses))
+PY
+    ) || check_status=$?
+    if [[ $check_status -eq 0 || $check_status -eq 3 ]]; then
+      break
+    fi
+    if (( attempt < 3 )); then
+      sleep 2
+    fi
+  done
+
+  {
+    echo '== guest api.github.com resolution =='
+    printf 'addresses=%s\n' "${resolved_summary:-<none>}"
+    echo '--- getent ahosts api.github.com ---'
+    if [[ -n $ahosts ]]; then
+      printf '%s\n' "$ahosts"
+    else
+      echo '<empty>'
+    fi
+    echo '--- resolvectl query api.github.com ---'
+    if [[ -n $resolvectl_out ]]; then
+      printf '%s\n' "$resolvectl_out"
+    else
+      echo '<empty>'
+    fi
+  } >>"$artifact_dir/$scenario-environment.log"
+
+  if [[ $check_status -eq 3 ]]; then
+    collect_guest_diagnostics "$scenario" wan || true
+    echo "$scenario guest resolved api.github.com to unusable loopback/unspecified address(es): $resolved_summary (host resolver mode=$qemu_resolver_mode)" >&2
+    return 1
+  fi
+  if [[ $check_status -ne 0 ]]; then
+    collect_guest_diagnostics "$scenario" wan || true
+    echo "$scenario guest could not resolve api.github.com after 3 attempts (host resolver mode=$qemu_resolver_mode)" >&2
+    return 1
+  fi
+
+  echo "QEMU guest DNS ($scenario): api.github.com -> $resolved_summary"
 }
 
 boot_vm() {
@@ -481,6 +739,7 @@ grep -E "^PASS.*init[.]backend.*systemd" /var/lib/lkit-qemu/init-check.log
 ' >"$artifact_dir/$scenario-environment.log" 2>&1
   wan_ssh 'systemctl set-environment RUST_BACKTRACE=1 LANDSCAPE_LOG_TERMINAL=true'
   wan_ssh 'systemctl is-active --quiet NetworkManager && systemctl is-active --quiet firewalld && systemctl is-active --quiet systemd-resolved && systemctl is-active --quiet ssh' >/dev/null
+  verify_guest_github_dns "$scenario"
   tar -C "$repo_root/scripts/qemu/network" -cf - . | wan_ssh 'tar -C /var/lib/lkit-qemu -xf - && bash /var/lib/lkit-qemu/setup.sh'
 }
 

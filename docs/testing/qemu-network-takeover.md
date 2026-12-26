@@ -4,8 +4,10 @@
 Debian systemd 根文件系统，并运行三台从同一基线派生的干净虚拟机。虚拟机包含真实
 NetworkManager、firewalld、systemd-resolved、OpenSSH 与两个 virtio 网卡；Landscape
 由生产 `lkit` 从正式 provider 下载，不使用 fake systemctl 或 fake `ip`。
-每台 guest 的 `<scenario>-environment.log` 保存发行版、内核、PID 1 可执行文件和 lkit 版本，
-并断言 PID 1 为 systemd、lkit 检测到 systemd 后端。
+每台 guest 的 `<scenario>-environment.log` 保存发行版、内核、PID 1 可执行文件、lkit 版本
+及 `api.github.com` 解析结果，并断言 PID 1 为 systemd、lkit 检测到 systemd 后端，且
+`api.github.com` 不返回回环或未指定地址；宿主机解析器状态与挂载模式记录在
+`host-resolver.log`。
 
 第一台虚拟机完成网络接管后从 `192.168.10.1` 建立 SSH，随后在未确认时重启。测试等待
 boot rollback 恢复 WAN SSH 和三个宿主服务，并断言事务为 `rolled_back`、未提交的安装状态
@@ -58,3 +60,10 @@ NetworkManager 重启恢复使用确定性的故障注入：在 daemon 拉起 WA
 `192.168.10.2/24`。使用容器时，仓库和预编译二进制只读挂载，日志目录单独可写；
 不共享宿主网络、PID 命名空间或 Docker socket。通过 `LKIT_QEMU_ARTIFACT_DIR`
 指定持久日志目录，默认临时目录会在退出时删除。
+
+在宿主机 `/etc/resolv.conf` 指向本地回环代理（如 GitHub Actions runner 的 `127.0.0.100`
+将 `api.github.com` 解析为 `127.0.0.2`）的环境中，可设置 `LKIT_QEMU_USE_HOST_RESOLVED=1`
+（两个 QEMU GitHub workflow 默认开启，本地默认关闭 `0`）。开启后，若宿主机 `/etc/resolv.conf`
+与 `/run/systemd/resolve/stub-resolv.conf` 不同，脚本只在独立私有 mount 命名空间中将后者只读
+bind-mount 到 `/etc/resolv.conf` 再执行 `qemu-system-x86_64`，使 SLIRP 转发至宿主机
+`systemd-resolved` 而不修改宿主机自身的 `/etc/resolv.conf`。
