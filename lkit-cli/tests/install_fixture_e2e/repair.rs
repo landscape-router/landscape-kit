@@ -1,5 +1,5 @@
 use super::support::{
-    E2E_LOCK, InstallHarness, RepositoryServer, TestPorts, e2e_enabled, repository_files,
+    E2E_LOCK, InstallHarness, RepositoryServer, TestPorts, e2e_enabled, repository_files, sha256,
     wait_for_checkpoint,
 };
 use std::{
@@ -156,17 +156,22 @@ fn binary_repair_rejects_running_disk_mismatch_before_download() {
     assert_success(&h.run());
     let path = h.install_root.join("current/landscape-webserver");
     let temp = path.with_extension("tampered");
-    std::fs::write(&temp, b"tampered asset").unwrap();
+    let tampered = b"tampered asset";
+    std::fs::write(&temp, tampered).unwrap();
     std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::rename(temp, &path).unwrap();
     let runtime = h.daemon_runtime();
     let _daemon = h.spawn_daemon(&runtime);
     let requests = h.repository.request_paths();
+    let service_log = service_mutations(&h);
+    // Authorize the bytes on disk so the daemon must check the running executable.
     let output = h
         .command()
         .args([
+            "--non-interactive",
             "repair",
             "binary",
+            "--yes",
             "--repository",
             &h.repository.base_url,
             "--test-runtime",
@@ -186,6 +191,7 @@ fn binary_repair_rejects_running_disk_mismatch_before_download() {
         );
     };
     assert_eq!(operation["kind"], "repair_binary");
+    assert_eq!(operation["assets"]["replace_sha256"], sha256(tampered).0);
     assert_eq!(operation["status"], "failed");
     assert!(
         operation["message"]
@@ -196,7 +202,8 @@ fn binary_repair_rejects_running_disk_mismatch_before_download() {
     );
     assert!(operation["transaction_id"].is_null());
     assert_eq!(h.repository.request_paths(), requests);
-    assert_eq!(std::fs::read(path).unwrap(), b"tampered asset");
+    assert_eq!(service_mutations(&h), service_log);
+    assert_eq!(std::fs::read(path).unwrap(), tampered);
 }
 
 #[test]
