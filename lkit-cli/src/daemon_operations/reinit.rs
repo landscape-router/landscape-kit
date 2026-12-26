@@ -104,6 +104,7 @@ pub(super) fn submit(
         reinit: Some(args),
         install: None,
         migrate: None,
+        bootstrap: None,
         custom: None,
         frontend: None,
         resolved_version: None,

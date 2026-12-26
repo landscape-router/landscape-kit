@@ -14,6 +14,17 @@ pub(crate) use self::write::{
     create_backup, create_backup_with_backend, publish_no_replace, validate_remark,
 };
 
+/// Only a committed takeover identifies the physical interfaces selected at installation.
+/// Missing history must not prevent creation of an ordinary, in-place restore backup.
+pub(crate) fn interface_evidence(
+    root: &crate::deployment::root::InstallRoot,
+) -> Option<Vec<crate::network::config::SelectedInterface>> {
+    crate::deployment::transaction::latest_committed_network_takeover(root)
+        .ok()
+        .flatten()
+        .and_then(|tx| tx.network_takeover)
+        .map(|network| network.plan.selected_macs)
+}
 pub(crate) const LKB_MAGIC: &[u8; 4] = b"LKB1";
 
 pub(crate) const LKB_HEADER_LEN: usize = 32;

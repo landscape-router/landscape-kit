@@ -235,4 +235,44 @@ mod tests {
         assert_eq!(prepared.metadata.landscape_version, "1.2.3");
         assert!(!layout::territory_transactions_dir().exists());
     }
+    #[test]
+    fn external_and_legacy_backups_do_not_grant_official_status() {
+        use crate::deployment::state::OfficialVerification;
+        let work = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&work.0.join("territory"));
+        let root = crate::deployment::root::normalize_install_root(&work.0.join("target")).unwrap();
+        let state = super::super::tests::install_state(&root, "1.3.0", b"current", b"zip");
+        let (_, bytes) = super::super::tests::create_target_backup(&root);
+        let dir = work.0.join("unpack");
+        let mut meta = extract_lkb(&bytes, &dir).unwrap();
+        let tx = TransactionFile::new_restore(
+            &root,
+            &semver::Version::new(1, 3, 0),
+            &semver::Version::new(1, 2, 3),
+        )
+        .unwrap();
+        let restore = |m: &BackupMetadata| build_restore_state(&root, &state, &tx, m, &dir, None);
+        let legacy = restore(&meta).unwrap();
+        assert_eq!(
+            legacy.assets.webserver.official_verification,
+            Some(OfficialVerification::Unverified)
+        );
+        let sha = legacy.assets.webserver.sha256;
+        meta.backend = Some(Box::new(crate::backup::lkb::BackupBackendMetadata {
+            binary_sha256: sha.clone(),
+            official_sha256: Some(sha),
+            drifted_at_backup: false,
+            original_anchor_sha256: None,
+        }));
+        assert_eq!(
+            restore(&meta)
+                .unwrap()
+                .assets
+                .webserver
+                .official_verification,
+            Some(OfficialVerification::Unverified)
+        );
+        meta.backend.as_mut().unwrap().binary_sha256 = "0".repeat(64);
+        assert!(restore(&meta).is_err());
+    }
 }

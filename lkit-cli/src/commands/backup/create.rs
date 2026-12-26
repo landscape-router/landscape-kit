@@ -186,6 +186,7 @@ pub(crate) async fn create_manual_backup(
         remark,
         false,
         Some(backend_meta),
+        crate::backup::lkb::interface_evidence(root).as_deref(),
         Some(&mut progress),
     )?;
     let final_path = layout::territory_relative(&backup_ref.path);

@@ -19,6 +19,7 @@ use semver::Version;
 use std::path::Path;
 
 pub enum ReleaseInput {
+    Backup(Box<super::bootstrap::Backup>),
     Repository(Box<Release>, bool),
     VerifiedPackage {
         package: Box<VerifiedPackage>,
@@ -46,6 +47,9 @@ impl ReleaseInput {
     }
     pub fn version(&self) -> Result<Version, InstallError> {
         match self {
+            Self::Backup(b) => {
+                lkit_repository::parse_deploy_version(&b.request.version).map_err(invalid)
+            }
             Self::Repository(r, _) => Ok(r.version.clone()),
             Self::VerifiedPackage { package, .. } => package.manifest.version(),
         }
@@ -65,6 +69,7 @@ impl ReleaseInput {
                     .ok_or_else(|| invalid("missing target release"))?,
             );
         match self {
+            Self::Backup(b) => b.stage(&target),
             Self::Repository(release, official) => {
                 let mut built = if native {
                     super::operation_control::download(super::switch::build_staged(
@@ -166,6 +171,12 @@ impl ReleaseInput {
         base: &str,
         token: &dyn Fn() -> Result<String, InstallError>,
     ) -> Result<(), InstallError> {
+        if let Self::Backup(backup) = self {
+            let export = super::export::export_config(base, &token()?).await?;
+            check_contract(&export.version, &backup.request.version)?;
+            installed.assets.webserver.official_verification =
+                Some(OfficialVerification::Unverified);
+        }
         if let Self::VerifiedPackage { package, probe, .. } = self {
             let m = &package.manifest;
             let export = super::export::export_config(base, &token()?).await?;
@@ -194,7 +205,7 @@ impl ReleaseInput {
 fn check_contract(running: &str, expected: &str) -> Result<(), InstallError> {
     if running != expected {
         return Err(InstallError::ExportFailed(format!(
-            "running version {running} differs from package {expected}"
+            "running version {running} differs from confirmed release {expected}"
         )));
     }
     Ok(())

@@ -85,6 +85,7 @@ pub(super) fn submit(root: String, args: MigrateRequest) -> Result<Record, Insta
         reinit: None,
         install: None,
         migrate: Some(args),
+        bootstrap: None,
         custom: None,
         frontend: None,
         network_transaction: None,

@@ -175,7 +175,9 @@ async fn restore_prepared<P: DocsProbe>(
     super::transaction::persist(root, &transaction)?;
 
     // 保护备份失败时保持现场不变;`--allow-no-backup` 才允许继续。
-    if let Err(error) = create_protection_backup(root, state, &mut transaction, options).await {
+    if let Err(error) =
+        create_protection_backup(root, state, &mut transaction, options, manager).await
+    {
         if !args.allow_no_backup {
             let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
             return Err(error);
@@ -437,6 +439,18 @@ pub(crate) fn confirm_plan(
     // 继续请求 `/dev/tty` 会死锁,因此直接跳过。
     if args.console_confirmed {
         return Ok(());
+    }
+    if metadata
+        .backend
+        .as_ref()
+        .is_some_and(|b| b.drifted_at_backup)
+    {
+        let risk = "This backup contains a drifted binary. Restoring it executes the changed program as root.";
+        if crate::interaction::interactive::is_non_interactive() {
+            eprintln!("{risk}");
+        } else if !confirm(&format!("{risk} Continue?"))? {
+            return Err(InstallError::UserRefused("drifted backup declined".into()));
+        }
     }
     if crate::interaction::interactive::is_non_interactive() {
         if !args.yes {

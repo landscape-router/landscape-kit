@@ -202,6 +202,14 @@ pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetad
             )));
         }
     }
+    if let Some(backend) = &metadata.backend
+        && backend.binary_sha256
+            != crate::release::artifacts::hash_file(&target_dir.join("landscape-webserver"))?.0
+    {
+        return Err(invalid_backup(
+            "backup backend.binary_sha256 does not match the extracted binary".into(),
+        ));
+    }
     Ok(metadata)
 }
 

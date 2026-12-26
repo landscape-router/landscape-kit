@@ -100,6 +100,7 @@ fn submit(
         migrate: None,
         frontend: None,
         resolved_version: Some(request.version.clone()),
+        bootstrap: None,
         custom: Some(request),
         stage: Stage::Checking,
         revision: 1,

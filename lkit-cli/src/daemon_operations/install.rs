@@ -77,6 +77,7 @@ pub(super) fn submit(
         reinit: None,
         install: Some(args),
         migrate: None,
+        bootstrap: None,
         custom: None,
         frontend: None,
         network_transaction: None,

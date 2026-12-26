@@ -322,15 +322,17 @@
 **外部 `.lkb` 与历史 `legacy` 备份恢复不自动授予 `official`**
 
 - 测试层：单元、workflow
-- 状态：`待补充`
-- 证据：[`lkit restore`](../../../commands/restore.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md#与-lkb-备份及历史状态的兼容规则)
+- 状态：`部分覆盖`
+- 证据：`external_and_legacy_backups_do_not_grant_official_status`（lkit-cli/src/workflows/restore/native.rs）、[`lkit restore`](../../../commands/restore.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md#与-lkb-备份及历史状态的兼容规则)
 - 说明：恢复历史无 `backend` 对象或外部 `.lkb` 时交叉校验 `binary_sha256`，提交的 `official_verification` 记为 `unverified`，绝不凭外部 metadata 声明自动授予 `official`；恢复漂移备份前要求显式确认执行风险。
 
 ## RST-20
 
 **无已提交安装空机从 `.lkb` 执行首次克隆部署与网络确认**
 
-- 测试层：workflow、daemon、e2e fixture
-- 状态：`待补充`
+- 测试层：单元、workflow、daemon
+- 状态：`部分覆盖`
 - 证据：[`lkit restore` 空机首次克隆部署](../../../commands/restore.md#空机首次克隆部署)
+- 证据：[备份校验、目录及网卡映射](../../../../lkit-cli/src/workflows/bootstrap/tests.rs)、[首次安装操作与独立确认窗口](../../../../lkit-cli/src/daemon_operations/bootstrap.rs)、[冲突服务与前镜像回滚](../../../../lkit-cli/src/workflows/install/native.rs)、[网络恢复判定](../../../../lkit-cli/src/network/recovery.rs)
+- 缺口：真实 systemd、OpenRC、SysVinit 接管、重启与管理链路重连由隔离环境验证。
 - 说明：空机 `restore --file <BACKUP.lkb>` 创建以备份为输入的首次安装事务（不伪造旧 state）；残留数据/冲突服务/无 daemon/无法验证接口映射时阻断；保存目标机原宿主网络现场并强制进入 `lkit network confirm` 窗口，确认前重启或超时在 systemd/OpenRC/SysVinit 下确定回滚。

@@ -337,6 +337,7 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
             &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_REPAIR),
             true,
             Some(backend_meta),
+            crate::backup::lkb::interface_evidence(root).as_deref(),
             None,
         )?;
         transaction.backup = Some(backup_ref);

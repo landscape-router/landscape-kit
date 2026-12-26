@@ -79,6 +79,7 @@ pub(crate) fn create_backup(
         remark,
         auto,
         None,
+        None,
         progress,
     )
 }
@@ -95,6 +96,7 @@ pub(crate) fn create_backup_with_backend(
     remark: &str,
     auto: bool,
     backend: Option<BackupBackendMetadata>,
+    interfaces: Option<&[crate::network::config::SelectedInterface]>,
     mut progress: Option<&mut dyn FnMut(BackupProgress)>,
 ) -> Result<BackupRef, InstallError> {
     validate_remark(remark)?;
@@ -120,6 +122,7 @@ pub(crate) fn create_backup_with_backend(
         static_dir,
         &static_zip,
         geo_tmp,
+        interfaces,
         &mut progress,
     )?;
     let now = Utc::now();
@@ -189,6 +192,7 @@ fn new_backup_id(created_at: DateTime<Utc>) -> String {
 
 /// 把 tar.gz 流式写入 `archive_tmp`（`0600` 新建），压缩过程同步计算 SHA-256；
 /// 按文件数报告进度（`total` 只统计文件，目录不计入）。
+#[allow(clippy::too_many_arguments)]
 fn stream_tar_gz(
     archive_tmp: &Path,
     webserver: &Path,
@@ -196,9 +200,10 @@ fn stream_tar_gz(
     static_dir: &Path,
     static_archive_zip: &Path,
     geo_tmp: &Path,
+    interfaces: Option<&[crate::network::config::SelectedInterface]>,
     progress: &mut Option<&mut dyn FnMut(BackupProgress)>,
 ) -> Result<(String, u64), InstallError> {
-    let total = count_archive_entries(static_dir, geo_tmp)?;
+    let total = count_archive_entries(static_dir, geo_tmp)? + u64::from(interfaces.is_some());
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -228,6 +233,17 @@ fn stream_tar_gz(
             .map_err(|error| invalid_backup(format!("failed to append init config: {error}")))?;
         done += 1;
         report_archive(progress, done, total, "landscape_init.toml");
+        if let Some(interfaces) = interfaces {
+            let data = serde_json::to_vec(interfaces).map_err(InstallError::StateWrite)?;
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o600);
+            header.set_size(data.len() as u64);
+            header.set_cksum();
+            builder.append_data(&mut header, "lkit-interfaces.json", data.as_slice())?;
+            done += 1;
+            report_archive(progress, done, total, "lkit-interfaces.json");
+        }
         if !static_archive_zip.is_file() {
             return Err(invalid_backup(format!(
                 "static archive {} is not a readable regular file",

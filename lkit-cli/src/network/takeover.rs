@@ -641,6 +641,13 @@ pub(crate) fn verify_interfaces(
     runtime: &InstallRuntime,
 ) -> Result<(), InstallError> {
     let (interfaces, _) = super::discovery::discover(&runtime.sys_class_net, &runtime.ip_command)?;
+    verify_mapping(plan, &interfaces)
+}
+
+pub(crate) fn verify_mapping(
+    plan: &NetworkPlan,
+    interfaces: &[super::discovery::Interface],
+) -> Result<(), InstallError> {
     for selected in &plan.selected_macs {
         let current = interfaces
             .iter()
@@ -648,6 +655,17 @@ pub(crate) fn verify_interfaces(
             .ok_or_else(|| {
                 InstallError::Preflight(format!("selected interface {} disappeared", selected.name))
             })?;
+        if interfaces
+            .iter()
+            .filter(|i| i.mac.eq_ignore_ascii_case(&selected.mac))
+            .count()
+            > 1
+        {
+            return Err(InstallError::Preflight(format!(
+                "ambiguous interface MAC for {}",
+                selected.name
+            )));
+        }
         if !current.mac.eq_ignore_ascii_case(&selected.mac) {
             return Err(InstallError::Preflight(format!(
                 "selected interface {} changed MAC from {} to {}",

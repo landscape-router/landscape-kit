@@ -1,4 +1,5 @@
 //! Durable, typed operations executed by the daemon without an lkit child.
+pub(crate) mod bootstrap;
 pub(crate) mod custom;
 pub(crate) mod frontend;
 mod install;
@@ -65,6 +66,7 @@ pub(crate) enum Kind {
     Migrate,
     Frontend,
     Custom,
+    Bootstrap,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +163,8 @@ pub(crate) struct Record {
     pub frontend: Option<FrontendOperationRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom: Option<custom::CustomRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<crate::workflows::bootstrap::Request>,
     #[serde(default)]
     pub resolved_version: Option<String>,
     #[serde(default)]
@@ -240,7 +244,7 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
     let bytes = std::fs::read(path(id)?).map_err(InstallError::Io)?;
     let record: Record = serde_json::from_slice(&bytes)
         .map_err(|e| error(format!("invalid operation record: {e}")))?;
-    if !(1..=11).contains(&record.schema_version) || record.id != id {
+    if !(1..=12).contains(&record.schema_version) || record.id != id {
         return Err(error("operation identity or schema mismatch"));
     }
     if let Some(id) = &record.transaction_id {
@@ -248,6 +252,13 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
     }
     if matches!(record.kind, Kind::Static | Kind::Binary) && record.schema_version != 2 {
         return Err(error("asset repair requires operation schema v2"));
+    }
+    if record.kind == Kind::Bootstrap {
+        bootstrap::validate(&record)?;
+        return Ok(record);
+    }
+    if record.bootstrap.is_some() || record.schema_version == 12 {
+        return Err(error("unexpected backup installation payload"));
     }
     if record.kind == Kind::Custom {
         custom::validate(&record)?;
@@ -488,6 +499,7 @@ fn submit_operation(
         reinit: None,
         install: None,
         migrate: None,
+        bootstrap: None,
         custom: None,
         frontend: None,
         resolved_version: None,
@@ -583,10 +595,22 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                         .as_ref()
                         .is_some_and(|args| tx.target_version.as_deref() == Some(&args.version))
             }
-            Kind::Install => {
+            Kind::Install | Kind::Bootstrap => {
                 tx.operation == transaction::Operation::Install
                     && tx.schema_version == 12
                     && tx.target_version == record.resolved_version
+                    && record
+                        .bootstrap
+                        .as_ref()
+                        .is_none_or(|request| match &tx.network_takeover {
+                            Some(network) => {
+                                network.plan == request.network && network.boot_id.is_some()
+                            }
+                            None => matches!(
+                                tx.phase,
+                                transaction::Phase::Preparing | transaction::Phase::Failed
+                            ),
+                        })
             }
             Kind::Reinit => {
                 tx.operation == transaction::Operation::Reinit
@@ -733,7 +757,10 @@ fn cleanup_cancel(
     let root = crate::deployment::root::normalize_install_root(std::path::Path::new(
         &record.install_root,
     ))?;
-    if matches!(record.kind, Kind::Switch | Kind::Install | Kind::Custom) {
+    if matches!(
+        record.kind,
+        Kind::Switch | Kind::Install | Kind::Bootstrap | Kind::Custom
+    ) {
         crate::workflows::switch::cleanup_preparing(&root, tx)?;
     } else {
         crate::workflows::repair::cleanup_preparing(&root, tx)?;
@@ -777,7 +804,7 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
         Ok(Some(Phase::AwaitingNetworkConfirmation))
             if matches!(
                 record.kind,
-                Kind::Reinit | Kind::Install | Kind::Custom | Kind::Restore
+                Kind::Reinit | Kind::Install | Kind::Bootstrap | Kind::Custom | Kind::Restore
             ) =>
         {
             Status::AwaitingConfirmation
@@ -826,6 +853,7 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
                     record.kind,
                     Kind::Binary
                         | Kind::Custom
+                        | Kind::Bootstrap
                         | Kind::Switch
                         | Kind::Restore
                         | Kind::Reinit
@@ -910,7 +938,10 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
         return Ok(false);
     }
     execute_next(|record| {
-        if !matches!(record.kind, Kind::Install | Kind::Migrate | Kind::Custom) {
+        if !matches!(
+            record.kind,
+            Kind::Install | Kind::Bootstrap | Kind::Migrate | Kind::Custom
+        ) {
             let root = root
                 .as_ref()
                 .ok_or_else(|| error("no Landscape installation"))?;
@@ -938,7 +969,7 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
             executor.block_on(crate::workflows::migrate::native::run_operation(
                 runtime, record,
             ))?
-        } else if record.kind == Kind::Install {
+        } else if matches!(record.kind, Kind::Install | Kind::Bootstrap) {
             executor.block_on(crate::workflows::install::run_operation(runtime, record))?
         } else if record.kind == Kind::Reinit {
             executor.block_on(crate::workflows::reinit::run_operation(runtime, record))?
@@ -993,6 +1024,7 @@ fn execute_record(
             Kind::Static
                 | Kind::Binary
                 | Kind::Custom
+                | Kind::Bootstrap
                 | Kind::Frontend
                 | Kind::Switch
                 | Kind::Restore
@@ -1090,6 +1122,7 @@ fn submit_uninstall(root: String, args: UninstallRequest) -> Result<Record, Inst
         reinit: None,
         install: None,
         migrate: None,
+        bootstrap: None,
         custom: None,
         frontend: None,
         resolved_version: None,
@@ -1155,6 +1188,7 @@ fn submit_restore(root: String, args: RestoreRequest) -> Result<Record, InstallE
         reinit: None,
         install: None,
         migrate: None,
+        bootstrap: None,
         custom: None,
         frontend: None,
         resolved_version: None,
@@ -1256,7 +1290,7 @@ async fn wait_for_result(
         "install"
     } else if record.kind == Kind::Reinit {
         "reinit"
-    } else if record.kind == Kind::Restore {
+    } else if matches!(record.kind, Kind::Restore | Kind::Bootstrap) {
         "restore"
     } else {
         "update"
@@ -1434,6 +1468,7 @@ fn submit_network(
         reinit: None,
         install: None,
         migrate: None,
+        bootstrap: None,
         custom: None,
         frontend: None,
         resolved_version: None,

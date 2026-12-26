@@ -23,9 +23,13 @@ pub(super) async fn create_protection_backup<P: DocsProbe>(
     state: &InstallState,
     transaction: &mut TransactionFile,
     options: &RestoreOptions<'_, P>,
+    manager: &dyn super::ServiceManager,
 ) -> Result<(), InstallError> {
     pipeline::check_initialization(root, state)?;
-    pipeline::verify_current_backend(root, state)?;
+    let backend = crate::deployment::legality::build_backup_backend_metadata(root, state)?;
+    if backend.drifted_at_backup {
+        crate::deployment::legality::verify_running_backend(manager, &backend.binary_sha256)?;
+    }
     let token = (options.token)()?;
     let exported = export::export_config(&options.export_base_url, &token).await?;
     if exported.version != state.active_version {
@@ -51,7 +55,7 @@ pub(super) async fn create_protection_backup<P: DocsProbe>(
         .join(WEBSERVER_BINARY);
     let static_dir = root.canonical.join("current/static");
     let geo_tmp = root.canonical.join("data/geo_tmp");
-    let backup_ref = lkb::create_backup(
+    let backup_ref = lkb::create_backup_with_backend(
         &layout::territory_backups_dir(),
         &version,
         architecture,
@@ -61,6 +65,8 @@ pub(super) async fn create_protection_backup<P: DocsProbe>(
         &geo_tmp,
         &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_RESTORE),
         true,
+        Some(backend),
+        lkb::interface_evidence(root).as_deref(),
         None,
     )?;
     transaction.backup = Some(backup_ref);
@@ -108,6 +114,8 @@ pub(super) fn build_restore_state(
             backend.binary_sha256, webserver_sha256
         )));
     }
+    let pages = restore_dir.join("static");
+    let meta = crate::frontend::read_frontend_metadata(&pages);
     Ok(InstallState {
         schema_version: STATE_SCHEMA_VERSION,
         layout_version: STATE_LAYOUT_VERSION,
@@ -137,9 +145,9 @@ pub(super) fn build_restore_state(
             location: None,
             resolved_tag: None,
             asset_sha256: Some(static_sha256),
-            tree_sha256: None,
-            name: None,
-            version: None,
+            tree_sha256: Some(crate::workflows::repair_snapshot::tree_digest(&pages)?),
+            name: meta.name,
+            version: meta.version,
             applied_at: Some(Utc::now()),
         }),
         initialization,

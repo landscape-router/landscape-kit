@@ -214,6 +214,7 @@ pub(crate) async fn switch_input<P: DocsProbe>(
                 &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_SWITCH),
                 true,
                 Some(backend_meta),
+                crate::backup::lkb::interface_evidence(root).as_deref(),
                 None,
             )?;
             transaction.backup = Some(backup_ref);

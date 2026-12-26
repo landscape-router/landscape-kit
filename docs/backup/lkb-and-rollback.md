@@ -123,12 +123,13 @@ API 返回中的 `content` 才是备份归档内的 `landscape_init.toml`。不�
 
 v1 只允许 `scope: "minimal"`，不定义或接受 `full`。
 
-归档固定包含：
+归档内容如下，网卡映射为可选条目：
 
 ```text
 .
 ├── landscape-webserver
 ├── landscape_init.toml
+├── lkit-interfaces.json （可选）
 ├── static.zip
 ├── static/
 │   └── 当前实际静态页面
@@ -141,6 +142,10 @@ v1 只允许 `scope: "minimal"`，不定义或接受 `full`。
 
 - `landscape-webserver`：当前实际运行且通过状态摘要验证的二进制；
 - `landscape_init.toml`：通过导出 API 获得的完整当前运行态配置；
+- `lkit-interfaces.json`：可选的物理接口列表，每项包含 `name` 和 `mac`。手工备份和切换、
+  修复、恢复的保护备份可从本次安装最近一次已提交的网络接管事务读取列表。该条目受归档摘要保护，
+  仅用于[空机恢复](../commands/restore.md#空机首次克隆部署)时与配置和目标物理接口交叉验证；
+  无接管历史的备份仍支持已有安装内的恢复；
 - `static.zip`：备份时从 `current/static/` 现场打包的当前静态页面压缩包
   （含自校验），与 `static/` 树同源同刻；目录含非法条目时备份失败；
 - `static/`：当前实际目录，包括用户自定义页面与自定义前端；

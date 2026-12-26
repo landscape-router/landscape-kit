@@ -504,7 +504,22 @@ pub(crate) fn render_backup_restore_confirmation(frame: &mut Frame<'_>, app: &mu
             Line::raw(crate::tr!(
                 crate::keys::CONSOLE_BACKUP_RESTORE_MINIMAL_SCOPE
             )),
-            Line::raw(""),
+            if metadata
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.drifted_at_backup)
+            {
+                Line::styled(
+                    if crate::i18n::current() == crate::i18n::Language::Zh {
+                        "确认将以 root 执行备份中已漂移的后端。"
+                    } else {
+                        "Confirm running this drifted backend as root."
+                    },
+                    Style::default().fg(Color::Yellow),
+                )
+            } else {
+                Line::raw("")
+            },
             Line::raw(crate::tr!(
                 crate::keys::CONSOLE_BACKUP_ALLOW_NO_BACKUP,
                 selected = if app.backup.allow_no_backup { "x" } else { " " }

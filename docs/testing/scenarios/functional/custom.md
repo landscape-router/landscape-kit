@@ -97,7 +97,7 @@
 
 - 测试层：单元、workflow
 - 状态：`部分覆盖`
-- 证据：[与 `.lkb` 备份及历史状态的兼容规则](../../../deployment/backend-legality.md#与-lkb-备份及历史状态的兼容规则)、`classifies_backup_backend_labels_for_legacy_official_custom_and_drifted`
+- 证据：[与 `.lkb` 备份及历史状态的兼容规则](../../../deployment/backend-legality.md#与-lkb-备份及历史状态的兼容规则)、`classifies_backup_backend_labels_for_legacy_official_custom_and_drifted`、`external_and_legacy_backups_do_not_grant_official_status`
 - 说明：缺失 `official_verification` 的历史 `install-state.json` 迁移为 `unverified`（保留原锚点）；外部 `.lkb` 即使 metadata 声称官方，restore 后仍为 `unverified`；本机事务保护备份通过事务保存的整包摘要与旧 state 快照恢复原状态。
 
 ## CUS-12
