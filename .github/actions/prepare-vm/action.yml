@@ -1,0 +1,30 @@
+name: Prepare production VM programs
+description: Reuse the current run's native Linux executables or build for a standalone VM run.
+inputs:
+  prebuilt:
+    description: Restore the calling workflow's VM artifact
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      if: inputs.prebuilt == 'true'
+      with:
+        name: vm-programs
+        path: ${{ runner.temp }}
+    - name: Restore VM programs
+      if: inputs.prebuilt == 'true'
+      shell: bash
+      run: |
+        mkdir -p target/release
+        tar -C target/release -xf "$RUNNER_TEMP/vm.tar"
+        test -x target/release/lkit && test -x target/release/lflare
+    - uses: Swatinem/rust-cache@v2
+      if: inputs.prebuilt != 'true'
+      with:
+        shared-key: rescue
+        save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    - name: Build router and rescue client
+      if: inputs.prebuilt != 'true'
+      shell: bash
+      run: cargo build --locked --release -p lkit-cli --bin lkit -p landscape-flare --bin lflare

@@ -1,57 +1,56 @@
 name: Test publish-http-repository
 
 on:
-  pull_request:
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - crates/lkit-publish/**
-      - crates/lkit-repository/**
-      - scripts/test-publish-http-repository.sh
-      - .github/workflows/test-publish-http-repository.yml
-  push:
-    branches: [dev, main]
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - crates/lkit-publish/**
-      - crates/lkit-repository/**
-      - scripts/test-publish-http-repository.sh
-      - .github/workflows/test-publish-http-repository.yml
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: publish-http-repository-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   rustfs-publish-test:
     name: RustFS publish integration test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
       RUSTFS_IMAGE: rustfs/rustfs:1.0.0-beta.11@sha256:84ce557a0245a06a9aae5516f55ee0f007fca78d41df356f419306fdc0cb168c
       RUSTFS_TEST_REQUIRE: "1"
     steps:
       - name: Check out landscape-kit
         uses: actions/checkout@v7
 
-      - name: Cache RustFS test image
+      - name: Restore RustFS test image
         id: image-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: /tmp/rustfs-image.tar
-          key: rustfs-1.0.0-beta.11-84ce557a0245a06a
+          key: rustfs-${{ runner.arch }}-${{ env.RUSTFS_IMAGE }}
 
       - name: Load cached RustFS image
         if: steps.image-cache.outputs.cache-hit == 'true'
         run: docker load -i /tmp/rustfs-image.tar
 
-      - name: Pull and stage RustFS image
-        if: steps.image-cache.outputs.cache-hit != 'true'
+      - name: Pull and stage RustFS image for the default branch
+        if: steps.image-cache.outputs.cache-hit != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         run: |
           docker pull "$RUSTFS_IMAGE"
           docker save "$RUSTFS_IMAGE" -o /tmp/rustfs-image.tar
+      - uses: actions/cache/save@v6
+        if: steps.image-cache.outputs.cache-hit != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        with:
+          path: /tmp/rustfs-image.tar
+          key: ${{ steps.image-cache.outputs.cache-primary-key }}
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: publisher-dev
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Build publisher
         run: cargo build --locked -p lkit-publish
 

@@ -1,39 +1,15 @@
 name: Test Docker functional lifecycle
 
 on:
-  pull_request:
-    paths:
-      - .dockerignore
-      - Cargo.lock
-      - Cargo.toml
-      - lkit-cli/**
-      - crates/lkit-publish/**
-      - crates/lkit-repository/**
-      - crates/lkit-test-fixture/**
-      - scripts/docker/lifecycle/**
-      - scripts/test-docker-lifecycle.sh
-      - .github/workflows/test-docker-lifecycle.yml
-  push:
-    branches: [dev, main]
-    paths:
-      - .dockerignore
-      - Cargo.lock
-      - Cargo.toml
-      - lkit-cli/**
-      - crates/lkit-publish/**
-      - crates/lkit-repository/**
-      - crates/lkit-test-fixture/**
-      - scripts/docker/lifecycle/**
-      - scripts/test-docker-lifecycle.sh
-      - .github/workflows/test-docker-lifecycle.yml
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: docker-lifecycle-${{ github.ref }}
-  cancel-in-progress: true
+  group: docker-lifecycle-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lifecycle:
@@ -60,7 +36,13 @@ jobs:
           docker info
           docker compose version
 
+      - id: build
+        uses: ./.github/actions/build-test-image
+        with:
+          domain: lifecycle
+
       - name: Run Docker functional E2E
         env:
+          LKIT_E2E_IMAGE: ${{ steps.build.outputs.image }}
           LKIT_E2E_ALLOW_ARM: ${{ matrix.allow_arm }}
         run: scripts/test-docker-lifecycle.sh

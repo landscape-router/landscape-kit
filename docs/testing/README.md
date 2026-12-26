@@ -5,17 +5,17 @@ systemd 只承担协议与进程托管的薄集成验证。
 
 | 层次 | 入口 | 环境 | 默认频率 | 主要覆盖 |
 | --- | --- | --- | --- | --- |
-| Rust 单元与 fixture E2E | `cargo test --workspace --features test-support` | 普通用户 | 相关 PR、`dev`/`main`、手动 | workflow、fake systemctl、健康检查、失败清理 |
+| Rust 单元与 fixture E2E | `test-rust.yml`、`test-fixture-e2e.yml` | 隔离 runner | 相关 PR、`dev`/`main`、手动 | workflow、fake systemctl、健康检查、失败清理 |
 | lkit 安装器 | `scripts/test-install-lkit.sh` | 普通用户、命令替身 | 提交前、正式 tag | 架构选择、校验、原子替换、参数透传 |
-| RustFS 发布集成 | `scripts/test-publish-http-repository.sh` | Docker | `dev`、`main`、手动 | S3 发布、manifest、stable pointer、失败原子性 |
-| Docker 功能 E2E | `scripts/test-docker-lifecycle.sh` | 普通 Docker 容器、fake systemctl | `dev`、`main`、手动 | S1-S4、S6-S10 安装、切换、备份、恢复、回滚、迁移、reconcile 和卸载 |
+| RustFS 发布集成 | `scripts/test-publish-http-repository.sh` | Docker | 相关 PR、`dev`、`main`、手动 | S3 发布、manifest、stable pointer、失败原子性 |
+| Docker 功能 E2E | `scripts/test-docker-lifecycle.sh` | 普通 Docker 容器、fake systemctl | 相关 PR、`dev`、`main`、手动 | S1-S4、S6-S10 安装、切换、备份、恢复、回滚、迁移、reconcile 和卸载 |
 | Docker 换源 E2E | `scripts/test-docker-mirrors.sh` | Debian/Ubuntu/Fedora/Arch 官方镜像容器 | 仅 push `ci-mirror` | `set-mirror` 切换、备份、恢复与 CD 源兜底 |
 | Docker 常用软件 E2E | `scripts/test-docker-software.sh` | Debian/Ubuntu/Fedora/Arch 官方镜像容器 | 相关 PR、`dev`、`main`、手动 | 官方源安装、仓库配置与服务启用契约；公共镜像映射仅离线验证 |
-| Alpine apk/OpenRC | `test-qemu-alpine.yml` | Alpine 容器 + x86_64 KVM 虚拟机 | 相关 PR、push、手动；镜像模式仅 `ci-mirror` push 复用 | [官方源安装、镜像模式边界与 OpenRC](alpine.md) |
-| flare 协议 E2E | `scripts/flare/e2e-docker.sh` 等 5 个脚本 | 普通 Docker 容器、L2 bridge 网络、`NET_RAW`/`NET_ADMIN` | 相关 PR、`dev`、`main`、手动 | Terrain 隧道握手/传输/丢包/白名单/令牌/错误 psk/teardown/重放/重启、多客户端、限速与锁死、daemon 托管连接 |
+| Alpine apk/OpenRC | `test-qemu-alpine.yml` | Alpine 容器 + x86_64 KVM 虚拟机 | 相关 PR、主分支、手动；镜像模式仅 `ci-mirror` push 复用 | [官方源安装、镜像模式边界与 OpenRC](alpine.md) |
+| flare 协议 E2E | `scripts/flare/e2e-*.sh` | 普通 Docker 容器、L2 bridge 网络、`NET_RAW`/`NET_ADMIN` | 相关 PR、`dev`、`main`、手动 | Terrain 隧道握手/传输/丢包/白名单/令牌/错误 psk/teardown/重放/重启、多客户端、限速与锁死、daemon 托管连接 |
 | systemd-nspawn 兼容性 smoke | `scripts/test-nspawn-systemd.sh` | root、真实 systemd PID 1 | 低频、手动或 systemd 契约变化时 | unit 注册启停、MainPID、daemon 原生操作、前端断连与崩溃恢复 |
-| QEMU 网络接管 | `scripts/test-qemu-network-takeover.sh` | GitHub-hosted x86_64 KVM、双 virtio 网卡 | 相关 PR、main、每周、手动 | 真实宿主网络服务、br_lan SSH 确认、未确认重启回滚 |
-| QEMU SysVinit | `scripts/test-qemu-sysvinit.sh` | Debian trixie、真实 SysVinit PID 1、x86_64 KVM | 相关 PR、push（除 `ci-mirror`）、每周、手动 | daemon 注册启停、崩溃拉起、启用/禁用后重启、自移除 |
+| QEMU 网络接管 | `scripts/test-qemu-network-takeover.sh` | GitHub-hosted x86_64 KVM、双 virtio 网卡 | 相关 PR、`dev`/`main`、定时、手动 | 真实宿主网络服务、br_lan SSH 确认、未确认重启回滚 |
+| QEMU SysVinit | `scripts/test-qemu-sysvinit.sh` | Debian trixie、真实 SysVinit PID 1、x86_64 KVM | 相关 PR、主分支、定时、手动 | daemon 注册启停、崩溃拉起、启用/禁用后重启、自移除 |
 | 真实 ifupdown 兼容 | `cargo test -p lkit-hostnet --test ifupdown_real` | Debian ifupdown 容器 | 相关 PR、`dev`/`main`、手动 | ifup/ifquery 脚本生成、备份恢复、命令失败回滚 |
 
 ## Actions 运行时
@@ -26,27 +26,21 @@ workflow 使用原生 Node.js 24 的 Actions：`actions/checkout@v7`、
 无需设置强制切换 Node.js 版本的兼容环境变量。产物维持默认 ZIP 归档格式，
 下载沿用摘要校验，校验失败会阻断任务。
 
-## 脚本与 CI 结构
+## 工作流与入口脚本
 
-每个测试域（domain）三处命名一致：
-
-| 位置 | 命名 |
-| --- | --- |
-| workflow | `.github/workflows/test-<domain>.yml` |
-| 入口脚本 | `scripts/test-<domain>.sh` |
-| Docker 构建器 | `scripts/docker/<domain>/` |
-
-域一览：
+下表的 workflow 位于 `.github/workflows/`，脚本和构建器目录相对于 `scripts/`。
 
 | 域 | workflow | 入口脚本 | 构建器目录 | 说明 |
 | --- | --- | --- | --- | --- |
-| rust | `test-rust.yml` | （无，直接 cargo） | （无） | fmt、clippy、单元测试、i18n |
+| rust | `test-rust.yml` | （无，直接 cargo） | （无） | 格式、包级单测、CLI 隔离清单、i18n、Flare 客户端单测和快照 |
 | fixture-e2e | `test-fixture-e2e.yml` | （无，直接 cargo） | （无） | Rust fixture E2E 套件，需 `LKIT_E2E=1` |
 | docker-lifecycle | `test-docker-lifecycle.yml` | `test-docker-lifecycle.sh` | `docker/lifecycle/` | compose 双容器（rustfs + e2e）功能 E2E |
 | docker-software | `test-docker-software.yml` | `test-docker-software.sh` | `docker/software/` | 多发行版常用软件安装 E2E |
 | docker-mirrors | `test-docker-mirrors.yml` | `test-docker-mirrors.sh` | `docker/mirrors/` | 多发行版换源 E2E |
-| flare | `test-flare.yml` | `scripts/flare/e2e-*.sh` | `scripts/flare/` | L2 bridge 双容器 Terrain 隧道 E2E |
-| hostnet-ifupdown | `test-hostnet-ifupdown.yml` | （无，直接 cargo） | （无） | 真实 ifupdown 兼容性 |
+| flare | `test-flare.yml` | `flare/e2e-*.sh` | `flare/` | L2 bridge 双容器 Terrain 隧道 E2E |
+| flare-rescue-vm | `test-flare-rescue-vm.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | 真实 Landscape 的救援回滚与口令恢复 |
+| musl | `test-musl.yml` | `test-musl.sh` | （无） | 四个目标的架构敏感测试 |
+| hostnet-ifupdown | `test-hostnet-ifupdown.yml` | （无，直接 cargo） | （无） | 编辑与回滚流程、真实 ifupdown 兼容性 |
 | qemu-alpine | `test-qemu-alpine.yml` | `test-qemu-alpine.sh`、`docker/alpine/run-tests.sh` | `qemu/alpine/` | Alpine apk 容器、真实 bpffs/OpenRC/Docker VM |
 | qemu-network-takeover | `test-qemu-network-takeover.yml` | `test-qemu-network-takeover.sh` | （无） | KVM 双网卡网络接管 |
 | qemu-sysvinit | `test-qemu-sysvinit.yml` | `test-qemu-sysvinit.sh` | `qemu/sysvinit/` | Debian SysVinit daemon 生命周期与真实重启 |
@@ -57,18 +51,56 @@ workflow 使用原生 Node.js 24 的 Actions：`actions/checkout@v7`、
 `scripts/install-lkit.sh` 与 `scripts/test-install-lkit.sh` 属于 install 域，由 `release-lkit.yml`
 在正式 tag 时校验并随产物发布。
 
-触发约定：`test-*` workflow 按各自的分支与 paths 过滤 PR/push，并支持
-`workflow_dispatch` 手动运行；`qemu-network-takeover`、`qemu-sysvinit` 与 `nspawn-systemd`
-另有每周 cron；`release-lkit.yml` 由 `v*` tag 触发，`publish-landscape-mirror.yml` 仅手动触发。
+fixture 会启动真实进程，只能在 CI 或隔离容器中显式设置 `LKIT_E2E=1` 执行。
+本地单测按 `cargo test -p lkit-cli --features test-support --bin lkit <模块路径>` 限定范围。
+发布预演和正式 tag 由 `release-lkit.yml` 并行运行 Rust 验证与全部 fixture 分组，
+通过后再打包。普通 CI 的选测范围不影响发布门槛。
 
-fixture E2E 套件（`tests/install_fixture_e2e`）会在宿主机上部署真实服务并生成真实进程，
-只有显式设置 `LKIT_E2E=1` 时才执行；本地误跑（如被 `daemon::` 这类子串过滤器匹配）
-会在宿主机挂起并泄漏进程。`test-fixture-e2e.yml` 按功能分组设置该变量，并校验所有编译出的 fixture 测试均已分配。
-发布预演和打 tag 时，`release-lkit.yml` 调用同一组 fixture 作业，与 Rust 单测并行运行，全部通过后开始打包。
+## CI 调度与验证范围
+
+[CI](../../.github/workflows/ci.yml) 统一处理 PR、`main` 和 `dev`。开发分支推送不另开一轮
+系统验收。每天 UTC 20:17 和手动执行 `CI` 时运行完整矩阵。独立手动、发布、私有 Windows 镜像、
+nspawn 和 `ci-mirror` 入口保留各自权限和触发边界。普通 CI 的完整矩阵不授权公共换源流量。
+
+[选测规则](../../scripts/ci/plan.py) 合并所有命中文件的影响范围。按 Cargo 包边界和
+业务依赖选择 Rust、fixture 分组、Docker、Flare、musl 与虚拟机任务。常规文档只做轻量检查，hostnet 契约文档也触发对应的兼容测试。
+未知路径、无法确认的差异及全局构建输入变动按完整矩阵处理。删除和重命名
+同时考虑旧路径。`CI Result` 汇总选中的必测任务，跳过、取消或失败都不能通过。
+QEMU 网络接管独立报告观察结果，不延迟该汇总。只有整个 CI 成功，含观察任务，
+才可作为下一轮选测的依据。
+
+PR 首次按整个合并差异选测。同仓库连续提交只有在上一版 CI 成功、同一 PR 和基线、
+提交可追溯且验证记录有效时，才能按增量选测。记录缺失、失败、取消、变基或无法核实，
+均回到整个 PR。验证记录保留两天。主分支推送从该分支上次通过 CI 的祖先提交计算差异，
+覆盖被替换的排队任务。没有可靠祖先时执行完整矩阵。
+
+在仓库根目录运行 `python3 scripts/ci/plan.py --base <旧提交> --head <新提交>` 可以离线查看
+两棵 Git 树之间的选测计划。PR 首轮可以用合并基点作为旧提交。选择证据写入 Actions 摘要。
+fixture 构建会校验所有已编译的用例，只执行选中的分组。
+发布与手动完整验收不使用增量跳过。CLI 单测仍受[隔离清单](reliability.md)约束。
+
+真实恢复超时、重启与断电由网络接管等相关改动及完整验收验证。普通的纯界面、
+独立发布器或 hostnet 改动无需运行这些场景。hostnet 包的验证包含库单测、
+`ifupdown_flow` 流程和 Debian 的 `ifupdown_real`。涉及共享事务和恢复状态时扩大回归范围。
 
 ## CI 构建缓存
 
-四个 musl 目标在 Linux x86_64 runner 上共享 Cargo 下载和宿主工具 `cargo-zigbuild`。目标架构的产物在各自作业内构建。默认分支和手动选择的分支由 x86_64 功能测试写入缓存，Alpine 验收与发布构建复用这份缓存。fixture、nspawn 和 Flare 的常规构建缓存由默认分支写入。Flare 和 fixture 的测试可执行文件通过当次运行的构件传递。
+依赖缓存与测试通过记录分开处理。按工具链、平台、编译参数与依赖区分缓存。
+生产构建与 `test-support` 测试构建分离，同一轮的测试程序经 artifact 分发；
+缺少缓存仍须从当前源码构建。PR 读取默认分支构建缓存，不向默认分支写入。
+
+- Rust 按工作区、CLI 测试、Flare、发布器和生产构建区分依赖缓存。Rust 测试、fixture 与发布前
+  源码校验共用 [`ci` 构建配置](../../Cargo.toml)。它保留调试断言和溢出检查，关闭调试信息和
+  增量编译，只优化保护备份和文件校验常用的 `miniz_oxide`、`crc32fast` 和 `sha2`。
+  CLI 每轮只构建一次测试程序，按清单用完整名称运行。日常开发和正式发布使用各自的配置。
+- 系统虚拟机使用当次构建的原生 `lkit`、`lflare`。Alpine 独立构建 musl 产物。
+  四个 musl 目标共享宿主工具和依赖下载。默认分支和手动分支由 x86_64 功能测试写入缓存。
+- Flare 的 v5 互通参照按固定提交、工具链和构建配置复用。当前提交的程序重新由 Cargo 校验。
+- Docker 的 BuildKit 缓存按用途和原生架构分开。生命周期镜像先构建发布器和 fixture 辅助程序，
+  再复制 CLI 源码。只改 CLI 时可以复用前一层。软件镜像只向运行阶段复制生产程序。
+- 分发前只剥离 webserver 替身的符号，减小每次下载、校验、备份和恢复的文件体积。
+  每个 fixture 进程只压缩和计算一次该程序的摘要，各场景持有独立的可变文件。
+  保护备份仍使用正常的压缩级别，下载、解包和恢复仍校验实际内容。
 
 ## 核心功能测试
 
@@ -111,7 +143,7 @@ daemon 生命周期，范围见 [服务管理后端验收矩阵](qemu-service-ma
 `/dev/kvm`，不使用 TCG fallback。Alpine 和 SysVinit 的 daemon 验收不替代完整网络接管；
 Debian 使用 SysVinit 也不代表 Devuan 等其他发行版已经验收。
 
-QEMU 网络接管 check 初期保持 observational。最近 20 次已完成运行全部成功后，workflow
+QEMU 网络接管 check 初期保持 observational。独立工作流最近 20 次已完成运行全部成功后，workflow
 会报告达到提升条件，再由仓库管理员将其加入 branch protection required checks。
 
 ## 文档

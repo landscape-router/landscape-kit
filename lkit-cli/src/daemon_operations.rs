@@ -1006,6 +1006,11 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
     if let Ok((records, false)) = scan_queue()
         && records.iter().all(|record| record.status.terminal())
     {
+        // Let restart tests observe an actual scheduler pass over their receipts.
+        #[cfg(feature = "test-support")]
+        if !records.is_empty() {
+            crate::workflows::operation_control::checkpoint("terminal-queue")?;
+        }
         return Ok(false);
     }
     let _install_lock = match lock::acquire_install_lock() {

@@ -25,12 +25,12 @@ pub(crate) fn print_operation_diagnostics(h: &InstallHarness) {
                 && let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes)
             {
                 eprintln!(
-                    "{}: status={} stage={} phase={} message={}",
+                    "{}: status={} stage={} phase={} exit_code={}",
                     path.display(),
                     record["status"],
                     record["stage"],
                     record["phase"],
-                    record["message"]
+                    record["exit_code"]
                 );
             }
         }
@@ -63,8 +63,8 @@ pub(crate) fn wait_for_checkpoint(h: &InstallHarness, name: &str, operation_kind
             {
                 print_operation_diagnostics(h);
                 panic!(
-                    "{operation_kind} finished before checkpoint {name}: status={} stage={} message={}",
-                    record["status"], record["stage"], record["message"]
+                    "{operation_kind} finished before checkpoint {name}: status={} stage={} exit_code={}",
+                    record["status"], record["stage"], record["exit_code"]
                 );
             }
         }
@@ -73,5 +73,44 @@ pub(crate) fn wait_for_checkpoint(h: &InstallHarness, name: &str, operation_kind
             panic!("timed out waiting for {operation_kind} checkpoint {name}");
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl InstallHarness {
+    /// Only for already observed operations. The daemon atomically replaces
+    /// each receipt, so polling it does not need a new CLI process per tick.
+    #[track_caller]
+    pub(crate) fn wait_for_status(
+        &self,
+        operation: &serde_json::Value,
+        expected: &str,
+        timeout: Duration,
+    ) {
+        let id = operation["id"].as_str().unwrap();
+        let path = self
+            .run_dir()
+            .join("operations")
+            .join(format!("{}.json", uuid::Uuid::parse_str(id).unwrap()));
+        let start = Instant::now();
+        loop {
+            let bytes = std::fs::read(&path).unwrap();
+            let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(record["id"], id);
+            if record["status"] == expected {
+                return;
+            }
+            let terminal = operation_is_terminal(&record);
+            if terminal || start.elapsed() >= timeout {
+                print_operation_diagnostics(self);
+                let reason = if terminal { "ended early" } else { "timed out" };
+                panic!(
+                    "operation {id} {reason} after {:?}: expected {expected}, status={} stage={}",
+                    start.elapsed(),
+                    record["status"],
+                    record["stage"]
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }

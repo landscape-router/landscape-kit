@@ -27,7 +27,8 @@ fi
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 results_directory=$(mktemp -d)
 export LKIT_E2E_RESULTS_DIR=$results_directory
-export LKIT_E2E_BUCKET="lkit-lifecycle-$(date --utc +%Y%m%d%H%M%S)-$$"
+LKIT_E2E_BUCKET="lkit-lifecycle-$(date --utc +%Y%m%d%H%M%S)-$$"
+export LKIT_E2E_BUCKET
 compose=(docker compose --project-directory "$root" --file "$root/scripts/docker/lifecycle/compose.yaml")
 
 cleanup() {
@@ -40,9 +41,13 @@ trap cleanup EXIT
 # only this Compose project's containers and volumes before creating fixtures.
 "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
 
-"${compose[@]}" build e2e
+if [[ -n ${LKIT_E2E_IMAGE:-} ]]; then
+  docker image inspect "$LKIT_E2E_IMAGE" >/dev/null
+else
+  "${compose[@]}" build e2e
+fi
 set +e
-"${compose[@]}" up --abort-on-container-exit
+"${compose[@]}" up --no-build --abort-on-container-exit
 compose_status=$?
 set -e
 

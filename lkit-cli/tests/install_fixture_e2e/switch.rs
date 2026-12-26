@@ -321,9 +321,11 @@ fn daemon_switch_recovers_activation_and_commit_crashes_with_or_without_backup()
             daemon.crash();
             std::fs::remove_file(gate).unwrap();
             let daemon = h.spawn_daemon(&runtime);
-            wait_until(&h, "crash recovery result", || {
-                records(&h)[0]["status"] == if committed { "succeeded" } else { "failed" }
-            });
+            h.wait_for_status(
+                &operation,
+                if committed { "succeeded" } else { "failed" },
+                Duration::from_secs(45),
+            );
             let result = records(&h).pop().unwrap();
             assert_eq!(
                 result["exit_code"],
@@ -376,8 +378,7 @@ fn daemon_switch_recovers_activation_and_commit_crashes_with_or_without_backup()
                 assert_eq!(active.status.success(), !no_backup);
             }
             drop(daemon);
-            let _daemon = h.spawn_daemon(&runtime);
-            std::thread::sleep(Duration::from_secs(3));
+            let _daemon = h.restart_with_terminal_queue(&runtime);
             assert_eq!(records(&h), vec![result]);
             assert_eq!(next.request_paths(), requests);
         }
@@ -415,9 +416,7 @@ fn disconnected_switch_download_can_be_cancelled_without_changing_installation()
             .output()
             .unwrap(),
     );
-    wait_until(&h, "download cancellation", || {
-        records(&h)[0]["status"] == "cancelled"
-    });
+    h.wait_for_status(&operation, "cancelled", Duration::from_secs(45));
     download_gate.store(true, std::sync::atomic::Ordering::SeqCst);
     let result = records(&h).pop().unwrap();
     assert_eq!(result["cancel_cleaned"], true);
@@ -456,9 +455,7 @@ fn switch_rollback_failure_blocks_next_request_until_backup_is_repaired() {
     std::fs::remove_file(gate).unwrap();
     std::fs::write(&backup, b"damaged backup").unwrap();
     let mut daemon = h.spawn_daemon(&runtime);
-    wait_until(&h, "failed rollback remains retryable", || {
-        records(&h)[0]["status"] == "recovering"
-    });
+    h.wait_for_status(&operation, "recovering", Duration::from_secs(45));
     assert_eq!(transaction(&h, &operation)["phase"], "rolling_back");
     let queued = start_switch(&h, &runtime, &next.base_url, false);
     wait_until(&h, "second queued operation", || records(&h).len() == 2);
@@ -480,7 +477,7 @@ fn switch_rollback_failure_blocks_next_request_until_backup_is_repaired() {
     daemon.crash();
     std::fs::write(&backup, bytes).unwrap();
     let _daemon = h.spawn_daemon(&runtime);
-    wait_until(&h, "failed result", || records(&h)[0]["status"] == "failed");
+    h.wait_for_status(&operation, "failed", Duration::from_secs(45));
     assert_eq!(records(&h)[0]["exit_code"], 5);
     assert_eq!(transaction(&h, &operation)["phase"], "rolled_back");
     let state: serde_json::Value = serde_json::from_slice(&snapshot_state(&h)).unwrap();
@@ -510,12 +507,13 @@ fn queued_switch_rejects_changed_installation_without_downloading() {
     let _daemon = h.spawn_daemon(&runtime);
     let _frontend = start_switch(&h, &runtime, &next.base_url, false);
     wait_until(&h, "submitted operation", || !records(&h).is_empty());
-    assert_eq!(records(&h)[0]["status"], "queued");
+    let operation = records(&h).pop().unwrap();
+    assert_eq!(operation["status"], "queued");
     let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
     changed["service"]["verified"] = false.into();
     std::fs::write(h.state_path(), serde_json::to_vec(&changed).unwrap()).unwrap();
     drop(lock);
-    wait_until(&h, "failed result", || records(&h)[0]["status"] == "failed");
+    h.wait_for_status(&operation, "failed", Duration::from_secs(45));
     let record = records(&h).pop().unwrap();
     assert!(
         record["message"]

@@ -1,27 +1,19 @@
 name: Flare rescue on real Landscape
 
 on:
-  push:
-    paths: &paths
-      - Cargo.lock
-      - Cargo.toml
-      - landscape-flare/**
-      - landscape-terrain-proto/**
-      - lkit-cli/**
-      - crates/**
-      - scripts/test-qemu-network-takeover.sh
-      - scripts/qemu/network/**
-      - .github/workflows/test-flare-rescue-vm.yml
-  pull_request:
-    paths: *paths
+  workflow_call:
+    inputs:
+      prebuilt:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: flare-rescue-vm-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: flare-rescue-vm-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rescue:
@@ -34,14 +26,15 @@ jobs:
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
       - name: Install QEMU dependencies
         run: |
           sudo test -w /dev/kvm
           sudo apt-get update
           sudo apt-get install -y e2fsprogs jq mmdebstrap openssh-client qemu-system-x86 qemu-utils
-      - name: Build router and rescue client
-        run: cargo build --locked --release -p lkit-cli --bin lkit -p landscape-flare --bin lflare
+      - uses: ./.github/actions/prepare-vm
+        with:
+          prebuilt: ${{ inputs.prebuilt || false }}
+
       - name: Run ${{ matrix.scenario }} acceptance
         env:
           GITHUB_TOKEN: ${{ github.token }}

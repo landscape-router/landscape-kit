@@ -41,6 +41,10 @@ run_restore_fault_journey() {
   journey_api mutate
   journey_api assert-mutated
   for scenario in explicit timeout reboot powercut; do
+    if [[ $scenario == timeout && ${1:-} == --skip-restore-timeout ]]; then
+      echo 'Recovery selection excludes the production 600-second timeout'
+      continue
+    fi
     [[ $scenario != explicit ]] || journey_guest runtime-enable
     journey_guest "fault-start $scenario"
     wait_for_restore_fault "$scenario" pending 240
@@ -80,5 +84,5 @@ run_restore_fault_journey() {
   journey_api verify-mutated-backup
   # Leave the successful baseline for the normal reboot/self-remove acceptance.
   restore_real_backup file
-  echo 'PASS: explicit rollback, real expiration, VM reboot and abrupt power loss preserve pre-restore business data'
+  echo 'PASS: selected restore faults preserve pre-restore business data'
 }
