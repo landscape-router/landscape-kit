@@ -174,8 +174,18 @@ fn binary_repair_rejects_running_disk_mismatch_before_download() {
         .arg(&runtime)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    let operation = records(&h).pop().unwrap();
+    assert!(
+        !output.status.success(),
+        "unexpected repair success: {output:?}"
+    );
+    let operations = records(&h);
+    let [operation] = operations.as_slice() else {
+        panic!(
+            "expected one binary repair operation, got {}: {output:?}",
+            operations.len()
+        );
+    };
+    assert_eq!(operation["kind"], "repair_binary");
     assert_eq!(operation["status"], "failed");
     assert!(
         operation["message"]

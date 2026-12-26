@@ -271,8 +271,7 @@ esac
         path
     }
 
-    /// 启动常驻 daemon 子进程(测试 runtime 注入 fake systemd),等待地盘
-    /// pidfile 出现后返回;drop 时终止进程并清理 pidfile。
+    /// 启动常驻 daemon 子进程，等待本次进程发布全部操作能力。drop 时终止并回收进程。
     pub(crate) fn spawn_daemon(&self, runtime: &Path) -> DaemonGuard {
         self.spawn_daemon_with_repair_pause(runtime, false)
     }
@@ -322,18 +321,25 @@ esac
             .arg(runtime)
             .stdout(log.try_clone().unwrap())
             .stderr(log);
-        let child = child.spawn().unwrap();
+        let mut daemon = DaemonGuard {
+            child: child.spawn().unwrap(),
+        };
+        let signal = self
+            .run_dir()
+            .join(lkit_test_fixture::DAEMON_CAPABILITIES_PID);
+        let pid = daemon.id().to_string();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !std::fs::read_to_string(self.run_dir().join("asset-repair-v3.pid"))
-            .is_ok_and(|pid| pid.trim() == child.id().to_string())
-        {
+        while !std::fs::read_to_string(&signal).is_ok_and(|value| value.trim() == pid) {
+            if let Some(status) = daemon.child.try_wait().unwrap() {
+                panic!("lkit daemon {pid} exited before publishing capabilities: {status}");
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "lkit daemon did not write its pidfile"
+                "lkit daemon {pid} did not finish publishing capabilities"
             );
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        DaemonGuard { child }
+        daemon
     }
 
     pub(crate) fn run(&self) -> Output {

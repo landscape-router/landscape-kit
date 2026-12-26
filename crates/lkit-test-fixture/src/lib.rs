@@ -17,6 +17,7 @@ pub const FIXTURE_CONFIG_ENV: &str = "LKIT_LANDSCAPE_FIXTURE_CONFIG";
 pub const FIXTURE_CONFIG_FILE: &str = "lkit-fixture.json";
 pub const SYSTEMCTL_CONFIG_ENV: &str = "LKIT_TEST_SYSTEMCTL_CONFIG";
 pub const INIT_CONFIG_ENV: &str = "LKIT_TEST_INIT_CONFIG";
+pub const DAEMON_CAPABILITIES_PID: &str = "test-daemon-capabilities.pid";
 pub const FIXTURE_BUILD_VERSION: Option<&str> = option_env!("LKIT_FIXTURE_BUILD_VERSION");
 
 pub mod config_cli;

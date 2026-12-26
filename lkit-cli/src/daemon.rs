@@ -94,6 +94,17 @@ const CAPABILITIES: &[&str] = &[
     crate::daemon_operations::BINARY_CAPABILITY,
 ];
 
+fn publish_capabilities() -> Result<(), InstallError> {
+    let run = layout::territory_run_dir();
+    for name in CAPABILITIES {
+        write_pidfile(&run.join(name))?;
+    }
+    // Fixtures must not infer readiness from any one versioned capability.
+    #[cfg(feature = "test-support")]
+    write_pidfile(&run.join(lkit_test_fixture::DAEMON_CAPABILITIES_PID))?;
+    Ok(())
+}
+
 async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
     let _instance_lock =
         crate::daemon_supervisor::instance_lock("daemon.lock").map_err(InstallError::Io)?;
@@ -113,9 +124,7 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
     )
     .map_err(InstallError::Io)?;
     write_pidfile(&pidfile)?;
-    for name in CAPABILITIES {
-        write_pidfile(&layout::territory_run_dir().join(name))?;
-    }
+    publish_capabilities()?;
     #[cfg(feature = "test-support")]
     crate::workflows::operation_control::checkpoint("daemon-starting")?;
 
@@ -180,6 +189,10 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
         let _ = task.await;
     }
     drop(flare);
+    #[cfg(feature = "test-support")]
+    let _ = std::fs::remove_file(
+        layout::territory_run_dir().join(lkit_test_fixture::DAEMON_CAPABILITIES_PID),
+    );
     for name in CAPABILITIES {
         let _ = std::fs::remove_file(layout::territory_run_dir().join(name));
     }
@@ -613,9 +626,7 @@ pub(crate) fn require_current_daemon(name: &str) -> Result<(), InstallError> {
 pub(crate) fn test_queue_reader() -> std::fs::File {
     let guard = crate::daemon_supervisor::instance_lock("daemon.lock").unwrap();
     write_pidfile(&layout::territory_pidfile()).unwrap();
-    for name in CAPABILITIES {
-        write_pidfile(&layout::territory_run_dir().join(name)).unwrap();
-    }
+    publish_capabilities().unwrap();
     guard
 }
 
@@ -682,6 +693,30 @@ mod tests {
         assert!(require_capability("service-repair-v1.pid").is_err());
         std::fs::write(layout::territory_pidfile(), "0").unwrap();
         assert!(require_capability("service-repair-v1.pid").is_err());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn fixture_signal_waits_for_binary_repair_capability() {
+        let (_guard, temp) = territory("fixture-capabilities");
+        let run = layout::territory_run_dir();
+        let signal = run.join(lkit_test_fixture::DAEMON_CAPABILITIES_PID);
+        let binary = run.join(crate::daemon_operations::BINARY_CAPABILITY);
+        // Block the binary marker's rename after static repair was published.
+        std::fs::create_dir_all(&binary).unwrap();
+        assert!(publish_capabilities().is_err());
+        assert!(
+            run.join(crate::daemon_operations::ASSET_CAPABILITY)
+                .is_file()
+        );
+        assert!(!signal.exists());
+
+        std::fs::remove_dir(&binary).unwrap();
+        publish_capabilities().unwrap();
+        let pid = std::process::id().to_string();
+        assert_eq!(std::fs::read_to_string(binary).unwrap().trim(), pid);
+        assert_eq!(std::fs::read_to_string(signal).unwrap().trim(), pid);
         std::fs::remove_dir_all(temp).unwrap();
     }
 

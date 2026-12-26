@@ -17,6 +17,13 @@ Rust workflow 的 `--lib` 不包含 `lkit` 二进制单元测试。CI 单元清�
 当前修改涉及的精确单元模块。旧迁移测试中需要真实进程和固定端口的场景默认忽略，
 真实进程的迁移验收使用 CI 的 `install_fixture_e2e/migrate.rs`。
 
+## Fixture 中的 daemon 启动
+
+`InstallHarness` 在 daemon 发布完全部操作能力后才提交命令。仅 `test-support` 构建写入
+`run/test-daemon-capabilities.pid`，测试核对其中的 PID 与本次启动的子进程一致，避免
+误用上一次崩溃留下的标记。子进程提前退出时立即报错。这个标记只表示能力已发布，
+后台事务恢复的进度仍由各场景单独检查。
+
 ## 失败现场
 
 fixture CI 使用独立的 `LKIT_TEST_WORLD_DIR` 临时根，诊断输出写入
