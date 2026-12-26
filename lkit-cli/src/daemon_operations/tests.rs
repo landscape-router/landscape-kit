@@ -3,6 +3,7 @@ use crate::deployment::root::normalize_install_root;
 
 struct Fixture {
     _guard: layout::TerritoryOverride,
+    _reader: std::fs::File,
     dir: PathBuf,
 }
 impl Fixture {
@@ -11,6 +12,7 @@ impl Fixture {
         std::fs::create_dir_all(&dir).unwrap();
         Self {
             _guard: layout::test_territory(&dir.join("territory")),
+            _reader: crate::daemon::test_queue_reader(),
             dir,
         }
     }
@@ -578,6 +580,7 @@ fn switch_committed_evidence_recovers_success_without_reexecution() {
 fn restore_payload_rejects_unbound_inputs_and_queued_cancel_needs_no_backup_io() {
     let temp = std::env::temp_dir().join(format!("lkit-restore-request-{}", uuid::Uuid::now_v7()));
     let _guard = layout::test_territory(&temp);
+    let _reader = crate::daemon::test_queue_reader();
     let request = RestoreRequest {
         from_version: "1.3.0".into(),
         state_identity: "a".repeat(64),
@@ -818,6 +821,7 @@ fn uninstall_receipt_binds_keep_data_and_survives_installation_state_removal() {
     let temp =
         std::env::temp_dir().join(format!("lkit-uninstall-request-{}", uuid::Uuid::now_v7()));
     let _guard = layout::test_territory(&temp);
+    let _reader = crate::daemon::test_queue_reader();
     let root = crate::deployment::root::normalize_install_root(&temp.join("install")).unwrap();
     let request = UninstallRequest {
         from_version: "1.2.3".into(),
@@ -1323,8 +1327,42 @@ fn migration_rejects_unbound_unit_and_foreign_payloads() {
 }
 
 #[test]
+fn submission_rechecks_the_reader_after_staging_and_leaves_no_private_input() {
+    let f = Fixture::new();
+    let root = f.dir.display().to_string();
+    let source = f.dir.join("pages.zip");
+    std::fs::write(&source, b"archive").unwrap();
+    let enqueue =
+        || frontend::submit_local_archive(root.clone(), "1.2.3".into(), "a".repeat(64), &source);
+    crate::daemon::require_capability(frontend::FRONTEND_CAPABILITY).unwrap();
+    let run = layout::territory_run_dir();
+    // The outgoing daemon still advertises its PID after the binary swap.
+    let installed = run.join("fixture-installed-lkit");
+    let staged = run.join("replacement");
+    std::fs::write(&staged, b"older lkit").unwrap();
+    std::fs::rename(&staged, &installed).unwrap();
+    assert!(
+        enqueue()
+            .unwrap_err()
+            .to_string()
+            .contains("daemon restart")
+    );
+    // A restarted old daemon lacks the new request's capability.
+    std::fs::remove_file(installed).unwrap();
+    std::fs::remove_file(run.join(frontend::FRONTEND_CAPABILITY)).unwrap();
+    assert!(enqueue().unwrap_err().to_string().contains("capability"));
+    assert!(list().unwrap().is_empty());
+    assert!(
+        std::fs::read_dir(directory())
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == "queue.lock")
+    );
+}
+
+#[test]
 fn operation_language_is_capability_gated_and_scoped_to_execution() {
     let f = Fixture::new();
+    std::fs::remove_file(layout::territory_run_dir().join("operations-v3.pid")).unwrap();
     let old = crate::i18n::with_language(crate::i18n::Language::Zh, || f.submit());
     assert!(old.language.is_none());
     assert!(
@@ -1334,8 +1372,6 @@ fn operation_language_is_capability_gated_and_scoped_to_execution() {
     );
     cancel(&old.id).unwrap();
     let pid = std::process::id().to_string();
-    let _instance = crate::daemon_supervisor::instance_lock("daemon.lock").unwrap();
-    std::fs::write(layout::territory_pidfile(), &pid).unwrap();
     std::fs::write(layout::territory_run_dir().join("operations-v3.pid"), &pid).unwrap();
     let queued = crate::i18n::with_language(crate::i18n::Language::Zh, || f.submit());
     assert_eq!(queued.language, Some(crate::i18n::Language::Zh));

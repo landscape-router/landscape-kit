@@ -839,6 +839,7 @@ fn trial_screen_shows_both_builds_and_requires_an_explicit_unexpired_choice() {
         deadline: chrono::Utc::now() + chrono::Duration::minutes(10),
         same_boot: true,
         service_verified: true,
+        frontend_verified: true,
     }));
     assert!(!app.install_available());
     let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
@@ -886,6 +887,16 @@ fn trial_screen_shows_both_builds_and_requires_an_explicit_unexpired_choice() {
             command: Commands::Custom(_)
         })
     ));
+    let Snapshot::Trial(trial) = &mut app.snapshot else {
+        unreachable!()
+    };
+    trial.service_verified = true;
+    trial.frontend_verified = false;
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("Cannot verify trial pages"));
+    assert!(!content.contains("Keep trial build"));
+    assert!(content.contains("> Roll back now"));
     let Snapshot::Trial(trial) = &mut app.snapshot else {
         unreachable!()
     };

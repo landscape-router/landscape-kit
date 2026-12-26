@@ -228,8 +228,7 @@ impl ReleaseInput {
         token: &dyn Fn() -> Result<String, InstallError>,
     ) -> Result<(), InstallError> {
         if let Self::Backup(backup) = self {
-            let export = super::export::export_config(base, &token()?).await?;
-            check_contract(&export.version, &backup.request.version)?;
+            verify_backup_version(base, token, &backup.request.version).await?;
             installed.assets.webserver.official_verification =
                 Some(OfficialVerification::Unverified);
         }
@@ -273,6 +272,15 @@ fn verify_published_binary(root: &Path, expected: &ArchiveAsset) -> Result<(), I
         ));
     }
     Ok(())
+}
+
+pub(super) async fn verify_backup_version(
+    base: &str,
+    token: &dyn Fn() -> Result<String, InstallError>,
+    expected: &str,
+) -> Result<(), InstallError> {
+    let export = super::export::export_config(base, &token()?).await?;
+    check_contract(&export.version, expected)
 }
 
 fn check_contract(running: &str, expected: &str) -> Result<(), InstallError> {

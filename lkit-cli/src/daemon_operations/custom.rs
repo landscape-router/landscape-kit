@@ -127,7 +127,7 @@ fn submit(
         if sha != record.custom.as_ref().unwrap().sha256 {
             return Err(invalid("package changed since approval"));
         }
-        let _guard = queue_lock()?;
+        let _guard = submission_lock(CAPABILITY)?;
         frontend::check_queue_pkg_quota(size)?;
         std::fs::rename(&temp, frontend::pkg_path(&record.id)?)?;
         if let Some(p) = password {
@@ -171,6 +171,7 @@ mod tests {
     fn approval_digest_and_private_staging_are_bound_to_request() {
         let w = Work::new().unwrap();
         let _g = layout::test_territory(&w.0.join("territory"));
+        let _reader = crate::daemon::test_queue_reader();
         let path = package::tests::fixture(&w.0, Format::Lkp, true);
         let p = package::verify(&path, None).unwrap();
         let mut a = CustomRequest {

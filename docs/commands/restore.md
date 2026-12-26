@@ -118,9 +118,11 @@ restore 使用全局安装事务锁，由 daemon 执行。systemd、OpenRC 和 S
 4. 原子切换 `current`，注册并启动目标 unit；
 5. 完成初始化和完整健康检查后保存待提交 state，开始网络确认窗口；确认后提交目标 state。
 
-确认窗口从本机健康检查通过后开始，时长与网络接管一致。旧 state、data 和 release
-恢复依据一直保留；恢复不重新停止或接管宿主网络服务。确认动作检查本机健康并再次
-核对截止时间，用户负责从恢复后的网络验证访问。确认决定持久化后，即使 daemon 或
+恢复前校验归档内容。配置可省略顶层 `version`，声明时必须与备份版本一致。
+本机健康检查通过后，daemon 核对活动链接、磁盘程序、运行进程和配置导出 API 返回的版本，
+全部一致才进入确认窗口，时长与网络接管一致。旧 state、data 和 release 恢复依据一直保留。
+恢复不重新停止或接管宿主网络服务。确认时复查本机健康、运行进程、活动链接与截止时间，
+用户负责从恢复后的网络验证访问。确认决定持久化后，即使 daemon 或
 主机中断也继续完成提交；未确认时恢复原 data、release、服务状态及 DNS 文件。
 该能力需要支持 `restore-v2` 的 daemon，旧 daemon 在提交前被拒绝并提示升级。
 
@@ -130,8 +132,7 @@ restore 使用全局安装事务锁，由 daemon 执行。systemd、OpenRC 和 S
 
 恢复成功后，事务目录中的旧 data 现场保留用于诊断和中断恢复。`.lkb` 不包含 SQLite
 数据文件，但包含 `landscape_init.toml`：恢复后首次启动时 Landscape 会清空并重建
-数据库（init 文件只能被同版本二进制消费；restore 的二进制与 init 文件来自同一备份，
-版本恒等），详见 [`.lkb` 备份与回滚](../backup/lkb-and-rollback.md#landscape_inittoml-与数据库重建)。
+数据库。init 文件须由同版本程序消费，详见 [`.lkb` 备份与回滚](../backup/lkb-and-rollback.md#landscape_inittoml-与数据库重建)。
 API token、日志和指标不包含，备份之后新增的数据会丢失。
 
 ## 失败与恢复

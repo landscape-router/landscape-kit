@@ -128,6 +128,118 @@ pub(crate) struct ServiceBefore {
     pub systemd_links: Option<SystemdStartupLinks>,
 }
 
+fn systemd_logical_lines(definition: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut current = String::new();
+    let mut continuing = false;
+    for raw in definition.lines() {
+        let trimmed_start = raw.trim_start();
+        if trimmed_start.starts_with('#') || trimmed_start.starts_with(';') {
+            continue;
+        }
+        let line = raw.trim_end_matches('\r');
+        let has_continuation = line.ends_with('\\');
+        let piece = if has_continuation {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+        if continuing {
+            current.push(' ');
+            current.push_str(piece.trim());
+        } else {
+            current.push_str(piece.trim());
+        }
+        if has_continuation {
+            continuing = true;
+        } else {
+            let done = std::mem::take(&mut current);
+            if !done.is_empty() {
+                logical.push(done);
+            }
+            continuing = false;
+        }
+    }
+    if !current.is_empty() {
+        logical.push(current);
+    }
+    logical
+}
+
+pub(crate) fn has_startup_check(kind: ServiceManagerKind, definition: &str) -> bool {
+    let invokes_check = |command: &str, override_argv0: bool| {
+        let mut words = command.split_whitespace();
+        let Some(exe) = words.next() else {
+            return false;
+        };
+        if override_argv0 {
+            words.next();
+        }
+        exe.rsplit('/').next() == Some("lkit") && words.eq(["network", "startup-check"])
+    };
+    let mut in_start_section = false;
+    let mut required = false;
+    if kind == ServiceManagerKind::Systemd {
+        for line in systemd_logical_lines(definition) {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_start_section = line == "[Service]";
+            } else if in_start_section
+                && let Some((key, value)) = line.split_once('=')
+                && key.trim() == "ExecStartPre"
+            {
+                let value = value.trim();
+                if value.is_empty() {
+                    required = false;
+                    continue;
+                }
+                let command = value.trim_start_matches(['-', '+', '!', '@', ':']);
+                let prefixes = &value[..value.len() - command.len()];
+                required |=
+                    !prefixes.contains('-') && invokes_check(command, prefixes.contains('@'));
+            }
+        }
+        return required;
+    }
+    for line in definition.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Only the managed script's start path can gate the router process.
+        match (kind, line) {
+            (ServiceManagerKind::Openrc, "start() {" | "start_pre() {")
+            | (ServiceManagerKind::Sysvinit, "start)") => in_start_section = true,
+            (_, "}" | ";;") => in_start_section = false,
+            _ => {}
+        }
+        if !in_start_section {
+            continue;
+        }
+        if line.split_whitespace().next().is_some_and(|word| {
+            matches!(
+                word.rsplit('/').next(),
+                Some("start-stop-daemon" | "landscape-webserver")
+            )
+        }) {
+            return false;
+        }
+        let Some((command, on_failure)) = line.split_once("||") else {
+            continue;
+        };
+        let mut words = on_failure.trim().trim_end_matches(';').split_whitespace();
+        if invokes_check(command, false)
+            && matches!(words.next(), Some("exit" | "return"))
+            && words
+                .next()
+                .is_some_and(|code| code.parse::<u8>().is_ok_and(|n| n > 0))
+            && words.next().is_none()
+        {
+            return true;
+        }
+    }
+    required
+}
+
 /// 服务管理器抽象。
 pub(crate) trait ServiceManager: Send + Sync {
     fn kind(&self) -> ServiceManagerKind;
@@ -158,6 +270,20 @@ pub(crate) trait ServiceManager: Send + Sync {
         &self,
         service: ManagedService,
     ) -> Result<SystemRegistration, InstallError>;
+
+    /// Script backends execute the registered origin. systemd can instead
+    /// load a boot copy and additional drop-ins.
+    fn router_startup_protected(&self, origin: &Path) -> Result<bool, InstallError> {
+        if !matches!(self.query_registration(ManagedService::LandscapeRouter)?,
+            SystemRegistration::Symlink { target } if target == origin)
+        {
+            return Ok(false);
+        }
+        Ok(has_startup_check(
+            self.kind(),
+            &std::fs::read_to_string(origin)?,
+        ))
+    }
 
     /// 创建系统注册链接(指向受管定义原件)。
     fn register(&self, service: ManagedService, origin: &Path) -> Result<(), InstallError>;

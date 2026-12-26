@@ -28,11 +28,12 @@ pub(crate) struct TrialStatus {
     pub deadline: DateTime<Utc>,
     pub same_boot: bool,
     pub service_verified: bool,
+    pub frontend_verified: bool,
 }
 
 impl TrialStatus {
     pub fn can_confirm(&self) -> bool {
-        self.window_open() && self.service_verified
+        self.window_open() && self.service_verified && self.frontend_verified
     }
 
     pub fn window_open(&self) -> bool {
@@ -77,6 +78,7 @@ impl Deployment {
                     id: tx.transaction_id,
                     committed,
                     service_verified: verified(&trial.pending),
+                    frontend_verified: super::trial::verify_frontend(&root, &trial.pending).is_ok(),
                     candidate: trial.pending,
                     deadline: trial.deadline,
                     same_boot: trial.boot == boot()?,
@@ -155,6 +157,24 @@ mod tests {
             candidate.active_version = target.into();
             candidate.assets.webserver.sha256 = hash_str("candidate");
             candidate.assets.webserver.size = 9;
+            let pages = release.join("static");
+            let archive = release.join("static.zip");
+            fs::create_dir(&pages).unwrap();
+            fs::write(pages.join("index.html"), "page").unwrap();
+            fs::write(&archive, "zip").unwrap();
+            candidate.assets.static_archive.sha256 = hash_str("zip");
+            candidate.assets.static_archive.size = 3;
+            candidate.frontend = Some(state::FrontendState {
+                origin: state::FrontendOrigin::Package,
+                source_id: None,
+                location: None,
+                resolved_tag: None,
+                asset_sha256: Some(hash_str("zip")),
+                tree_sha256: Some(crate::workflows::repair_snapshot::tree_digest(&pages).unwrap()),
+                name: None,
+                version: None,
+                applied_at: None,
+            });
             candidate.last_transaction_id = Some(tx.transaction_id.clone());
             trial::protect_activation(&tx, "boot").unwrap();
             trial::begin(&root, &tx, candidate.clone(), 300).unwrap();
@@ -175,6 +195,25 @@ mod tests {
                 assert_eq!(view.candidate, candidate);
                 assert_eq!(view.id, tx.transaction_id);
             }
+            let rollback_only = || {
+                let Deployment::Trial(view) =
+                    Deployment::read(|| Ok("boot".into()), |_| true).unwrap()
+                else {
+                    panic!("frontend drift must preserve the trial and its rollback action");
+                };
+                assert!(view.window_open() && view.service_verified);
+                assert!(!view.frontend_verified && !view.can_confirm());
+                assert!(trial::verify_frontend(&root, &candidate).is_err());
+            };
+            fs::write(&archive, "bad").unwrap();
+            rollback_only();
+            fs::write(&archive, "zip").unwrap();
+            fs::write(pages.join("index.html"), "edit").unwrap();
+            rollback_only();
+            fs::remove_file(pages.join("index.html")).unwrap();
+            rollback_only();
+            fs::write(pages.join("index.html"), "page").unwrap();
+            trial::verify_frontend(&root, &candidate).unwrap();
             assert_eq!(state::read_state().unwrap().as_ref(), Some(&installed));
             if installed.active_version != target {
                 assert!(matches!(

@@ -488,6 +488,75 @@ fn managed_matching_links(
     Ok(links)
 }
 
+/// A running init script may be disabled at the next boot. Only count
+/// executable, owned start links in the required multi-user runlevel(s).
+pub(crate) fn daemon_starts_at_boot(
+    manager: &dyn ServiceManager,
+    origin: &Path,
+) -> Result<bool, InstallError> {
+    let init = init_dir(manager)?;
+    let etc = init
+        .parent()
+        .ok_or_else(|| error("init directory has no parent"))?;
+    let name = manager.service_name(ManagedService::LkitDaemon);
+    let meta = std::fs::symlink_metadata(origin)?;
+    if !meta.is_file() || meta.mode() & 0o111 == 0 {
+        return Ok(false);
+    }
+    let canonical = origin.canonicalize()?;
+    if init.join(name).canonicalize()? != canonical {
+        return Ok(false);
+    }
+    let owned_link = |path: &Path| {
+        path.is_symlink() && path.canonicalize().is_ok_and(|target| target == canonical)
+    };
+    if manager.kind() == ServiceManagerKind::Openrc {
+        return Ok(owned_link(&etc.join("runlevels/default").join(name)));
+    }
+    let inittab = match std::fs::read_to_string(etc.join("inittab")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut defaults = inittab.lines().filter_map(|line| {
+        let line = line.split('#').next()?.trim();
+        let mut fields = line.split(':');
+        fields.next()?;
+        let level = fields.next()?.trim();
+        (fields.next()?.trim() == "initdefault").then_some(level)
+    });
+    let levels = match defaults.next() {
+        Some(level @ ("2" | "3" | "4" | "5")) if defaults.next().is_none() => level,
+        None => "2345",
+        _ => return Ok(false),
+    };
+    for level in levels.chars() {
+        let dir = etc.join(format!("rc{level}.d"));
+        let mut enabled = false;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let filename = entry.file_name();
+            let filename = filename.to_string_lossy();
+            if is_valid_sysvinit_link_name(&filename, false)
+                && &filename[3..] == name
+                && owned_link(&entry.path())
+            {
+                enabled = true;
+                break;
+            }
+        }
+        if !enabled {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn startup_links_snapshot(
     manager: &dyn ServiceManager,
     service: ManagedService,
@@ -1619,6 +1688,60 @@ impl ServiceManager for TestInitManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_recovery_needs_a_live_owned_link_at_boot() {
+        use super::*;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for kind in [ServiceManagerKind::Openrc, ServiceManagerKind::Sysvinit] {
+            let w = crate::package::Work::new().unwrap();
+            let manager = TestInitManager::new(kind, &w.0);
+            let origin = w.0.join("managed-daemon");
+            std::fs::write(&origin, b"daemon").unwrap();
+            std::fs::set_permissions(&origin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let service = ManagedService::LkitDaemon;
+            manager.register(service, &origin).unwrap();
+            let name = manager.service_name(service);
+            let registered = w.0.join("init.d").join(name);
+            let (other, required) = if kind == ServiceManagerKind::Openrc {
+                (
+                    w.0.join("runlevels/other").join(name),
+                    w.0.join("runlevels/default").join(name),
+                )
+            } else {
+                std::fs::write(
+                    w.0.join("inittab"),
+                    "# id:5:initdefault:\nid:2:initdefault:\n",
+                )
+                .unwrap();
+                (
+                    w.0.join(format!("rc5.d/S20{name}")),
+                    w.0.join(format!("rc2.d/S20{name}")),
+                )
+            };
+            for path in [&other, &required] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            }
+            symlink(&registered, other).unwrap();
+            assert!(!daemon_starts_at_boot(&manager, &origin).unwrap());
+            symlink(w.0.join("absent"), &required).unwrap();
+            assert!(!daemon_starts_at_boot(&manager, &origin).unwrap());
+            std::fs::remove_file(&required).unwrap();
+            symlink(&registered, &required).unwrap();
+            assert!(daemon_starts_at_boot(&manager, &origin).unwrap());
+            if kind == ServiceManagerKind::Sysvinit {
+                std::fs::remove_file(w.0.join("inittab")).unwrap();
+                assert!(!daemon_starts_at_boot(&manager, &origin).unwrap());
+                for level in [3, 4] {
+                    let dir = w.0.join(format!("rc{level}.d"));
+                    std::fs::create_dir(&dir).unwrap();
+                    symlink(&registered, dir.join(format!("S20{name}"))).unwrap();
+                }
+                assert!(daemon_starts_at_boot(&manager, &origin).unwrap());
+            }
+            std::fs::set_permissions(&origin, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!daemon_starts_at_boot(&manager, &origin).unwrap());
+        }
+    }
 
     #[test]
     fn reinit_rejects_partial_takeover_and_runtime_only_masks() {

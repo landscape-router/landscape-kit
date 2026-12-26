@@ -558,6 +558,10 @@ fn resolve_runtime(_args: &Daemon) -> InstallRuntime {
 
 /// Capabilities identify the live daemon, not its init supervisor.
 pub(crate) fn require_capability(name: &str) -> Result<(), InstallError> {
+    capability_pid(name).map(|_| ())
+}
+
+fn capability_pid(name: &str) -> Result<u32, InstallError> {
     let pid = match std::fs::read_to_string(layout::territory_pidfile()) {
         Ok(pid) => pid,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -577,7 +581,42 @@ pub(crate) fn require_capability(name: &str) -> Result<(), InstallError> {
     {
         return Err(InstallError::Preflight("running daemon lacks required recovery capability; upgrade lkit and run `lkit self install`".into()));
     }
+    Ok(number as u32)
+}
+
+/// The outgoing daemon advertises the old capabilities until it restarts.
+/// Queue writers must hold queue.lock across this check and record publication.
+pub(crate) fn require_current_daemon(name: &str) -> Result<(), InstallError> {
+    use std::os::unix::fs::MetadataExt;
+    let pid = capability_pid(name)?;
+    #[cfg(not(test))]
+    let binary = crate::commands::lkit_self::lkit_binary();
+    #[cfg(test)]
+    let binary = layout::territory_run_dir().join("fixture-installed-lkit");
+    match std::fs::metadata(&binary) {
+        Ok(installed) => {
+            let running = std::fs::metadata(format!("/proc/{pid}/exe"))?;
+            if (running.dev(), running.ino()) != (installed.dev(), installed.ino()) {
+                return Err(InstallError::Preflight(
+                    "lkit changed while preparing the operation; wait for daemon restart and retry with the installed CLI".into(),
+                ));
+            }
+        }
+        // A standalone daemon can serve requests before self install.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_queue_reader() -> std::fs::File {
+    let guard = crate::daemon_supervisor::instance_lock("daemon.lock").unwrap();
+    write_pidfile(&layout::territory_pidfile()).unwrap();
+    for name in CAPABILITIES {
+        write_pidfile(&layout::territory_run_dir().join(name)).unwrap();
+    }
+    guard
 }
 
 #[cfg(test)]

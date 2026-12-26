@@ -90,6 +90,18 @@ impl ServiceManager for Systemd {
         query_registration_at(self, self.service_name(service))
     }
 
+    fn router_startup_protected(&self, origin: &Path) -> Result<bool, InstallError> {
+        if !boot::registered_startup_check(self, origin)?
+            || unit_property(self, UNIT_NAME, "NeedDaemonReload")? != "no"
+        {
+            return Ok(false);
+        }
+        // cat includes the actual registered fragment and drop-ins in order.
+        // A later empty ExecStartPre cancels the managed check.
+        let (_, effective) = run_systemctl(self, &["cat", "--no-pager", UNIT_NAME], None)?;
+        Ok(super::manager::has_startup_check(self.kind(), &effective))
+    }
+
     fn register(&self, service: ManagedService, origin: &Path) -> Result<(), InstallError> {
         register_at(self, self.service_name(service), origin)
     }

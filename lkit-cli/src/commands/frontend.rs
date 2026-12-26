@@ -973,6 +973,8 @@ fn status() -> Result<(), InstallError> {
                 println!(
                     "Run `lkit custom confirm` to keep this build or `lkit custom rollback` to revert."
                 );
+            } else if trial.window_open() && !trial.frontend_verified {
+                println!("Cannot verify trial pages or static.zip. Run `lkit custom rollback`.");
             } else if trial.window_open() {
                 println!(
                     "Cannot verify the running trial. Check the service or run `lkit custom rollback`."

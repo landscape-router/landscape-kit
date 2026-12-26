@@ -294,10 +294,15 @@ impl TransactionFile {
         self.uses(Protocol::Switch) || self.uses(Protocol::ProtectedSwitch)
     }
 
+    pub(crate) fn guards_release_rollback(&self) -> bool {
+        self.is_native_switch()
+            || (self.uses(Protocol::AssetRepair)
+                && self.backup.is_some()
+                && self.static_backup.is_none())
+    }
+
     pub(crate) fn needs_startup_guard(&self) -> bool {
-        self.pending_start_boot_id.is_some()
-            || self.restore_confirmation.is_some()
-            || self.uses(Protocol::ProtectedSwitch)
+        self.guards_release_rollback() || self.restore_confirmation.is_some()
     }
 
     pub(crate) fn begin_activation(&mut self, root: &InstallRoot) -> Result<(), InstallError> {

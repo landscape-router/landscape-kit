@@ -140,7 +140,7 @@ async fn rollback_restore_inner<P: DocsProbe>(
         if transaction.restore_confirmation.is_some() {
             super::confirmation::sync_data_directories(root, transaction)?;
         }
-        super::confirmation::permit_restored_start_with_boot_id(transaction, &boot_id)?;
+        super::rollback_util::permit_restored_start_with_boot_id(transaction, &boot_id)?;
         let was_active = transaction
             .systemd_before
             .as_ref()

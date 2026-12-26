@@ -68,7 +68,7 @@ pub(super) fn validate_record(record: &Record) -> Result<(), InstallError> {
 }
 pub(super) fn submit(root: String, args: MigrateRequest) -> Result<Record, InstallError> {
     validate(&args)?;
-    let _guard = queue_lock()?;
+    let _guard = submission_lock(MIGRATE_CAPABILITY)?;
     let record = Record {
         schema_version: 9,
         id: uuid::Uuid::now_v7().to_string(),

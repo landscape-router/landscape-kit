@@ -94,7 +94,7 @@ pub(crate) fn prepare_restore(
     args: &RestoreArgs,
 ) -> Result<PreparedRestore, InstallError> {
     let (bytes, sha256) = resolve_target_backup(root, args)?;
-    let metadata = verify_lkb(&bytes)?;
+    let metadata = super::backup::verify_lkb_contents(&bytes)?;
     check_architecture(state, &metadata)?;
     let target_version = lkit_repository::parse_deploy_version(&metadata.landscape_version)
         .map_err(|error| InstallError::InvalidBackup(format!("invalid backup version: {error}")))?;
@@ -104,6 +104,26 @@ pub(crate) fn prepare_restore(
         sha256,
         metadata,
     })
+}
+
+fn verify_restore_identity(
+    root: &InstallRoot,
+    installed: &InstallState,
+    manager: &dyn ServiceManager,
+    expected_pid: u32,
+) -> Result<(), InstallError> {
+    super::state::validate_activation(root, installed)?;
+    pipeline::verify_current_backend(root, installed)?;
+    let running = crate::deployment::legality::verify_running_backend(
+        manager,
+        &installed.assets.webserver.sha256,
+    )?;
+    if running != expected_pid {
+        return Err(InstallError::Preflight(
+            "restored service changed during verification".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn restore_prepared<P: DocsProbe>(
@@ -302,6 +322,8 @@ async fn restore_prepared<P: DocsProbe>(
         rollback_util::restore_current(root, &format!("releases/{target_version}"))?;
         #[cfg(feature = "test-support")]
         control::checkpoint("restore-activated")?;
+        let new_state =
+            build_restore_state(root, state, &transaction, &metadata, &restore_dir, unit_sha)?;
         if is_systemd {
             manager.register(
                 ManagedService::LandscapeRouter,
@@ -330,9 +352,16 @@ async fn restore_prepared<P: DocsProbe>(
             };
             super::health::wait_for_startup(&startup).await?;
             super::health::observe_stable(&startup).await?;
+            if runtime.is_some() {
+                super::input::verify_backup_version(
+                    &options.export_base_url,
+                    options.token,
+                    &metadata.landscape_version,
+                )
+                .await?;
+                verify_restore_identity(root, &new_state, manager, pid)?;
+            }
         }
-        let new_state =
-            build_restore_state(root, state, &transaction, &metadata, &restore_dir, unit_sha)?;
         if let Some(runtime) = runtime {
             let refreshed_deadline = confirmation::deadline(runtime)?;
             publish_awaiting_confirmation(root, &mut transaction, &new_state, refreshed_deadline)?;

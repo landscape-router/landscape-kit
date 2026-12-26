@@ -60,7 +60,7 @@ pub(super) fn submit(
     if password.len() > 4096 || password.chars().any(char::is_control) {
         return Err(error("invalid password input"));
     }
-    let _guard = queue_lock()?;
+    let _guard = submission_lock("install-v1.pid")?;
     let record = Record {
         schema_version: 8,
         id: uuid::Uuid::now_v7().to_string(),

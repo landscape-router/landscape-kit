@@ -310,7 +310,7 @@ pub(crate) fn submit_remote_or_official(
         ));
     }
     validate(&args)?;
-    let _guard = queue_lock()?;
+    let _guard = submission_lock(FRONTEND_CAPABILITY)?;
     let record = build_record(root, args);
     save(&record)?;
     Ok(record)
@@ -336,7 +336,9 @@ pub(crate) fn submit_local_archive(
         let _ = std::fs::remove_file(&staged_tmp);
         return Err(err);
     }
-    let _guard = queue_lock()?;
+    let _guard = submission_lock(FRONTEND_CAPABILITY).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged_tmp);
+    })?;
     if let Err(err) = check_queue_pkg_quota(archive_size) {
         let _ = std::fs::remove_file(&staged_tmp);
         return Err(err);

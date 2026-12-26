@@ -30,7 +30,7 @@ pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
     args.network.validate()
 }
 pub(super) fn submit(root: String, request: Request) -> Result<Record, InstallError> {
-    let _guard = queue_lock()?;
+    let _guard = submission_lock(CAPABILITY)?;
     let record = Record {
         schema_version: 12,
         id: uuid::Uuid::now_v7().to_string(),
@@ -82,6 +82,7 @@ mod tests {
     fn only_first_install_can_finish_a_bootstrap_and_it_waits_for_network_confirmation() {
         let work = crate::package::Work::new().unwrap();
         let _guard = layout::test_territory(&work.0.join("territory"));
+        let _reader = crate::daemon::test_queue_reader();
         let root = crate::deployment::root::normalize_install_root(&work.0.join("target")).unwrap();
         let plan = NetworkPlan {
             mode: NetworkMode::WanDhcp { wan: "eth0".into() },

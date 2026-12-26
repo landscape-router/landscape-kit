@@ -77,6 +77,8 @@ workflows::trial::tests
 workflows::status::tests
 console::tests::app::trial_screen_shows_both_builds_and_requires_an_explicit_unexpired_choice
 daemon_operations::tests
+daemon_operations::custom::tests
+daemon_operations::bootstrap::tests
 daemon_operations::timeline::tests
 daemon_supervisor::tests
 daemon::tests

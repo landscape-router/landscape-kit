@@ -248,6 +248,14 @@ pub(crate) fn queue_lock() -> Result<std::fs::File, InstallError> {
     }
     Ok(file)
 }
+/// Only new submissions depend on the current daemon. Reading, cancelling
+/// and reconciling an existing record must still work during recovery.
+fn submission_lock(capability: &str) -> Result<std::fs::File, InstallError> {
+    let guard = queue_lock()?;
+    crate::daemon::require_current_daemon(capability)?;
+    Ok(guard)
+}
+
 fn save(record: &Record) -> Result<(), InstallError> {
     crate::workflows::repair_service::atomic_write(
         &path(&record.id)?,
@@ -511,6 +519,14 @@ fn validate_switch(args: &SwitchRequest) -> Result<(), InstallError> {
     )
 }
 
+fn repair_capability(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Service => "operations-v2.pid",
+        Kind::Binary => BINARY_CAPABILITY,
+        _ => ASSET_CAPABILITY,
+    }
+}
+
 fn switch_capability(args: &SwitchRequest) -> &'static str {
     if args.approval.is_some() {
         SWITCH_APPROVAL_CAPABILITY
@@ -539,7 +555,12 @@ fn submit_operation(
         }
         validate_request(kind, assets.as_ref())?;
     }
-    let _guard = queue_lock()?;
+    let _guard = submission_lock(
+        switch
+            .as_ref()
+            .map(switch_capability)
+            .unwrap_or_else(|| repair_capability(kind)),
+    )?;
     let record = Record {
         schema_version: if kind == Kind::Switch { 3 } else { 2 },
         id: uuid::Uuid::now_v7().to_string(),
@@ -1134,11 +1155,7 @@ pub(crate) async fn submit_and_wait(
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("repair requires root"));
     }
-    let capability = match kind {
-        Kind::Service => "operations-v2.pid",
-        Kind::Binary => BINARY_CAPABILITY,
-        _ => ASSET_CAPABILITY,
-    };
+    let capability = repair_capability(kind);
     crate::daemon::require_capability(capability)?;
     let root =
         state::discover_landscape_root()?.ok_or_else(|| error("no Landscape installation"))?;
@@ -1201,7 +1218,7 @@ fn validate_uninstall(args: &UninstallRequest) -> Result<(), InstallError> {
 }
 fn submit_uninstall(root: String, args: UninstallRequest) -> Result<Record, InstallError> {
     validate_uninstall(&args)?;
-    let _guard = queue_lock()?;
+    let _guard = submission_lock("uninstall-v1.pid")?;
     let record = Record {
         schema_version: 5,
         id: uuid::Uuid::now_v7().to_string(),
@@ -1267,7 +1284,7 @@ fn validate_restore(args: &RestoreRequest) -> Result<(), InstallError> {
 }
 fn submit_restore(root: String, args: RestoreRequest) -> Result<Record, InstallError> {
     validate_restore(&args)?;
-    let _guard = queue_lock()?;
+    let _guard = submission_lock("restore-v2.pid")?;
     let record = Record {
         schema_version: 4,
         id: uuid::Uuid::now_v7().to_string(),
@@ -1551,7 +1568,7 @@ fn submit_network(
         return Err(error("invalid network operation kind"));
     }
     validate_id(&transaction_id)?;
-    let _guard = queue_lock()?;
+    let _guard = submission_lock("network-operations-v1.pid")?;
     let record = Record {
         schema_version: 6,
         id: uuid::Uuid::now_v7().to_string(),

@@ -55,7 +55,7 @@ impl ConsoleApp {
                 }
                 KeyCode::Down | KeyCode::Tab => {
                     if let Snapshot::Trial(trial) = &self.snapshot {
-                        let last = if trial.service_verified { 2 } else { 1 };
+                        let last = if trial.can_confirm() { 2 } else { 1 };
                         self.takeover_choice = (self.takeover_choice + 1).min(last);
                     }
                 }
@@ -68,7 +68,7 @@ impl ConsoleApp {
                             command: crate::commands::Commands::Custom(
                                 crate::commands::custom::Custom::trial_decision(
                                     &trial.id,
-                                    trial.service_verified && self.takeover_choice == 1,
+                                    trial.can_confirm() && self.takeover_choice == 1,
                                 ),
                             ),
                         });

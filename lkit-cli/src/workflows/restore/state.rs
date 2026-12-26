@@ -53,7 +53,12 @@ pub(super) fn build_restore_state(
             backend.binary_sha256, webserver_sha256
         )));
     }
-    let pages = restore_dir.join("static");
+    // Directory permissions contribute to the digest and can differ after publication.
+    let pages = root
+        .canonical
+        .join("releases")
+        .join(&metadata.landscape_version)
+        .join("static");
     let meta = crate::frontend::read_frontend_metadata(&pages);
     Ok(InstallState {
         schema_version: STATE_SCHEMA_VERSION,

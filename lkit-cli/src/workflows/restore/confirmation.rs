@@ -105,7 +105,6 @@ pub(crate) async fn confirm(
     if tx.phase == Phase::AwaitingNetworkConfirmation {
         let guard = tx.restore_confirmation.as_ref().unwrap();
         check_window(guard)?;
-        super::pipeline::verify_current_backend(root, &installed)?;
         let health = runtime.health_options()?;
         let pid = manager.main_pid(ManagedService::LandscapeRouter)?;
         if pid == 0 {
@@ -125,6 +124,7 @@ pub(crate) async fn confirm(
         };
         health::wait_for_startup(&startup).await?;
         health::observe_stable(&startup).await?;
+        super::verify_restore_identity(root, &installed, manager, pid)?;
         check_window(guard)?;
         transaction::mark_phase(root, tx, Phase::Finalizing)?;
         #[cfg(feature = "test-support")]
@@ -311,43 +311,11 @@ pub(super) fn data_was_original(
     ))
 }
 
-/// Only call after the original release and data have been restored.
-pub(crate) fn permit_restored_start(tx: &TransactionFile) -> Result<(), InstallError> {
-    permit_restored_start_with_boot_id(tx, crate::network::takeover::current_boot_id)
-}
-
-pub(super) fn permit_restored_start_with_boot_id(
-    tx: &TransactionFile,
-    boot_id: impl FnOnce() -> Result<String, InstallError>,
-) -> Result<(), InstallError> {
-    if tx.restore_confirmation.is_some() {
-        let tx_dir = super::rollback_util::ensure_transaction_dir(&tx.transaction_id)?;
-        let permit = tx_dir.join("restored-boot-id");
-        super::rollback_util::write_file_atomic(&permit, boot_id()?.as_bytes(), 0o600)?;
-    }
-    Ok(())
-}
-
 /// A retry may rebuild data again; its previous permit cannot cover partial work.
 pub(super) fn revoke_restored_start(tx: &TransactionFile) -> Result<(), InstallError> {
     if tx.restore_confirmation.is_some() {
         let directory = super::rollback_util::validate_transaction_dir(&tx.transaction_id)?;
-        match std::fs::symlink_metadata(&directory) {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(InstallError::CorruptedTransaction(format!(
-                    "transaction directory {} is not a real directory",
-                    directory.display()
-                )));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(InstallError::Io(error)),
-        }
-        match std::fs::remove_file(directory.join("restored-boot-id")) {
-            Ok(()) => super::rollback_util::sync_directory(&directory)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(InstallError::Io(error)),
-        }
+        super::rollback_util::revoke_restored_start(&directory)?;
     }
     Ok(())
 }

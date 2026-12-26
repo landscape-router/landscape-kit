@@ -314,6 +314,22 @@ pub(crate) fn rollback_staged(
     Ok(())
 }
 
+/// Only the private input is expendable. Keep the transaction journal and backup.
+pub(super) fn cleanup_staged_input(tx: &TransactionFile) -> Result<(), InstallError> {
+    if !tx.is_native_switch() {
+        return Ok(());
+    }
+    let directory = rollback::validate_transaction_dir(&tx.transaction_id)?;
+    if !real_dir(&directory)? {
+        return Ok(());
+    }
+    let staged = directory.join("target");
+    if real_dir(&staged)? {
+        fs::remove_dir_all(staged)?;
+    }
+    rollback::sync_directory(&directory)
+}
+
 pub(super) fn cleanup_publication(
     root: &InstallRoot,
     tx: &TransactionFile,
@@ -500,11 +516,14 @@ mod tests {
     }
 
     #[test]
-    fn committed_publication_removes_only_the_saved_cache_and_is_retryable() {
+    fn committed_publication_cleans_cache_and_input_without_removing_evidence() {
         for interrupted_cleanup in [false, true] {
             let fixture = Fixture::new(true);
             let paths = &fixture.paths;
             let original_sha256 = fixture.cache();
+            let tx_dir = rollback::validate_transaction_dir(&fixture.tx.transaction_id).unwrap();
+            let log = tx_dir.join("operation.log");
+            fs::write(&log, b"evidence").unwrap();
             publish_staged(&fixture.root, &fixture.tx).unwrap();
             assert_eq!(tree_digest(&paths.previous).unwrap(), original_sha256);
             if interrupted_cleanup {
@@ -512,7 +531,9 @@ mod tests {
                 fs::remove_file(paths.staging.join("landscape-webserver")).unwrap();
             }
             for _ in 0..2 {
-                cleanup_publication(&fixture.root, &fixture.tx).unwrap();
+                super::super::cleanup_publication(&fixture.root, &fixture.tx).unwrap();
+                assert!(!tx_dir.join("target").exists());
+                assert_eq!(fs::read(&log).unwrap(), b"evidence");
                 assert!(!paths.previous.exists());
                 assert!(!paths.staging.exists());
                 assert!(!paths.target.join(CANDIDATE_MARKER).exists());

@@ -498,7 +498,12 @@ pub(super) fn render_deployment(frame: &mut Frame<'_>, app: &ConsoleApp) {
                 trial.deadline.to_rfc3339()
             )));
             if trial.window_open() {
-                lines.push(Line::raw(if trial.service_verified {
+                lines.push(Line::raw(if !trial.frontend_verified {
+                    tr(
+                        "Cannot verify trial pages or static.zip. Roll back.",
+                        "无法核实试跑页面或 static.zip，请回滚。",
+                    )
+                } else if trial.service_verified {
                     tr(
                         "Without confirmation the original build will be restored.",
                         "到期未确认将自动恢复原版本。",
@@ -513,7 +518,7 @@ pub(super) fn render_deployment(frame: &mut Frame<'_>, app: &ConsoleApp) {
                 for (i, choice) in [
                     Some(tr("Decide later", "稍后决定")),
                     trial
-                        .service_verified
+                        .can_confirm()
                         .then(|| tr("Keep trial build", "保留试跑版本")),
                     Some(tr("Roll back now", "立即回滚")),
                 ]

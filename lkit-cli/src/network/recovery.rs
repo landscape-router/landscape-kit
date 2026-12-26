@@ -85,7 +85,9 @@ pub(crate) fn startup_check_at(boot: &str, now: DateTime<Utc>) -> Result<(), Ins
         if tx.phase.is_terminal() {
             continue;
         }
-        if (tx.pending_start_boot_id.is_some() || tx.uses(Protocol::ProtectedSwitch))
+        if (tx.pending_start_boot_id.is_some()
+            || tx.uses(Protocol::ProtectedSwitch)
+            || (tx.phase == Phase::RollingBack && tx.guards_release_rollback()))
             && !crate::workflows::trial::startup_allowed(&tx, boot, now)
         {
             return Err(InstallError::Preflight(

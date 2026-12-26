@@ -123,10 +123,9 @@ pub(crate) async fn rollback_switch_with_boot_id<P: DocsProbe>(
     let mut recovery = transaction.clone();
     if let Some(saved_boot) = &recovery.pending_start_boot_id
         && saved_boot != &boot_id()?
-        && !std::fs::read_to_string(root.canonical.join("service/landscape-router.service"))
-            .is_ok_and(|definition| {
-                crate::workflows::switch::has_startup_check(systemd.kind(), &definition)
-            })
+        && !systemd
+            .router_startup_protected(&root.canonical.join("service/landscape-router.service"))
+            .unwrap_or(false)
     {
         recovery.pending_start_boot_id = None;
     }
@@ -161,13 +160,13 @@ async fn rollback_switch_inner<P: DocsProbe>(
     boot_id: impl Fn() -> Result<String, InstallError>,
 ) -> Result<(), InstallError> {
     let tx_dir = validate_transaction_dir(&transaction.transaction_id)?;
+    if transaction.needs_startup_guard() {
+        revoke_restored_start(&tx_dir)?;
+    }
     let from_version =
         validate_snapshot_for_transaction(root, transaction, snapshot, systemd, managed)?;
     let releases_dir = resolve_in_root_releases_dir(root, false)?;
     validate_release_target_dir_in_releases(&releases_dir, from_version)?;
-    if transaction.needs_startup_guard() {
-        revoke_restored_start(&tx_dir)?;
-    }
     let is_systemd = managed || snapshot.service.manager == StateServiceManager::Systemd;
     let workspace = super::transaction::workspace::prepare(root, transaction)?;
     if is_systemd {
@@ -626,7 +625,7 @@ fn validate_snapshot_for_transaction<'a>(
     Ok(from_version)
 }
 
-fn revoke_restored_start(tx_dir: &Path) -> Result<(), InstallError> {
+pub(crate) fn revoke_restored_start(tx_dir: &Path) -> Result<(), InstallError> {
     match std::fs::symlink_metadata(tx_dir) {
         Ok(meta) if meta.file_type().is_dir() => {}
         Ok(_) => {
@@ -645,17 +644,21 @@ fn revoke_restored_start(tx_dir: &Path) -> Result<(), InstallError> {
     }
 }
 
-fn permit_restored_start_with_boot_id(
+pub(crate) fn permit_restored_start(
+    transaction_id: &str,
+    boot_id: &str,
+) -> Result<(), InstallError> {
+    let tx_dir = ensure_transaction_dir(transaction_id)?;
+    let permit = tx_dir.join("restored-boot-id");
+    write_file_atomic(&permit, boot_id.as_bytes(), 0o600)
+}
+
+pub(crate) fn permit_restored_start_with_boot_id(
     transaction: &TransactionFile,
     boot_id: impl FnOnce() -> Result<String, InstallError>,
 ) -> Result<(), InstallError> {
     if transaction.needs_startup_guard() {
-        let tx_dir = ensure_transaction_dir(&transaction.transaction_id)?;
-        write_file_atomic(
-            &tx_dir.join("restored-boot-id"),
-            boot_id()?.as_bytes(),
-            0o600,
-        )?;
+        permit_restored_start(&transaction.transaction_id, &boot_id()?)?;
     }
     Ok(())
 }
@@ -776,7 +779,10 @@ pub(crate) async fn rollback_no_backup<P: DocsProbe>(
     systemd: &dyn ServiceManager,
     health: &HealthOptions<P>,
 ) -> Result<(), InstallError> {
-    validate_transaction_dir(&transaction.transaction_id)?;
+    let tx_dir = validate_transaction_dir(&transaction.transaction_id)?;
+    if transaction.needs_startup_guard() {
+        revoke_restored_start(&tx_dir)?;
+    }
     let native_switch = transaction.uses(Protocol::Switch) || transaction.is_native_restore();
     validate_snapshot_for_transaction(root, transaction, previous, systemd, native_switch)?;
     super::transaction::mark_phase(root, transaction, Phase::RollingBack)?;
@@ -820,7 +826,7 @@ pub(crate) async fn rollback_no_backup<P: DocsProbe>(
     }
 
     if is_systemd && was_active {
-        crate::workflows::restore::confirmation::permit_restored_start(transaction)?;
+        permit_restored_start_with_boot_id(transaction, crate::network::takeover::current_boot_id)?;
         systemd.start(ManagedService::LandscapeRouter)?;
         let pid = systemd.main_pid(ManagedService::LandscapeRouter)?;
         if pid == 0 {
@@ -3362,6 +3368,53 @@ mod tests {
                 assert!(!dir.join("restore").exists());
             }
             assert!(transaction::find_unfinished(&f.root).unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_after_launch_blocks_every_restart_until_the_old_service_is_ready() {
+        use crate::deployment::transaction;
+        use crate::network::recovery::startup_check_at;
+        let version = semver::Version::new(1, 2, 3);
+        for protocol in [Protocol::Switch, Protocol::AssetRepair] {
+            let f = RollbackFixture::new("rolling-guard");
+            let mut tx = if protocol == Protocol::Switch {
+                TransactionFile::new_switch(&f.root, &version, &semver::Version::new(2, 0, 0))
+                    .unwrap()
+            } else {
+                TransactionFile::new_repair_binary(&f.root, &version).unwrap()
+            };
+            tx.select_protocol(protocol);
+            transaction::workspace::select(&mut tx);
+            tx.backup = Some(f.create_lkb(
+                "original",
+                &version,
+                b"live-1.2.3-binary",
+                "version = '1.2.3'",
+            ));
+            tx.systemd_before = Some(f.service_before(true, true));
+            transaction::begin(&f.root, &tx).unwrap();
+            tx.begin_activation(&f.root).unwrap();
+            tx.permit_candidate_start(&f.root).unwrap();
+            assert!(startup_check_at("boot", chrono::Utc::now()).is_ok());
+            transaction::mark_phase(&f.root, &tx, Phase::RollingBack).unwrap();
+            assert!(startup_check_at("boot", chrono::Utc::now()).is_err());
+            let dir = ensure_transaction_dir(&tx.transaction_id).unwrap();
+            permit_restored_start_with_boot_id(&tx, || Ok("boot".into())).unwrap();
+            assert!(startup_check_at("boot", chrono::Utc::now()).is_ok());
+            assert!(startup_check_at("reboot", chrono::Utc::now()).is_err());
+            std::fs::remove_file(layout::territory_relative(
+                &tx.backup.as_ref().unwrap().path,
+            ))
+            .unwrap();
+            let manager = MemoryService::new(&f.dir, false, true);
+            assert!(
+                rollback_switch(&f.root, &tx, &f.snapshot, &manager, &fast_health())
+                    .await
+                    .is_err()
+            );
+            assert!(!dir.join("restored-boot-id").exists());
+            assert!(startup_check_at("boot", chrono::Utc::now()).is_err());
         }
     }
 

@@ -178,6 +178,7 @@ mod tests {
     use super::*;
     struct Fixture {
         _guard: layout::TerritoryOverride,
+        _reader: std::fs::File,
         dir: PathBuf,
     }
     impl Fixture {
@@ -186,6 +187,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             Self {
                 _guard: layout::test_territory(&dir),
+                _reader: crate::daemon::test_queue_reader(),
                 dir,
             }
         }

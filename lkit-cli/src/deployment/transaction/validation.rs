@@ -8,10 +8,7 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
         && (uuid::Uuid::parse_str(boot).is_err()
             || transaction.install_workspace.is_none()
             || !matches!(transaction.phase, Phase::Activating | Phase::RollingBack)
-            || !(transaction.is_native_switch()
-                || (transaction.uses(Protocol::AssetRepair)
-                    && transaction.backup.is_some()
-                    && transaction.static_backup.is_none())))
+            || !transaction.guards_release_rollback())
     {
         return Err(corrupted("invalid pending candidate start".into()));
     }

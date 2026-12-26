@@ -323,8 +323,8 @@
 
 - 测试层：单元、workflow
 - 状态：`部分覆盖`
-- 证据：`external_and_legacy_backups_do_not_grant_official_status`（lkit-cli/src/workflows/restore/native.rs）、[`lkit restore`](../../../commands/restore.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md#与-lkb-备份及历史状态的兼容规则)
-- 说明：恢复历史无 `backend` 对象或外部 `.lkb` 时交叉校验 `binary_sha256`，提交的 `official_verification` 记为 `unverified`，绝不凭外部 metadata 声明自动授予 `official`；恢复漂移备份前要求显式确认执行风险。
+- 证据：`verified_restore_hash_covers_the_exact_bytes_consumed`、`restored_version_activation_and_running_program_must_agree`、`external_and_legacy_backups_do_not_grant_official_status`（lkit-cli/src/workflows/restore/native.rs）、[`lkit restore`](../../../commands/restore.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md#与-lkb-备份及历史状态的兼容规则)
+- 说明：恢复前拒绝配置版本与归档不符，恢复时核对链接、实际运行版本、进程与磁盘程序。页面摘要来自正式发布的目录。历史或外部 `.lkb` 提供 `binary_sha256` 时交叉校验，提交的 `official_verification` 记为 `unverified`，绝不凭外部 metadata 声明自动授予 `official`；恢复漂移备份前要求显式确认执行风险。
 
 ## RST-20
 

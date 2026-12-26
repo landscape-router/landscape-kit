@@ -124,6 +124,36 @@ pub(super) fn inspect(
     Ok(trial)
 }
 
+pub(super) fn verify_frontend(
+    root: &InstallRoot,
+    pending: &InstallState,
+) -> Result<(), InstallError> {
+    let release = root
+        .canonical
+        .join("releases")
+        .join(&pending.active_version);
+    let pages = release.join("static");
+    let archive = release.join("static.zip");
+    let expected = &pending.assets.static_archive;
+    let tree = pending
+        .frontend
+        .as_ref()
+        .and_then(|f| f.tree_sha256.as_ref());
+    if std::fs::symlink_metadata(&archive).is_ok_and(|m| m.is_file() && m.len() == expected.size)
+        && crate::release::artifacts::hash_file(&archive)
+            .is_ok_and(|(sha, size)| sha == expected.sha256 && size == expected.size)
+        && std::fs::symlink_metadata(&pages).is_ok_and(|m| m.is_dir())
+        && tree.is_some_and(|digest| {
+            super::repair_snapshot::tree_digest(&pages).is_ok_and(|actual| &actual == digest)
+        })
+    {
+        return Ok(());
+    }
+    Err(InstallError::ActivationDrift(
+        "cannot verify trial pages or static.zip, run lkit custom rollback".into(),
+    ))
+}
+
 fn expired(saved: &str, deadline: DateTime<Utc>, boot: &str, now: DateTime<Utc>) -> bool {
     boot != saved || now >= deadline
 }
@@ -225,6 +255,7 @@ pub async fn decide(confirm: bool, expected_id: Option<&str>) -> Result<u8, Inst
         if confirm {
             let committed = state::read_state()?.ok_or_else(|| invalid("no installation"))?;
             let trial = inspect(&root, &tx, &committed)?;
+            verify_frontend(&root, &trial.pending)?;
             verify_service(&trial.pending)?;
             if expired(&trial.boot, trial.deadline, &current_boot_id()?, Utc::now()) {
                 return Err(invalid("trial has expired"));
@@ -325,6 +356,44 @@ mod tests {
             assert!(duration(s).is_err());
         }
     }
+    #[test]
+    fn same_version_commit_removes_only_owned_staging_and_can_retry() {
+        let w = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&w.0.join("territory"));
+        let root = crate::deployment::root::normalize_install_root(&w.0.join("install")).unwrap();
+        let version = semver::Version::new(1, 0, 0);
+        let live = root.canonical.join("releases/1.0.0");
+        std::fs::create_dir_all(&live).unwrap();
+        for build in ["first", "second"] {
+            let mut tx = TransactionFile::new_switch(&root, &version, &version).unwrap();
+            tx.select_protocol(Protocol::ProtectedSwitch);
+            transaction::workspace::select(&mut tx);
+            let workspace = transaction::workspace::prepare(&root, &tx).unwrap();
+            let saved = workspace.join("replaced-release");
+            std::fs::create_dir(&saved).unwrap();
+            let directory = rollback::ensure_transaction_dir(&tx.transaction_id).unwrap();
+            let target = directory.join("target");
+            let evidence = directory.join("trial.json");
+            std::fs::write(&evidence, build).unwrap();
+            std::fs::write(live.join("landscape-webserver"), build).unwrap();
+            std::os::unix::fs::symlink(&live, &target).unwrap();
+            assert!(super::super::switch::cleanup_publication(&root, &tx).is_err());
+            std::fs::remove_file(&target).unwrap();
+            let source = super::super::input::staged_release(&tx).unwrap();
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("landscape-webserver"), build).unwrap();
+            for _ in 0..2 {
+                super::super::switch::cleanup_publication(&root, &tx).unwrap();
+                assert!(!target.exists() && !saved.exists());
+                assert_eq!(std::fs::read_to_string(&evidence).unwrap(), build);
+                assert_eq!(
+                    std::fs::read_to_string(live.join("landscape-webserver")).unwrap(),
+                    build
+                );
+            }
+        }
+    }
+
     #[test]
     fn full_release_swap_restores_distinct_baseline_tree_and_binary() {
         let w = crate::package::Work::new().unwrap();

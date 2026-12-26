@@ -78,7 +78,12 @@ pub(crate) async fn reinit_installation<P: DocsProbe>(
     let definition =
         std::fs::read_to_string(root.canonical.join("service/landscape-router.service"))
             .map_err(InstallError::Io)?;
-    if runtime.test_runtime_path.is_none() && !definition.contains("network startup-check") {
+    if runtime.test_runtime_path.is_none()
+        && (!crate::service::manager::has_startup_check(manager.kind(), &definition)
+            || !manager.router_startup_protected(
+                &root.canonical.join("service/landscape-router.service"),
+            )?)
+    {
         return Err(InstallError::Preflight("Landscape service definition lacks the recovery startup check; run `lkit repair service` before reinit".into()));
     }
     // 确认与建事务前先校验 data 布局，避免符号链接 data 把未触碰的安装卡死在 Preparing。
@@ -495,7 +500,7 @@ async fn rollback_reinit_inner_with_boot_id<P: DocsProbe>(
         InstallError::CorruptedTransaction("reinit is missing original service state".into())
     })?;
     let tx_dir = rollback::validate_transaction_dir(&transaction.transaction_id)?;
-    revoke_restored_start(&tx_dir)?;
+    rollback::revoke_restored_start(&tx_dir)?;
     stop_service_idempotent(manager)?;
     if let Some(backup_path) = &transaction.resolv_conf_backup {
         let backup_dir = layout::territory_relative(backup_path);
@@ -552,7 +557,7 @@ async fn rollback_reinit_inner_with_boot_id<P: DocsProbe>(
     if before.active {
         if transaction.network_takeover.is_some() {
             let current_boot = resolve_boot_id()?;
-            permit_restored_start(&transaction.transaction_id, &current_boot)?;
+            rollback::permit_restored_start(&transaction.transaction_id, &current_boot)?;
         }
         manager.start(ManagedService::LandscapeRouter)?;
         let pid = manager.main_pid(ManagedService::LandscapeRouter)?;
@@ -788,31 +793,6 @@ fn data_was_original(root: &InstallRoot, tx: &TransactionFile) -> Result<bool, I
         read_data_recovery(tx)?,
         Some(DataRecovery::OriginalPresent | DataRecovery::Restoring)
     ))
-}
-
-fn revoke_restored_start(tx_dir: &std::path::Path) -> Result<(), InstallError> {
-    match std::fs::symlink_metadata(tx_dir) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) => {
-            return Err(InstallError::CorruptedTransaction(format!(
-                "transaction directory {} must be a real directory",
-                tx_dir.display()
-            )));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(InstallError::Io(error)),
-    }
-    match std::fs::remove_file(tx_dir.join("restored-boot-id")) {
-        Ok(()) => rollback::sync_directory(tx_dir),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(InstallError::Io(error)),
-    }
-}
-
-fn permit_restored_start(transaction_id: &str, boot_id: &str) -> Result<(), InstallError> {
-    let tx_dir = rollback::ensure_transaction_dir(transaction_id)?;
-    let permit = tx_dir.join("restored-boot-id");
-    rollback::write_file_atomic(&permit, boot_id.as_bytes(), 0o600)
 }
 
 #[cfg(test)]

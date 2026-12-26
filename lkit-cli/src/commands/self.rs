@@ -65,7 +65,7 @@ pub(crate) fn lkit_binary() -> PathBuf {
 }
 
 /// 全局 unit 原件目录。
-fn unit_origin_dir() -> PathBuf {
+pub(crate) fn unit_origin_dir() -> PathBuf {
     match global_dir() {
         Some(dir) => dir.join("lib/lkit"),
         None => PathBuf::from(LKIT_UNIT_ORIGIN_DIR),

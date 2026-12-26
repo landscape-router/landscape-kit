@@ -157,18 +157,42 @@ pub(crate) fn require_recovery_daemon(runtime: &InstallRuntime) -> Result<(), In
         return Ok(());
     }
     let manager = runtime.service_manager.as_ref();
-    crate::daemon::require_capability("network-recovery-v1.pid")?;
-    require_recovery_service(manager)
+    crate::daemon::require_current_daemon("network-recovery-v1.pid")?;
+    require_recovery_service(manager)?;
+    let service = ManagedService::LkitDaemon;
+    let origin = crate::commands::lkit_self::unit_origin_dir().join(manager.service_name(service));
+    if !matches!(manager.query_registration(service)?,
+        crate::service::manager::SystemRegistration::Symlink { target } if target == origin)
+        || (manager.kind() != crate::service::manager::ServiceManagerKind::Systemd
+            && !host_network::daemon_starts_at_boot(manager, &origin)?)
+    {
+        return Err(InstallError::Preflight(
+            "cannot verify lkit daemon startup at the default runlevel; run lkit self install"
+                .into(),
+        ));
+    }
+    manager.validate_definition(
+        service,
+        &std::fs::read_to_string(origin)?,
+        &crate::commands::lkit_self::lkit_binary(),
+    )
 }
 
 pub(crate) fn require_recovery_service(manager: &dyn ServiceManager) -> Result<(), InstallError> {
     let startup = manager.capture_enablement(ManagedService::LkitDaemon)?;
     startup.validate()?;
     if !startup.enabled
-        || startup
-            .systemd_links
-            .as_ref()
-            .is_some_and(|links| links.persistent.is_empty())
+        || startup.systemd_links.as_ref().is_some_and(|links| {
+            !links.persistent.iter().any(|name| {
+                matches!(
+                    name.as_str(),
+                    "multi-user.target.wants"
+                        | "multi-user.target.requires"
+                        | "default.target.wants"
+                        | "default.target.requires"
+                )
+            })
+        })
         || !manager.is_active(ManagedService::LkitDaemon)?
     {
         return Err(InstallError::Preflight(
