@@ -115,7 +115,10 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 独�
 - Flare 的 v5 互通参照按固定提交、平台、工具链和 Cargo 构建配置复用，场景调度与测试脚本不影响该缓存。
   Containerlab 的 musl 依赖缓存与原生程序分开，当前提交的程序仍由 Cargo 校验。
 - Docker 的 BuildKit 缓存按用途和原生架构分开。生命周期镜像先构建发布器和 fixture 辅助程序，
-  再复制 CLI 源码。只改 CLI 时可以复用前一层。软件镜像只向运行阶段复制生产程序。
+  再复制 CLI 源码。只改 CLI 时可以复用前一层。两步都使用 `ci` 配置，在同一构建器上共享
+  Cargo 的第三方编译依赖。每次执行编译步骤前清理挂载目录中的工作区产物。
+  [缓存挂载](https://docs.docker.com/reference/dockerfile/#run---mounttypecache)仅保存在构建器本地，
+  GitHub Actions 跨运行复用的是镜像层。软件镜像只向运行阶段复制生产程序。
 - 分发前只剥离 webserver 替身的符号，减小每次下载、校验、备份和恢复的文件体积。
   每个 fixture 进程只压缩和计算一次该程序的摘要，各场景持有独立的可变文件。
   保护备份仍使用正常的压缩级别，下载、解包和恢复仍校验实际内容。
