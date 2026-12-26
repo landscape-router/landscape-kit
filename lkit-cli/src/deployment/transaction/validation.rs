@@ -4,6 +4,17 @@ use super::super::plan::InstallError;
 use super::{Operation, Phase, Protocol, RegistrationKind, TransactionFile};
 
 pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), InstallError> {
+    if let Some(boot) = &transaction.pending_start_boot_id
+        && (uuid::Uuid::parse_str(boot).is_err()
+            || transaction.install_workspace.is_none()
+            || !matches!(transaction.phase, Phase::Activating | Phase::RollingBack)
+            || !(transaction.is_native_switch()
+                || (transaction.uses(Protocol::AssetRepair)
+                    && transaction.backup.is_some()
+                    && transaction.static_backup.is_none())))
+    {
+        return Err(corrupted("invalid pending candidate start".into()));
+    }
     if let Some(network) = &transaction.network_takeover
         && let Some(boot) = &network.boot_id
         && uuid::Uuid::parse_str(boot).is_err()

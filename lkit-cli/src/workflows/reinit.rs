@@ -1007,6 +1007,10 @@ mod tests {
             })
         }
 
+        fn executable_sha256(&self, _: u32) -> Result<String, InstallError> {
+            Ok(hash_str("running backend"))
+        }
+
         fn restore_registration(
             &self,
             _: ManagedService,

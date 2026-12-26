@@ -145,7 +145,20 @@ fn remove_staging(paths: &Paths) -> Result<(), InstallError> {
     rollback::sync_directory(&paths.workspace)
 }
 
-pub(crate) fn publish_staged(root: &InstallRoot, tx: &TransactionFile) -> Result<(), InstallError> {
+pub(super) fn prepare_staged(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+) -> Result<PathBuf, InstallError> {
+    if tx.from_version == tx.target_version {
+        super::super::trial::save_original(root, tx)?;
+        let candidate = transaction::workspace::directory(root, tx)?.join("switch-candidate");
+        rollback::prepare_release_files(
+            &super::super::input::staged_release(tx)?,
+            &candidate,
+            &tx.transaction_id,
+        )?;
+        return Ok(candidate);
+    }
     let paths = Paths::for_switch(root, tx)?;
     let source = paths.staged_source()?;
     if paths.load()?.is_some() || real_dir(&paths.previous)? {
@@ -168,10 +181,39 @@ pub(crate) fn publish_staged(root: &InstallRoot, tx: &TransactionFile) -> Result
         candidate: Candidate::Marked,
     };
     paths.store(&publication)?;
+    Ok(paths.staging)
+}
+
+pub(super) fn activate_staged(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+) -> Result<(), InstallError> {
+    if tx.from_version == tx.target_version {
+        let candidate = transaction::workspace::directory(root, tx)?.join("switch-candidate");
+        return rollback::publish_prepared_replacement(root, tx, &candidate);
+    }
+    let paths = Paths::for_switch(root, tx)?;
+    let publication = paths
+        .load()?
+        .ok_or_else(|| corrupted("missing switch publication"))?;
+    if !matches!(publication.candidate, Candidate::Marked)
+        || !real_dir(&paths.staging)?
+        || read_record(&paths.staging.join(CANDIDATE_MARKER))?.as_deref()
+            != Some(&tx.transaction_id)
+        || real_dir(&paths.previous)?
+    {
+        return Err(corrupted("invalid prepared switch candidate"));
+    }
     if publication.original_sha256.is_some() {
         rename_into_absent(&paths.target, &paths.previous)?;
     }
     rename_into_absent(&paths.staging, &paths.target)
+}
+
+#[cfg(test)]
+pub(crate) fn publish_staged(root: &InstallRoot, tx: &TransactionFile) -> Result<(), InstallError> {
+    prepare_staged(root, tx)?;
+    activate_staged(root, tx)
 }
 
 // Historical publications have no preimage journal. A saved directory, or an
@@ -364,6 +406,40 @@ mod tests {
             fs::write(self.paths.target.join("landscape-webserver"), b"cached").unwrap();
             tree_digest(&self.paths.target).unwrap()
         }
+    }
+
+    #[test]
+    fn activation_only_renames_the_prepared_installation_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let fixture = Fixture::new(true);
+        let original = fixture.cache();
+        let paths = &fixture.paths;
+        let prepared = prepare_staged(&fixture.root, &fixture.tx).unwrap();
+        let inode = fs::metadata(&prepared).unwrap().ino();
+        assert_eq!(tree_digest(&paths.target).unwrap(), original);
+        assert!(!paths.previous.exists());
+        fs::remove_dir_all(&paths.source).unwrap();
+        activate_staged(&fixture.root, &fixture.tx).unwrap();
+        assert_eq!(fs::metadata(&paths.target).unwrap().ino(), inode);
+        rollback_staged(&fixture.root, &fixture.tx).unwrap();
+        assert_eq!(tree_digest(&paths.target).unwrap(), original);
+    }
+
+    #[test]
+    fn failed_installation_copy_leaves_live_release_and_cache_untouched() {
+        let fixture = Fixture::new(true);
+        let original = fixture.cache();
+        let paths = &fixture.paths;
+        transaction::begin(&fixture.root, &fixture.tx).unwrap();
+        std::os::unix::fs::symlink("missing", paths.source.join("invalid")).unwrap();
+        assert!(prepare_staged(&fixture.root, &fixture.tx).is_err());
+        super::super::cleanup_preparing(&fixture.root, &fixture.tx).unwrap();
+        assert!(!paths.workspace.exists());
+        assert_eq!(tree_digest(&paths.target).unwrap(), original);
+        assert_eq!(
+            fs::read_link(fixture.root.canonical.join("current")).unwrap(),
+            Path::new("releases/1.0.0")
+        );
     }
 
     #[test]

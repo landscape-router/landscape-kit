@@ -158,11 +158,21 @@ pub(crate) fn require_recovery_daemon(runtime: &InstallRuntime) -> Result<(), In
     }
     let manager = runtime.service_manager.as_ref();
     crate::daemon::require_capability("network-recovery-v1.pid")?;
-    if !manager.is_enabled(ManagedService::LkitDaemon)?
+    require_recovery_service(manager)
+}
+
+pub(crate) fn require_recovery_service(manager: &dyn ServiceManager) -> Result<(), InstallError> {
+    let startup = manager.capture_enablement(ManagedService::LkitDaemon)?;
+    startup.validate()?;
+    if !startup.enabled
+        || startup
+            .systemd_links
+            .as_ref()
+            .is_some_and(|links| links.persistent.is_empty())
         || !manager.is_active(ManagedService::LkitDaemon)?
     {
         return Err(InstallError::Preflight(
-            "network takeover requires an enabled, running lkit daemon; run lkit self install"
+            "automatic recovery requires an enabled, running lkit daemon; run lkit self install"
                 .into(),
         ));
     }

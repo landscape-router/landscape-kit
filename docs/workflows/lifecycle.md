@@ -109,14 +109,11 @@ repair 使用[daemon 操作管理](../service/daemon.md)的结构化请求与持
    [后端合法性与官方对照](../deployment/backend-legality.md)）和安装记录中后端的
    服务状态；`unverified` 默认先按需只读探测官方信任根，确认为非官方时默认阻断，
    经交互确认或 `--accept-custom-backend` 后继续；
-3. 服务正在运行时，调用配置导出 API，创建包含当前二进制、静态页面、导出配置和
-   `geo_tmp` 的 `.lkb`，并完整自校验；即使指定 `--allow-no-backup` 也不得跳过；
-4. 受管服务已停止时，默认在创建事务前拒绝。仅显式 `--allow-no-backup` 时跳过导出
-   和 `.lkb`，并在事务中记录 `no_backup: true` 且不记录 `backup`；
-5. 备份 `/etc/resolv.conf`；
-6. 记录 `previous_current`、可选备份和目标目录；
-7. daemon switch 无论是否有 `.lkb` 都持久化旧安装状态；目标资产先在事务目录内准备，下载取消窗口结束后才能进入备份和停止阶段；
-8. 将事务标记为 `prepared`。
+3. 服务已停止时，默认在创建事务前拒绝。显式 `--allow-no-backup` 时记录 `no_backup: true`。
+4. 记录原版本和目标目录，在独立事务目录构建候选。下载取消窗口结束后，将候选文件备齐并同步到安装盘工作区，校验目标目录。
+5. 运行中的服务始终需要保护备份。导出前后核对受管进程 PID 和磁盘程序摘要，写入并校验 `.lkb`。
+6. 保存服务状态、`/etc/resolv.conf` 和旧安装状态。无备份时同样保存这些信息。
+7. 完成最终检查，将事务标记为 `prepared`。
 
 需要备份时，在 `.lkb` 完整落盘并自校验前不得停止当前 Landscape。无备份例外只适用于
 已经停止的受管服务，不适用于后端 repair。若服务在准备期间恢复运行，切换会在停服前
@@ -126,14 +123,13 @@ repair 使用[daemon 操作管理](../service/daemon.md)的结构化请求与持
 
 1. 将事务标记为 `stopping`；
 2. 停止当前服务并确认进程退出；
-3. 将事务标记为 `activating`；
-4. 使用临时软链接和原子 rename 更新 `current`；
-5. 更新受管服务定义；
-6. 执行 systemd reload/enable/start；
-7. 将事务标记为 `verifying`；
-8. 执行 180 秒启动检查和 10 秒稳定观察。
+3. 在 `activating` 中记录本次系统启动标识和候选尚未获准启动的事实。
+4. 发布已备齐的目录，再用临时软链接和原子 rename 更新 `current`，保留可撤销的原目录。
+5. 恢复注册并启用受管服务。
+6. 持久化 `verifying` 后才调用启动命令。执行 180 秒启动检查和 10 秒稳定观察。
 
-不得先删除旧 `current` 再创建新链接。
+启动获准前的失败只撤销发布并恢复原服务，保留原数据。启动命令本身也可能触发数据库迁移，
+放行后失败时使用保护备份恢复。旧事务和跨重启恢复的判定见[事务与中断恢复](../deployment/transactions-and-recovery.md#daemon-switch-事务)。
 
 ### 7. 成功提交
 

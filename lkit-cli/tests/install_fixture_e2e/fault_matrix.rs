@@ -21,8 +21,9 @@ fn install_and_switch_boundary_errors_restore_the_original_state() {
             assert_success(&h.run());
         } else {
             std::fs::create_dir_all(h.install_root.join("data")).unwrap();
-            std::fs::write(h.install_root.join("data/original-marker"), b"original").unwrap();
         }
+        let marker = h.install_root.join("data/original-marker");
+        std::fs::write(&marker, b"original").unwrap();
         let state = std::fs::read(h.state_path()).ok();
         let current = std::fs::read_link(h.install_root.join("current")).ok();
         let repository = RepositoryServer::start(repository_files_for("2.0.0"));
@@ -84,11 +85,10 @@ fn install_and_switch_boundary_errors_restore_the_original_state() {
         assert_eq!(tx["phase"], "rolled_back", "{point}: {tx}");
         let active = systemctl(&h.world, &["is-active", "landscape-router.service"]);
         assert_eq!(active.status.success(), switch, "{point}");
-        if !switch {
-            assert_eq!(
-                std::fs::read(h.install_root.join("data/original-marker")).unwrap(),
-                b"original"
-            );
+        if point == "switch-before-state" {
+            assert!(!marker.exists(), "post-start rollback must rebuild data");
+        } else {
+            assert_eq!(std::fs::read(&marker).unwrap(), b"original", "{point}");
         }
         daemon.crash();
         let _daemon = h.spawn_daemon(&runtime);

@@ -85,11 +85,11 @@ pub(crate) fn startup_check_at(boot: &str, now: DateTime<Utc>) -> Result<(), Ins
         if tx.phase.is_terminal() {
             continue;
         }
-        if tx.uses(Protocol::ProtectedSwitch)
+        if (tx.pending_start_boot_id.is_some() || tx.uses(Protocol::ProtectedSwitch))
             && !crate::workflows::trial::startup_allowed(&tx, boot, now)
         {
             return Err(InstallError::Preflight(
-                "custom release requires recovery before startup".into(),
+                "release requires recovery before startup".into(),
             ));
         }
         let Some((deadline, saved_boot)) = tx.confirmation_window() else {

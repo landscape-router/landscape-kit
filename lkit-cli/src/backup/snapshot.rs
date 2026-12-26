@@ -43,8 +43,7 @@ pub(crate) async fn create(
                 .into(),
         ));
     }
-    let running = manager.filter(|_| backend.drifted_at_backup);
-    let running_pid = running
+    let running_pid = manager
         .map(|manager| legality::verify_running_backend(manager, &backend.binary_sha256))
         .transpose()?;
     if let Some(callback) = progress.as_mut() {
@@ -58,7 +57,7 @@ pub(crate) async fn create(
         )));
     }
     exported.validate_content()?;
-    if let Some(manager) = running
+    if let Some(manager) = manager
         && Some(legality::verify_running_backend(
             manager,
             &backend.binary_sha256,

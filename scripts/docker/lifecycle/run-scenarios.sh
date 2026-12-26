@@ -280,7 +280,7 @@ run_switch() {
   local version=$1
   shift
   set +e
-  lkit switch --version "$version" "$@"
+  lkit switch --version "$version" --accept-custom-backend --no-probe "$@"
   switch_status=$?
   set -e
 }
@@ -412,15 +412,25 @@ write_repository_config "$territory_root"
 # ---------------------------------------------------------------- S1 repair 全流程
 state="$territory_root/state/install-state.json"
 binary="$install_root/releases/1.0.0/landscape-webserver"
-corrupted_binary="$work_directory/corrupted-landscape-webserver"
-cp --preserve=mode "$binary" "$corrupted_binary"
-printf 'corrupted' >>"$corrupted_binary"
-mv "$corrupted_binary" "$binary"
-set +e
-lkit repair binary
-repair_status=$?
-set -e
-[[ $repair_status -eq 0 ]] || fail "repair binary returned $repair_status"
+repair_pid_before=$(systemctl show --property=MainPID --value landscape-router.service)
+repair_lkb_before=$(lkb_count)
+# Keep the running inode in this release so the fixture can restore it exactly.
+mv "$binary" "$binary.original"
+cp --preserve=mode "$binary.original" "$binary"
+printf 'corrupted' >>"$binary"
+if lkit repair binary --non-interactive --yes >"$work_directory/repair-mismatch.log" 2>&1; then
+  fail "repair binary accepted a running/disk mismatch"
+fi
+cat "$work_directory/repair-mismatch.log"
+grep -Fq 'running backend differs from disk' "$work_directory/repair-mismatch.log" \
+  || fail "repair binary failed for an unexpected reason"
+[[ $(systemctl show --property=MainPID --value landscape-router.service) == "$repair_pid_before" ]] \
+  || fail "rejected repair changed the service PID"
+[[ $(lkb_count) -eq "$repair_lkb_before" ]] || fail "rejected repair created a mixed backup"
+mv "$binary.original" "$binary"
+assert_service_identity
+lkit repair binary --non-interactive --yes
+[[ $(lkb_count) -eq $((repair_lkb_before + 1)) ]] || fail "repair did not create a protection backup"
 expected_sha=$(json_value "$state" assets.webserver.sha256)
 actual_sha=$(sha256sum "$install_root/releases/1.0.0/landscape-webserver" | awk '{print $1}')
 [[ $actual_sha == "$expected_sha" ]] || fail "repaired binary sha mismatch"
@@ -907,7 +917,7 @@ with open(sys.argv[2], "w", encoding="utf-8") as stream:
     stream.write("\n")
 PY
 set +e
-command /usr/local/bin/lkit switch --version 9.0.0 \
+command /usr/local/bin/lkit switch --version 9.0.0 --accept-custom-backend --no-probe \
   --test-runtime "$work_directory/switch-short-startup.json"
 reuse_first_status=$?
 set -e

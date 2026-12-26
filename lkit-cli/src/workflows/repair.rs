@@ -453,9 +453,7 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
     let result: Result<(), InstallError> = async {
         let tx_dir = tx_dir(root, &transaction);
         std::fs::create_dir_all(&tx_dir).map_err(InstallError::Io)?;
-        super::transaction::workspace::prepare(root, &transaction)?;
-        let new_binary_dir = tx_dir.join("new-binary");
-        std::fs::create_dir_all(&new_binary_dir).map_err(InstallError::Io)?;
+        let new_binary_dir = super::transaction::workspace::prepare(root, &transaction)?;
         let built = control::download(async {
             let release = match official_release {
                 Some(release) => release,
@@ -465,7 +463,9 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
         })
         .await?;
         control::phase(Stage::Preparing)?;
-        verify_host_binary(&new_binary_dir.join(WEBSERVER_BINARY))?;
+        let candidate = new_binary_dir.join(WEBSERVER_BINARY);
+        verify_host_binary(&candidate)?;
+        super::repair_snapshot::sync_tree(&new_binary_dir)?;
         // 若当前已是已验证官方后端，则拒绝从不同摘要的第三方来源静默切换；
         // 若当前为 custom / unverified / drifted，允许用主线下载产物替换转正。
         if inspection.status.is_official() || !trusted {
@@ -493,6 +493,11 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
         let previous_binary = tx_dir.join("repaired-binary");
         std::fs::copy(&current_binary, &previous_binary).map_err(InstallError::Io)?;
         require_unchanged_binary(&hash_file(&previous_binary)?.0, &inspection.disk_sha256)?;
+        rollback::write_file_atomic(
+            &tx_dir.join("repaired-binary.sha256"),
+            inspection.disk_sha256.as_bytes(),
+            0o600,
+        )?;
 
         let unit_sha = {
             transaction.systemd_before = Some(super::pipeline::capture_before(
@@ -533,14 +538,15 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
             )?;
         }
         control::phase(Stage::Activating)?;
-        super::transaction::mark_phase(root, &transaction, Phase::Activating)?;
+        transaction.begin_activation(root)?;
         activated = true;
-        replace_binary(&current_binary, &new_binary_dir.join(WEBSERVER_BINARY))?;
+        std::fs::rename(&candidate, &current_binary)?;
+        crate::frontend::sync_parents(&candidate, &current_binary)?;
 
         {
             control::phase(Stage::Verifying)?;
+            transaction.permit_candidate_start(root)?;
             manager.start(ManagedService::LandscapeRouter)?;
-            super::transaction::mark_phase(root, &transaction, Phase::Verifying)?;
             let pid = manager.main_pid(ManagedService::LandscapeRouter)?;
             if pid == 0 {
                 return Err(InstallError::Systemd(
@@ -598,8 +604,6 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
                             rollback_error = rollback_error
                         )
                     );
-                    // Leave recoverable evidence; failed recovery must block new modifications.
-                    super::transaction::mark_phase(root, &transaction, Phase::RollingBack)?;
                     Ok(RepairOutcome::RollbackFailed {
                         reason: error.to_string(),
                     })
@@ -621,19 +625,6 @@ async fn health_wait_and_observe<P: DocsProbe>(
 ) -> Result<(), InstallError> {
     super::health::wait_for_startup(options).await?;
     super::health::observe_stable(options).await
-}
-
-/// 原子替换 `releases/<version>/landscape-webserver`:先写同目录临时文件再 rename。
-fn replace_binary(target: &Path, source: &Path) -> Result<(), InstallError> {
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = target.with_file_name(".landscape-webserver.tmp");
-    std::fs::copy(source, &tmp).map_err(InstallError::Io)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-        .map_err(InstallError::Io)?;
-    std::fs::rename(&tmp, target).map_err(|error| {
-        let _ = std::fs::remove_file(&tmp);
-        InstallError::Io(error)
-    })
 }
 
 /// 无 systemd 环境 pending→complete 初始化观测 repair:
@@ -1092,11 +1083,7 @@ pub(crate) async fn recover_assets<P: DocsProbe>(
             if manager.kind() != snapshot.service.manager {
                 return Err(InstallError::Preflight("recovery backend mismatch".into()));
             }
-            let result = rollback::rollback_switch(root, tx, &snapshot, manager, health).await;
-            if result.is_err() {
-                super::transaction::mark_phase(root, tx, Phase::RollingBack)?;
-            }
-            result
+            rollback::rollback_switch(root, tx, &snapshot, manager, health).await
         }
         _ => Err(InstallError::CorruptedTransaction(
             "asset repair lacks recovery evidence".into(),
@@ -2081,6 +2068,41 @@ pub(crate) mod tests {
             1,
         );
         (state, binary)
+    }
+
+    #[tokio::test]
+    async fn protection_rejects_a_different_running_build_even_when_disk_matches_state() {
+        let (dir, _guard) = temp_root("protection-running-build");
+        let root = InstallRoot {
+            install_root: dir.clone(),
+            canonical: dir,
+        };
+        let (state, binary) = install_drifted_backend(&root);
+        std::fs::write(&binary, host_elf()).unwrap();
+        assert_eq!(hash_file(&binary).unwrap().0, state.assets.webserver.sha256);
+        let manager = FakeManager::new(&root.canonical, StateServiceManager::Systemd)
+            .with_running_binary(DRIFTED_PAYLOAD);
+        let err = snapshot::create(
+            &root,
+            &state,
+            "http://127.0.0.1:0",
+            &|| panic!("must check the running executable before export"),
+            "protection",
+            Purpose::Protection {
+                manager: &manager,
+                expected_sha256: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("running backend differs from disk"),
+            "{err}"
+        );
+        assert_eq!(manager.stops.load(Ordering::SeqCst), 0);
+        assert!(!layout::territory_backups_dir().exists());
+        std::fs::remove_dir_all(root.canonical.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]

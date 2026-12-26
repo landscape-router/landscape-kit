@@ -124,7 +124,8 @@
 - 证据：[daemon switch fixture](../../../../lkit-cli/tests/install_fixture_e2e/switch.rs)、[事务规则](../../../deployment/transactions-and-recovery.md#daemon-switch-事务)、`finalizing_switch_retries_cleanup_without_rolling_back_or_restarting`（lkit-cli/src/backup/rollback.rs）
 - 缺口：目标目录发布中途和服务 stop 中途的强杀矩阵。
 - 说明：有 `.lkb` 和显式无备份两种路径均覆盖 current 切换与 state 写入后中断。
-  在 `verifying` 阶段重启时恢复旧状态、current 和服务 active 状态。进入 `finalizing` 后保留新版本，
+  启动获准前中断时保留原数据，即使恢复再次中断也不重建。进入 `verifying` 后有备份时从备份重建，
+  恢复旧状态、current 和服务 active 状态。进入 `finalizing` 后保留新版本，
   核对状态并重试清理，完成提交。无备份路径保持旧服务停止，不从新 state
   推断旧状态，也不承诺恢复 data。服务停止后、release 发布前的强杀分别验证
   stopping 与 activating 的恢复分支。等待超时输出具体检查点和状态，脱敏日志与事务摘要

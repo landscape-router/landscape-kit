@@ -263,6 +263,7 @@ fn daemon_switch_recovers_activation_and_commit_crashes_with_or_without_backup()
         "switch-stopped",
         "switch-before-publish",
         "switch-activated",
+        "switch-before-start",
         "switch-state-written",
         "switch-finalizing",
         "before-result",
@@ -273,6 +274,8 @@ fn daemon_switch_recovers_activation_and_commit_crashes_with_or_without_backup()
             if no_backup {
                 assert_success(&systemctl(&h.world, &["stop", "landscape-router.service"]));
             }
+            let database_marker = h.install_root.join("data/original-data-marker");
+            std::fs::write(&database_marker, b"original").unwrap();
             let old_state = snapshot_state(&h);
             let old_current = std::fs::read_link(h.install_root.join("current")).unwrap();
             let old_archive = std::fs::read(h.install_root.join("current/static.zip")).unwrap();
@@ -302,7 +305,10 @@ fn daemon_switch_recovers_activation_and_commit_crashes_with_or_without_backup()
                     "committed"
                 } else if point == "switch-stopped" {
                     "stopping"
-                } else if matches!(point, "switch-activated" | "switch-before-publish") {
+                } else if matches!(
+                    point,
+                    "switch-activated" | "switch-before-publish" | "switch-before-start"
+                ) {
                     "activating"
                 } else {
                     "verifying"
@@ -330,6 +336,11 @@ fn daemon_switch_recovers_activation_and_commit_crashes_with_or_without_backup()
                 }
             );
             assert_eq!(result["transaction_id"], operation["transaction_id"]);
+            assert_eq!(
+                database_marker.exists(),
+                no_backup || point != "switch-state-written",
+                "unexpected data recovery at {point} (no_backup={no_backup})"
+            );
             if committed {
                 assert_eq!(transaction(&h, &result)["phase"], "committed");
                 assert!(
@@ -432,10 +443,10 @@ fn switch_rollback_failure_blocks_next_request_until_backup_is_repaired() {
     assert_success(&h.run());
     let next = RepositoryServer::start(repository_files_for("2.0.0"));
     let runtime = h.daemon_runtime();
-    let gate = gate(&h, "switch-activated");
-    let mut daemon = h.spawn_daemon_at_checkpoint(&runtime, "switch-activated");
+    let gate = gate(&h, "switch-before-state");
+    let mut daemon = h.spawn_daemon_at_checkpoint(&runtime, "switch-before-state");
     let frontend = start_switch(&h, &runtime, &next.base_url, false);
-    wait_for_checkpoint(&h, "switch-activated", "switch");
+    wait_for_checkpoint(&h, "switch-before-state", "switch");
     let operation = records(&h).pop().unwrap();
     let tx = transaction(&h, &operation);
     let backup = h.territory.join(tx["backup"]["path"].as_str().unwrap());

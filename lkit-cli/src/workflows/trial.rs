@@ -46,6 +46,7 @@ pub fn protect_activation(tx: &TransactionFile, boot: &str) -> Result<(), Instal
 
 pub fn startup_allowed(tx: &TransactionFile, boot: &str, now: DateTime<Utc>) -> bool {
     match tx.phase {
+        Phase::Activating if tx.pending_start_boot_id.is_some() => false,
         Phase::Activating | Phase::Verifying => {
             std::fs::read_to_string(dir(tx).join("activation-boot-id"))
                 .as_deref()

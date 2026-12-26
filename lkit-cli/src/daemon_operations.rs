@@ -214,7 +214,7 @@ fn request_language() -> Option<crate::i18n::Language> {
         .map(|_| crate::i18n::current())
 }
 
-fn directory() -> PathBuf {
+pub(crate) fn directory() -> PathBuf {
     layout::territory_run_dir().join("operations")
 }
 fn validate_id(id: &str) -> Result<(), InstallError> {
@@ -228,7 +228,7 @@ fn path(id: &str) -> Result<PathBuf, InstallError> {
     validate_id(id)?;
     Ok(directory().join(format!("{id}.json")))
 }
-fn queue_lock() -> Result<std::fs::File, InstallError> {
+pub(crate) fn queue_lock() -> Result<std::fs::File, InstallError> {
     let dir = directory();
     std::fs::create_dir_all(&dir).map_err(InstallError::Io)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
@@ -265,6 +265,11 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
     }
     let record: Record = serde_json::from_reader(std::io::BufReader::new(file))
         .map_err(|e| error(format!("invalid operation record: {e}")))?;
+    validate_record(id, record)
+}
+
+pub(crate) fn validate_record(id: &str, record: Record) -> Result<Record, InstallError> {
+    validate_id(id)?;
     if !(1..=12).contains(&record.schema_version) || record.id != id {
         return Err(error("operation identity or schema mismatch"));
     }

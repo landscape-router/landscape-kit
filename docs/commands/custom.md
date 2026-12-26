@@ -117,6 +117,7 @@ CLI 提交携带整包 SHA-256 的结构化请求；daemon 领取后在同一已
 ### 试跑确认窗口（`--trial`）
 
 已安装实例须具备运行中的服务、保护备份和有效的 `lkit network startup-check` 启动检查。
+试跑还要求 lkit daemon 正在运行、已启用开机自启并支持自动恢复，以便重启后能撤销未确认的切换。
 systemd 的 `[Service]` 中须有未被清空且不忽略失败的 `ExecStartPre`。OpenRC 和 SysVinit
 脚本须在检查失败时终止启动。满足条件后可通过 `--trial <DURATION>`（如 `--trial 5m`，
 范围 1 秒至 24 小时，支持 s、m、h）启用试跑确认窗口：

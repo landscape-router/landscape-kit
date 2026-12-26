@@ -21,6 +21,7 @@ service::manager::init_detection_tests
 service::host_systemd::tests
 service::systemd::boot::tests
 service::systemd::enablement::tests
+service::systemd::workflow_fixture::running_digest_is_stable_until_the_next_simulated_start
 service::manager::enablement::tests
 service::manager::enablement_restore_tests
 console::tests::cgroup

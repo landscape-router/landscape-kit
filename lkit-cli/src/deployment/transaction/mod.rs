@@ -238,6 +238,10 @@ pub(crate) struct TransactionFile {
     /// 本事务没有 `.lkb` 配置快照,失败回滚不能恢复之前的数据。
     #[serde(default)]
     pub no_backup: bool,
+    /// Positive evidence that the candidate has not been allowed to start.
+    /// Older activating records are ambiguous and require full recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_start_boot_id: Option<String>,
     #[serde(default)]
     pub uninstall_keep_data: bool,
     pub static_backup: Option<StaticBackupRef>,
@@ -291,7 +295,30 @@ impl TransactionFile {
     }
 
     pub(crate) fn needs_startup_guard(&self) -> bool {
-        self.restore_confirmation.is_some() || self.uses(Protocol::ProtectedSwitch)
+        self.pending_start_boot_id.is_some()
+            || self.restore_confirmation.is_some()
+            || self.uses(Protocol::ProtectedSwitch)
+    }
+
+    pub(crate) fn begin_activation(&mut self, root: &InstallRoot) -> Result<(), InstallError> {
+        self.phase = Phase::Activating;
+        if self.is_native_switch() || self.uses(Protocol::AssetRepair) {
+            self.pending_start_boot_id = Some(crate::network::takeover::current_boot_id()?);
+        }
+        mark_phase(root, self, self.phase)
+    }
+
+    /// A failed start may already have migrated data. Never launch before this write.
+    pub(crate) fn permit_candidate_start(
+        &mut self,
+        root: &InstallRoot,
+    ) -> Result<(), InstallError> {
+        let mut launching = self.clone();
+        launching.phase = Phase::Verifying;
+        launching.pending_start_boot_id = None;
+        mark_phase(root, &launching, launching.phase)?;
+        *self = launching;
+        Ok(())
     }
 
     fn next_updated_at(&self, now: DateTime<Utc>) -> DateTime<Utc> {
@@ -322,6 +349,7 @@ impl TransactionFile {
             backup: None,
             restore_backup: None,
             no_backup: false,
+            pending_start_boot_id: None,
             uninstall_keep_data: false,
             static_backup: None,
             install_workspace: None,
@@ -359,6 +387,7 @@ impl TransactionFile {
             backup: None,
             restore_backup: None,
             no_backup: false,
+            pending_start_boot_id: None,
             uninstall_keep_data: false,
             static_backup: None,
             install_workspace: None,
@@ -398,6 +427,7 @@ impl TransactionFile {
             backup: None,
             restore_backup: None,
             no_backup: false,
+            pending_start_boot_id: None,
             uninstall_keep_data: false,
             static_backup: None,
             install_workspace: None,
@@ -449,6 +479,7 @@ impl TransactionFile {
             backup: None,
             restore_backup: None,
             no_backup: false,
+            pending_start_boot_id: None,
             uninstall_keep_data: false,
             static_backup: None,
             install_workspace: None,
@@ -488,6 +519,7 @@ impl TransactionFile {
             backup: None,
             restore_backup: None,
             no_backup: false,
+            pending_start_boot_id: None,
             uninstall_keep_data: false,
             static_backup: None,
             install_workspace: None,
@@ -526,6 +558,7 @@ impl TransactionFile {
             backup: None,
             restore_backup: None,
             no_backup: false,
+            pending_start_boot_id: None,
             uninstall_keep_data: false,
             static_backup: None,
             install_workspace: None,
@@ -565,6 +598,7 @@ impl TransactionFile {
             backup: None,
             restore_backup: None,
             no_backup: false,
+            pending_start_boot_id: None,
             uninstall_keep_data: false,
             static_backup: None,
             install_workspace: None,
@@ -654,6 +688,9 @@ pub(crate) fn mark_phase(
     validate_transaction(transaction)?;
     let mut updated = transaction.clone();
     updated.phase = phase;
+    if phase.is_terminal() {
+        updated.pending_start_boot_id = None;
+    }
     if let Some(previous_updated_at) = persisted_updated_at(root, &transaction.transaction_id)? {
         updated.touch_updated_at(previous_updated_at);
     }

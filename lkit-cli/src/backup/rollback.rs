@@ -79,7 +79,8 @@ pub(crate) fn read_state_snapshot(
     Ok(state)
 }
 
-/// `.lkb` 配置级回滚(规格 `.lkb` 回滚流程):
+/// 候选尚未获准启动时，仅撤销程序发布并恢复服务，保留 data。
+/// 已获准启动或旧事务无法确定时，执行 `.lkb` 配置级回滚:
 /// 1. 标记 `rolling_back`(校验事务目录与回滚前状态归属,必要时撤销旧启动放行凭据);
 /// 2. 停止失败版本;
 /// 3. 校验 `.lkb` 引用(普通文件、SHA-256、`backup_id`、版本、架构)并解包;
@@ -117,6 +118,19 @@ pub(crate) async fn rollback_switch_with_boot_id<P: DocsProbe>(
     health: &HealthOptions<P>,
     boot_id: impl Fn() -> Result<String, InstallError>,
 ) -> Result<(), InstallError> {
+    // A legacy unit without a startup check can start independently at boot.
+    // Persist a conservative decision before doing any recovery work.
+    let mut recovery = transaction.clone();
+    if let Some(saved_boot) = &recovery.pending_start_boot_id
+        && saved_boot != &boot_id()?
+        && !std::fs::read_to_string(root.canonical.join("service/landscape-router.service"))
+            .is_ok_and(|definition| {
+                crate::workflows::switch::has_startup_check(systemd.kind(), &definition)
+            })
+    {
+        recovery.pending_start_boot_id = None;
+    }
+    let transaction = &recovery;
     super::transaction::mark_phase(root, transaction, Phase::RollingBack)?;
     let asset_repair = transaction.uses(Protocol::AssetRepair);
     let native_switch = transaction.is_native_switch();
@@ -168,11 +182,6 @@ async fn rollback_switch_inner<P: DocsProbe>(
         )?;
     }
 
-    let backup_ref = transaction.backup.as_ref().ok_or_else(|| {
-        InstallError::CorruptedTransaction(
-            "switch transaction is missing its .lkb backup reference".into(),
-        )
-    })?;
     let before = if is_systemd && managed {
         Some(transaction.systemd_before.as_ref().ok_or_else(|| {
             InstallError::CorruptedTransaction("missing repair service snapshot".into())
@@ -181,81 +190,28 @@ async fn rollback_switch_inner<P: DocsProbe>(
         None
     };
 
-    ensure_transaction_dir(&transaction.transaction_id)?;
-    let restore_dir = tx_dir.join("restore");
-    let metadata = verify_and_extract_rollback_lkb(
-        backup_ref,
-        from_version,
-        snapshot.assets.webserver.architecture,
-        &restore_dir,
-    )?;
-
-    move_data_aside(&root.canonical.join("data"), &workspace.join("failed-data"))?;
     let data = root.canonical.join("data");
-
-    let mut state = if transaction.uses(Protocol::ProtectedSwitch)
-        && transaction.target_version == transaction.from_version
-    {
-        // The tree digest covers modes as well as bytes. Never rewrite the restored release.
-        crate::workflows::trial::restore_original(root, transaction, from_version)?;
+    let mut state = if transaction.pending_start_boot_id.is_some() {
+        if transaction.uses(Protocol::AssetRepair) {
+            let target = releases_dir
+                .join(from_version)
+                .join(super::pipeline::WEBSERVER_BINARY);
+            restore_binary_before_start(&tx_dir, &workspace, &target)?;
+        } else if transaction.from_version == transaction.target_version {
+            crate::workflows::trial::restore_original(root, transaction, from_version)?;
+        }
         snapshot.clone()
     } else {
-        let rebuild_scope = if transaction.operation == super::transaction::Operation::Restore {
-            RebuildScope::RestoreProtectionRollback
-        } else {
-            RebuildScope::Primary
-        };
-        reconcile_pending_release_rebuild_in_scope(root, &workspace, from_version, rebuild_scope)?;
-        let from_release = releases_dir.join(from_version);
-        if managed && has_intact_static_release(&from_release) {
-            // Durable operations preserve an intact previous static directory and its archive
-            // bytes, atomically replacing only the webserver binary; when the release or its
-            // static assets are missing, empty, or non-regular, rebuild the full release from the .lkb.
-            let binary =
-                std::fs::read(restore_dir.join("landscape-webserver")).map_err(InstallError::Io)?;
-            write_file_atomic(&from_release.join("landscape-webserver"), &binary, 0o755)?;
-        } else {
-            rebuild_release_from_backup_in_scope(
-                root,
-                &workspace,
-                from_version,
-                &restore_dir,
-                rebuild_scope,
-            )?;
-        }
-        let from_release = resolve_in_root_releases_dir(root, false)?.join(from_version);
-        let (installed_static_sha256, installed_static_size) =
-            hash_file(&from_release.join("static.zip"))?;
-        if managed {
-            let mut restored = snapshot.clone();
-            restored.assets.static_archive = state::ArchiveAsset {
-                sha256: installed_static_sha256,
-                size: installed_static_size,
-            };
-            restored
-        } else {
-            let (installed_webserver_sha256, installed_webserver_size) =
-                hash_file(&from_release.join(super::pipeline::WEBSERVER_BINARY))?;
-            build_restored_state(
-                root,
-                transaction,
-                snapshot,
-                &metadata,
-                installed_webserver_sha256,
-                installed_webserver_size,
-                installed_static_sha256,
-                installed_static_size,
-            )?
-        }
+        restore_protection_backup(
+            root,
+            transaction,
+            snapshot,
+            from_version,
+            managed,
+            &workspace,
+            &releases_dir,
+        )?
     };
-
-    let geo_tmp_source = restore_dir.join("geo_tmp");
-    if geo_tmp_source.is_dir() {
-        copy_tree(&geo_tmp_source, &data.join("geo_tmp"))?;
-    }
-    let init_config =
-        std::fs::read(restore_dir.join("landscape_init.toml")).map_err(InstallError::Io)?;
-    write_file_atomic(&data.join("landscape_init.toml"), &init_config, 0o600)?;
 
     if managed
         && transaction.operation == super::transaction::Operation::Switch
@@ -264,6 +220,23 @@ async fn rollback_switch_inner<P: DocsProbe>(
         crate::workflows::switch::rollback_staged(root, transaction)?;
     } else {
         restore_current(root, &format!("releases/{from_version}"))?;
+    }
+
+    if transaction.pending_start_boot_id.is_some()
+        && transaction.from_version == transaction.target_version
+    {
+        // A failed first rename leaves the candidate on the installation disk.
+        // Preserve all journals and any other evidence for another recovery.
+        let removal = if transaction.uses(Protocol::AssetRepair) {
+            std::fs::remove_file(workspace.join(super::pipeline::WEBSERVER_BINARY))
+        } else {
+            std::fs::remove_dir_all(workspace.join("switch-candidate"))
+        };
+        match removal {
+            Ok(()) => sync_directory(&workspace)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
 
     if is_systemd {
@@ -331,6 +304,140 @@ async fn rollback_switch_inner<P: DocsProbe>(
     super::state::write_state(root, &state)?;
     super::transaction::mark_phase(root, transaction, Phase::RolledBack)?;
     Ok(())
+}
+
+/// The pre-repair executable may legitimately differ from the installation anchor.
+fn restore_binary_before_start(
+    tx_dir: &Path,
+    workspace: &Path,
+    target: &Path,
+) -> Result<(), InstallError> {
+    let expected = std::fs::read_to_string(tx_dir.join("repaired-binary.sha256"))?;
+    let saved = tx_dir.join("repaired-binary");
+    let metadata = std::fs::symlink_metadata(&saved)?;
+    if !metadata.is_file() {
+        return Err(InstallError::CorruptedTransaction(
+            "invalid saved backend".into(),
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if std::fs::symlink_metadata(target)
+        .is_ok_and(|current| current.is_file() && current.permissions().mode() & 0o777 == mode)
+        && hash_file(target)?.0 == expected
+    {
+        return Ok(());
+    }
+    // The executable can be large compared with a router's available RAM.
+    // Stage it on the installation disk and verify the exact file we publish.
+    let staged = workspace.join("restore-binary");
+    match std::fs::remove_file(&staged) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    copy_file_synced(&saved, &staged, mode)?;
+    let mut cleanup = TempFileCleanup::new(staged.clone());
+    if hash_file(&staged)?.0 != expected {
+        return Err(InstallError::CorruptedTransaction(
+            "saved backend does not match the pre-repair digest".into(),
+        ));
+    }
+    std::fs::rename(&staged, target)?;
+    cleanup.disarm();
+    crate::frontend::sync_parents(&staged, target)
+}
+
+fn restore_protection_backup(
+    root: &InstallRoot,
+    transaction: &TransactionFile,
+    snapshot: &InstallState,
+    from_version: &str,
+    managed: bool,
+    workspace: &Path,
+    releases_dir: &Path,
+) -> Result<InstallState, InstallError> {
+    let backup_ref = transaction.backup.as_ref().ok_or_else(|| {
+        InstallError::CorruptedTransaction(
+            "switch transaction is missing its .lkb backup reference".into(),
+        )
+    })?;
+    let tx_dir = ensure_transaction_dir(&transaction.transaction_id)?;
+    let restore_dir = tx_dir.join("restore");
+    let metadata = verify_and_extract_rollback_lkb(
+        backup_ref,
+        from_version,
+        snapshot.assets.webserver.architecture,
+        &restore_dir,
+    )?;
+
+    move_data_aside(&root.canonical.join("data"), &workspace.join("failed-data"))?;
+    let data = root.canonical.join("data");
+
+    let state = if transaction.uses(Protocol::ProtectedSwitch)
+        && transaction.target_version == transaction.from_version
+    {
+        // The tree digest covers modes as well as bytes. Never rewrite the restored release.
+        crate::workflows::trial::restore_original(root, transaction, from_version)?;
+        snapshot.clone()
+    } else {
+        let rebuild_scope = if transaction.operation == super::transaction::Operation::Restore {
+            RebuildScope::RestoreProtectionRollback
+        } else {
+            RebuildScope::Primary
+        };
+        reconcile_pending_release_rebuild_in_scope(root, workspace, from_version, rebuild_scope)?;
+        let from_release = releases_dir.join(from_version);
+        if managed && has_intact_static_release(&from_release) {
+            // Durable operations preserve an intact previous static directory and its archive
+            // bytes, atomically replacing only the webserver binary; when the release or its
+            // static assets are missing, empty, or non-regular, rebuild the full release from the .lkb.
+            let binary =
+                std::fs::read(restore_dir.join("landscape-webserver")).map_err(InstallError::Io)?;
+            write_file_atomic(&from_release.join("landscape-webserver"), &binary, 0o755)?;
+        } else {
+            rebuild_release_from_backup_in_scope(
+                root,
+                workspace,
+                from_version,
+                &restore_dir,
+                rebuild_scope,
+            )?;
+        }
+        let from_release = resolve_in_root_releases_dir(root, false)?.join(from_version);
+        let (installed_static_sha256, installed_static_size) =
+            hash_file(&from_release.join("static.zip"))?;
+        if managed {
+            let mut restored = snapshot.clone();
+            restored.assets.static_archive = state::ArchiveAsset {
+                sha256: installed_static_sha256,
+                size: installed_static_size,
+            };
+            restored
+        } else {
+            let (installed_webserver_sha256, installed_webserver_size) =
+                hash_file(&from_release.join(super::pipeline::WEBSERVER_BINARY))?;
+            build_restored_state(
+                root,
+                transaction,
+                snapshot,
+                &metadata,
+                installed_webserver_sha256,
+                installed_webserver_size,
+                installed_static_sha256,
+                installed_static_size,
+            )?
+        }
+    };
+
+    let geo_tmp_source = restore_dir.join("geo_tmp");
+    if geo_tmp_source.is_dir() {
+        copy_tree(&geo_tmp_source, &data.join("geo_tmp"))?;
+    }
+    let init_config =
+        std::fs::read(restore_dir.join("landscape_init.toml")).map_err(InstallError::Io)?;
+    write_file_atomic(&data.join("landscape_init.toml"), &init_config, 0o600)?;
+
+    Ok(state)
 }
 
 pub(crate) fn sync_directory(path: &Path) -> Result<(), InstallError> {
@@ -1842,8 +1949,28 @@ fn rebuild_release_from_backup_with_mode(
         uuid::Uuid::now_v7()
     ));
 
-    let mut stage_guard = DirCleanup::new(staged.clone());
-    std::fs::create_dir(&staged).map_err(InstallError::Io)?;
+    prepare_release_files(restore_dir, &staged, &staging_nonce)?;
+
+    publish_staged_release(
+        &releases,
+        tx_dir,
+        from_version,
+        staged,
+        &staging_nonce,
+        &replaced,
+        scope,
+        allow_rename_exchange,
+    )
+}
+
+/// Prepare a complete same-version candidate without changing the live release.
+pub(crate) fn prepare_release_files(
+    restore_dir: &Path,
+    staged: &Path,
+    staging_nonce: &str,
+) -> Result<(), InstallError> {
+    std::fs::create_dir(staged).map_err(InstallError::Io)?;
+    let mut stage_guard = DirCleanup::new(staged.to_owned());
     let binary = restore_dir.join("landscape-webserver");
     if !is_real_file(&binary) {
         return Err(InstallError::InvalidBackup(
@@ -1876,19 +2003,43 @@ fn rebuild_release_from_backup_with_mode(
         staging_nonce.as_bytes(),
         0o600,
     )?;
-    sync_directory(&staged)?;
-    sync_directory(&releases)?;
+    sync_directory(staged)?;
+    sync_directory(staged.parent().unwrap())?;
     stage_guard.disarm();
+    Ok(())
+}
 
+/// The durable exchange protocol requires a sibling of the live version. Only
+/// rename the prepared tree here, so the old service can run during all copies.
+pub(crate) fn publish_prepared_replacement(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+    candidate: &Path,
+) -> Result<(), InstallError> {
+    let version = tx
+        .from_version
+        .as_deref()
+        .ok_or_else(|| InstallError::CorruptedTransaction("missing original version".into()))?;
+    let workspace = super::transaction::workspace::directory(root, tx)?;
+    let releases = resolve_in_root_releases_dir(root, false)?;
+    validate_release_target_dir_in_releases(&releases, version)?;
+    if !is_real_dir(candidate) || !has_staging_sentinel(candidate, &tx.transaction_id)? {
+        return Err(InstallError::CorruptedTransaction(
+            "invalid prepared release".into(),
+        ));
+    }
+    let staged = releases.join(format!(".rebuild-{version}-{}.tmp", uuid::Uuid::now_v7()));
+    std::fs::rename(candidate, &staged)?;
+    crate::frontend::sync_parents(candidate, &staged)?;
     publish_staged_release(
         &releases,
-        tx_dir,
-        from_version,
+        &workspace,
+        version,
         staged,
-        &staging_nonce,
-        &replaced,
-        scope,
-        allow_rename_exchange,
+        &tx.transaction_id,
+        &workspace.join("replaced-release"),
+        RebuildScope::Primary,
+        true,
     )
 }
 
@@ -3079,6 +3230,199 @@ mod tests {
         assert!(manager.calls.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn binary_recovery_retries_an_interrupted_copy_and_never_installs_bad_bytes() {
+        let work = crate::package::Work::new().unwrap();
+        let workspace = work.0.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let target = work.0.join("landscape-webserver");
+        let saved = work.0.join("repaired-binary");
+        let staged = workspace.join("restore-binary");
+        std::fs::write(&target, "replacement").unwrap();
+        std::fs::write(&saved, "corrupt").unwrap();
+        std::fs::write(work.0.join("repaired-binary.sha256"), hash_str("old")).unwrap();
+        assert!(restore_binary_before_start(&work.0, &workspace, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+        assert!(!staged.exists());
+        std::fs::write(&staged, "incomplete").unwrap();
+        std::fs::write(&saved, "old").unwrap();
+        restore_binary_before_start(&work.0, &workspace, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!staged.exists());
+    }
+
+    #[tokio::test]
+    async fn pending_start_recovery_preserves_data_and_survives_a_second_crash() {
+        use crate::deployment::transaction;
+        use crate::network::recovery::startup_check_at;
+        use crate::workflows::{repair_snapshot::tree_digest, switch};
+        use std::fs;
+
+        for protocol in [
+            Protocol::Switch,
+            Protocol::ProtectedSwitch,
+            Protocol::AssetRepair,
+        ] {
+            let f = RollbackFixture::new("before-candidate-start");
+            fs::write(
+                f.dir.join("service/landscape-router.service"),
+                "[Service]\nExecStartPre=/usr/local/bin/lkit network startup-check\n",
+            )
+            .unwrap();
+            let manager = MemoryService::new(&f.dir, false, true);
+            let from = semver::Version::new(1, 2, 3);
+            let target = if protocol == Protocol::Switch {
+                semver::Version::new(2, 0, 0)
+            } else {
+                from.clone()
+            };
+            let mut tx = if protocol == Protocol::AssetRepair {
+                TransactionFile::new_repair_binary(&f.root, &from).unwrap()
+            } else {
+                TransactionFile::new_switch(&f.root, &from, &target).unwrap()
+            };
+            tx.select_protocol(protocol);
+            transaction::workspace::select(&mut tx);
+            let backup = f.create_lkb("original", &from, b"live-1.2.3-binary", "version = '1.2.3'");
+            // Recovery before launch must work even if the portable archive is unavailable.
+            fs::remove_file(layout::territory_relative(&backup.path)).unwrap();
+            tx.backup = Some(backup);
+            tx.systemd_before = Some(f.service_before(true, true));
+            transaction::begin(&f.root, &tx).unwrap();
+            let workspace = transaction::workspace::prepare(&f.root, &tx).unwrap();
+            let dir = ensure_transaction_dir(&tx.transaction_id).unwrap();
+            write_state_snapshot(&f.root, &tx.transaction_id, &f.snapshot).unwrap();
+            restore_current(&f.root, "releases/1.2.3").unwrap();
+            let release = f.dir.join("releases/1.2.3");
+            let original = tree_digest(&release).unwrap();
+            fs::write(f.dir.join("data/landscape_init.toml"), "live = true").unwrap();
+            let data_inode = fs::metadata(f.dir.join("data")).unwrap().ino();
+            if protocol == Protocol::ProtectedSwitch {
+                crate::workflows::trial::protect_activation(&tx, "boot").unwrap();
+            }
+            tx.begin_activation(&f.root).unwrap();
+            assert!(startup_check_at("boot", chrono::Utc::now()).is_err());
+            assert!(startup_check_at("reboot", chrono::Utc::now()).is_err());
+            if protocol == Protocol::AssetRepair {
+                let binary = release.join("landscape-webserver");
+                fs::copy(&binary, dir.join("repaired-binary")).unwrap();
+                fs::write(
+                    dir.join("repaired-binary.sha256"),
+                    hash_file(&binary).unwrap().0,
+                )
+                .unwrap();
+                fs::write(binary, b"replacement").unwrap();
+            } else {
+                let source = dir.join(format!("target/releases/{target}"));
+                fs::create_dir_all(source.join("static")).unwrap();
+                for name in ["landscape-webserver", "static.zip", "static/index.html"] {
+                    fs::write(source.join(name), b"replacement").unwrap();
+                }
+                switch::publish_staged(&f.root, &tx).unwrap();
+                restore_current(&f.root, &format!("releases/{target}")).unwrap();
+            }
+            for fail in [true, false] {
+                let durable = transaction::find_unfinished(&f.root).unwrap().unwrap();
+                assert!(durable.pending_start_boot_id.is_some());
+                assert_eq!(
+                    durable.phase,
+                    if fail {
+                        Phase::Activating
+                    } else {
+                        Phase::RollingBack
+                    }
+                );
+                manager.fail_start.store(fail, Ordering::SeqCst);
+                let result = rollback_switch_with_boot_id(
+                    &f.root,
+                    &durable,
+                    &f.snapshot,
+                    &manager,
+                    &fast_health(),
+                    || Ok("reboot".into()),
+                )
+                .await;
+                if fail {
+                    assert!(
+                        matches!(result, Err(InstallError::Systemd(_))),
+                        "{result:?}"
+                    );
+                    assert!(startup_check_at("reboot", chrono::Utc::now()).is_ok());
+                    assert!(startup_check_at("other", chrono::Utc::now()).is_err());
+                } else {
+                    result.unwrap();
+                }
+                assert_eq!(fs::metadata(f.dir.join("data")).unwrap().ino(), data_inode);
+                assert_eq!(
+                    fs::read(f.dir.join("data/live-marker")).unwrap(),
+                    b"keep-live-data"
+                );
+                assert_eq!(tree_digest(&release).unwrap(), original);
+                assert!(!workspace.join("failed-data").exists());
+                assert!(!dir.join("restore").exists());
+            }
+            assert!(transaction::find_unfinished(&f.root).unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn possible_launch_always_rebuilds_from_the_protection_backup() {
+        use crate::deployment::transaction;
+        use crate::workflows::switch;
+
+        for reason in ["permitted", "legacy", "unguarded-reboot"] {
+            let f = RollbackFixture::new(reason);
+            let manager = MemoryService::new(&f.dir, false, true);
+            let from = semver::Version::new(1, 2, 3);
+            let mut tx =
+                TransactionFile::new_switch(&f.root, &from, &semver::Version::new(2, 0, 0))
+                    .unwrap();
+            tx.select_protocol(Protocol::Switch);
+            transaction::workspace::select(&mut tx);
+            tx.backup =
+                Some(f.create_lkb("original", &from, b"live-1.2.3-binary", "version = '1.2.3'"));
+            tx.systemd_before = Some(f.service_before(true, true));
+            transaction::begin(&f.root, &tx).unwrap();
+            let workspace = transaction::workspace::prepare(&f.root, &tx).unwrap();
+            let source = ensure_transaction_dir(&tx.transaction_id)
+                .unwrap()
+                .join("target/releases/2.0.0");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("landscape-webserver"), b"candidate").unwrap();
+            restore_current(&f.root, "releases/1.2.3").unwrap();
+            if reason == "legacy" {
+                transaction::mark_phase(&f.root, &tx, Phase::Activating).unwrap();
+            } else {
+                tx.begin_activation(&f.root).unwrap();
+            }
+            switch::publish_staged(&f.root, &tx).unwrap();
+            restore_current(&f.root, "releases/2.0.0").unwrap();
+            if reason == "permitted" {
+                tx.permit_candidate_start(&f.root).unwrap();
+            }
+            let durable = transaction::find_unfinished(&f.root).unwrap().unwrap();
+            rollback_switch_with_boot_id(
+                &f.root,
+                &durable,
+                &f.snapshot,
+                &manager,
+                &fast_health(),
+                || Ok("another-boot".into()),
+            )
+            .await
+            .unwrap();
+            assert!(!f.dir.join("data/live-marker").exists(), "{reason}");
+            assert!(
+                workspace.join("failed-data/live-marker").is_file(),
+                "{reason}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(f.dir.join("data/landscape_init.toml")).unwrap(),
+                "version = '1.2.3'"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn cross_version_trial_restores_the_target_cache_on_rollback_retry() {
         use crate::deployment::transaction;
@@ -3291,6 +3635,13 @@ mod tests {
         let dir = ensure_transaction_dir(&tx.transaction_id).unwrap();
         let now = chrono::Utc::now();
         crate::workflows::trial::protect_activation(&tx, "boot").unwrap();
+        tx.begin_activation(&f.root).unwrap();
+        assert!(startup_check_at("boot", now).is_err());
+        tx.permit_candidate_start(&f.root).unwrap();
+        let permitted = transaction::find_unfinished(&f.root).unwrap().unwrap();
+        assert_eq!(permitted.phase, Phase::Verifying);
+        assert!(permitted.pending_start_boot_id.is_none());
+        // An older activating record may already have launched the backend.
         for phase in [Phase::Activating, Phase::Verifying] {
             transaction::mark_phase(&f.root, &tx, phase).unwrap();
             assert!(startup_check_at("boot", now).is_ok());

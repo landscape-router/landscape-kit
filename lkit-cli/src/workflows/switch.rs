@@ -18,7 +18,9 @@ use crate::deployment::transaction::Protocol;
 
 pub(crate) mod approval;
 mod publication;
-pub(crate) use publication::{publish_staged, rollback_staged};
+#[cfg(test)]
+pub(crate) use publication::publish_staged;
+pub(crate) use publication::rollback_staged;
 
 /// 版本切换参数。
 #[derive(Default)]
@@ -214,10 +216,10 @@ async fn switch_input<P: DocsProbe>(
         let prepared = input
             .stage_with_approval(root, &transaction, native, provider, approval)
             .await?;
-        if same {
-            super::trial::save_original(root, &transaction)?;
-        }
         control::phase(Stage::Preparing)?;
+        let candidate = native
+            .then(|| publication::prepare_staged(root, &transaction))
+            .transpose()?;
         if !service_stopped {
             use crate::backup::snapshot::{self, Purpose};
             transaction.backup = Some(
@@ -279,7 +281,12 @@ async fn switch_input<P: DocsProbe>(
             )?;
         }
         if let Some(approval) = approval {
-            approval.check_staged(&super::input::staged_release(&transaction)?, &prepared)?;
+            approval.check_staged(
+                candidate.as_deref().ok_or_else(|| {
+                    InstallError::Preflight("missing staged switch candidate".into())
+                })?,
+                &prepared,
+            )?;
             let current = crate::deployment::legality::inspect_backend(root, state)?;
             approval.check_current(&current.disk_sha256)?;
             approval.pinned_frontend()?;
@@ -320,23 +327,12 @@ async fn switch_input<P: DocsProbe>(
         #[cfg(feature = "test-support")]
         control::checkpoint("switch-stopped")?;
         control::phase(Stage::Activating)?;
-        super::transaction::mark_phase(root, &transaction, Phase::Activating)?;
+        transaction.begin_activation(root)?;
         activated = true;
         if native {
             #[cfg(feature = "test-support")]
             control::checkpoint("switch-before-publish")?;
-            if same {
-                let workspace = super::transaction::workspace::directory(root, &transaction)?;
-                let source = super::input::staged_release(&transaction)?;
-                super::rollback::rebuild_release_from_backup(
-                    root,
-                    &workspace,
-                    &version.to_string(),
-                    &source,
-                )?;
-            } else {
-                publish_staged(root, &transaction)?;
-            }
+            publication::activate_staged(root, &transaction)?;
         }
         activate_current(root, &version)?;
         #[cfg(feature = "test-support")]
@@ -349,9 +345,9 @@ async fn switch_input<P: DocsProbe>(
             manager.enable(ManagedService::LandscapeRouter)?;
             #[cfg(feature = "test-support")]
             control::checkpoint("switch-before-start")?;
+            transaction.permit_candidate_start(root)?;
             manager.start(ManagedService::LandscapeRouter)?;
             control::phase(Stage::Verifying)?;
-            super::transaction::mark_phase(root, &transaction, Phase::Verifying)?;
             let pid = manager.main_pid(ManagedService::LandscapeRouter)?;
             if pid == 0 {
                 return Err(InstallError::Systemd(
@@ -785,7 +781,7 @@ fn systemd_logical_lines(definition: &str) -> Vec<String> {
     logical
 }
 
-fn has_startup_check(kind: StateServiceManager, definition: &str) -> bool {
+pub(crate) fn has_startup_check(kind: StateServiceManager, definition: &str) -> bool {
     let invokes_check = |command: &str, override_argv0: bool| {
         let mut words = command.split_whitespace();
         let Some(exe) = words.next() else {
@@ -908,11 +904,11 @@ pub(crate) async fn run_operation(
         &definition,
         &root.canonical,
     )?;
-    if record.custom.as_ref().is_some_and(|a| a.trial.is_some())
-        && runtime.test_runtime_path.is_none()
-        && !has_startup_check(manager.kind(), &definition)
-    {
-        return Err(InstallError::Preflight("Landscape service definition lacks the recovery startup check; run lkit repair service before --trial".into()));
+    if record.custom.as_ref().is_some_and(|a| a.trial.is_some()) {
+        crate::network::takeover::require_recovery_daemon(runtime)?;
+        if runtime.test_runtime_path.is_none() && !has_startup_check(manager.kind(), &definition) {
+            return Err(InstallError::Preflight("Landscape service definition lacks the recovery startup check; run lkit repair service before --trial".into()));
+        }
     }
     if installed.service.definition_sha256.as_deref()
         != Some(super::artifacts::hash_str(&definition).as_str())
@@ -1076,6 +1072,25 @@ mod tests {
         manager.stop(ManagedService::LandscapeRouter).unwrap();
         assert!(require_still_stopped(&manager, true).is_err());
         require_still_stopped(&manager, false).unwrap();
+    }
+
+    #[test]
+    fn trial_needs_a_running_daemon_enabled_at_boot() {
+        use crate::network::takeover::require_recovery_service;
+        let work = crate::package::Work::new().unwrap();
+        for kind in [
+            StateServiceManager::Systemd,
+            StateServiceManager::Openrc,
+            StateServiceManager::Sysvinit,
+        ] {
+            let manager = crate::workflows::repair::tests::FakeManager::new(&work.0, kind);
+            require_recovery_service(&manager).unwrap();
+            manager.disable(ManagedService::LkitDaemon).unwrap();
+            assert!(require_recovery_service(&manager).is_err());
+            manager.enable(ManagedService::LkitDaemon).unwrap();
+            manager.stop(ManagedService::LkitDaemon).unwrap();
+            assert!(require_recovery_service(&manager).is_err());
+        }
     }
 
     #[test]
