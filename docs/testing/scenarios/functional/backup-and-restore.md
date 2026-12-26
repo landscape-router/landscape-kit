@@ -333,6 +333,7 @@
 - 测试层：单元、workflow、daemon
 - 状态：`部分覆盖`
 - 证据：[`lkit restore` 空机首次克隆部署](../../../commands/restore.md#空机首次克隆部署)
+- 证据：`bootstrap_rejects_oversized_backup_before_reading`、`backup_is_bound_to_confirmed_bytes_and_stages_only_release_assets`、`refreshes_only_readable_interface_evidence`
 - 证据：[备份校验、目录及网卡映射](../../../../lkit-cli/src/workflows/bootstrap/tests.rs)、[首次安装操作与独立确认窗口](../../../../lkit-cli/src/daemon_operations/bootstrap.rs)、[冲突服务与前镜像回滚](../../../../lkit-cli/src/workflows/install/native.rs)、[网络恢复判定](../../../../lkit-cli/src/network/recovery.rs)
 - 缺口：真实 systemd、OpenRC、SysVinit 接管、重启与管理链路重连由隔离环境验证。
 - 说明：空机 `restore --file <BACKUP.lkb>` 创建以备份为输入的首次安装事务（不伪造旧 state）；残留数据/冲突服务/无 daemon/无法验证接口映射时阻断；保存目标机原宿主网络现场并强制进入 `lkit network confirm` 窗口，确认前重启或超时在 systemd/OpenRC/SysVinit 下确定回滚。

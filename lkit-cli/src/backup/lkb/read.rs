@@ -135,15 +135,24 @@ pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetad
     let metadata = verify_lkb(bytes)?;
     create_secure_dir(target_dir, 0o700)?;
     let decoder = GzDecoder::new(&bytes[LKB_METADATA_CAPACITY..]);
-    let mut archive = tar::Archive::new(decoder);
+    const MAX_TAR_BYTES: u64 = 2 << 30;
+    let mut archive = tar::Archive::new(decoder.take(MAX_TAR_BYTES + 1));
+    let mut remaining = MAX_TAR_BYTES;
     let mut extracted_files = std::collections::HashSet::new();
     let mut extracted_dirs = std::collections::HashSet::new();
-    for entry in archive
+    for (index, entry) in archive
         .entries()
         .map_err(|error| invalid_backup(format!("tar decode failed: {error}")))?
+        .enumerate()
     {
         let mut entry =
             entry.map_err(|error| invalid_backup(format!("tar entry failed: {error}")))?;
+        if index >= 100_000 || entry.size() > remaining {
+            return Err(invalid_backup(
+                "tar entry count or expansion limit exceeded".into(),
+            ));
+        }
+        remaining -= entry.size();
         let name = entry
             .path()
             .map_err(|error| invalid_backup(format!("tar entry path failed: {error}")))?
@@ -157,6 +166,9 @@ pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetad
         }
         let parts = zip_path_parts(&name)
             .map_err(|_| invalid_backup(format!("tar entry {name} has an unsafe path")))?;
+        if parts.len() > 64 {
+            return Err(invalid_backup("tar path exceeds depth limit".into()));
+        }
         if parts.is_empty() {
             continue;
         }
@@ -187,6 +199,9 @@ pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetad
                 "tar entry {name} has an unsupported type"
             )));
         }
+    }
+    if archive.into_inner().limit() == 0 {
+        return Err(invalid_backup("tar expansion limit exceeded".into()));
     }
     for required in ["landscape-webserver", "landscape_init.toml", "static.zip"] {
         if !extracted_files.contains(required) {

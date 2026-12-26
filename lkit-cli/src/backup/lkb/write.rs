@@ -17,6 +17,8 @@ use super::{
     BackupProgress, BackupScope, LKB_HEADER_LEN, LKB_MAGIC, LKB_METADATA_CAPACITY, hex,
     invalid_backup,
 };
+use crate::network::config::SelectedInterface;
+use crate::release::artifacts::HashingReader;
 
 /// 写出时同步计算 SHA-256 与字节数的流式写入器，避免把整个归档保存在内存中。
 struct HashingWriter<W: Write> {
@@ -96,7 +98,7 @@ pub(crate) fn create_backup_with_backend(
     remark: &str,
     auto: bool,
     backend: Option<BackupBackendMetadata>,
-    interfaces: Option<&[crate::network::config::SelectedInterface]>,
+    interfaces: Option<&[SelectedInterface]>,
     mut progress: Option<&mut dyn FnMut(BackupProgress)>,
 ) -> Result<BackupRef, InstallError> {
     validate_remark(remark)?;
@@ -115,6 +117,10 @@ pub(crate) fn create_backup_with_backend(
     )?;
     let archive_tmp = tmp_dir.join(format!("archive-{}.tar.gz", Uuid::now_v7()));
     let _archive_cleanup = TmpCleanup(archive_tmp.clone());
+    #[cfg(all(target_os = "linux", not(test)))]
+    let refreshed = interfaces.map(|items| refresh_macs(items, Path::new("/sys/class/net")));
+    #[cfg(all(target_os = "linux", not(test)))]
+    let interfaces = refreshed.as_deref();
     let (tar_sha256, _) = stream_tar_gz(
         &archive_tmp,
         webserver,
@@ -122,6 +128,7 @@ pub(crate) fn create_backup_with_backend(
         static_dir,
         &static_zip,
         geo_tmp,
+        backend.as_ref(),
         interfaces,
         &mut progress,
     )?;
@@ -185,6 +192,20 @@ pub(crate) fn create_backup_with_backend(
     ))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn refresh_macs(items: &[SelectedInterface], sys_net: &Path) -> Vec<SelectedInterface> {
+    let mut items = items.to_vec();
+    for iface in &mut items {
+        if crate::network::config::validate_iface_name(&iface.name).is_ok()
+            && let Ok(address) = std::fs::read_to_string(sys_net.join(&iface.name).join("address"))
+            && crate::network::config::validate_mac(address.trim()).is_ok()
+        {
+            iface.mac = address.trim().to_owned();
+        }
+    }
+    items
+}
+
 fn new_backup_id(created_at: DateTime<Utc>) -> String {
     let suffix = Uuid::now_v7().as_u128() as u32;
     format!("{}-{suffix:08x}", created_at.format("%Y%m%d-%H%M%S"))
@@ -200,7 +221,8 @@ fn stream_tar_gz(
     static_dir: &Path,
     static_archive_zip: &Path,
     geo_tmp: &Path,
-    interfaces: Option<&[crate::network::config::SelectedInterface]>,
+    backend: Option<&BackupBackendMetadata>,
+    interfaces: Option<&[SelectedInterface]>,
     progress: &mut Option<&mut dyn FnMut(BackupProgress)>,
 ) -> Result<(String, u64), InstallError> {
     let total = count_archive_entries(static_dir, geo_tmp)? + u64::from(interfaces.is_some());
@@ -220,7 +242,19 @@ fn stream_tar_gz(
         };
         let encoder = GzEncoder::new(sink, Compression::default());
         let mut builder = tar::Builder::new(encoder);
-        append_entry(&mut builder, webserver, "landscape-webserver")?;
+        let file = File::open(webserver)?;
+        let meta = file.metadata()?;
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&meta);
+        let mut binary = HashingReader::new(file);
+        builder.append_data(&mut header, "landscape-webserver", &mut binary)?;
+        if let Some(backend) = backend
+            && binary.finish() != backend.binary_sha256
+        {
+            return Err(invalid_backup(
+                "archived binary does not match backend SHA-256".into(),
+            ));
+        }
         done += 1;
         report_archive(progress, done, total, "landscape-webserver");
         let mut header = tar::Header::new_gnu();
@@ -484,6 +518,20 @@ fn hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshes_only_readable_interface_evidence() {
+        let w = crate::package::Work::new().unwrap();
+        let items = ["eth0", "eth1"].map(|name| SelectedInterface {
+            name: name.into(),
+            mac: "02:01:02:03:04:05".into(),
+        });
+        std::fs::create_dir(w.0.join("eth0")).unwrap();
+        std::fs::write(w.0.join("eth0/address"), "02:01:02:03:04:06\n").unwrap();
+        let actual = refresh_macs(&items, &w.0);
+        assert_eq!(actual[0].mac, "02:01:02:03:04:06");
+        assert_eq!(actual[1], items[1]);
+    }
 
     #[test]
     fn extended_architectures_round_trip() {

@@ -62,7 +62,7 @@ impl Backup {
     pub(crate) fn open(path: &Path, expected: Option<&Request>) -> Result<Self, InstallError> {
         let source = std::path::absolute(path)?;
         super::restore::validate_backup_file(&source)?;
-        let mut file = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&source)?;
@@ -72,8 +72,15 @@ impl Backup {
                 "backup must be a private regular file owned by the invoking user",
             ));
         }
-        let mut bytes = vec![];
-        file.read_to_end(&mut bytes)?;
+        const LIMIT: u64 = 512 << 20;
+        if meta.len() > LIMIT {
+            return Err(invalid("backup exceeds 512 MiB"));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(invalid("backup exceeds 512 MiB"));
+        }
         let sha256 = hex(&Sha256::digest(&bytes));
         if expected.is_some_and(|r| r.sha256 != sha256 || r.source != source) {
             return Err(invalid("backup changed after confirmation"));
@@ -121,9 +128,6 @@ impl Backup {
             fs::metadata(&zip)?.len(),
             &work.0.join("checked-pages"),
         )?;
-        if !base.join("static/index.html").is_file() {
-            return Err(invalid("missing backup static/index.html"));
-        }
         let status = info.backend_status_label();
         Ok(Self {
             work,
@@ -145,7 +149,7 @@ impl Backup {
         fs::copy(source.join("static.zip"), &zip)?;
         let archive = identity(&zip)?;
         let pages = target.join("static");
-        super::rollback::copy_tree_into(&source.join("static"), &pages)?;
+        super::rollback::copy_tree_into(&self.work.0.join("checked-pages"), &pages)?;
         let meta = crate::frontend::read_frontend_metadata(&pages);
         let frontend = Some(FrontendState {
             origin: FrontendOrigin::Backup,

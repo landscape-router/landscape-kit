@@ -310,20 +310,34 @@ pub(crate) fn hash_file(path: &Path) -> Result<(String, u64), InstallError> {
     hash_reader(file)
 }
 
-pub(crate) fn hash_reader(file: std::fs::File) -> Result<(String, u64), InstallError> {
-    let mut reader = std::io::BufReader::new(file);
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut size: u64 = 0;
-    loop {
-        let read = reader.read(&mut buffer).map_err(InstallError::Io)?;
-        if read == 0 {
-            break;
+/// Hash exactly what the consumer reads, including when the source is being replaced.
+pub(crate) struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+impl<R> HashingReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
         }
-        hasher.update(&buffer[..read]);
-        size += read as u64;
     }
-    Ok((hex(&hasher.finalize()), size))
+    pub fn finish(self) -> String {
+        hex(&self.hasher.finalize())
+    }
+}
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+pub(crate) fn hash_reader(file: std::fs::File) -> Result<(String, u64), InstallError> {
+    let mut reader = HashingReader::new(file);
+    let size = std::io::copy(&mut reader, &mut std::io::sink())?;
+    Ok((reader.finish(), size))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {

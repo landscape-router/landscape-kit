@@ -90,7 +90,7 @@
 
 - 测试层：单元
 - 状态：`已覆盖`
-- 证据：[前端开发规范](../../../frontend/developer.md#包格式)、`inspect_and_extract_tar_variants_and_reject_unsafe_entries`（lkit-cli/src/frontend/archive.rs）、`rejects_raw_duplicate_central_directory_entries` / `extracts_both_nested_and_flat_frontend_zip_layouts`（lkit-cli/src/release/repository/archive.rs）
+- 证据：[前端开发规范](../../../frontend/developer.md#包格式)、`zip_preview_rejects_duplicates_and_uses_deployed_layout`、`rejects_inconsistent_eocd_counts_and_extents`、`inspect_and_extract_tar_variants_and_reject_unsafe_entries`（lkit-cli/src/frontend/archive.rs）、`rejects_raw_duplicate_central_directory_entries` / `extracts_both_nested_and_flat_frontend_zip_layouts`（lkit-cli/src/release/repository/archive.rs）
 - 说明：全量扫描原始中央目录，精确重复或规范化冲突文件名一律拒绝；兼容嵌套 `static/index.html` 与扁平根目录 `index.html`（含 `static/assets/` 资源子目录），拒绝同时存在双入口或仅 `dist/index.html`。
 
 ## FE-10

@@ -141,18 +141,23 @@ pub(crate) fn decompress_zstd(
 
 /// 扫描原始 ZIP 中央目录（支持标准 EOCD 与 ZIP64 EOCD），在 `zip` 库的
 /// `IndexMap` 合并精确同名条目之前拒绝重复文件名与超限条目数。
-pub(crate) fn reject_duplicate_zip_central_directory_entries(
-    archive: &Path,
-    expected_len: usize,
+fn checked_zip(
+    mut file: std::fs::File,
     version: &Version,
-) -> Result<(), RepositoryError> {
+) -> Result<zip::ZipArchive<std::fs::File>, RepositoryError> {
+    let invalid = |reason: &str| RepositoryError::Extract {
+        version: version.clone(),
+        reason: reason.into(),
+    };
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes(b[i..i + 2].try_into().unwrap()) as u64;
+    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
+    let u64_at = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
     const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
     const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
     const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
     const CD_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
     const MAX_EOCD_SEARCH: u64 = 65_535 + 22;
 
-    let mut file = std::fs::File::open(archive).map_err(RepositoryError::Io)?;
     let file_len = file.metadata().map_err(RepositoryError::Io)?.len();
     if file_len < 22 {
         return Err(RepositoryError::Extract {
@@ -183,42 +188,50 @@ pub(crate) fn reject_duplicate_zip_central_directory_entries(
         reason: "unable to locate ZIP end-of-central-directory record".into(),
     })?;
     let eocd = &tail[eocd_rel..eocd_rel + 22];
-    let mut total_entries = u16::from_le_bytes([eocd[10], eocd[11]]) as u64;
-    let mut cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
-    let mut cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
-
-    if total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
-        let eocd_abs = tail_start + eocd_rel as u64;
-        if eocd_abs < 20 {
-            return Err(RepositoryError::Extract {
-                version: version.clone(),
-                reason: "missing ZIP64 end-of-central-directory locator".into(),
-            });
-        }
-        let mut locator = [0u8; 20];
+    let eocd_abs = tail_start + eocd_rel as u64;
+    if eocd[4..8] != [0; 4]
+        || u16_at(eocd, 8) != u16_at(eocd, 10)
+        || tail[eocd_rel + 4..].windows(4).any(|sig| sig == EOCD_SIG)
+    {
+        return Err(invalid("inconsistent or multi-disk ZIP central directory"));
+    }
+    let mut total_entries = u16_at(eocd, 10);
+    let mut cd_size = u32_at(eocd, 12);
+    let mut cd_offset = u32_at(eocd, 16);
+    let mut cd_end = eocd_abs;
+    let mut locator = [0; 20];
+    if eocd_abs >= 20 {
         file.seek(SeekFrom::Start(eocd_abs - 20))
             .map_err(RepositoryError::Io)?;
         file.read_exact(&mut locator).map_err(RepositoryError::Io)?;
-        if locator[0..4] != ZIP64_LOCATOR_SIG {
-            return Err(RepositoryError::Extract {
-                version: version.clone(),
-                reason: "invalid ZIP64 locator signature".into(),
-            });
+    }
+    if locator[..4] == ZIP64_LOCATOR_SIG {
+        cd_end = u64_at(&locator, 8);
+        if u32_at(&locator, 4) != 0
+            || u32_at(&locator, 16) != 1
+            || cd_end.checked_add(56).is_none_or(|end| end > eocd_abs - 20)
+        {
+            return Err(invalid("invalid ZIP64 locator"));
         }
-        let z64_offset = u64::from_le_bytes(locator[8..16].try_into().unwrap());
-        let mut z64 = [0u8; 56];
-        file.seek(SeekFrom::Start(z64_offset))
+        file.seek(SeekFrom::Start(cd_end))
             .map_err(RepositoryError::Io)?;
+        let mut z64 = [0; 56];
         file.read_exact(&mut z64).map_err(RepositoryError::Io)?;
-        if z64[0..4] != ZIP64_EOCD_SIG {
-            return Err(RepositoryError::Extract {
-                version: version.clone(),
-                reason: "invalid ZIP64 end-of-central-directory signature".into(),
-            });
+        if z64[..4] != ZIP64_EOCD_SIG
+            || u64_at(&z64, 4) != eocd_abs - 20 - cd_end - 12
+            || z64[16..24] != [0; 8]
+            || u64_at(&z64, 24) != u64_at(&z64, 32)
+            || (total_entries != 0xffff && total_entries != u64_at(&z64, 32))
+            || (cd_size != 0xffff_ffff && cd_size != u64_at(&z64, 40))
+            || (cd_offset != 0xffff_ffff && cd_offset != u64_at(&z64, 48))
+        {
+            return Err(invalid("inconsistent ZIP64 central directory"));
         }
-        total_entries = u64::from_le_bytes(z64[32..40].try_into().unwrap());
-        cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap());
-        cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap());
+        total_entries = u64_at(&z64, 32);
+        cd_size = u64_at(&z64, 40);
+        cd_offset = u64_at(&z64, 48);
+    } else if total_entries == 0xffff || cd_size == 0xffff_ffff || cd_offset == 0xffff_ffff {
+        return Err(invalid("missing ZIP64 locator"));
     }
 
     if total_entries > MAX_ZIP_ENTRIES as u64 {
@@ -229,22 +242,9 @@ pub(crate) fn reject_duplicate_zip_central_directory_entries(
             ),
         });
     }
-    if total_entries as usize != expected_len {
-        return Err(RepositoryError::Extract {
-            version: version.clone(),
-            reason: format!(
-                "archive central directory declares {total_entries} entries but reader exposed {expected_len} (possible duplicate filenames)"
-            ),
-        });
-    }
-    if cd_offset
-        .checked_add(cd_size)
-        .is_none_or(|end| end > file_len)
-    {
-        return Err(RepositoryError::Extract {
-            version: version.clone(),
-            reason: "ZIP central directory bounds exceed archive size".into(),
-        });
+    // Avoid ambiguous prepended data and bound names, comments and extra fields together.
+    if cd_size > 64 << 20 || cd_offset.checked_add(cd_size) != Some(cd_end) {
+        return Err(invalid("invalid ZIP central directory extent"));
     }
 
     file.seek(SeekFrom::Start(cd_offset))
@@ -253,7 +253,7 @@ pub(crate) fn reject_duplicate_zip_central_directory_entries(
     let mut seen = HashSet::with_capacity(total_entries as usize);
     let mut count: u64 = 0;
     while remaining > 0 {
-        if remaining < 46 {
+        if remaining < 46 || count >= total_entries {
             return Err(RepositoryError::Extract {
                 version: version.clone(),
                 reason: "truncated ZIP central directory header".into(),
@@ -261,7 +261,7 @@ pub(crate) fn reject_duplicate_zip_central_directory_entries(
         }
         let mut header = [0u8; 46];
         file.read_exact(&mut header).map_err(RepositoryError::Io)?;
-        if header[0..4] != CD_HEADER_SIG {
+        if header[0..4] != CD_HEADER_SIG || u16_at(&header, 34) != 0 {
             return Err(RepositoryError::Extract {
                 version: version.clone(),
                 reason: "invalid ZIP central directory entry signature".into(),
@@ -283,14 +283,13 @@ pub(crate) fn reject_duplicate_zip_central_directory_entries(
         let mut raw_name = vec![0u8; name_len as usize];
         file.read_exact(&mut raw_name)
             .map_err(RepositoryError::Io)?;
-        if !seen.insert(raw_name.clone()) {
-            let display = String::from_utf8_lossy(&raw_name);
-            return Err(RepositoryError::Extract {
-                version: version.clone(),
-                reason: format!(
-                    "archive contains duplicate raw central directory entry {display:?}"
-                ),
-            });
+        let normalized = raw_name
+            .split(|b| *b == b'/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(&b'/');
+        if !seen.insert(normalized) {
+            return Err(invalid("duplicate ZIP central directory path"));
         }
         let skip = extra_len + comment_len;
         if skip > 0 {
@@ -299,22 +298,16 @@ pub(crate) fn reject_duplicate_zip_central_directory_entries(
         }
         remaining -= record_len;
         count += 1;
-        if count > MAX_ZIP_ENTRIES as u64 {
-            return Err(RepositoryError::Extract {
-                version: version.clone(),
-                reason: format!("archive exceeds the {MAX_ZIP_ENTRIES} entry limit"),
-            });
-        }
     }
     if count != total_entries {
-        return Err(RepositoryError::Extract {
-            version: version.clone(),
-            reason: format!(
-                "ZIP central directory entry count mismatch: expected {total_entries}, found {count}"
-            ),
-        });
+        return Err(invalid("ZIP central directory entry count mismatch"));
     }
-    Ok(())
+    drop(seen);
+    let zip = zip::ZipArchive::new(file).map_err(|e| invalid(&e.to_string()))?;
+    if zip.len() != count as usize || zip.central_directory_start() != cd_offset {
+        return Err(invalid("ZIP reader disagrees with central directory"));
+    }
+    Ok(zip)
 }
 
 /// 解包官方 `static.zip`：所有条目必须位于 `static/` 前缀下，只允许目录和普通文件，
@@ -328,11 +321,7 @@ pub(crate) fn extract_static_archive(
 ) -> Result<(), RepositoryError> {
     let limit = std::cmp::min(declared_size.saturating_mul(20), MAX_DECOMPRESSED_BYTES);
     let file = std::fs::File::open(archive).map_err(RepositoryError::Io)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|error| RepositoryError::Extract {
-        version: version.clone(),
-        reason: error.to_string(),
-    })?;
-    reject_duplicate_zip_central_directory_entries(archive, zip.len(), version)?;
+    let mut zip = checked_zip(file, version)?;
     std::fs::create_dir(target_dir).map_err(|error| RepositoryError::Extract {
         version: version.clone(),
         reason: format!(
@@ -347,7 +336,7 @@ pub(crate) fn extract_static_archive(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FrontendZipLayout {
+pub(crate) enum FrontendZipLayout {
     NestedStatic,
     FlatRoot,
 }
@@ -374,14 +363,7 @@ pub(crate) fn extract_frontend_archive(
         cleanup.disarm();
         return Ok(());
     }
-    let mut zip = zip::ZipArchive::new(file).map_err(|error| RepositoryError::Extract {
-        version: version.clone(),
-        reason: error.to_string(),
-    })?;
-    reject_duplicate_zip_central_directory_entries(archive, zip.len(), version)?;
-
-    // 预扫描全部条目，先确定布局并拒绝所有非法类型与路径。
-    let layout = classify_frontend_zip_layout(version, &mut zip)?;
+    let (mut zip, layout) = frontend_zip(file, version)?;
 
     std::fs::create_dir(target_dir).map_err(|error| RepositoryError::Extract {
         version: version.clone(),
@@ -394,6 +376,15 @@ pub(crate) fn extract_frontend_archive(
     extract_frontend_entries(version, &mut zip, layout, limit, target_dir)?;
     cleanup.disarm();
     Ok(())
+}
+
+pub(crate) fn frontend_zip(
+    file: std::fs::File,
+    version: &Version,
+) -> Result<(zip::ZipArchive<std::fs::File>, FrontendZipLayout), RepositoryError> {
+    let mut zip = checked_zip(file, version)?;
+    let layout = classify_frontend_zip_layout(version, &mut zip)?;
+    Ok((zip, layout))
 }
 
 fn classify_frontend_zip_layout(
@@ -1528,6 +1519,26 @@ mod tests {
         out.extend_from_slice(&central_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn rejects_inconsistent_eocd_counts_and_extents() {
+        let temp = unique_temp_dir("bad-eocd");
+        let archive = temp.join("static.zip");
+        let zip = make_zip(&[("static/index.html", b"ok")]);
+        for offset in [4, 6, 8, 10, 12, 16] {
+            let mut bytes = zip.clone();
+            bytes[zip.len() - 22 + offset] ^= 1;
+            std::fs::write(&archive, bytes).unwrap();
+            assert!(
+                checked_zip(
+                    std::fs::File::open(&archive).unwrap(),
+                    &Version::new(1, 0, 0)
+                )
+                .is_err()
+            );
+        }
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

@@ -221,12 +221,11 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
             )?);
         }
     }
-    drop(p);
     custom::submit_and_wait(
         root.canonical.to_string_lossy().into_owned(),
         request,
         switch,
-        &file,
+        &p.snapshot(),
         password.as_deref(),
     )
     .await

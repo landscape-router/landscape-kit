@@ -47,6 +47,7 @@ daemon 持锁后复核安装根路径、活动版本、安装状态摘要和备�
 事务），复用首次安装的前置主机检查、前镜像记录与多 init 后端（systemd、OpenRC、
 SysVinit）注册能力：
 
+- 空机输入文件上限 512 MiB，页面从已校验的 `static.zip` 解压并部署，忽略并列的 `static/` 副本；
 - 要求目标安装根无残留 `current`/`data`/冲突服务，且支持该能力的运行中 daemon 已就绪
   （无 daemon 时给出明确 `lkit self install` 引导）；
 - 交互与 `--yes` 确认必须明确告知该操作将导入 `.lkb` 内的原机 `landscape_init.toml`

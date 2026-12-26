@@ -117,7 +117,7 @@ async fn backup_is_bound_to_confirmed_bytes_and_stages_only_release_assets() {
     let init = exported(&p);
     let version = semver::Version::new(1, 2, 3);
     let create = |macs: Option<&[SelectedInterface]>, backend| {
-        let reference = crate::backup::lkb::create_backup_with_backend(
+        crate::backup::lkb::create_backup_with_backend(
             &w.0.join("backups"),
             &version,
             arch.key(),
@@ -131,18 +131,22 @@ async fn backup_is_bound_to_confirmed_bytes_and_stages_only_release_assets() {
             macs,
             None,
         )
-        .unwrap();
-        w.0.join(reference.path)
+        .map(|reference| w.0.join(reference.path))
     };
-    assert!(Backup::open(&create(None, None), None).is_err());
+    assert!(Backup::open(&create(None, None).unwrap(), None).is_err());
     let bad = crate::backup::lkb::BackupBackendMetadata {
         binary_sha256: "0".repeat(64),
         official_sha256: None,
         drifted_at_backup: false,
         original_anchor_sha256: None,
     };
-    assert!(Backup::open(&create(Some(&p.selected_macs), Some(bad)), None).is_err());
-    let path = create(Some(&p.selected_macs), None);
+    assert!(
+        create(Some(&p.selected_macs), Some(bad))
+            .unwrap_err()
+            .to_string()
+            .contains("archived binary")
+    );
+    let path = create(Some(&p.selected_macs), None).unwrap();
     let preview = Backup::open(&path, None).unwrap();
     let r = preview.request;
     assert_eq!(r.network, p);
@@ -156,6 +160,8 @@ async fn backup_is_bound_to_confirmed_bytes_and_stages_only_release_assets() {
     assert!(Backup::open(&path, Some(&changed)).is_err());
     let b = Backup::open(&path, Some(&r)).unwrap();
     assert_eq!(b.init, init);
+    // A divergent raw tree must never replace the pages validated from static.zip.
+    fs::write(b.work.0.join("backup/static/index.html"), b"unchecked").unwrap();
     let root = normalize_install_root(&w.0.join("target")).unwrap();
     let mut tx = TransactionFile::new_install(&root, &version).unwrap();
     tx.schema_version = 12;
@@ -189,6 +195,23 @@ async fn backup_is_bound_to_confirmed_bytes_and_stages_only_release_assets() {
     fs::write(&path, b"different").unwrap();
     assert!(Backup::open(&path, Some(&r)).is_err());
 }
+#[test]
+fn bootstrap_rejects_oversized_backup_before_reading() {
+    let w = Work::new().unwrap();
+    let path = w.0.join("large.lkb");
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap()
+        .set_len((512 << 20) + 1)
+        .unwrap();
+    assert!(
+        matches!(Backup::open(&path,None), Err(InstallError::InvalidBackup(s)) if s.contains("512 MiB"))
+    );
+}
+
 #[test]
 fn same_names_without_unique_matching_hardware_are_refused() {
     use crate::network::{discovery::Interface, takeover::verify_mapping};

@@ -25,23 +25,22 @@ pub fn open_archive(path: &Path) -> Result<(File, [u8; 4]), InstallError> {
 pub(crate) fn inspect(path: &Path) -> Result<FrontendMetadata, InstallError> {
     let (file, magic) = open_archive(path)?;
     if magic == *b"PK\x03\x04" {
-        let mut zip = zip::ZipArchive::new(file).map_err(invalid)?;
-        let mut found = None;
-        for name in ["frontend.json", "static/frontend.json"] {
-            if zip.index_for_name(name).is_some() {
-                if found.is_some() {
-                    return Err(invalid("ambiguous frontend metadata"));
-                }
-                let mut body = zip.by_name(name).map_err(invalid)?;
-                let size = body.size();
-                let bytes = strict_tar::metadata(&mut body, size)?;
-                if body.read(&mut [0])? != 0 {
-                    return Err(invalid("metadata size mismatch"));
-                }
-                found = Some(FrontendMetadata::parse(&bytes)?);
-            }
+        use crate::release::repository::archive::{FrontendZipLayout, frontend_zip};
+        let (mut zip, layout) = frontend_zip(file, &Version::new(0, 0, 0)).map_err(invalid)?;
+        let name = match layout {
+            FrontendZipLayout::NestedStatic => "static/frontend.json",
+            FrontendZipLayout::FlatRoot => "frontend.json",
+        };
+        if zip.index_for_name(name).is_none() {
+            return Ok(FrontendMetadata::default());
         }
-        Ok(found.unwrap_or_default())
+        let mut body = zip.by_name(name).map_err(invalid)?;
+        let size = body.size();
+        let bytes = strict_tar::metadata(&mut body, size)?;
+        if body.read(&mut [0])? != 0 {
+            return Err(invalid("metadata size mismatch"));
+        }
+        FrontendMetadata::parse(&bytes)
     } else {
         unpack_tar(file, magic, None, 0)
     }
@@ -214,6 +213,34 @@ pub(super) fn read_local_metadata(path: &Path) -> Result<FrontendMetadata, Insta
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn zip_preview_rejects_duplicates_and_uses_deployed_layout() {
+        let w = crate::package::Work::new().unwrap();
+        let path = w.0.join("frontend.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        for name in ["index.html", "other.html", "static/frontend.json"] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(br#"{"name":"stray"}"#).unwrap();
+        }
+        writer.finish().unwrap();
+        assert!(inspect(&path).unwrap().name.is_none());
+        let mut bytes = fs::read(&path).unwrap();
+        for i in 0..=bytes.len() - 10 {
+            if &bytes[i..i + 10] == b"other.html" {
+                bytes[i..i + 10].copy_from_slice(b"index.html");
+            }
+        }
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            inspect(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+    }
 
     fn archive(entries: &[(&str, u8)]) -> Vec<u8> {
         let mut t = tar::Builder::new(vec![]);

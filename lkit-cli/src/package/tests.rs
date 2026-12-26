@@ -37,6 +37,16 @@ pub(crate) fn fixture(dir: &Path, format: Format, pages: bool) -> PathBuf {
     output
 }
 #[test]
+fn verified_snapshot_survives_input_rebuild() {
+    let w = Work::new().unwrap();
+    let path = fixture(&w.0, Format::Lkp, false);
+    let p = verify(&path, None).unwrap();
+    fs::write(path, b"rebuilt in place").unwrap();
+    assert_eq!(identity(&p.snapshot()).unwrap().sha256, p.sha256);
+    assert_eq!(inspect(&p.snapshot()).unwrap().version, p.manifest.version);
+}
+
+#[test]
 fn formats_share_verification_and_reject_trailing_data() {
     let work = Work::new().unwrap();
     for format in [Format::Lkp, Format::Tar, Format::Gzip, Format::Zstd] {

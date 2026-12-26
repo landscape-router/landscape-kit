@@ -2,7 +2,7 @@
 mod json;
 use crate::deployment::{plan::InstallError, state::ArchiveAsset};
 use crate::release::{
-    artifacts::{WEBSERVER_BINARY, hash_file, hash_reader},
+    artifacts::{HashingReader, WEBSERVER_BINARY, hash_file},
     repository::{
         Architecture,
         archive::{extract_frontend_archive, pack_static_zip, reject_frontend_source_repo_markers},
@@ -179,14 +179,29 @@ pub struct VerifiedPackage {
     pub sha256: String,
     pub work: Work,
 }
+impl VerifiedPackage {
+    pub fn snapshot(&self) -> PathBuf {
+        self.work.0.join("input.pkg")
+    }
+}
+
 pub fn verify(path: &Path, expected: Option<&str>) -> Result<VerifiedPackage> {
-    let mut file = open(path, MAX_INPUT)?;
-    let (sha256, _) = hash_reader(file.try_clone()?)?;
+    let work = Work::new()?;
+    let mut input = HashingReader::new(open(path, MAX_INPUT)?.take(MAX_INPUT + 1));
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(work.0.join("input.pkg"))?;
+    if std::io::copy(&mut input, &mut file)? > MAX_INPUT {
+        return Err(invalid("package exceeds size limit"));
+    }
+    let sha256 = input.finish();
     if expected.is_some_and(|s| s != sha256) {
         return Err(invalid("package SHA-256 mismatch"));
     }
     file.rewind()?;
-    let work = Work::new()?;
     let manifest = parse(file, Some(&work.0)).map_err(invalid)?;
     Ok(VerifiedPackage {
         manifest,

@@ -70,7 +70,7 @@
 
 - 测试层：单元、CLI、daemon
 - 状态：`部分覆盖`
-- 证据：[`lkit custom` 交接与授权](../../../commands/custom.md#root-执行授权与预校验)、[安装布局与状态](../../../deployment/layout-and-state.md#lkit-地盘rootlkit)、`approval_digest_and_private_staging_are_bound_to_request`
+- 证据：[`lkit custom` 交接与授权](../../../commands/custom.md#root-执行授权与预校验)、[安装布局与状态](../../../deployment/layout-and-state.md#lkit-地盘rootlkit)、`approval_digest_and_private_staging_are_bound_to_request`、`verified_snapshot_survives_input_rebuild`
 - 说明：执行任何包内程序前展示身份并完成确认；`--expect-sha256` 不一致立即拒绝；CLI 独占复制到 `run/operations/<op-id>.pkg`（`0600`），daemon 在同一打开 FD 复核摘要；覆盖复制中断、未入队、取消与完成后孤儿 `.pkg` 回收；`config` 子进程超时与 stderr 脱敏生效。
 
 ## CUS-09
