@@ -26,7 +26,8 @@ pub(crate) use self::backup::check_architecture;
 use self::backup::resolve_target_backup;
 pub(crate) use self::backup::validate_backup_file;
 pub(crate) use self::rollback::{restore_previous_data, rollback_restore, write_file_atomic};
-use self::state::{build_restore_state, create_protection_backup};
+use self::state::build_restore_state;
+use crate::backup::snapshot::{self, Purpose};
 /// restore 运行参数。
 pub(crate) struct RestoreArgs {
     /// `--backup <ID>` 只解析 lkit 地盘 `backups/` 下的备份 ID。
@@ -175,22 +176,34 @@ async fn restore_prepared<P: DocsProbe>(
     transaction.restore_backup = Some(target_backup);
     super::transaction::persist(root, &transaction)?;
 
-    // 保护备份失败时保持现场不变;`--allow-no-backup` 才允许继续。
-    if let Err(error) =
-        create_protection_backup(root, state, &mut transaction, options, manager).await
+    match snapshot::create(
+        root,
+        state,
+        &options.export_base_url,
+        options.token,
+        &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_RESTORE),
+        Purpose::Protection {
+            manager,
+            expected_sha256: None,
+        },
+    )
+    .await
     {
-        if !args.allow_no_backup {
+        Ok(reference) => transaction.backup = Some(reference),
+        Err(error) if args.allow_no_backup => {
+            transaction.no_backup = true;
+            eprintln!(
+                "install: {}",
+                crate::tr!(
+                    crate::keys::RESTORE_WARNING_NO_PROTECTION_BACKUP,
+                    error = error
+                )
+            );
+        }
+        Err(error) => {
             let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
             return Err(error);
         }
-        transaction.no_backup = true;
-        eprintln!(
-            "install: {}",
-            crate::tr!(
-                crate::keys::RESTORE_WARNING_NO_PROTECTION_BACKUP,
-                error = error
-            )
-        );
     }
     super::transaction::persist(root, &transaction)?;
 

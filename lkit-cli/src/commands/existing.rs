@@ -6,7 +6,7 @@ use crate::deployment::state::{InitStatus, StateServiceManager};
 use crate::release::repository::provider_for;
 use crate::workflows::install as pipeline;
 
-use super::manage::InstallRequest;
+use super::manage::{InstallRequest, RequestMode};
 
 /// 已安装环境:修复、版本切换或同版本验证。
 pub(super) async fn run(
@@ -63,9 +63,16 @@ async fn run_installed_inner(
             return Ok(ExitCode::SUCCESS);
         }
         let (provider, _override) = resolve_provider(args, &plan.root)?;
+        let approval = crate::workflows::repair::replacement_approval(
+            &plan.root,
+            &state,
+            args.repository.as_ref(),
+            matches!(args.mode, RequestMode::RepairBinary { yes: true }),
+        )
+        .await?;
         let health = runtime.health_options()?;
         let data_dir = plan.root.canonical.join("data");
-        let switch_options = pipeline::SwitchOptions {
+        let repair_options = crate::workflows::repair::BinaryRepairOptions {
             export_base_url: runtime.export_base_url.clone(),
             token: &(|| {
                 crate::backup::export::read_api_token(
@@ -73,7 +80,7 @@ async fn run_installed_inner(
                     runtime.managed_uid,
                 )
             }),
-            confirm: &|prompt| crate::interaction::interactive::confirm(prompt),
+            approved_sha256: approval.as_deref(),
             health: &health,
         };
         return match crate::workflows::repair::repair_binary(
@@ -81,7 +88,7 @@ async fn run_installed_inner(
             &provider,
             &state,
             runtime.service_manager.as_ref(),
-            &switch_options,
+            &repair_options,
         )
         .await
         {

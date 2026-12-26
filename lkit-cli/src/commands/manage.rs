@@ -16,7 +16,9 @@ pub(crate) enum RequestMode {
         no_probe: bool,
     },
     RepairStatic,
-    RepairBinary,
+    RepairBinary {
+        yes: bool,
+    },
     Reconcile,
 }
 
@@ -47,7 +49,7 @@ pub(crate) struct InstallRequest {
     /// custom frontend source (`lkit repair static --official`)
     pub(crate) repair_official: bool,
 
-    /// Authorize repairing a same-version backend with a mismatched checksum
+    /// Repair the same-version backend.
     pub(crate) repair_binary: bool,
 
     /// Authorize switching while the managed service is stopped without a

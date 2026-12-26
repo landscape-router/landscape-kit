@@ -3303,7 +3303,7 @@ mod tests {
 
         let mut fixture = RollbackFixture::new("recomputed-static-retry");
         let manager = MemoryService::new(&fixture.dir, true, true);
-        let binary_bytes = b"rebuilt-1.2.3-binary";
+        let binary_bytes = &crate::package::tests::host_elf();
         let backup_ref = fixture.create_lkb(
             "full-retry",
             &semver::Version::new(1, 2, 3),

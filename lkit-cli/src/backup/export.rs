@@ -12,6 +12,8 @@ use super::plan::InstallError;
 
 pub(crate) const EXPORT_PATH: &str = "/api/v1/system/config/export";
 pub(crate) const MAX_TOKEN_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_EXPORT_RESPONSE_BYTES: usize = 16 << 20;
+const MAX_EXPORT_CONTENT_BYTES: usize = 8 << 20;
 
 pub(crate) struct ExportResult {
     pub version: String,
@@ -20,26 +22,27 @@ pub(crate) struct ExportResult {
 
 impl ExportResult {
     pub(crate) fn validate_content(&self) -> Result<(), InstallError> {
-        let invalid = || {
-            InstallError::ExportFailed(
+        if self.content.len() > MAX_EXPORT_CONTENT_BYTES
+            || !valid_config_toml(&self.content, &self.version)
+        {
+            return Err(InstallError::ExportFailed(
                 "expected a non-empty TOML export (maximum 8 MiB) matching the deployed version"
                     .into(),
-            )
-        };
-        if self.content.len() > 8 << 20 || self.content.trim().is_empty() {
-            return Err(invalid());
-        }
-        // TOML diagnostics may include credentials from the export.
-        let document = toml::from_str::<toml::Table>(&self.content).map_err(|_| invalid())?;
-        if document.is_empty()
-            || document
-                .get("version")
-                .is_some_and(|v| v.as_str() != Some(self.version.as_str()))
-        {
-            return Err(invalid());
+            ));
         }
         Ok(())
     }
+}
+
+/// TOML parser diagnostics may include credentials, so only return validity.
+pub(crate) fn valid_config_toml(content: &str, version: &str) -> bool {
+    let Ok(document) = toml::from_str::<toml::Table>(content) else {
+        return false;
+    };
+    !document.is_empty()
+        && document
+            .get("version")
+            .is_none_or(|value| value.as_str() == Some(version))
 }
 
 pub(crate) fn read_api_token(path: &Path, required_uid: u32) -> Result<String, InstallError> {
@@ -147,7 +150,7 @@ pub(crate) async fn export_config(
         .await
         .map_err(|error| InstallError::ExportFailed(format!("failed to read response: {error}")))?
     {
-        if bytes.len() + chunk.len() > 16 << 20 {
+        if bytes.len() + chunk.len() > MAX_EXPORT_RESPONSE_BYTES {
             return Err(InstallError::ExportFailed(
                 "config export response exceeds 16 MiB".into(),
             ));

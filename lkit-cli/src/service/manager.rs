@@ -255,6 +255,11 @@ pub(crate) trait ServiceManager: Send + Sync {
 
     fn main_pid(&self, service: ManagedService) -> Result<u32, InstallError>;
 
+    fn executable_sha256(&self, pid: u32) -> Result<String, InstallError> {
+        let path = PathBuf::from(format!("/proc/{pid}/exe"));
+        crate::release::artifacts::hash_file(&path).map(|(digest, _)| digest)
+    }
+
     /// Whether a managed router process for `canonical_root` is currently alive
     /// independently of init registration files. All production backends
     /// (`Systemd`, `Openrc`, `Sysvinit`) inspect `/proc`; in-process test

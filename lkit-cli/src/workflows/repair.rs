@@ -3,13 +3,11 @@ use std::path::Path;
 use crate::deployment::transaction::Protocol;
 use chrono::Utc;
 
-use super::artifacts::{WEBSERVER_BINARY, hash_str};
-use super::backup;
-use super::export;
-use super::health::{DocsProbe, StartupOptions};
+use super::artifacts::{WEBSERVER_BINARY, hash_file, hash_str, verify_host_binary};
+use super::health::{DocsProbe, HealthOptions, StartupOptions};
 use super::manager::{ManagedService, ServiceManager};
 use super::operation_control as control;
-use super::pipeline::{self, SwitchOptions};
+use super::pipeline;
 use super::plan::InstallError;
 use super::repository::{Architecture, Release, ReleaseProvider};
 use super::rollback;
@@ -19,6 +17,7 @@ use super::state::{
     StateServiceManager,
 };
 use super::transaction::{Phase, StaticBackupRef, TransactionFile};
+use crate::backup::snapshot::{self, Purpose};
 use crate::daemon_operations::Stage;
 use crate::deployment::{config::FrontendChange, layout, legality};
 
@@ -27,6 +26,13 @@ pub(crate) enum RepairOutcome {
     Committed,
     RolledBack,
     RollbackFailed { reason: String },
+}
+
+pub(crate) struct BinaryRepairOptions<'a, P: DocsProbe> {
+    pub export_base_url: String,
+    pub token: &'a dyn Fn() -> Result<String, InstallError>,
+    pub approved_sha256: Option<&'a str>,
+    pub health: &'a HealthOptions<P>,
 }
 
 /// 校验新来源的落盘后端与状态记录完全一致(解压后比对)。
@@ -256,6 +262,10 @@ fn release_disk_hash(release: &Release) -> Option<&str> {
     }
 }
 
+fn replacement_requires_approval(status: legality::BackendStatus, trusted: bool) -> bool {
+    status == legality::BackendStatus::Drifted || (trusted && !status.is_official())
+}
+
 /// CLI approval is bound to the current bytes. A queued confirmation cannot be
 /// reused after the executable changes outside lkit.
 pub(crate) async fn replacement_approval(
@@ -280,15 +290,22 @@ pub(crate) async fn replacement_approval(
     }
     .resolve()?;
     let provider = super::repository::provider_for(source.kind, &source.location)?;
-    if !legality::is_trusted_official_source(provider.kind(), provider.location()) {
+    let trusted = legality::is_trusted_official_source(provider.kind(), provider.location());
+    if !replacement_requires_approval(inspection.status, trusted) {
         return Ok(None);
     }
-    let release = official_target(&provider, &version, architecture_from_state(installed)).await?;
-    if release_disk_hash(&release) == Some(&inspection.disk_sha256) {
-        return Ok(None);
-    }
+    let replacement = if trusted {
+        let release =
+            official_target(&provider, &version, architecture_from_state(installed)).await?;
+        if release_disk_hash(&release) == Some(&inspection.disk_sha256) {
+            return Ok(None);
+        }
+        "official build"
+    } else {
+        "build recorded by the installation"
+    };
     if !crate::interaction::interactive::confirm(&format!(
-        "Replace the {} backend {} with the official {version} build and restart Landscape?",
+        "Replace the {} backend {} with the {replacement} for {version} and restart Landscape?",
         inspection.status.label(),
         inspection.disk_sha256
     ))? {
@@ -297,6 +314,16 @@ pub(crate) async fn replacement_approval(
         ));
     }
     Ok(Some(inspection.disk_sha256))
+}
+
+fn require_unchanged_binary(actual: &str, expected: &str) -> Result<(), InstallError> {
+    if actual != expected {
+        return Err(InstallError::UserRefused(
+            "the active backend changed since confirmation; confirm its current disk digest and retry"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn promote_metadata(
@@ -362,7 +389,7 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
     provider: &ReleaseProvider,
     state: &InstallState,
     manager: &dyn ServiceManager,
-    options: &SwitchOptions<'_, P>,
+    options: &BinaryRepairOptions<'_, P>,
 ) -> Result<RepairOutcome, InstallError> {
     let architecture = architecture_from_state(state);
     let active = lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
@@ -379,11 +406,21 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
     pipeline::check_initialization(root, state)?;
 
     let inspection = legality::inspect_backend(root, state)?;
+    if let Some(approved) = options.approved_sha256 {
+        require_unchanged_binary(&inspection.disk_sha256, approved)?;
+    }
+    if inspection.status == legality::BackendStatus::Drifted {
+        legality::verify_running_backend(manager, &inspection.disk_sha256)?;
+    }
     let trusted = legality::is_trusted_official_source(provider.kind(), provider.location());
     let official_release = if trusted {
         let release = official_target(provider, &active, architecture).await?;
         if release_disk_hash(&release) == Some(&inspection.disk_sha256) {
             legality::verify_running_backend(manager, &inspection.disk_sha256)?;
+            require_unchanged_binary(
+                &legality::inspect_backend(root, state)?.disk_sha256,
+                &inspection.disk_sha256,
+            )?;
             if !inspection.status.is_official() {
                 promote_metadata(
                     root,
@@ -394,19 +431,16 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
             }
             return Ok(RepairOutcome::Committed);
         }
-        if !inspection.status.is_official()
-            && !(options.confirm)("Replace this backend with the official build?")?
-        {
-            return Err(InstallError::UserRefused(
-                "backend replacement requires confirmation, use lkit repair binary --yes".into(),
-            ));
-        }
         Some(release)
     } else {
         None
     };
-    if control::active() && inspection.status == legality::BackendStatus::Drifted {
-        legality::verify_running_backend(manager, &inspection.disk_sha256)?;
+    if options.approved_sha256.is_none()
+        && replacement_requires_approval(inspection.status, trusted)
+    {
+        return Err(InstallError::UserRefused(
+            "backend replacement requires confirmation, use lkit repair binary --yes".into(),
+        ));
     }
 
     let mut transaction = TransactionFile::new_repair_binary(root, &active)?;
@@ -427,19 +461,14 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
                 Some(release) => release,
                 None => provider.release(&active, architecture).await?,
             };
-            let built = pipeline::fetch_webserver_asset(&release, &new_binary_dir).await?;
-            Ok(built)
+            pipeline::fetch_webserver_asset(&release, &new_binary_dir).await
         })
         .await?;
         control::phase(Stage::Preparing)?;
+        verify_host_binary(&new_binary_dir.join(WEBSERVER_BINARY))?;
         // 若当前已是已验证官方后端，则拒绝从不同摘要的第三方来源静默切换；
         // 若当前为 custom / unverified / drifted，允许用主线下载产物替换转正。
-        if inspection.status == crate::deployment::legality::BackendStatus::Official
-            || !crate::deployment::legality::is_trusted_official_source(
-                provider.kind(),
-                provider.location(),
-            )
-        {
+        if inspection.status.is_official() || !trusted {
             verify_backend_identity(&built, state)?;
         }
         let current_binary = root
@@ -447,34 +476,23 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
             .join("releases")
             .join(&state.active_version)
             .join(WEBSERVER_BINARY);
-        std::fs::copy(&current_binary, tx_dir.join("repaired-binary")).map_err(InstallError::Io)?;
-
-        let token = (options.token)()?;
-        let exported = export::export_config(&options.export_base_url, &token).await?;
-        if exported.version != state.active_version {
-            return Err(InstallError::ExportFailed(format!(
-                "exported version {} does not match the running version {}",
-                exported.version, state.active_version
-            )));
-        }
-        let static_dir = root.canonical.join("current/static");
-        let geo_tmp = root.canonical.join("data/geo_tmp");
-        let backend_meta = crate::deployment::legality::build_backup_backend_metadata(root, state)?;
-        let backup_ref = backup::create_backup_with_backend(
-            &layout::territory_backups_dir(),
-            &active,
-            architecture.key(),
-            &current_binary,
-            &exported.content,
-            &static_dir,
-            &geo_tmp,
-            &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_REPAIR),
-            true,
-            Some(backend_meta),
-            crate::backup::lkb::interface_evidence(root).as_deref(),
-            None,
-        )?;
-        transaction.backup = Some(backup_ref);
+        transaction.backup = Some(
+            snapshot::create(
+                root,
+                state,
+                &options.export_base_url,
+                options.token,
+                &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_REPAIR),
+                Purpose::Protection {
+                    manager,
+                    expected_sha256: Some(&inspection.disk_sha256),
+                },
+            )
+            .await?,
+        );
+        let previous_binary = tx_dir.join("repaired-binary");
+        std::fs::copy(&current_binary, &previous_binary).map_err(InstallError::Io)?;
+        require_unchanged_binary(&hash_file(&previous_binary)?.0, &inspection.disk_sha256)?;
 
         let unit_sha = {
             transaction.systemd_before = Some(super::pipeline::capture_before(
@@ -495,9 +513,12 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
             ))
         };
         rollback::write_state_snapshot(root, &transaction.transaction_id, state)?;
-        super::transaction::mark_phase(root, &transaction, Phase::Prepared)?;
-
         super::repair_snapshot::sync_tree(&tx_dir)?;
+        require_unchanged_binary(
+            &legality::inspect_backend(root, state)?.disk_sha256,
+            &inspection.disk_sha256,
+        )?;
+        super::transaction::mark_phase(root, &transaction, Phase::Prepared)?;
         control::phase(Stage::Stopping)?;
         {
             super::transaction::mark_phase(root, &transaction, Phase::Stopping)?;
@@ -761,7 +782,7 @@ pub(crate) async fn run_assets(
     }
     let health = runtime.health_options()?;
     let data = root.canonical.join("data");
-    let options = SwitchOptions {
+    let options = BinaryRepairOptions {
         export_base_url: runtime.export_base_url.clone(),
         token: &|| {
             crate::backup::export::read_api_token(
@@ -769,10 +790,7 @@ pub(crate) async fn run_assets(
                 runtime.managed_uid,
             )
         },
-        confirm: &|_| {
-            let disk = legality::inspect_backend(&root, &installed)?;
-            Ok(args.replace_sha256.as_ref() == Some(&disk.disk_sha256))
-        },
+        approved_sha256: args.replace_sha256.as_deref(),
         health: &health,
     };
     match repair_binary(&root, &provider, &installed, manager, &options).await? {
@@ -1087,7 +1105,8 @@ pub(crate) async fn recover_assets<P: DocsProbe>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use crate::package::tests::{foreign_elf, host_elf};
     use crate::service::manager::{Availability, ServiceBefore, SystemRegistration};
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
@@ -1103,7 +1122,7 @@ mod tests {
     };
     use super::*;
 
-    struct FakeManager {
+    pub(crate) struct FakeManager {
         root: std::path::PathBuf,
         resolv: std::path::PathBuf,
         backend: StateServiceManager,
@@ -1111,9 +1130,10 @@ mod tests {
         enabled: AtomicBool,
         stops: AtomicUsize,
         starts: AtomicUsize,
+        running_sha256: String,
     }
     impl FakeManager {
-        fn new(root: &Path, backend: StateServiceManager) -> Self {
+        pub(crate) fn new(root: &Path, backend: StateServiceManager) -> Self {
             Self {
                 root: root.into(),
                 resolv: root.join("resolv.conf"),
@@ -1122,7 +1142,13 @@ mod tests {
                 enabled: AtomicBool::new(true),
                 stops: AtomicUsize::new(0),
                 starts: AtomicUsize::new(0),
+                running_sha256: sha256_bytes(&host_elf()).0,
             }
+        }
+
+        pub(crate) fn with_running_binary(mut self, payload: &[u8]) -> Self {
+            self.running_sha256 = sha256_bytes(payload).0;
+            self
         }
     }
     impl ServiceManager for FakeManager {
@@ -1201,6 +1227,10 @@ mod tests {
         fn main_pid(&self, _: ManagedService) -> Result<u32, InstallError> {
             Ok(std::process::id())
         }
+        fn executable_sha256(&self, pid: u32) -> Result<String, InstallError> {
+            assert_eq!(pid, std::process::id());
+            Ok(self.running_sha256.clone())
+        }
         fn restore_registration(
             &self,
             _: ManagedService,
@@ -1218,7 +1248,6 @@ mod tests {
         }
     }
 
-    const TRUSTED_PAYLOAD: &[u8] = b"trusted webserver payload";
     const DRIFTED_PAYLOAD: &[u8] = b"drifted webserver payload";
 
     /// 建立隔离测试现场:landscape 根与 lkit 地盘并列在临时目录树下,
@@ -1330,7 +1359,7 @@ mod tests {
         static_sha: &str,
         static_size: u64,
     ) -> InstallState {
-        let (webserver_sha, webserver_size) = sha256_bytes(TRUSTED_PAYLOAD);
+        let (webserver_sha, webserver_size) = sha256_bytes(&host_elf());
         InstallState {
             schema_version: STATE_SCHEMA_VERSION,
             layout_version: STATE_LAYOUT_VERSION,
@@ -1437,8 +1466,6 @@ mod tests {
         });
     }
 
-    static YES: fn(&str) -> Result<bool, InstallError> = |_| Ok(true);
-
     fn activate_version(root: &InstallRoot, version: &str) {
         let release = root.canonical.join("releases").join(version);
         std::fs::create_dir_all(release.join("static")).unwrap();
@@ -1468,7 +1495,7 @@ mod tests {
     async fn frontend_recovery_restores_config_pages_archive_and_state() {
         use crate::deployment::config;
         for official in [true, false] {
-            let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>official</h1>");
+            let files = repository_files_for("1.2.3", &host_elf(), "<h1>official</h1>");
             let (_server, root, provider, _guard) = start_repository("frontend-config", files);
             activate_version(&root, "1.2.3");
             let state = install_state(
@@ -1566,7 +1593,7 @@ mod tests {
     async fn static_recovery_restores_directory_archive_and_state_at_each_crash_boundary() {
         for had_archive in [false, true] {
             for phase in [Phase::Activating, Phase::RollingBack] {
-                let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>new</h1>");
+                let files = repository_files_for("1.2.3", &host_elf(), "<h1>new</h1>");
                 let (_server, root, provider, _guard) = start_repository("static-recovery", files);
                 activate_version(&root, "1.2.3");
                 let archive = root.canonical.join("releases/1.2.3/static.zip");
@@ -1625,7 +1652,7 @@ mod tests {
 
     #[tokio::test]
     async fn corrupt_static_preimage_blocks_recovery_without_overwriting_live_assets() {
-        let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>new</h1>");
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>new</h1>");
         let (_server, root, provider, _guard) = start_repository("static-corrupt-snapshot", files);
         activate_version(&root, "1.2.3");
         std::fs::write(
@@ -1670,7 +1697,7 @@ mod tests {
     async fn restores_static_pages_from_the_repository() {
         let static_zip = build_static_zip("<h1>new</h1>");
         let (static_sha, static_size) = sha256_bytes(&static_zip);
-        let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>new</h1>");
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>new</h1>");
         let (_server, root, provider, _guard) = start_repository("static-ok", files);
         activate_version(&root, "1.2.3");
         std::fs::write(
@@ -1723,7 +1750,7 @@ mod tests {
     async fn static_repair_commits_without_any_runtime_check_for_systemd_too() {
         let static_zip = build_static_zip("<h1>new</h1>");
         let (static_sha, static_size) = sha256_bytes(&static_zip);
-        let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>new</h1>");
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>new</h1>");
         let (_server, root, provider, _guard) = start_repository("static-systemd", files);
         activate_version(&root, "1.2.3");
         std::fs::write(
@@ -1759,7 +1786,7 @@ mod tests {
 
     #[tokio::test]
     async fn repairs_static_from_a_repository_with_different_assets() {
-        let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>other</h1>");
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>other</h1>");
         let (_server, root, provider, _guard) = start_repository("static-mismatch", files);
         activate_version(&root, "1.2.3");
         let state = install_state(
@@ -1806,7 +1833,7 @@ mod tests {
     /// 恢复官方页面——前端源解析是宽容的,损坏配置按"未配置自定义前端"处理。
     #[tokio::test]
     async fn static_repair_falls_back_to_official_pages_when_the_config_is_corrupted() {
-        let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>official</h1>");
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>official</h1>");
         let (_server, root, provider, _guard) = start_repository("corrupt-config-repair", files);
         activate_version(&root, "1.2.3");
         std::fs::write(
@@ -1871,7 +1898,7 @@ mod tests {
 
     #[tokio::test]
     async fn static_repair_restores_the_configured_custom_frontend() {
-        let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>official</h1>");
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>official</h1>");
         let (_server, root, provider, _guard) = start_repository("custom-repair", files);
         activate_version(&root, "1.2.3");
         std::fs::write(
@@ -1924,7 +1951,7 @@ mod tests {
 
     #[tokio::test]
     async fn static_repair_official_bypasses_custom_pages_but_records_explicit_http_repository() {
-        let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>official</h1>");
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>official</h1>");
         let (_server, root, provider, _guard) = start_repository("official-repair", files);
         activate_version(&root, "1.2.3");
         std::fs::write(
@@ -1977,6 +2004,191 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn third_party_drift_requires_approval_for_the_current_disk_digest() {
+        let installed_binary = host_elf();
+        let files = repository_files_for("1.2.3", &installed_binary, "<h1>page</h1>");
+        let (server, root, provider, _guard) = start_repository("binary-repair-approval", files);
+        let (state, binary) = install_drifted_backend(&root);
+        let manager = FakeManager::new(&root.canonical, StateServiceManager::Systemd)
+            .with_running_binary(DRIFTED_PAYLOAD);
+        let mut options = BinaryRepairOptions {
+            export_base_url: server.base.clone(),
+            token: &|| panic!("unapproved repair must not export"),
+            approved_sha256: None,
+            health: &none_health(),
+        };
+        let error = repair_binary(&root, &provider, &state, &manager, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, InstallError::UserRefused(_)));
+        assert!(error.to_string().contains("requires confirmation"));
+
+        let approval = replacement_approval(
+            &root,
+            &state,
+            Some(&super::super::plan::RepositoryChoice::Http(
+                server.base.clone(),
+            )),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(approval, sha256_bytes(DRIFTED_PAYLOAD).0);
+        options.approved_sha256 = Some(&approval);
+        let mismatched = FakeManager::new(&root.canonical, StateServiceManager::Systemd);
+        let error = repair_binary(&root, &provider, &state, &mismatched, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, InstallError::Preflight(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("running backend differs from disk")
+        );
+
+        for current in [
+            b"backend changed while repair was queued".as_slice(),
+            installed_binary.as_slice(),
+        ] {
+            std::fs::write(&binary, current).unwrap();
+            let manager = FakeManager::new(&root.canonical, StateServiceManager::Systemd)
+                .with_running_binary(current);
+            let error = repair_binary(&root, &provider, &state, &manager, &options)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, InstallError::UserRefused(_)));
+            assert!(error.to_string().contains("changed since confirmation"));
+            assert!(server.request_paths().is_empty());
+            assert!(!layout::territory_transactions_dir().exists());
+            assert_eq!(manager.stops.load(Ordering::SeqCst), 0);
+            assert_eq!(std::fs::read(&binary).unwrap(), current);
+        }
+        std::fs::remove_dir_all(root.canonical.parent().unwrap()).unwrap();
+    }
+
+    fn install_drifted_backend(root: &InstallRoot) -> (InstallState, std::path::PathBuf) {
+        activate_version(root, "1.2.3");
+        let binary = root.canonical.join("current/landscape-webserver");
+        std::fs::write(&binary, DRIFTED_PAYLOAD).unwrap();
+        std::fs::create_dir_all(root.canonical.join("data")).unwrap();
+        std::fs::write(root.canonical.join("data/landscape_init.lock"), b"").unwrap();
+        let state = install_state(
+            root,
+            StateServiceManager::Systemd,
+            InitStatus::Complete,
+            &"b".repeat(64),
+            1,
+        );
+        (state, binary)
+    }
+
+    #[tokio::test]
+    async fn repair_rejects_a_foreign_executable_before_export() {
+        let foreign = foreign_elf();
+        let files = repository_files_for("1.2.3", &foreign, "<h1>page</h1>");
+        let (server, root, provider, _guard) =
+            start_repository("binary-repair-architecture", files);
+        let (mut state, binary) = install_drifted_backend(&root);
+        (state.assets.webserver.sha256, state.assets.webserver.size) = sha256_bytes(&foreign);
+        let manager = FakeManager::new(&root.canonical, StateServiceManager::Systemd)
+            .with_running_binary(DRIFTED_PAYLOAD);
+        let approved_sha256 = sha256_bytes(DRIFTED_PAYLOAD).0;
+        let options = BinaryRepairOptions {
+            export_base_url: server.base.clone(),
+            token: &|| panic!("a foreign executable must not trigger an export"),
+            approved_sha256: Some(&approved_sha256),
+            health: &none_health(),
+        };
+        let error = repair_binary(&root, &provider, &state, &manager, &options)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ELF architecture"));
+        assert_eq!(manager.stops.load(Ordering::SeqCst), 0);
+        assert!(!layout::territory_backups_dir().exists());
+        assert_eq!(std::fs::read(binary).unwrap(), DRIFTED_PAYLOAD);
+        assert_eq!(load_transaction_json()["phase"], "failed");
+        std::fs::remove_dir_all(root.canonical.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn repair_rejects_a_backend_changed_during_download() {
+        let (dir, _guard) = temp_root("binary-repair-download-race");
+        let root = InstallRoot {
+            install_root: dir.clone(),
+            canonical: dir,
+        };
+        let (state, binary) = install_drifted_backend(&root);
+        let approved_sha256 = sha256_bytes(DRIFTED_PAYLOAD).0;
+        let manager = FakeManager::new(&root.canonical, StateServiceManager::Systemd)
+            .with_running_binary(DRIFTED_PAYLOAD);
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>page</h1>");
+        let server_binary = binary.clone();
+        let server = TestServer::start(move |path| {
+            if path.ends_with(".zst") {
+                std::fs::write(&server_binary, b"new disk backend").unwrap();
+            }
+            match files.get(path) {
+                Some(body) => TestResponse::ok(body.clone()),
+                None => TestResponse::status(404, "Not Found", Vec::new()),
+            }
+        });
+        let provider = provider_for(ProviderKind::Http, &server.base).unwrap();
+        let options = BinaryRepairOptions {
+            export_base_url: server.base.clone(),
+            token: &|| panic!("a backend changed during preparation must not export"),
+            approved_sha256: Some(&approved_sha256),
+            health: &none_health(),
+        };
+        let error = repair_binary(&root, &provider, &state, &manager, &options)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("changed during preparation"));
+        assert!(!layout::territory_backups_dir().exists());
+        assert_eq!(load_transaction_json()["phase"], "failed");
+        assert_eq!(manager.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&binary).unwrap(), b"new disk backend");
+        std::fs::remove_dir_all(root.canonical.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn repair_rejects_invalid_protection_export_before_stopping() {
+        let mut files = repository_files_for("1.2.3", &host_elf(), "<h1>page</h1>");
+        files.insert(
+            crate::backup::export::EXPORT_PATH.into(),
+            serde_json::to_vec(&serde_json::json!({
+                "data": {
+                    "filename": "landscape_init_v1.2.3.toml",
+                    "version": "1.2.3",
+                    "content": "admin_password = PRIVATE_CONFIGURATION"
+                }
+            }))
+            .unwrap(),
+        );
+        let (server, root, provider, _guard) = start_repository("binary-repair-bad-export", files);
+        let (state, binary) = install_drifted_backend(&root);
+        let manager = FakeManager::new(&root.canonical, StateServiceManager::Systemd)
+            .with_running_binary(DRIFTED_PAYLOAD);
+        let approved_sha256 = sha256_bytes(DRIFTED_PAYLOAD).0;
+        let options = BinaryRepairOptions {
+            export_base_url: server.base.clone(),
+            token: &|| Ok("tok".into()),
+            approved_sha256: Some(&approved_sha256),
+            health: &none_health(),
+        };
+        let error = repair_binary(&root, &provider, &state, &manager, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, InstallError::ExportFailed(_)));
+        assert!(!error.to_string().contains("PRIVATE_CONFIGURATION"));
+        assert!(!layout::territory_backups_dir().exists());
+        assert_eq!(load_transaction_json()["phase"], "failed");
+        assert_eq!(manager.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(binary).unwrap(), DRIFTED_PAYLOAD);
+        std::fs::remove_dir_all(root.canonical.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
     async fn repairs_drifted_backend_with_systemd() {
         for backend in StateServiceManager::supported() {
             check_repairs_drifted_backend_with_systemd(backend).await;
@@ -1985,7 +2197,7 @@ mod tests {
     async fn check_repairs_drifted_backend_with_systemd(backend: StateServiceManager) {
         let static_zip = build_static_zip("<h1>page</h1>");
         let (static_sha, static_size) = sha256_bytes(&static_zip);
-        let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>page</h1>");
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>page</h1>");
         let server = TestServer::start(move |path| {
             match path {
             "/api/v1/system/config/export" => TestResponse::ok(
@@ -2005,8 +2217,7 @@ mod tests {
         };
         let provider = provider_for(ProviderKind::Http, &server.base).unwrap();
         activate_version(&install_root, "1.2.3");
-        // systemd 假环境:stop/start 维护 state 文件,MainPID 指向测试进程。
-        let systemd = FakeManager::new(&root, backend);
+        let systemd = FakeManager::new(&root, backend).with_running_binary(DRIFTED_PAYLOAD);
         std::fs::create_dir_all(install_root.canonical.join("service")).unwrap();
         std::fs::write(
             install_root
@@ -2036,10 +2247,11 @@ mod tests {
         );
 
         static TOKEN: fn() -> Result<String, InstallError> = || Ok("tok".into());
-        let options = SwitchOptions {
+        let approved_sha256 = sha256_bytes(DRIFTED_PAYLOAD).0;
+        let options = BinaryRepairOptions {
             export_base_url: server.base.clone(),
             token: &TOKEN,
-            confirm: &YES,
+            approved_sha256: Some(&approved_sha256),
             health: &none_health(),
         };
         let outcome = repair_binary(&install_root, &provider, &state, &systemd, &options)
@@ -2047,7 +2259,7 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, RepairOutcome::Committed));
 
-        assert_eq!(std::fs::read(&binary).unwrap(), TRUSTED_PAYLOAD);
+        assert_eq!(std::fs::read(&binary).unwrap(), &host_elf());
         let entries: Vec<_> = std::fs::read_dir(layout::territory_transactions_dir())
             .unwrap()
             .filter_map(Result::ok)
@@ -2063,13 +2275,25 @@ mod tests {
             "the pre-repair binary must be preserved in the transaction diagnostics directory"
         );
         assert!(layout::territory_backups_dir().read_dir().unwrap().count() >= 2);
+        let file = layout::territory_backups_dir()
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "lkb"))
+            .unwrap();
+        let metadata =
+            crate::backup::lkb::verify_lkb_contents(&std::fs::read(file).unwrap()).unwrap();
+        assert!(metadata.auto);
+        let backend_meta = metadata.backend.unwrap();
+        assert!(backend_meta.drifted_at_backup);
+        assert_eq!(backend_meta.binary_sha256, approved_sha256);
         let state = super::super::state::load_state(&install_root)
             .unwrap()
             .unwrap();
         assert_eq!(state.service.manager, backend);
         assert_eq!(systemd.stops.load(Ordering::SeqCst), 1);
         assert_eq!(systemd.starts.load(Ordering::SeqCst), 1);
-        let (expected_sha, _) = sha256_bytes(TRUSTED_PAYLOAD);
+        let (expected_sha, _) = sha256_bytes(&host_elf());
         assert_eq!(state.assets.webserver.sha256, expected_sha);
         assert!(
             super::super::transaction::find_unfinished(&install_root)
@@ -2092,7 +2316,7 @@ mod tests {
     async fn check_binary_repair_rolls_back_when_activation_fails(backend: StateServiceManager) {
         let static_zip = build_static_zip("<h1>page</h1>");
         let (static_sha, static_size) = sha256_bytes(&static_zip);
-        let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>page</h1>");
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>page</h1>");
         let server = TestServer::start(move |path| {
             match path {
             "/api/v1/system/config/export" => TestResponse::ok(
@@ -2112,7 +2336,7 @@ mod tests {
         };
         let provider = provider_for(ProviderKind::Http, &server.base).unwrap();
         activate_version(&install_root, "1.2.3");
-        let systemd = FakeManager::new(&root, backend);
+        let systemd = FakeManager::new(&root, backend).with_running_binary(DRIFTED_PAYLOAD);
         std::fs::create_dir_all(install_root.canonical.join("service")).unwrap();
         std::fs::write(
             install_root
@@ -2149,10 +2373,11 @@ mod tests {
             binary: binary.clone(),
         });
         static TOKEN: fn() -> Result<String, InstallError> = || Ok("tok".into());
-        let options = SwitchOptions {
+        let approved_sha256 = sha256_bytes(DRIFTED_PAYLOAD).0;
+        let options = BinaryRepairOptions {
             export_base_url: server.base.clone(),
             token: &TOKEN,
-            confirm: &YES,
+            approved_sha256: Some(&approved_sha256),
             health: &health,
         };
         let outcome = repair_binary(&install_root, &provider, &state, &systemd, &options)
@@ -2175,7 +2400,7 @@ mod tests {
         let state = super::super::state::load_state(&install_root)
             .unwrap()
             .unwrap();
-        let (recorded_sha, _) = sha256_bytes(TRUSTED_PAYLOAD);
+        let (recorded_sha, _) = sha256_bytes(&host_elf());
         assert_eq!(state.assets.webserver.sha256, recorded_sha);
         assert_eq!(state.service.manager, backend);
         let tx = load_transaction_json();
@@ -2206,7 +2431,7 @@ mod tests {
     ) {
         let static_zip = build_static_zip("<h1>page</h1>");
         let (static_sha, static_size) = sha256_bytes(&static_zip);
-        let files = repository_files_for("1.2.3", TRUSTED_PAYLOAD, "<h1>page</h1>");
+        let files = repository_files_for("1.2.3", &host_elf(), "<h1>page</h1>");
         let server = TestServer::start(move |path| {
             match path {
             "/api/v1/system/config/export" => TestResponse::ok(
@@ -2226,7 +2451,7 @@ mod tests {
         };
         let provider = provider_for(ProviderKind::Http, &server.base).unwrap();
         activate_version(&install_root, "1.2.3");
-        let systemd = FakeManager::new(&root, backend);
+        let systemd = FakeManager::new(&root, backend).with_running_binary(DRIFTED_PAYLOAD);
         std::fs::create_dir_all(install_root.canonical.join("service")).unwrap();
         std::fs::write(
             install_root
@@ -2260,10 +2485,11 @@ mod tests {
         // 返回人工恢复结果;事务保持可重试的回滚状态且诊断目录保留。
         let health = failing_health(FailingDocs);
         static TOKEN: fn() -> Result<String, InstallError> = || Ok("tok".into());
-        let options = SwitchOptions {
+        let approved_sha256 = sha256_bytes(DRIFTED_PAYLOAD).0;
+        let options = BinaryRepairOptions {
             export_base_url: server.base.clone(),
             token: &TOKEN,
-            confirm: &YES,
+            approved_sha256: Some(&approved_sha256),
             health: &health,
         };
         let outcome = repair_binary(&install_root, &provider, &state, &systemd, &options)
@@ -2513,10 +2739,10 @@ mod tests {
             startup_timeout: std::time::Duration::from_secs(1),
             stable_duration: std::time::Duration::from_millis(10),
         };
-        let options = SwitchOptions {
+        let options = BinaryRepairOptions {
             export_base_url: "http://127.0.0.1:1".into(),
             token: &|| Ok("tok".into()),
-            confirm: &|_| Ok(false),
+            approved_sha256: None,
             health: &health,
         };
         let err = repair_binary(&install_root, &provider, &state, &manager, &options)
@@ -2536,7 +2762,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink("releases/1.2.3", root.canonical.join("current")).unwrap();
         let binary = dir.join(WEBSERVER_BINARY);
-        std::fs::write(&binary, TRUSTED_PAYLOAD).unwrap();
+        std::fs::write(&binary, host_elf()).unwrap();
         let original = install_state(
             &root,
             StateServiceManager::Systemd,
@@ -2573,6 +2799,6 @@ mod tests {
         assert!(transaction::find_unfinished(&root).unwrap().is_none());
         assert_eq!(state::load_state(&root).unwrap().unwrap(), updated);
         assert!(!layout::territory_backups_dir().exists());
-        assert_eq!(std::fs::read(&binary).unwrap(), TRUSTED_PAYLOAD);
+        assert_eq!(std::fs::read(&binary).unwrap(), &host_elf());
     }
 }

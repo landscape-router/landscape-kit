@@ -35,6 +35,26 @@ pub(crate) fn verify_lkb(bytes: &[u8]) -> Result<BackupMetadata, InstallError> {
     Ok(metadata)
 }
 
+/// Explicit verification checks the config while historical recovery keeps the v1 reader.
+pub(crate) fn verify_lkb_contents(bytes: &[u8]) -> Result<BackupMetadata, InstallError> {
+    read_archive(bytes, None)
+}
+
+fn verify_config(reader: &mut impl Read, version: &str) -> Result<(), InstallError> {
+    use super::super::export::{MAX_EXPORT_RESPONSE_BYTES, valid_config_toml};
+    let mut config = String::new();
+    let mut bounded = reader.take(MAX_EXPORT_RESPONSE_BYTES as u64 + 1);
+    if bounded.read_to_string(&mut config).is_err()
+        || config.len() > MAX_EXPORT_RESPONSE_BYTES
+        || !valid_config_toml(&config, version)
+    {
+        return Err(invalid_backup(
+            "landscape_init.toml must contain non-empty UTF-8 TOML for the backup version (maximum 16 MiB)".into()
+        ));
+    }
+    Ok(())
+}
+
 /// 只校验容器 Header 与 metadata 区（前 1 MiB），不读取也不校验归档校验和。
 /// 用于列表展示等需要快速读取的场景；完整校验必须使用 `verify_lkb`。
 pub(crate) fn read_backup_metadata(bytes: &[u8]) -> Result<BackupMetadata, InstallError> {
@@ -132,8 +152,16 @@ fn parse_metadata_json(json: &[u8]) -> Result<BackupMetadata, InstallError> {
 }
 
 pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetadata, InstallError> {
+    read_archive(bytes, Some(target_dir))
+}
+
+/// Verification and extraction share a single archive traversal. Only extraction
+/// writes files, and only explicit verification applies today's config checks.
+fn read_archive(bytes: &[u8], target_dir: Option<&Path>) -> Result<BackupMetadata, InstallError> {
     let metadata = verify_lkb(bytes)?;
-    create_secure_dir(target_dir, 0o700)?;
+    if let Some(dir) = target_dir {
+        create_secure_dir(dir, 0o700)?;
+    }
     let decoder = GzDecoder::new(&bytes[LKB_METADATA_CAPACITY..]);
     let mut archive = tar::Archive::new(decoder.take(MAX_TAR_BYTES + 1));
     let mut remaining = MAX_TAR_BYTES;
@@ -172,26 +200,52 @@ pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetad
         if normalized == "static.zip" && !entry_type.is_file() {
             return Err(invalid_backup("static.zip must be a regular file".into()));
         }
-        let target = target_dir.join(&normalized);
+        if extracted_files.contains(&normalized)
+            || (entry_type.is_file() && extracted_dirs.contains(&normalized))
+        {
+            return Err(invalid_backup(format!("conflicting tar entry {name}")));
+        }
         if entry_type.is_dir() {
-            create_secure_dir(&target, 0o700)?;
+            if let Some(dir) = target_dir {
+                create_secure_dir(&dir.join(&normalized), 0o700)?;
+            }
             extracted_dirs.insert(normalized);
-        } else if entry_type.is_file() {
+            continue;
+        }
+        if let Some(dir) = target_dir {
+            let target = dir.join(&normalized);
             if let Some(parent) = target.parent() {
                 create_secure_dir(parent, 0o700)?;
             }
             let mut output = create_file_mode(&target, 0o600)?;
-            std::io::copy(&mut entry, &mut output).map_err(InstallError::Io)?;
-            output.sync_all().map_err(InstallError::Io)?;
-            extracted_files.insert(normalized);
-        } else {
-            return Err(invalid_backup(format!(
-                "tar entry {name} has an unsupported type"
-            )));
+            std::io::copy(&mut entry, &mut output)?;
+            output.sync_all()?;
+        } else if normalized == "landscape_init.toml" {
+            verify_config(&mut entry, &metadata.landscape_version)?;
+        } else if normalized == "landscape-webserver"
+            && let Some(backend) = &metadata.backend
+            && crate::release::artifacts::hash_reader(&mut entry)?.0 != backend.binary_sha256
+        {
+            return Err(invalid_backup(
+                "backup backend.binary_sha256 does not match the archived binary".into(),
+            ));
         }
+        extracted_files.insert(normalized);
     }
     if archive.into_inner().limit() == 0 {
         return Err(invalid_backup("tar expansion limit exceeded".into()));
+    }
+    if target_dir.is_none() {
+        // In verification mode there is no filesystem to reject a file used as
+        // a parent directory. Check both archive orders after reading the names.
+        for name in extracted_dirs.iter().chain(&extracted_files) {
+            if name
+                .match_indices('/')
+                .any(|(i, _)| extracted_files.contains(&name[..i]))
+            {
+                return Err(invalid_backup(format!("conflicting tar entry {name}")));
+            }
+        }
     }
     for required in ["landscape-webserver", "landscape_init.toml", "static.zip"] {
         if !extracted_files.contains(required) {
@@ -207,7 +261,8 @@ pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetad
             )));
         }
     }
-    if let Some(backend) = &metadata.backend
+    if let Some(target_dir) = target_dir
+        && let Some(backend) = &metadata.backend
         && backend.binary_sha256
             != crate::release::artifacts::hash_file(&target_dir.join("landscape-webserver"))?.0
     {
@@ -433,6 +488,7 @@ mod tests {
 
         let bytes = std::fs::read(backups.join(format!("{}.lkb", backup.backup_id))).unwrap();
         let metadata = verify_lkb(&bytes).unwrap();
+        assert_eq!(verify_lkb_contents(&bytes).unwrap(), metadata);
         assert_eq!(metadata.backup_id, backup.backup_id);
         assert_eq!(metadata.landscape_version, "1.2.3");
         assert_eq!(metadata.scope, BackupScope::Minimal);

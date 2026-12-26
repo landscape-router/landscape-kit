@@ -4,8 +4,6 @@ use chrono::Utc;
 pub(crate) use native::run_operation;
 
 use super::artifacts::{WEBSERVER_BINARY, hash_str};
-use super::backup;
-use super::export;
 use super::health::{DocsProbe, HealthOptions, StartupOptions};
 use super::manager::{ManagedService, ServiceManager};
 use super::pipeline;
@@ -15,6 +13,7 @@ use super::rollback;
 use super::root::InstallRoot;
 use super::state::{self, InitStatus, InitializationState, InstallState, ServiceState};
 use super::transaction::{Phase, TransactionFile};
+use crate::backup::snapshot::{self, Purpose};
 use crate::deployment::layout;
 use crate::deployment::runtime::InstallRuntime;
 use crate::interaction::credentials::Credentials;
@@ -97,23 +96,44 @@ pub(crate) async fn reinit_installation<P: DocsProbe>(
     rollback::write_state_snapshot(root, &transaction.transaction_id, state)?;
     let tx_dir = layout::territory_transactions_dir().join(&transaction.transaction_id);
 
-    // 保护备份失败时保持现场不变;`--allow-no-backup` 才允许继续。
-    if let Err(error) = create_protection_backup(root, state, &mut transaction, options).await {
-        if !args.allow_no_backup {
+    match snapshot::create(
+        root,
+        state,
+        &options.export_base_url,
+        options.token,
+        &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_REINIT),
+        Purpose::Protection {
+            manager,
+            expected_sha256: None,
+        },
+    )
+    .await
+    {
+        Ok(reference) => transaction.backup = Some(reference),
+        Err(error) if args.allow_no_backup => {
+            transaction.no_backup = true;
+            eprintln!(
+                "install: {}",
+                crate::tr!(
+                    crate::keys::REINIT_WARNING_NO_PROTECTION_BACKUP,
+                    error = error
+                )
+            );
+        }
+        Err(error) => {
             let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
             return Err(error);
         }
-        transaction.no_backup = true;
-        eprintln!(
-            "install: {}",
-            crate::tr!(
-                crate::keys::REINIT_WARNING_NO_PROTECTION_BACKUP,
-                error = error
-            )
-        );
     }
     super::transaction::persist(root, &transaction)?;
 
+    let init_config = match build_reinit_config(root, &version, credentials, network).await {
+        Ok(config) => config,
+        Err(error) => {
+            super::transaction::mark_phase(root, &transaction, Phase::Failed)?;
+            return Err(error);
+        }
+    };
     let unit_sha = {
         transaction.systemd_before = Some(pipeline::capture_before(
             manager,
@@ -131,8 +151,6 @@ pub(crate) async fn reinit_installation<P: DocsProbe>(
         hash_str(&definition)
     };
 
-    // 停止服务前生成完整的新初始化配置(版本固定为当前活动版本)。
-    let init_config = pipeline::build_init_config(root, &version, credentials, Some(network))?;
     prepare_data_recovery(root, &transaction)?;
     let takeover = crate::network::takeover::prepare_transaction(
         &transaction.transaction_id,
@@ -331,51 +349,30 @@ pub(crate) fn confirm_reinit(
     Ok(())
 }
 
-/// 创建 `reinit 前自动备份` 保护 `.lkb`,记录进事务。导出失败或与运行版本不一致时
-/// 中止;只有 `.lkb` 完整落盘并自校验后调用方才能停止服务。
-async fn create_protection_backup<P: DocsProbe>(
+async fn build_reinit_config(
     root: &InstallRoot,
-    state: &InstallState,
-    transaction: &mut TransactionFile,
-    options: &ReinitOptions<'_, P>,
-) -> Result<(), InstallError> {
-    pipeline::check_initialization(root, state)?;
-    pipeline::verify_current_backend(root, state)?;
-    let token = (options.token)()?;
-    let exported = export::export_config(&options.export_base_url, &token).await?;
-    if exported.version != state.active_version {
-        return Err(InstallError::ExportFailed(format!(
-            "exported version {} does not match the running version {}",
-            exported.version, state.active_version
-        )));
+    version: &semver::Version,
+    credentials: &Credentials,
+    network: &NetworkPlan,
+) -> Result<String, InstallError> {
+    use crate::network::config_cli;
+    if !config_cli::config_cli_available(version) {
+        return pipeline::build_init_config(root, version, credentials, Some(network));
     }
-    let architecture = match state.assets.webserver.architecture {
-        state::StateArchitecture::X86_64 => "x86_64",
-        state::StateArchitecture::Aarch64 => "aarch64",
-        state::StateArchitecture::Riscv64 => "riscv64",
-        state::StateArchitecture::Loongarch64 => "loongarch64",
-    };
-    let webserver = root
+    let version = version.to_string();
+    let binary = root
         .canonical
         .join("releases")
-        .join(&state.active_version)
+        .join(&version)
         .join(WEBSERVER_BINARY);
-    let static_dir = root.canonical.join("current/static");
-    let geo_tmp = root.canonical.join("data/geo_tmp");
-    let backup_ref = backup::create_backup(
-        &layout::territory_backups_dir(),
-        &version_from_state(state)?,
-        architecture,
-        &webserver,
-        &exported.content,
-        &static_dir,
-        &geo_tmp,
-        &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_REINIT),
-        true,
-        None,
-    )?;
-    transaction.backup = Some(backup_ref);
-    Ok(())
+    let args = config_cli::config_subcommand_args(credentials, network)?;
+    let config = config_cli::bounded_config(&binary, &args).await?;
+    if !crate::backup::export::valid_config_toml(&config, &version) {
+        return Err(InstallError::Preflight(
+            "package config did not produce non-empty TOML for the active version".into(),
+        ));
+    }
+    Ok(config)
 }
 
 /// reinit 提交的 state:版本与资产身份保持不变,初始化与服务按 systemd 运行态重建。
@@ -417,11 +414,6 @@ fn build_reinit_state(
         last_transaction_id: Some(transaction.transaction_id.clone()),
         committed_at: Some(Utc::now()),
     })
-}
-
-fn version_from_state(state: &InstallState) -> Result<semver::Version, InstallError> {
-    lkit_repository::parse_deploy_version(&state.active_version)
-        .map_err(|error| InstallError::CorruptedState(format!("invalid active version: {error}")))
 }
 
 /// reinit 失败回滚:校验事务目录与原数据恢复进度 → 停止服务 → 恢复 `/etc/resolv.conf` →
@@ -1532,6 +1524,56 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn protection_snapshot_records_the_committed_takeover_interfaces() {
+        use crate::release::repository::test_server::{TestResponse, TestServer};
+
+        let temp = TempDir::new("protection-evidence");
+        let _territory = layout::test_territory(&temp.0.join("territory"));
+        let (root, manager, mut installed) = setup_installation(&temp.0);
+        let release = root.canonical.join("releases/1.0.0");
+        let binary = release.join(WEBSERVER_BINARY);
+        std::fs::write(&binary, b"running backend").unwrap();
+        let (digest, size) = crate::release::artifacts::hash_file(&binary).unwrap();
+        installed.assets.webserver.sha256 = digest.clone();
+        installed.assets.webserver.size = size;
+        let static_dir = release.join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(static_dir.join("index.html"), b"pages").unwrap();
+        let takeover = build_network_reinit_tx(&root, &manager, &installed, TEST_BOOT_ID);
+        super::super::transaction::mark_phase(&root, &takeover, Phase::Committed).unwrap();
+        let plan = takeover.network_takeover.unwrap().plan;
+        let server = TestServer::start(move |_| {
+            TestResponse::ok(
+                br#"{"data":{"filename":"landscape_init_v1.0.0.toml","version":"1.0.0","content":"version = '1.0.0'\n"}}"#
+                    .to_vec(),
+            )
+        });
+        let reference = snapshot::create(
+            &root,
+            &installed,
+            &server.base,
+            &|| Ok("tok".into()),
+            "reinit protection",
+            Purpose::Protection {
+                manager: &manager,
+                expected_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let bytes = std::fs::read(layout::territory_relative(&reference.path)).unwrap();
+        let check = temp.0.join("extracted");
+        let metadata = crate::backup::lkb::extract_lkb(&bytes, &check).unwrap();
+        assert!(metadata.auto);
+        assert_eq!(metadata.backend.unwrap().binary_sha256, digest);
+        let interfaces = std::fs::read(check.join("lkit-interfaces.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Vec<SelectedInterface>>(&interfaces).unwrap(),
+            plan.selected_macs
+        );
     }
 
     #[tokio::test]

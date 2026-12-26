@@ -18,11 +18,9 @@
 - 保证核心配置一致，不保证恢复日志、指标、缓存状态或 API token。
 
 公开的 `lkit backup` 使用同一 v1 容器和 minimal scope。手工备份将 `auto` 设为 `false`，
-并可写入用户提供的单行 `remark`；switch、后端 repair、restore 与 reinit 创建的保护
-快照仍将 `auto` 设为 `true`，并带固定本地化备注（`switch 前自动备份`、
-`repair 前自动备份`、`restore 前自动保护备份`、`reinit 前自动备份`），使备份列表能
-区分保护快照的用途。`backup create` 不停止或重启服务，但必须在取得安装锁后从当前
-运行实例成功导出配置。
+并可写入用户提供的单行 `remark`。switch、后端 repair、restore、reinit 和 uninstall
+创建的保护快照标记 `auto: true`，固定本地化备注说明所属操作。`backup create` 取得
+安装锁后从当前运行实例导出配置，服务保持运行。
 
 每个 v1 备份的 `static.zip` 条目从当前 `current/static/` 现场打包生成（按仓库解包
 规则自校验），与归档内 `static/` 解压树同源同刻；不再读取
@@ -86,7 +84,8 @@ Accept: application/json
 - `filename`、`version`、`content` 都是必填字符串；
 - `version` 必须是规范化后与当前运行版本一致的 SemVer；
 - `filename` 必须等于 `landscape_init_v<version>.toml`，只用于一致性校验，不作为归档路径；
-- `content` 是完整 TOML 字符串，按原字节写入归档根目录的 `landscape_init.toml`；
+- 手工备份和自动保护备份要求 `content` 是最大 8 MiB 的非空 TOML 表。若含顶层
+  `version`，该值须与导出版本一致。校验通过后按原字节写入 `landscape_init.toml`；
 - 未知 data 字段允许忽略。
 
 API token 固定存放在当前 Landscape home path：
@@ -143,10 +142,10 @@ v1 只允许 `scope: "minimal"`，不定义或接受 `full`。
 
 内容来源：
 
-- `landscape-webserver`：当前实际运行且通过状态摘要验证的二进制。写入时对实际归档字节计算 SHA-256，与 `backend.binary_sha256` 不符则拒绝发布；
+- `landscape-webserver`：活动 release 的磁盘二进制。写入时对实际归档字节计算 SHA-256，与 `backend.binary_sha256` 不符则拒绝发布；
 - `landscape_init.toml`：通过导出 API 获得的完整当前运行态配置；
 - `lkit-interfaces.json`：可选的物理接口列表，每项包含 `name` 和 `mac`。手工备份和切换、
-  修复、恢复的保护备份可从本次安装最近一次已提交的网络接管事务读取列表。Linux 上优先用备份时 sysfs 中的有效 MAC，无法读取时保留原值。该条目受归档摘要保护，
+  修复、恢复、重初始化、卸载的保护备份从本次安装最近一次已提交的网络接管事务读取列表。Linux 上优先用备份时 sysfs 中的有效 MAC，无法读取时保留原值。该条目受归档摘要保护，
   仅用于[空机恢复](../commands/restore.md#空机首次克隆部署)时与配置和目标物理接口交叉验证；
   无接管历史的备份仍支持已有安装内的恢复；
 - `static.zip`：备份时从 `current/static/` 现场打包的当前静态页面压缩包
@@ -256,10 +255,10 @@ Header：
 `checksum` 只覆盖归档体、不覆盖 metadata 自身，用于发现传输或落盘损坏，不是数字签名，
 不能证明来源或官方身份可信。
 
-在漂移现场创建备份时：手工 `lkit backup create` 允许记录漂移快照并标注
-`drifted_at_backup: true`；自动保护备份必须校验当前运行进程身份与磁盘二进制一致，
-防止把运行进程 A 的导出配置与磁盘上未知二进制 B 混装进自动回滚快照（详见
-[后端合法性与官方对照](../deployment/backend-legality.md#升级门槛与知情确认)）。
+手工和自动备份确认初始化文件状态，记录磁盘后端身份和已提交接管事务提供的可用网卡
+依据。手工 `lkit backup create` 可记录漂移现场，并标注 `drifted_at_backup: true`。
+自动保护备份在漂移现场要求导出前后均为同一受管进程，且其可执行文件摘要与磁盘一致。
+详见[后端合法性与官方对照](../deployment/backend-legality.md#升级门槛与知情确认)。
 
 ### 创建顺序与存放
 
@@ -285,8 +284,9 @@ Header：
 
 同名备份不得覆盖。自动备份和手工备份使用相同格式。v1 永久保留。
 
-在需要备份的路径中，只有 `.lkb` 完整落盘并自校验成功后，版本切换事务才能停止
-Landscape。
+需要保护备份的操作在 `.lkb` 完整落盘并自校验后才能停止 Landscape。
+`backup verify` 额外检查归档配置的 UTF-8、TOML 内容和声明版本，最多读取 16 MiB
+配置以兼容历史导出。v1 的容器校验与事务恢复仍使用原格式。
 
 事务文件只记录 `.lkb` 相对路径、backup ID 和整个 `.lkb` 文件 SHA-256，不重复复制备份内容。
 

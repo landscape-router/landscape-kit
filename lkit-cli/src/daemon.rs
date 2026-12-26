@@ -90,6 +90,7 @@ const CAPABILITIES: &[&str] = &[
     crate::daemon_operations::SWITCH_CAPABILITY,
     crate::daemon_operations::MIGRATE_CAPABILITY,
     crate::daemon_operations::ASSET_CAPABILITY,
+    crate::daemon_operations::BINARY_CAPABILITY,
 ];
 
 async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
@@ -620,6 +621,10 @@ mod tests {
             (
                 "asset-repair-v2.pid",
                 crate::daemon_operations::ASSET_CAPABILITY,
+            ),
+            (
+                crate::daemon_operations::ASSET_CAPABILITY,
+                crate::daemon_operations::BINARY_CAPABILITY,
             ),
         ] {
             write_pidfile(&layout::territory_run_dir().join(old)).unwrap();

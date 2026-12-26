@@ -98,7 +98,8 @@ repair 使用[daemon 操作管理](../service/daemon.md)的结构化请求与持
 8. 将事务标记为 `prepared`。
 
 需要备份时，在 `.lkb` 完整落盘并自校验前不得停止当前 Landscape。无备份例外只适用于
-已经停止的受管服务，不适用于后端 repair。
+已经停止的受管服务，不适用于后端 repair。若服务在准备期间恢复运行，切换会在停服前
+退出并要求重试，避免沿用无备份授权。
 
 ### 6. 激活
 
@@ -177,10 +178,9 @@ CLI 等待进程退出不会中止已接受的操作。daemon 按持久化事务
 1. 获取安装锁并恢复未完成事务;读取已提交 state(记录 landscape 根),不存在则参数错误;
 2. 交互确认卸载计划与数据损失范围(非交互模式以 `--yes` 代替);网络接管特征警告
    (宿主网络服务已屏蔽并停止)只提示不阻断;
-3. 默认创建保护 `.lkb`(`uninstall 前自动保护备份`,auto 标记为 true),失败阻断;
-   `--allow-no-backup` 显式跳过;
-4. 创建 `preparing` 卸载事务,记录 `systemd_before`、`previous_current`、备份引用和
-   systemd 环境必要的 `/etc/resolv.conf` 备份现场;
+3. 创建 `preparing` 卸载事务并尝试创建保护 `.lkb`。失败时仅在已指定
+   `--allow-no-backup` 时允许继续。
+4. 记录原服务和安装状态、可用备份引用及主机恢复依据。
 5. 更新为 `stopping` 后停止服务并确认进程退出,再更新为 `activating`,
    执行 `disable`、注销注册链接和 `daemon-reload`;
 6. 删除 landscape 根受管内容(`releases/`、`data/`、`service/` 与 `current`);
@@ -202,7 +202,7 @@ CLI 等待进程退出不会中止已接受的操作。daemon 按持久化事务
    拒绝时不创建事务或修改现场，密码通过独立受限输入文件交接。
 2. daemon 领取请求并获取安装锁，复核安装身份、服务所有权与网络接管状态。
 3. 创建并关联事务，保存原 state、服务状态、宿主网络与 DNS 恢复依据；默认创建保护
-   `.lkb`，`--allow-no-backup` 显式跳过。任何恢复依据缺失均不能继续激活。
+   `.lkb`。失败时只有指定 `--allow-no-backup` 才能继续，仍须保存旧数据和其余恢复依据。
 4. 停止服务后将旧 `data/` 移入事务现场，创建新 data 并写入新初始化配置，按计划清理
    新选 LAN 地址；桥接的创建、成员同步与清理由 Landscape 完成。
 5. 启动服务并完成健康检查，写入 pending state，进入 `awaiting_network_confirmation`。

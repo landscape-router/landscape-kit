@@ -401,7 +401,8 @@ v10/v11/v12/v13，restore 使用 v14 并兼容读取 v9。独立快照为 `trans
 `rolling_back` 恢复原定义；`finalizing` 校验并续做提交。恢复遇到外部定义修改或
 注册链接冲突时拒绝覆盖并保留事务。运行中的 daemon 通过 `service-repair-v1.pid`
 声明支持该恢复类型，标识 PID 必须与实际 daemon 的存活 PID 一致。服务修复提交入口还要求
-`operations-v2.pid`。static／binary 修复入口要求 `asset-repair-v3.pid`；
+`operations-v2.pid`。静态修复要求 `asset-repair-v3.pid`，后端修复要求
+`asset-repair-v4.pid`，确保守护进程会复核替换授权。
 能力标识的 PID 必须与存活 daemon 一致。
 
 

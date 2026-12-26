@@ -41,6 +41,9 @@ reinit 是配置级重建,与 [restore](restore.md) 的数据库重建语义一�
 - 不复制 `landscape_db.sqlite` 字节文件;旧 `data/` 原子移动到事务目录,新数据目录按
   新生成的 `landscape_init.toml` 重建;
 - 新 `landscape_init.toml` 的 `version` 固定为当前活动版本,受版本锁定约束;
+- 支持 `config` 子命令的活动版本使用该 release 的二进制生成配置。执行期限为 30 秒，
+  最多接受 4 MiB 标准输出，丢弃标准错误。生成的配置通过 UTF-8 和 TOML 检查后
+  才能停服，失败时操作记录使用脱敏诊断。较早版本由 lkit 生成对应格式的配置；
 - 新配置只包含登录凭据(用户重新输入)与用户选择的 WAN/LAN 网络实体(接口、IP 配置、
   firewall、LAN DHCP、route、WAN 管理端口静态映射);其余配置实体(DDNS、DNS 规则、
   已登记设备、证书、非网络 DHCP 之外的实体等)全部清空,由 Landscape 按新 init 配置
@@ -79,9 +82,11 @@ reinit 不隐式改写服务定义。
    [`--takeover-network`](install.md),见[网络重配置](../network/reinit.md));
 3. 显示破坏性计划摘要并确认(非交互模式由 `--yes` 代替);
 4. 提交绑定安装根、安装状态摘要、当前版本与网络计划的操作；daemon 取得安装锁后
-   重新校验安装、接管依据和全部宿主服务停用状态，再创建保护 `.lkb`(`auto: true`,备注 `reinit 前自动备份`),必须完整落盘并自校验后才能
-   停止服务;`--allow-no-backup` 才允许跳过并记录 `no_backup: true`;
-5. 创建 `preparing` 事务并记录 `systemd_before`、`/etc/resolv.conf` 备份与状态快照;
+   重新校验安装、接管依据和全部宿主服务停用状态，创建 `preparing` 事务和状态快照；
+5. 创建保护 `.lkb`（`auto: true`，备注 `reinit 前自动备份`），校验导出版本、
+   非空 TOML 与漂移现场的运行身份，并记录后端和可用网卡依据。保护备份失败时，
+   显式 `--allow-no-backup` 允许继续并记录 `no_backup: true`。停止服务前生成新的初始化
+   配置，记录 `systemd_before`、`/etc/resolv.conf` 备份及网络接管恢复依据；
 6. 更新为 `stopping` 后停止服务并确认进程退出;
 7. 更新为 `activating`:旧 `data/` 原子移动至事务目录 → 创建新空 `data/` → 写入新
    `landscape_init.toml`(权限 `0600`)→ 清理新选 LAN 接口地址(不检查、不协调

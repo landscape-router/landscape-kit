@@ -8,7 +8,7 @@ use super::plan::InstallError;
 
 pub(crate) use self::read::{
     backup_id_format_ok, create_file_mode, create_secure_dir, extract_lkb, read_backup_metadata,
-    read_backup_metadata_streamed, verify_lkb,
+    read_backup_metadata_streamed, verify_lkb, verify_lkb_contents,
 };
 pub(crate) use self::write::{
     create_backup, create_backup_with_backend, publish_no_replace, validate_remark,

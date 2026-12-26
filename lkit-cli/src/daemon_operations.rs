@@ -27,6 +27,7 @@ use std::path::PathBuf;
 pub(crate) const SWITCH_CAPABILITY: &str = "switch-v2.pid";
 pub(crate) const MIGRATE_CAPABILITY: &str = "migrate-v2.pid";
 pub(crate) const ASSET_CAPABILITY: &str = "asset-repair-v3.pid";
+pub(crate) const BINARY_CAPABILITY: &str = "asset-repair-v4.pid";
 
 fn error(message: impl Into<String>) -> InstallError {
     InstallError::Preflight(message.into())
@@ -1086,10 +1087,10 @@ pub(crate) async fn submit_and_wait(
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("repair requires root"));
     }
-    let capability = if kind == Kind::Service {
-        "operations-v2.pid"
-    } else {
-        ASSET_CAPABILITY
+    let capability = match kind {
+        Kind::Service => "operations-v2.pid",
+        Kind::Binary => BINARY_CAPABILITY,
+        _ => ASSET_CAPABILITY,
     };
     crate::daemon::require_capability(capability)?;
     let root =

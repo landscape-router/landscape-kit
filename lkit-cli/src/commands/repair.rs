@@ -23,7 +23,7 @@ pub struct Repair {
     /// Ignore custom frontend sources and use the official repository unless --repository is given
     #[arg(long)]
     pub official: bool,
-    /// Authorize replacement of a different backend by the official build
+    /// Authorize replacing the backend currently on disk
     #[arg(long)]
     pub yes: bool,
     #[cfg(feature = "test-support")]
@@ -87,7 +87,7 @@ pub async fn run(args: &Repair) -> ExitCode {
     }
     super::manage::run_request(&InstallRequest {
         mode: if binary {
-            RequestMode::RepairBinary
+            RequestMode::RepairBinary { yes: args.yes }
         } else {
             RequestMode::RepairStatic
         },

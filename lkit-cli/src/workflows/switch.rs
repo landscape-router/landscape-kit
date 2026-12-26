@@ -1,4 +1,4 @@
-use super::artifacts::{WEBSERVER_BINARY, build_release};
+use super::artifacts::build_release;
 use super::health::{self, DocsProbe, HealthOptions};
 use super::input::ReleaseInput;
 use super::manager::{ManagedService, ServiceManager};
@@ -54,6 +54,18 @@ pub(crate) struct SwitchOptions<'a, P: DocsProbe> {
     /// 交互确认(生产为 `/dev/tty`)。
     pub confirm: &'a dyn Fn(&str) -> Result<bool, InstallError>,
     pub health: &'a HealthOptions<P>,
+}
+
+fn require_still_stopped(
+    manager: &dyn ServiceManager,
+    active_before: bool,
+) -> Result<(), InstallError> {
+    if active_before || manager.is_active(ManagedService::LandscapeRouter)? {
+        return Err(InstallError::Preflight(
+            "Landscape started while preparing a switch without a backup. Retry to create a protection backup.".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// 版本切换流水线。目标资产在停止当前服务前全部下载完成;
@@ -195,38 +207,21 @@ pub(crate) async fn switch_input<P: DocsProbe>(
         }
         control::phase(Stage::Preparing)?;
         if !service_stopped {
-            let token = (options.token)()?;
-            let exported = super::export::export_config(&options.export_base_url, &token).await?;
-            if exported.version != state.active_version {
-                return Err(InstallError::ExportFailed(format!(
-                    "exported version {} does not match the running version {}",
-                    exported.version, state.active_version
-                )));
-            }
-            let webserver = root
-                .canonical
-                .join("releases")
-                .join(&state.active_version)
-                .join(WEBSERVER_BINARY);
-            let static_dir = root.canonical.join("current/static");
-            let geo_tmp = root.canonical.join("data/geo_tmp");
-            let backend_meta =
-                crate::deployment::legality::build_backup_backend_metadata(root, state)?;
-            let backup_ref = super::backup::create_backup_with_backend(
-                &layout::territory_backups_dir(),
-                &from_version,
-                architecture.key(),
-                &webserver,
-                &exported.content,
-                &static_dir,
-                &geo_tmp,
-                &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_SWITCH),
-                true,
-                Some(backend_meta),
-                crate::backup::lkb::interface_evidence(root).as_deref(),
-                None,
-            )?;
-            transaction.backup = Some(backup_ref);
+            use crate::backup::snapshot::{self, Purpose};
+            transaction.backup = Some(
+                snapshot::create(
+                    root,
+                    state,
+                    &options.export_base_url,
+                    options.token,
+                    &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_SWITCH),
+                    Purpose::Protection {
+                        manager,
+                        expected_sha256: Some(&inspection.disk_sha256),
+                    },
+                )
+                .await?,
+            );
         }
         let unit_sha = if is_systemd {
             transaction.systemd_before =
@@ -269,6 +264,15 @@ pub(crate) async fn switch_input<P: DocsProbe>(
         if native {
             super::repair_snapshot::sync_tree(
                 &layout::territory_transactions_dir().join(&transaction.transaction_id),
+            )?;
+        }
+        if service_stopped {
+            require_still_stopped(
+                manager,
+                transaction
+                    .systemd_before
+                    .as_ref()
+                    .is_some_and(|before| before.active),
             )?;
         }
         super::transaction::mark_phase(root, &transaction, Phase::Prepared)?;
@@ -542,18 +546,19 @@ pub(crate) async fn build_staged(
         install_root: scratch.clone(),
         canonical: scratch,
     };
-    let existing = root
-        .canonical
-        .join("releases")
-        .join(release.version.to_string());
-    if super::artifacts::reuse_existing_release(&existing, release)?.is_some() {
-        super::rollback::copy_tree_into(
-            &existing,
-            &staged
-                .canonical
-                .join("releases")
-                .join(release.version.to_string()),
-        )?;
+    match super::rollback::resolve_in_root_releases_dir(root, false) {
+        Ok(releases) => {
+            let version = release.version.to_string();
+            let existing = releases.join(&version);
+            if super::artifacts::reuse_existing_release(&existing, release)?.is_some() {
+                super::rollback::copy_tree_into(
+                    &existing,
+                    &staged.canonical.join("releases").join(version),
+                )?;
+            }
+        }
+        Err(InstallError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     super::artifacts::build_release_with_policy(&staged, release, official).await
 }
@@ -1024,6 +1029,20 @@ pub(crate) async fn run_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn switch_without_backup_rejects_service_started_during_preparation() {
+        let work = crate::package::Work::new().unwrap();
+        let manager = crate::workflows::repair::tests::FakeManager::new(
+            &work.0,
+            StateServiceManager::Systemd,
+        );
+        assert!(require_still_stopped(&manager, false).is_err());
+        assert!(manager.is_active(ManagedService::LandscapeRouter).unwrap());
+        manager.stop(ManagedService::LandscapeRouter).unwrap();
+        assert!(require_still_stopped(&manager, true).is_err());
+        require_still_stopped(&manager, false).unwrap();
+    }
+
     #[test]
     fn trial_requires_an_effective_systemd_pre_start_check() {
         let check = "/usr/local/bin/lkit network startup-check";

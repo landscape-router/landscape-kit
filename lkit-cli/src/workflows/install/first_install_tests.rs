@@ -15,6 +15,10 @@ use super::*;
 
 pub(crate) const WEBSERVER_PAYLOAD: &[u8] = b"landscape webserver payload";
 
+pub(crate) fn webserver_fixture(payload: &[u8]) -> Vec<u8> {
+    [crate::package::tests::host_elf().as_slice(), payload].concat()
+}
+
 pub(crate) fn temp_root(name: &str) -> std::path::PathBuf {
     let root =
         std::env::temp_dir().join(format!("lkit-pipeline-test-{name}-{}", std::process::id()));
@@ -41,8 +45,10 @@ pub(crate) fn build_static_zip() -> Vec<u8> {
 }
 
 pub(crate) fn repository_files_for(version: &str, payload: &[u8]) -> HashMap<String, Vec<u8>> {
-    let webserver_zst = zstd::encode_all(payload, 3).unwrap();
+    let webserver = webserver_fixture(payload);
+    let webserver_zst = zstd::encode_all(webserver.as_slice(), 3).unwrap();
     let (webserver_sha, webserver_size) = sha256_bytes(&webserver_zst);
+    let (webserver_disk_sha, _) = sha256_bytes(&webserver);
     let static_zip = build_static_zip();
     let (static_sha, static_size) = sha256_bytes(&static_zip);
     let manifest = serde_json::json!({
@@ -53,6 +59,7 @@ pub(crate) fn repository_files_for(version: &str, payload: &[u8]) -> HashMap<Str
                 "x86_64": {
                     "url": "landscape-webserver-x86_64.zst",
                     "sha256": webserver_sha,
+                    "sha256_decompressed": webserver_disk_sha,
                     "size": webserver_size,
                 }
             },
@@ -88,7 +95,7 @@ pub(crate) fn repository_files_for(version: &str, payload: &[u8]) -> HashMap<Str
 pub(crate) fn repository_files() -> (HashMap<String, Vec<u8>>, Vec<u8>) {
     (
         repository_files_for("1.2.3", WEBSERVER_PAYLOAD),
-        WEBSERVER_PAYLOAD.to_vec(),
+        webserver_fixture(WEBSERVER_PAYLOAD),
     )
 }
 
@@ -282,7 +289,10 @@ async fn performs_first_install_from_http_repository() {
     assert_eq!(outcome.release.version, version());
 
     let binary = root.canonical.join("releases/1.2.3/landscape-webserver");
-    assert_eq!(std::fs::read(&binary).unwrap(), WEBSERVER_PAYLOAD);
+    assert_eq!(
+        std::fs::read(&binary).unwrap(),
+        webserver_fixture(WEBSERVER_PAYLOAD)
+    );
     let mode = std::fs::metadata(&binary).unwrap().permissions().mode();
     assert_eq!(mode & 0o111, 0o111);
 
@@ -319,7 +329,7 @@ async fn performs_first_install_from_http_repository() {
         state.assets.webserver.sha256,
         super::hex(&{
             let mut hasher = Sha256::new();
-            hasher.update(WEBSERVER_PAYLOAD);
+            hasher.update(webserver_fixture(WEBSERVER_PAYLOAD));
             hasher.finalize()
         })
     );

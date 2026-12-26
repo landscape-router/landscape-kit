@@ -1,4 +1,21 @@
 use super::*;
+pub(crate) fn host_elf() -> [u8; 128] {
+    synthetic_elf(match Architecture::host().unwrap() {
+        Architecture::X86_64 => 62,
+        Architecture::Aarch64 => 183,
+        Architecture::Riscv64 => 243,
+        Architecture::Loongarch64 => 258,
+    })
+}
+
+pub(crate) fn foreign_elf() -> [u8; 128] {
+    synthetic_elf(if Architecture::host() == Some(Architecture::X86_64) {
+        183
+    } else {
+        62
+    })
+}
+
 pub(crate) fn synthetic_elf(machine: u16) -> [u8; 128] {
     let mut b = [0u8; 128];
     b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");

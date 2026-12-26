@@ -42,11 +42,12 @@
 
 **旧 data 移入事务目录,新空 data 按新 init 配置重建**
 
-- 测试层：CLI fixture E2E
+- 测试层：隔离单元、CLI fixture E2E
 - 状态：`已覆盖`
-- 证据：[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/)、[reinit 工作流](../../../../lkit-cli/src/workflows/reinit.rs)
+- 证据：[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/)、[reinit 工作流](../../../../lkit-cli/src/workflows/reinit.rs)、[`bounded_package_config_output_is_limited_and_errors_are_redacted`](../../../../lkit-cli/src/network/config_cli.rs)
 - 说明：E2E 断言重建后 `landscape_init.toml` 的 `version` 等于当前活动版本、包含新
   凭据，确认提交后存在初始化锁；release 与静态资产保持不变的断言在回滚 E2E 中体现。
+  隔离单元用内存输入验证配置读取的 4 MiB 边界，以及超限、空输出和无效 UTF-8 的脱敏错误。
 
 ## REI-05
 

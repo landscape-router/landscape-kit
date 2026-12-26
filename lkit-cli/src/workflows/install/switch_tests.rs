@@ -9,7 +9,7 @@ use crate::service::systemd::Systemd;
 use super::first_install_tests::{
     CurrentSymlinkDocs, FailSecondDocs, FakeDocs, ToggleDocs, WEBSERVER_PAYLOAD, credentials,
     export_body, load_transaction_json, none_options, repository_files, repository_files_for,
-    sha256_bytes, start_repository, temp_root, test_options, version,
+    sha256_bytes, start_repository, temp_root, test_options, version, webserver_fixture,
 };
 use super::*;
 
@@ -252,7 +252,7 @@ async fn reuses_existing_target_release_directory_without_redownloading() {
         .unwrap();
     assert_eq!(state.active_version, "1.2.3");
 
-    // 模拟上次切换回滚后残留的目标版本目录:内容与 manifest 一致。
+    // 模拟切换前已经存在、内容与 manifest 一致的版本缓存。
     let target = world
         .provider
         .release(&semver::Version::new(1, 3, 0), Architecture::X86_64)
@@ -309,7 +309,7 @@ async fn reuses_existing_target_release_directory_without_redownloading() {
     assert_eq!(state.active_version, "1.3.0");
     assert_eq!(
         std::fs::read(final_dir.join("landscape-webserver")).unwrap(),
-        b"webserver 1.3.0 payload"
+        webserver_fixture(b"webserver 1.3.0 payload")
     );
 
     world.stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1308,6 +1308,11 @@ async fn rejects_switch_on_non_official_backend_without_accept_flag_zero_side_ef
     .await;
     assert!(matches!(denied_drifted, Err(InstallError::UserRefused(_))));
 
+    let manager = crate::workflows::repair::tests::FakeManager::new(
+        &world.root.canonical,
+        StateServiceManager::Systemd,
+    )
+    .with_running_binary(b"manually drifted binary");
     let outcome = switch_version(
         &world.root,
         &state,
@@ -1318,7 +1323,7 @@ async fn rejects_switch_on_non_official_backend_without_accept_flag_zero_side_ef
             no_probe: true,
             ..Default::default()
         },
-        &world.systemd,
+        &manager,
         &switch_options(&world._server.base, &health, true),
     )
     .await

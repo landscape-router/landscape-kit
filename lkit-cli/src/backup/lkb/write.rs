@@ -268,8 +268,16 @@ fn stream_tar_gz(
             // Binary, init, static.zip, the two directory roots and optional interfaces.
             entries: 5 + usize::from(interfaces.is_some()),
         });
-        let file = File::open(webserver)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(webserver)?;
         let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(invalid_backup(
+                "active backend must be a regular file".into(),
+            ));
+        }
         let mut header = tar::Header::new_gnu();
         header.set_metadata(&meta);
         let mut binary = HashingReader::new(file);

@@ -2,12 +2,8 @@ use std::path::Path;
 
 use chrono::Utc;
 
-use super::super::artifacts::{WEBSERVER_BINARY, hash_file};
-use super::super::backup as lkb;
+use super::super::artifacts::hash_file;
 use super::super::backup::{BackupArchitecture, BackupMetadata};
-use super::super::export;
-use super::super::health::DocsProbe;
-use super::super::pipeline;
 use super::super::plan::InstallError;
 use super::super::root::InstallRoot;
 use super::super::state::{
@@ -15,63 +11,6 @@ use super::super::state::{
     STATE_SCHEMA_VERSION, ServiceState, StateArchitecture, WebserverAsset,
 };
 use super::super::transaction::TransactionFile;
-use super::RestoreOptions;
-use crate::deployment::layout;
-
-pub(super) async fn create_protection_backup<P: DocsProbe>(
-    root: &InstallRoot,
-    state: &InstallState,
-    transaction: &mut TransactionFile,
-    options: &RestoreOptions<'_, P>,
-    manager: &dyn super::ServiceManager,
-) -> Result<(), InstallError> {
-    pipeline::check_initialization(root, state)?;
-    let backend = crate::deployment::legality::build_backup_backend_metadata(root, state)?;
-    if backend.drifted_at_backup {
-        crate::deployment::legality::verify_running_backend(manager, &backend.binary_sha256)?;
-    }
-    let token = (options.token)()?;
-    let exported = export::export_config(&options.export_base_url, &token).await?;
-    if exported.version != state.active_version {
-        return Err(InstallError::ExportFailed(format!(
-            "exported version {} does not match the running version {}",
-            exported.version, state.active_version
-        )));
-    }
-    let architecture = match state.assets.webserver.architecture {
-        StateArchitecture::X86_64 => "x86_64",
-        StateArchitecture::Aarch64 => "aarch64",
-        StateArchitecture::Riscv64 => "riscv64",
-        StateArchitecture::Loongarch64 => "loongarch64",
-    };
-    let version =
-        lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
-            InstallError::CorruptedState(format!("invalid active version: {error}"))
-        })?;
-    let webserver = root
-        .canonical
-        .join("releases")
-        .join(&state.active_version)
-        .join(WEBSERVER_BINARY);
-    let static_dir = root.canonical.join("current/static");
-    let geo_tmp = root.canonical.join("data/geo_tmp");
-    let backup_ref = lkb::create_backup_with_backend(
-        &layout::territory_backups_dir(),
-        &version,
-        architecture,
-        &webserver,
-        &exported.content,
-        &static_dir,
-        &geo_tmp,
-        &crate::tr!(crate::keys::BACKUP_AUTO_REMARK_RESTORE),
-        true,
-        Some(backend),
-        lkb::interface_evidence(root).as_deref(),
-        None,
-    )?;
-    transaction.backup = Some(backup_ref);
-    Ok(())
-}
 
 /// 恢复提交的 state:`repository` 沿用当前安装,`webserver` 与 `static_archive`
 /// 身份分别从解包二进制和备份内压缩包现场计算。

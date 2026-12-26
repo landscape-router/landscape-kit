@@ -132,15 +132,12 @@ pub(crate) fn inspect_backend(
 pub(crate) fn verify_running_backend(
     manager: &dyn crate::service::manager::ServiceManager,
     expected: &str,
-) -> Result<(), InstallError> {
+) -> Result<u32, InstallError> {
     use crate::service::manager::ManagedService;
     verify_running_identity(
         expected,
         || manager.main_pid(ManagedService::LandscapeRouter),
-        |pid| {
-            let path = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
-            crate::release::artifacts::hash_file(&path).map(|v| v.0)
-        },
+        |pid| manager.executable_sha256(pid),
     )
 }
 
@@ -148,12 +145,12 @@ fn verify_running_identity(
     expected: &str,
     pid: impl Fn() -> Result<u32, InstallError>,
     digest: impl FnOnce(u32) -> Result<String, InstallError>,
-) -> Result<(), InstallError> {
+) -> Result<u32, InstallError> {
     let before = pid()?;
     if before == 0 || digest(before)? != expected || pid()? != before {
         return Err(InstallError::Preflight("running backend differs from disk, refusing a mixed protection backup or metadata promotion".into()));
     }
-    Ok(())
+    Ok(before)
 }
 
 pub(crate) fn classify_hashes(

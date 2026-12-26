@@ -16,7 +16,7 @@
 - 测试层：CLI fixture E2E、Rust 命令层
 - 状态：`已覆盖`
 - 证据：[backup create](../../../commands/backup.md#backup-create)、`create_writes_manual_backup_without_any_service_manager`、`create_export_failure_leaves_no_final_file`（lkit-cli/src/commands/backup/）、`read_api_token` 单测（lkit-cli/src/backup/export.rs）
-- 说明：命令层测试完整走 `backup create` 流程（导出 API、token、归档自校验），断言归档内容为导出配置而非种子文件；导出返回 500 时 `backups/` 不留任何 `.lkb`。
+- 说明：命令层覆盖导出 API、token、归档自校验和导出内容。HTTP 500、空或非法 TOML、配置或 API 版本不匹配时不发布 `.lkb`。工作流测试使用 `rejects_invalid_exports_without_publishing_a_manual_snapshot` 验证配置错误不会输出凭据。
 - 证据：[`unfinished_transactions_block_without_recovery_or_service_calls`](../../../../lkit-cli/src/commands/backup/create.rs) 验证 restore、uninstall 与等待确认的 reinit 事务阻断创建，服务管理器方法禁止调用，事务字节、state、current 和恢复现场保持不变，daemon 不在线也不代为恢复。
 
 ## BKP-03
@@ -53,8 +53,8 @@
 
 - 测试层：Rust 单元
 - 状态：`已覆盖`
-- 证据：[backup show 与 backup verify](../../../commands/backup.md#backup-show-与-backup-verify)、`rejects_backups_missing_required_entries`、`rejects_directory_entry_named_static_zip`（lkit-cli/src/backup/lkb.rs）、`verify_cleans_up_temp_dirs_and_rejects_incomplete_archives`（lkit-cli/src/commands/backup/）、`creates_verifies_and_extracts_backup`（解包目录/文件权限断言）
-- 说明：归档缺少 `landscape-webserver`、`landscape_init.toml`、`static.zip`（或非普通文件）、`static`、`geo_tmp` 任一必需条目时 verify 返回失败；解包目录与文件分别保持 `0700`/`0600`，verify 临时目录（uuid 命名）在成功与失败路径都不留残留。
+- 证据：[backup show 与 backup verify](../../../commands/backup.md#backup-show-与-backup-verify)、`rejects_backups_missing_required_entries`、`rejects_directory_entry_named_static_zip`（lkit-cli/src/backup/lkb/read.rs）、`verify_checks_config_and_rejects_incomplete_archives`（lkit-cli/src/commands/backup/）、`creates_verifies_and_extracts_backup`（解包目录/文件权限断言）
+- 说明：归档缺少 `landscape-webserver`、`landscape_init.toml`、`static.zip`（或非普通文件）、`static`、`geo_tmp` 任一必需条目时 verify 返回失败。校验和正确的历史归档仍会报告空配置、无效 UTF-8、TOML 错误或版本冲突。校验流式读取条目，不写临时解包目录。恢复时解包目录与文件的权限分别为 `0700` 和 `0600`。
 
 ## BKP-07
 
@@ -313,9 +313,9 @@
 
 - 测试层：单元、workflow、CLI
 - 状态：`部分覆盖`
-- 证据：[`.lkb` 备份与回滚](../../../backup/lkb-and-rollback.md#backupmetadata-schema-v1)、[`lkit backup`](../../../commands/backup.md)、`classifies_backup_backend_labels_for_legacy_official_custom_and_drifted`（`lkit-cli/src/backup/lkb/mod.rs`）、`rejects_switch_on_non_official_backend_without_accept_flag_zero_side_effects`（`lkit-cli/src/workflows/install/switch_tests.rs`）
+- 证据：[`lkit backup`](../../../commands/backup.md)、[`create_writes_manual_backup_without_any_service_manager`](../../../../lkit-cli/src/commands/backup/mod.rs)、[`protection_snapshot_records_the_committed_takeover_interfaces`](../../../../lkit-cli/src/workflows/reinit.rs)、[`rejects_switch_on_non_official_backend_without_accept_flag_zero_side_effects`](../../../../lkit-cli/src/workflows/install/switch_tests.rs)
 - 缺口：控制台备份列表状态列展示与 CLI `backup create` 端到端覆盖。
-- 说明：`custom` 与 `drifted` 状态下手工 `backup create` 正常打包并写入 `backend` 对象（含 `binary_sha256`、`official_sha256`、`drifted_at_backup`、`original_anchor_sha256`）；`backup list` 与控制台展示 `official` / `custom` / `drifted` / `legacy` 状态。
+- 说明：手工快照记录漂移的磁盘后端，保护快照在漂移现场额外要求运行身份与磁盘一致。两者均写入 `backend` 对象并带上可用的接管网卡依据。`backup list` 与控制台展示 `official` / `custom` / `drifted` / `legacy` 状态。
 
 ## RST-19
 

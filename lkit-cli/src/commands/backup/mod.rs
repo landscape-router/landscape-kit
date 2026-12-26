@@ -304,7 +304,8 @@ mod tests {
     #[tokio::test]
     async fn create_writes_manual_backup_without_any_service_manager() {
         let (_guard, territory, dir) = setup("create-ok");
-        let state = fake_install(&dir);
+        let mut state = fake_install(&dir);
+        state.assets.webserver.sha256 = "a".repeat(64);
         crate::deployment::state::write_state(
             &crate::deployment::root::InstallRoot {
                 install_root: dir.clone(),
@@ -337,6 +338,7 @@ mod tests {
         let bytes = std::fs::read(lkb_path.path()).unwrap();
         let metadata = crate::backup::lkb::verify_lkb(&bytes).unwrap();
         assert!(!metadata.auto, "manual backup must record auto: false");
+        assert!(metadata.backend.as_ref().unwrap().drifted_at_backup);
         assert_eq!(metadata.remark, "manual create");
         assert_eq!(metadata.landscape_version, "1.2.3");
         let extracted = territory.parent().unwrap().join("extracted");
