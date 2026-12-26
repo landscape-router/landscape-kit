@@ -31,7 +31,7 @@
 - 当前后端属于 `custom` / `custom (unverified)` / `drifted`（按需探测后仍非官方）时，
   确认层明确标出当前后端状态并要求确认用目标版本替换它（等价 `--accept-custom-backend`）；
 - 当前激活第三方前端的 `frontend.json` 声明不兼容目标后端版本时，显示兼容警告并允许
-  选择本次同步切回官方前端；
+  按 F 选择本次使用目标发行版的官方前端，保留配置源；
 - 末行灰色按键提示行(与底栏提示同源);
 - Enter 确认、Esc 关闭;委托后的全屏页见
   [operation-update.md](operation-update.md)。

@@ -69,7 +69,7 @@ pub(crate) async fn switch_version<P: DocsProbe>(
     switch_input(
         root,
         state,
-        ReleaseInput::Repository(Box::new(release)),
+        ReleaseInput::Repository(Box::new(release), false),
         args,
         manager,
         options,
@@ -517,6 +517,7 @@ pub(crate) async fn build_staged(
     root: &InstallRoot,
     tx: &super::transaction::TransactionFile,
     release: &Release,
+    official: bool,
 ) -> Result<super::artifacts::BuiltRelease, InstallError> {
     let scratch = layout::territory_transactions_dir()
         .join(&tx.transaction_id)
@@ -538,7 +539,7 @@ pub(crate) async fn build_staged(
                 .join(release.version.to_string()),
         )?;
     }
-    build_release(&staged, release).await
+    super::artifacts::build_release_with_policy(&staged, release, official).await
 }
 fn publish_staged(
     root: &InstallRoot,
@@ -793,7 +794,7 @@ pub(crate) async fn run_operation(
             return Ok(0);
         }
         (
-            ReleaseInput::Repository(Box::new(release)),
+            ReleaseInput::Repository(Box::new(release), args.official_frontend),
             Some((provider.kind(), provider.location().to_owned())),
         )
     };

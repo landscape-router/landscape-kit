@@ -211,6 +211,7 @@ mod tests {
         let mut record = enqueue(a).unwrap();
         record.custom.as_mut().unwrap().admin_user = None;
         record.switch = Some(SwitchRequest {
+            official_frontend: false,
             from_version: "1.0.0".into(),
             state_identity: "0".repeat(64),
             target: p.manifest.version,

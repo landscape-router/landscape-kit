@@ -385,6 +385,7 @@ fn queued_switch(f: &Fixture, target: &str) -> Record {
         Kind::Switch,
         None,
         Some(SwitchRequest {
+            official_frontend: false,
             from_version: "1.0.0".into(),
             state_identity: "a".repeat(64),
             target: target.into(),

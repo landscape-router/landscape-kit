@@ -96,6 +96,7 @@ async fn submit(
     crate::daemon_operations::submit_switch_and_wait(
         runtime,
         crate::daemon_operations::SwitchRequest {
+            official_frontend: false,
             state_identity: crate::daemon_operations::installation_identity(&installed)?,
             from_version: installed.active_version,
             target: args.version.clone(),

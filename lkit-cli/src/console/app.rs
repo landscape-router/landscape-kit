@@ -23,6 +23,8 @@ pub(super) enum ExitState {
 
 pub(super) struct ConsoleApp {
     pub(super) menu_index: usize,
+    pub(super) frontend: super::frontend::Panel,
+    pub(super) identity: Vec<String>,
     pub(super) focus: Focus,
     pub(super) install: InstallForm,
     pub(super) snapshot: Snapshot,
@@ -62,6 +64,12 @@ impl ConsoleApp {
         let snapshot = Snapshot::load();
         Self {
             menu_index: 0,
+            frontend: Default::default(),
+            identity: if matches!(snapshot, Snapshot::Installed { .. }) {
+                super::frontend::identity()
+            } else {
+                vec![]
+            },
             focus: Focus::Navigation,
             install,
             snapshot,
@@ -159,6 +167,10 @@ impl ConsoleApp {
         if self.takeover_pending() {
             return;
         }
+        if self.menu() == Menu::Frontend && !matches!(self.snapshot, Snapshot::RootRequired) {
+            self.frontend.load();
+            self.frontend.poll();
+        }
         self.poll_daemon_deploy();
         if self.menu() == Menu::Install
             && self.install_available()
@@ -234,6 +246,10 @@ impl ConsoleApp {
     }
 
     pub(super) fn handle_paste(&mut self, value: &str) {
+        if self.menu() == Menu::Frontend && self.frontend.editing {
+            self.frontend.paste(value);
+            return;
+        }
         if self.exit_state == ExitState::Confirming {
             return;
         }
@@ -351,6 +367,8 @@ impl ConsoleApp {
         } else if self.install.editing && self.menu() == Menu::Install && self.focus == Focus::Panel
         {
             crate::tr!(crate::keys::CONSOLE_HINT_CTRL_C_EXIT_EDIT)
+        } else if self.menu() == Menu::Frontend && self.focus == Focus::Panel {
+            "↑↓ Select   Enter Preview / Apply   D Remove   Esc Back".into()
         } else if self.menu() == Menu::Update && self.focus == Focus::Panel {
             if self.update.confirming.is_some() {
                 crate::tr!(crate::keys::CONSOLE_UPDATE_HINT_CONFIRM)
@@ -450,7 +468,8 @@ impl ConsoleApp {
 
     /// 是否有任意文本字段处于编辑态(决定语言指示是否显示"输入中暂停"解释)。
     pub(super) fn editing_any_field(&self) -> bool {
-        self.install.editing
+        self.frontend.editing
+            || self.install.editing
             || self.proxy.edit.is_some()
             || self.backup.editing
             || self.update.editing

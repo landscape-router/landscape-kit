@@ -2,6 +2,7 @@ mod app;
 mod backup;
 mod cgroup;
 mod daemon;
+mod frontend;
 mod gallery;
 mod gates;
 mod install;

@@ -97,7 +97,7 @@ async fn run_update(
         Some(value) => TargetVersion::parse(value)?,
         None => TargetVersion::Latest,
     };
-    let resolved = resolve_update_target(&state, &repository, &target).await?;
+    let mut resolved = resolve_update_target(&state, &repository, &target).await?;
     match resolved.target.cmp(&resolved.current) {
         std::cmp::Ordering::Less => {
             return Err(plan::InstallError::ParameterUsage(crate::tr!(
@@ -152,6 +152,8 @@ async fn run_update(
         crate::frontend::compatibility_warning("active frontend", &live_static, &resolved.target)
     {
         eprintln!("{warning}");
+        resolved.official_frontend =
+            tty.confirm("Use the target release frontend for this upgrade?")?;
     }
     let accepted = tty.confirm(&crate::tr!(
         crate::keys::UPDATE_CONFIRM_UPDATE,
@@ -170,6 +172,9 @@ async fn run_update(
 /// 解析出的当前与目标版本。比较规则与 `lkit update` 命令一致。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResolvedUpdate {
+    pub backend_warning: Option<String>,
+    pub frontend_warning: Option<String>,
+    pub official_frontend: bool,
     pub current: semver::Version,
     pub target: semver::Version,
     pub install_root: String,
@@ -210,6 +215,9 @@ pub(crate) async fn resolve_update_target(
     let current = lkit_repository::parse_deploy_version(&state.active_version)
         .map_err(|_| plan::InstallError::CorruptedState("invalid active version".into()))?;
     Ok(ResolvedUpdate {
+        backend_warning: None,
+        frontend_warning: None,
+        official_frontend: false,
         current,
         target: release.version,
         install_root: state.canonical_install_root.clone(),
@@ -247,6 +255,7 @@ impl ResolvedUpdate {
         plan::TargetVersion::parse(&self.target.to_string())?;
         self.repository.clone().resolve()?;
         Ok(crate::daemon_operations::SwitchRequest {
+            official_frontend: self.official_frontend,
             from_version: self.current.to_string(),
             target: self.target.to_string(),
             state_identity: self.state_identity.clone(),
@@ -352,6 +361,9 @@ mod tests {
     }
     fn confirmed() -> ResolvedUpdate {
         ResolvedUpdate {
+            backend_warning: None,
+            frontend_warning: None,
+            official_frontend: false,
             current: semver::Version::new(1, 2, 3),
             target: semver::Version::new(1, 2, 4),
             install_root: "/fixture/landscape".into(),

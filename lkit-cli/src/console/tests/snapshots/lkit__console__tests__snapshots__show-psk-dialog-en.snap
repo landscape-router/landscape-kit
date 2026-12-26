@@ -1,5 +1,6 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                              Landscape: installed  daemon: not running"
@@ -13,7 +14,7 @@ expression: terminal.backend()
 "│  Com┌Discovery key─────────────────────────────────────────────────────────────────────────┐     │"
 "│  Rei│Only devices with this key can discover the router when public discovery is off.      │     │"
 "│  Dow│                                                                                      │     │"
-"│     │> Discovery PSK      recovery-psk-example                                             │     │"
+"│  Fro│> Discovery PSK      recovery-psk-example                                             │     │"
 "│     │  Confirm discovery key                                                               │     │"
 "│     │  [ Save ]                                                                            │     │"
 "│     │  [ Cancel ]                                                                          │     │"

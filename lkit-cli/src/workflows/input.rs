@@ -19,7 +19,7 @@ use semver::Version;
 use std::path::Path;
 
 pub enum ReleaseInput {
-    Repository(Box<Release>),
+    Repository(Box<Release>, bool),
     VerifiedPackage {
         package: Box<VerifiedPackage>,
         keep: bool,
@@ -46,7 +46,7 @@ impl ReleaseInput {
     }
     pub fn version(&self) -> Result<Version, InstallError> {
         match self {
-            Self::Repository(r) => Ok(r.version.clone()),
+            Self::Repository(r, _) => Ok(r.version.clone()),
             Self::VerifiedPackage { package, .. } => package.manifest.version(),
         }
     }
@@ -65,16 +65,38 @@ impl ReleaseInput {
                     .ok_or_else(|| invalid("missing target release"))?,
             );
         match self {
-            Self::Repository(release) => {
-                let built = if native {
+            Self::Repository(release, official) => {
+                let mut built = if native {
                     super::operation_control::download(super::switch::build_staged(
-                        root, tx, release,
+                        root, tx, release, *official,
                     ))
                     .await?
                 } else {
                     super::artifacts::build_release(root, release).await?
                 };
                 let a = &release.assets.static_archive;
+                if built.frontend.is_none() {
+                    let dir = if native {
+                        target
+                    } else {
+                        root.canonical
+                            .join("releases")
+                            .join(release.version.to_string())
+                    };
+                    let pages = dir.join("static");
+                    let meta = crate::frontend::read_frontend_metadata(&pages);
+                    built.frontend = Some(FrontendState {
+                        origin: FrontendOrigin::Official,
+                        source_id: None,
+                        location: None,
+                        resolved_tag: Some(release.version.to_string()),
+                        asset_sha256: Some(a.sha256.clone()),
+                        tree_sha256: Some(super::repair_snapshot::tree_digest(&pages)?),
+                        name: meta.name,
+                        version: meta.version,
+                        applied_at: Some(chrono::Utc::now()),
+                    });
+                }
 
                 Ok(Prepared {
                     built,

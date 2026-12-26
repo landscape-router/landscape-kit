@@ -248,6 +248,9 @@ pub(crate) fn update_ready_app() -> ConsoleApp {
 
 pub(crate) fn resolved(current: &str, target: &str) -> ResolvedUpdate {
     ResolvedUpdate {
+        backend_warning: None,
+        frontend_warning: None,
+        official_frontend: false,
         current: semver::Version::parse(current).unwrap(),
         target: semver::Version::parse(target).unwrap(),
         install_root: "/fixture/landscape".into(),
@@ -277,8 +280,10 @@ impl DaemonTerritory {
     }
 
     pub(crate) fn with_pidfile(name: &str, content: &str) -> Self {
-        let territory =
-            std::env::temp_dir().join(format!("lkit-console-screen-{name}-{}", std::process::id()));
+        let territory = std::env::temp_dir().join(format!(
+            "lkit-console-screen-{name}-{}",
+            uuid::Uuid::now_v7()
+        ));
         let _ = std::fs::remove_dir_all(&territory);
         std::fs::create_dir_all(territory.join("run")).unwrap();
         let guard = crate::deployment::layout::test_territory(&territory);

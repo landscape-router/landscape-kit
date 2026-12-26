@@ -130,5 +130,6 @@
 - 测试层：单元、CLI
 - 状态：`部分覆盖`
 - 证据：[前端开发规范](../../../frontend/developer.md#可选元数据-frontendjson)、[`lkit update`](../../../commands/update.md)、`ignores_absent_or_invalid_frontend_metadata`（lkit-cli/src/frontend/mod.rs）
-- 缺口：`lkit update` 交互升级中的前端兼容提示与同步切回官方选项。
+- 证据：`update_shows_nonofficial_and_api_warnings_and_preserves_selection`（lkit-cli/src/console/tests/frontend.rs）。
+- 缺口：真实交互终端与 daemon 联动升级。
 - 说明：切换前端或升级后端超出 `api_min_version` / `api_max_version` 时输出明确兼容警告；交互 `update` 提供本次同步切回官方前端的选择。

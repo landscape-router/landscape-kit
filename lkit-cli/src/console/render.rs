@@ -380,6 +380,7 @@ fn render_panel(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: Rect) {
             );
         }
         Menu::Backup => render_backup(frame, app, area),
+        Menu::Frontend => super::frontend::render(frame, app, area),
         Menu::Update => render_update(frame, app, area),
         Menu::Proxy => super::proxy_panel::render(frame, app, area),
         Menu::Mirror => render_mirror(frame, app, area),
@@ -461,30 +462,36 @@ fn overview_landscape_lines(app: &ConsoleApp) -> Vec<Line<'static>> {
             version,
             manager,
             initialized,
-        } => vec![
-            Line::styled(
-                crate::tr!(crate::keys::CONSOLE_LANDSCAPE_IS_INSTALLED),
-                Style::default().fg(Color::Green),
-            ),
-            Line::raw(""),
-            Line::raw(crate::tr!(
-                crate::keys::CONSOLE_OVERVIEW_VERSION,
-                version = version
-            )),
-            Line::raw(crate::tr!(
-                crate::keys::CONSOLE_OVERVIEW_SERVICE,
-                manager = manager
-            )),
-            Line::raw(crate::tr!(if *initialized {
-                crate::keys::CONSOLE_OVERVIEW_INITIALIZATION_COMPLETE
-            } else {
-                crate::keys::CONSOLE_OVERVIEW_INITIALIZATION_PENDING
-            })),
-            Line::raw(crate::tr!(
-                crate::keys::CONSOLE_OVERVIEW_INSTALL_ROOT,
-                root = app.install.install_dir
-            )),
-        ],
+        } => {
+            let mut lines = vec![
+                Line::styled(
+                    crate::tr!(crate::keys::CONSOLE_LANDSCAPE_IS_INSTALLED),
+                    Style::default().fg(Color::Green),
+                ),
+                Line::raw(""),
+                Line::raw(crate::tr!(
+                    crate::keys::CONSOLE_OVERVIEW_VERSION,
+                    version = version
+                )),
+                Line::raw(crate::tr!(
+                    crate::keys::CONSOLE_OVERVIEW_SERVICE,
+                    manager = manager
+                )),
+                Line::raw(crate::tr!(if *initialized {
+                    crate::keys::CONSOLE_OVERVIEW_INITIALIZATION_COMPLETE
+                } else {
+                    crate::keys::CONSOLE_OVERVIEW_INITIALIZATION_PENDING
+                })),
+                Line::raw(crate::tr!(
+                    crate::keys::CONSOLE_OVERVIEW_INSTALL_ROOT,
+                    root = app.install.install_dir
+                )),
+            ];
+            if !app.identity.is_empty() {
+                lines.splice(1..4, app.identity.iter().cloned().map(Line::raw));
+            }
+            lines
+        }
         Snapshot::Unavailable(error) => vec![
             Line::styled(
                 crate::tr!(crate::keys::CONSOLE_INSTALLATION_STATE_NEEDS_ATTENTION),

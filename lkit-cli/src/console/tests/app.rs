@@ -798,6 +798,7 @@ fn exit_confirmation_dims_the_underlay_but_not_the_dialog() {
 
 #[test]
 fn status_area_caps_notice_and_hints_at_two_rows_each() {
+    let _territory = DaemonTerritory::new("status-area", false);
     let _language = LanguageGuard::set(Language::En);
     let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
     let mut app = ConsoleApp::new();

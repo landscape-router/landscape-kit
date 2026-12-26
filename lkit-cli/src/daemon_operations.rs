@@ -104,6 +104,8 @@ pub(crate) struct SwitchRequest {
     pub accept_custom_backend: bool,
     #[serde(default)]
     pub no_probe: bool,
+    #[serde(default)]
+    pub official_frontend: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

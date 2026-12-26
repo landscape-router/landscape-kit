@@ -1,19 +1,20 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
+assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                               Landscape：已安装  lkit 常驻服务：未运行" Hidden by multi-width symbols: [(70, " "), (72, " "), (74, " "), (76, " "), (85, " "), (87, " "), (89, " "), (91, " "), (93, " "), (95, " "), (97, " "), (99, " ")]
 "────────────────────────────────────────────────────────────────────────────────────────────────────"
 "┌导航──────────────────┐┌> 备份────────────────────────────────────────────────────────────────────┐" Hidden by multi-width symbols: [(2, " "), (4, " "), (28, " "), (30, " ")]
 "│  概览                ││> 创建备份                                                                │" Hidden by multi-width symbols: [(4, " "), (6, " "), (28, " "), (30, " "), (32, " "), (34, " ")]
-"│  安装                ││  创建时间          大小     备份 ID   Landscape 版本  备注               │" Hidden by multi-width symbols: [(4, " "), (6, " "), (28, " "), (30, " "), (32, " "), (34, " "), (46, " "), (48, " "), (55, " "), (57, " "), (75, " "), (77, " "), (81, " "), (83, " ")]
-"│> 备份                ││  <DATE>  1.5 MiB  ab12cd34  1.2.3           before upgrade     │" Hidden by multi-width symbols: [(4, " "), (6, " ")]
-"│  更新                ││  <DATE>  3.3 MiB  feedface  0.9.0           urgent snapshot ta…│" Hidden by multi-width symbols: [(4, " "), (6, " ")]
+"│  安装                ││  创建时间          大小     备份 ID   Landscape 版本  Backend  备注      │" Hidden by multi-width symbols: [(4, " "), (6, " "), (28, " "), (30, " "), (32, " "), (34, " "), (46, " "), (48, " "), (55, " "), (57, " "), (75, " "), (77, " "), (90, " "), (92, " ")]
+"│> 备份                ││  <DATE>  1.5 MiB  ab12cd34  1.2.3           legacy   before up…│" Hidden by multi-width symbols: [(4, " "), (6, " ")]
+"│  更新                ││  <DATE>  3.3 MiB  feedface  0.9.0           legacy   urgent sn…│" Hidden by multi-width symbols: [(4, " "), (6, " ")]
 "│  换源                ││  20260902-1010-broken  损坏                                              │" Hidden by multi-width symbols: [(4, " "), (6, " "), (50, " "), (52, " ")]
 "│  常用软件            ││                                                                          │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " ")]
 "│  重新初始化          ││                                                                          │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " "), (12, " ")]
 "│  下载代理            ││                                                                          │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " ")]
-"│                      ││                                                                          │"
+"│  前端                ││                                                                          │" Hidden by multi-width symbols: [(4, " "), (6, " ")]
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"

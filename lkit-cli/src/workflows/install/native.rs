@@ -446,7 +446,10 @@ pub(crate) async fn run_operation(
             TargetVersion::Version(version) => provider.release(&version, architecture).await?,
         };
         control::resolved_version(&release.version.to_string())?;
-        (ReleaseInput::Repository(Box::new(release)), Some(provider))
+        (
+            ReleaseInput::Repository(Box::new(release), false),
+            Some(provider),
+        )
     };
     let version = input.version()?;
     let mut tx = TransactionFile::new_install(&root, &version)?;

@@ -54,6 +54,13 @@ pub(crate) async fn build_release(
     root: &InstallRoot,
     release: &Release,
 ) -> Result<BuiltRelease, InstallError> {
+    build_release_with_policy(root, release, false).await
+}
+pub(crate) async fn build_release_with_policy(
+    root: &InstallRoot,
+    release: &Release,
+    official: bool,
+) -> Result<BuiltRelease, InstallError> {
     let version = &release.version;
     let releases_dir = root.canonical.join("releases");
     std::fs::create_dir_all(&releases_dir).map_err(InstallError::Io)?;
@@ -62,7 +69,9 @@ pub(crate) async fn build_release(
     if let Some(mut built) = reuse_existing_release(&final_path, release)? {
         control::step(Step::ReusingCache);
         control::step(Step::PreparingFrontend);
-        built.frontend = crate::frontend::apply_frontend(version, &final_path).await?;
+        if !official {
+            built.frontend = crate::frontend::apply_frontend(version, &final_path).await?;
+        }
         if built.frontend.is_none() {
             crate::frontend::ensure_official_static_dir(version, &final_path)?;
         }
@@ -77,7 +86,9 @@ pub(crate) async fn build_release(
     let mut tmp_cleanup = StagingDirCleanup::new(tmp.clone());
     let mut built = build_release_inner(release, &tmp).await?;
     control::step(Step::PreparingFrontend);
-    built.frontend = crate::frontend::apply_frontend(version, &tmp).await?;
+    if !official {
+        built.frontend = crate::frontend::apply_frontend(version, &tmp).await?;
+    }
     std::fs::rename(&tmp, &final_path).map_err(InstallError::Io)?;
     tmp_cleanup.disarm();
     Ok(built)

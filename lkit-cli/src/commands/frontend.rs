@@ -94,6 +94,8 @@ pub struct FrontendRemove {
 
 #[derive(Debug, Subcommand)]
 pub enum FrontendAction {
+    #[command(skip)]
+    Confirmed(Box<FrontendOperationRequest>),
     /// Register (if new), activate, and immediately apply a frontend source via daemon
     Use(FrontendUse),
     /// Preview frontend metadata without installing or executing the archive
@@ -117,6 +119,22 @@ pub struct Frontend {
 
 pub async fn run(args: &Frontend) -> ExitCode {
     let result = match &args.action {
+        FrontendAction::Confirmed(request) => {
+            let official = matches!(request.mode, FrontendOperationMode::Official { .. });
+            match submit_frontend_and_wait(&InstallRuntime::production(), *request.clone(), true)
+                .await
+            {
+                Ok(code) => {
+                    if official && code == 0 {
+                        println!(
+                            "Official pages restored. Clear site data and Service Workers and review credentials if the old frontend was untrusted."
+                        )
+                    }
+                    return ExitCode::from(code);
+                }
+                Err(e) => Err(e),
+            }
+        }
         FrontendAction::Inspect { target } => inspect(target).await,
         FrontendAction::Use(args) => return run_use(args).await,
         FrontendAction::Apply(args) => return run_apply(args).await,

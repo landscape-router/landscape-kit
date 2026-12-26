@@ -173,6 +173,16 @@ impl ConsoleApp {
         {
             return action;
         }
+        if self.menu() == Menu::Frontend
+            && self.focus == Focus::Panel
+            && matches!(
+                self.snapshot,
+                super::network_wizard::Snapshot::Installed { .. }
+            )
+            && let Some(action) = self.frontend.handle(key.code)
+        {
+            return action;
+        }
         if self.menu() == Menu::Update
             && self.focus == Focus::Panel
             && let Some(action) = self.handle_update_key(key)
