@@ -173,6 +173,21 @@ PY
   [[ -z "$leftover" ]] || fail "unfinished transactions remain: $leftover"
 }
 
+assert_fixture_export() {
+  local version=$1 marker=$2
+  curl --fail --silent --show-error --insecure \
+    --header 'Authorization: Bearer lkit-fixture-api-token' \
+    https://127.0.0.1:6443/api/v1/system/config/export \
+    | python3 -c '
+import json, sys, tomllib
+version, marker = sys.argv[1:]
+data = json.load(sys.stdin)["data"]
+assert data["version"] == version, "export API version does not match the running release"
+assert tomllib.loads(data["content"])["version"] == version, "exported TOML has a stale release version"
+assert marker in data["content"], "exported TOML lost the user marker"
+' "$version" "$marker"
+}
+
 assert_backup_metadata() {
   local backup=$1
   local expected_version=$2
@@ -460,18 +475,17 @@ assert_latest_phase committed
 
 # ---------------------------------------------------------------- 2.0.0 成功切换
 printf '\nfixture_marker = "before-2.0.0"\n' >>"$install_root/data/landscape.toml"
-curl --fail --silent --show-error --insecure \
-  --header 'Authorization: Bearer lkit-fixture-api-token' \
-  https://127.0.0.1:6443/api/v1/system/config/export \
-  | python3 -c 'import json,sys; assert "before-2.0.0" in json.load(sys.stdin)["data"]["content"]'
+runtime_config_sha=$(sha256sum "$install_root/data/landscape.toml")
+assert_fixture_export 1.0.0 before-2.0.0
 
 publish_release 2.0.0 healthy
 run_switch 2.0.0
 [[ $switch_status -eq 0 ]] || fail "switch to 2.0.0 returned $switch_status"
 assert_state_version 2.0.0
 assert_service_identity
-grep -q 'before-2.0.0' "$install_root/data/landscape.toml" \
-  || fail "user config marker was lost during successful switch"
+assert_fixture_export 2.0.0 before-2.0.0
+[[ $(sha256sum "$install_root/data/landscape.toml") == "$runtime_config_sha" ]] \
+  || fail "switch or config export rewrote the persisted user configuration"
 assert_latest_phase committed
 backup=$(latest_backup)
 assert_backup_metadata "$backup" 1.0.0 "$state_architecture"

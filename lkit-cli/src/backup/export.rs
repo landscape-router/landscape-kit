@@ -314,6 +314,40 @@ mod tests {
         assert!(server.request_paths().contains(&EXPORT_PATH.to_string()));
     }
 
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn fixture_export_after_switch_matches_the_running_release_and_keeps_user_config() {
+        use lkit_test_fixture::{LandscapeFixtureConfig, export_response_with_content};
+
+        let running = LandscapeFixtureConfig {
+            export_version: "2.0.0".into(),
+            ..Default::default()
+        };
+        let persisted = concat!(
+            "version = \"1.0.0\" # initial\n",
+            "[config.auth]\n",
+            "version = '1.0.0'\n",
+            "fixture_marker = 'before-2.0.0'\n",
+        );
+        let response = export_response_with_content(&running, persisted.into());
+        let server = start_server(serde_json::to_vec(&response).unwrap());
+        let result = export_config(&server.base, "token").await.unwrap();
+        assert_eq!(result.version, "2.0.0");
+        result.validate_content().unwrap();
+        assert_eq!(result.content, persisted.replacen("1.0.0", "2.0.0", 1));
+
+        for content in [
+            "name = 'router'",
+            "version = '2.0.0'",
+            "version = 1",
+            "version = 'invalid'",
+            "broken =",
+        ] {
+            let response = export_response_with_content(&running, content.into());
+            assert_eq!(response.data.content, content);
+        }
+    }
+
     #[tokio::test]
     async fn rejects_business_error_id() {
         let server =
