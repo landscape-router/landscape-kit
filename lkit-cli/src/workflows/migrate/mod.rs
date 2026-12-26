@@ -875,6 +875,7 @@ fn build_migrate_state(
                 size: static_size,
             },
         },
+        frontend: None,
         initialization,
         service,
         last_transaction_id: Some(transaction.transaction_id.clone()),

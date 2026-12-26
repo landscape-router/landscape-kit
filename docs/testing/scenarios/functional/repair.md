@@ -129,6 +129,7 @@
 **`repair static` 第三方激活源解耦后端官方 Release 查询**
 
 - 测试层：单元、workflow、e2e fixture
-- 状态：`待补充`
-- 证据：[`lkit repair`](../../../commands/repair.md)、[前端开发规范](../../../frontend/developer.md)
+- 状态：`部分覆盖`
+- 证据：[`lkit repair`](../../../commands/repair.md)、[前端开发规范](../../../frontend/developer.md)、`custom_frontend_repair_static_decouples_from_backend_repo_and_supports_prerelease`（lkit-cli/src/workflows/repair.rs）
+- 缺口：e2e fixture 覆盖。
 - 说明：活动后端为 prerelease 开发版或官方后端仓库不可达时，激活第三方前端源的 `repair static` 直接拉取该前端源并原子替换，不请求后端官方 Release。

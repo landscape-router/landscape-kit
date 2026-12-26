@@ -470,6 +470,7 @@ fn pending_takeover_snapshot_is_detected_from_transaction() {
                 size: 1,
             },
         },
+        frontend: None,
         initialization: crate::deployment::state::InitializationState {
             status: crate::deployment::state::InitStatus::Complete,
             lock_present: true,

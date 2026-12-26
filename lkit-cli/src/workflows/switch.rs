@@ -714,6 +714,7 @@ mod tests {
                     size: 7,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status: InitStatus::Complete,
                 lock_present: true,

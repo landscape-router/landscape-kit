@@ -1420,3 +1420,51 @@ fn persisted_legacy_network_operations_do_not_wedge_queue_while_new_submissions_
     save(&corrupt).unwrap();
     assert!(read(&corrupt.id).is_err());
 }
+
+#[test]
+fn frontend_local_archive_stages_cancels_cleans_orphans_and_verifies_sha256() {
+    let f = Fixture::new();
+    let sample_zip = f.dir.join("ui.zip");
+    std::fs::write(&sample_zip, b"fake-zip-payload").unwrap();
+
+    // 1. 提交并取消：暂存 .pkg 随取消删除
+    let record = frontend::submit_local_archive(
+        f.dir.join("landscape").to_string_lossy().into_owned(),
+        "0.30.0-dev.1".into(),
+        "a".repeat(64),
+        &sample_zip,
+    )
+    .unwrap();
+    let staged = frontend::pkg_path(&record.id).unwrap();
+    assert!(staged.is_file());
+    assert_eq!(cancel(&record.id).unwrap().status, Status::Cancelled);
+    assert!(!staged.exists());
+
+    // 2. 孤儿 .pkg 被 cleanup_orphan_inputs 回收
+    let orphan_id = uuid::Uuid::now_v7().to_string();
+    let orphan_pkg = frontend::pkg_path(&orphan_id).unwrap();
+    std::fs::write(&orphan_pkg, b"orphan").unwrap();
+    reinit::cleanup_orphan_inputs().unwrap();
+    assert!(!orphan_pkg.exists());
+
+    // 3. 提交后如果暂存文件被篡改，take_staged_archive 复核 SHA-256 拒绝
+    let record2 = frontend::submit_local_archive(
+        f.dir.join("landscape").to_string_lossy().into_owned(),
+        "0.30.0-dev.1".into(),
+        "a".repeat(64),
+        &sample_zip,
+    )
+    .unwrap();
+    let staged2 = frontend::pkg_path(&record2.id).unwrap();
+    let FrontendOperationMode::LocalArchive {
+        archive_sha256,
+        archive_size,
+    } = record2.frontend.as_ref().unwrap().mode.clone()
+    else {
+        panic!("expected LocalArchive mode");
+    };
+    std::fs::write(&staged2, b"tampered-payload").unwrap();
+    let dest = f.dir.join("out.zip");
+    assert!(frontend::take_staged_archive(&record2, &archive_sha256, archive_size, &dest).is_err());
+    assert!(!dest.exists());
+}

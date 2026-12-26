@@ -546,6 +546,7 @@ mod tests {
                     size: 1,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status: InitStatus::Pending,
                 lock_present: false,

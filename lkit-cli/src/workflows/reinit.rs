@@ -392,6 +392,7 @@ fn build_reinit_state(
         canonical_install_root: root.canonical.display().to_string(),
         active_version: version.to_string(),
         assets: previous.assets.clone(),
+        frontend: previous.frontend.clone(),
         initialization: InitializationState {
             status: InitStatus::Complete,
             lock_present,

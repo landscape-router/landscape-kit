@@ -269,6 +269,7 @@ mod tests {
                     size: 1,
                 },
             },
+            frontend: None,
             initialization: crate::deployment::state::InitializationState {
                 status: crate::deployment::state::InitStatus::Complete,
                 lock_present: true,

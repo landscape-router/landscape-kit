@@ -143,7 +143,7 @@ pub(crate) fn build_switched_state(
     let architecture = architecture_from_state(previous);
     let lock_present = root.canonical.join("data/landscape_init.lock").is_file();
     let service = ServiceState {
-        manager: StateServiceManager::Systemd,
+        manager: previous.service.manager,
         registered: true,
         enabled: true,
         verified: true,
@@ -172,6 +172,7 @@ pub(crate) fn build_switched_state(
                 size: release.assets.static_archive.size,
             },
         },
+        frontend: None,
         initialization: InitializationState {
             status: previous.initialization.status,
             lock_present,
@@ -222,6 +223,7 @@ pub(super) fn build_state(
                 size: release.assets.static_archive.size,
             },
         },
+        frontend: None,
         initialization: activation.initialization.clone(),
         service: activation.service.clone(),
         last_transaction_id: None,
@@ -261,6 +263,7 @@ mod tests {
                     size: 1,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status,
                 lock_present: status == InitStatus::Complete,

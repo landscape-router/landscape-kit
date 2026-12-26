@@ -14,7 +14,8 @@ use super::repository::{Architecture, Release, ReleaseProvider};
 use super::rollback;
 use super::root::InstallRoot;
 use super::state::{
-    ArchiveAsset, InitStatus, InstallState, StateArchitecture, StateServiceManager,
+    ArchiveAsset, FrontendOrigin, FrontendState, InitStatus, InstallState, StateArchitecture,
+    StateServiceManager,
 };
 use super::transaction::{Phase, StaticBackupRef, TransactionFile};
 use crate::daemon_operations::Stage;
@@ -63,7 +64,12 @@ pub(crate) async fn repair_static(
     official: bool,
 ) -> Result<(), InstallError> {
     let architecture = architecture_from_state(state);
-    let active = parse_active_version(state)?;
+    let active = lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+        InstallError::CorruptedState(format!(
+            "invalid active version {:?}: {error}",
+            state.active_version
+        ))
+    })?;
     let custom_source = if official {
         None
     } else {
@@ -82,17 +88,39 @@ pub(crate) async fn repair_static(
         std::fs::create_dir_all(&tx_dir).map_err(InstallError::Io)?;
         let new_static = tx_dir.join("static");
         let backup_dir = tx_dir.join("static-backup");
-        let (release, official_restored) = control::download(async {
-            let release = provider.release(&active, architecture).await?;
+        // 解耦后端官方仓库查询：仅官方路径请求后端 Release；激活自定义前端源时
+        // 直接拉取该前端源，支持开发版 prerelease 后端与离线/不可达后端仓库。
+        let (official_release, applied_frontend) = control::download(async {
             if let Some(source) = custom_source.as_ref() {
-                crate::frontend::fetch_from_source(source, &active, &tx_dir).await.map_err(|error| {
-                    InstallError::FrontendSource(format!("{error}; use `lkit repair static --official` to restore the official frontend pages"))
-                })?;
+                let frontend_state = crate::frontend::fetch_from_source(source, &active, &tx_dir)
+                    .await
+                    .map_err(|error| {
+                        InstallError::FrontendSource(format!(
+                            "{error}; use `lkit repair static --official` to restore the official frontend pages"
+                        ))
+                    })?;
+                Ok((None, frontend_state))
             } else {
+                let release = provider.release(&active, architecture).await?;
                 pipeline::fetch_static_asset(&release, &tx_dir).await?;
+                let tree_sha256 =
+                    super::repair_snapshot::tree_digest(&tx_dir.join("static")).ok();
+                let frontend_state = FrontendState {
+                    origin: FrontendOrigin::Official,
+                    source_id: None,
+                    location: None,
+                    resolved_tag: None,
+                    asset_sha256: Some(release.assets.static_archive.sha256.clone()),
+                    tree_sha256,
+                    name: None,
+                    version: None,
+                    applied_at: Some(Utc::now()),
+                };
+                Ok((Some(release), frontend_state))
             }
-            Ok((release, custom_source.is_none()))
-        }).await?;
+        })
+        .await?;
+        let official_restored = official_release.is_some();
         control::phase(Stage::Preparing)?;
         let workspace = super::transaction::workspace::prepare(root, &transaction)?;
         let staged_static = workspace.join("static-new");
@@ -123,12 +151,13 @@ pub(crate) async fn repair_static(
         #[cfg(feature = "test-support")]
         control::checkpoint("static-installed")?;
         let mut updated = state.clone();
-        if official_restored {
+        if let Some(release) = official_release.as_ref() {
             updated.assets.static_archive = ArchiveAsset {
                 sha256: release.assets.static_archive.sha256.clone(),
                 size: release.assets.static_archive.size,
             };
         }
+        updated.frontend = Some(applied_frontend);
         updated.last_transaction_id = Some(transaction.transaction_id.clone());
         updated.committed_at = Some(Utc::now());
         super::state::write_state(root, &updated)?;
@@ -473,16 +502,31 @@ pub(crate) async fn run_assets(
         runtime,
         false,
     )?;
+    if record.kind == Kind::Static {
+        let custom_source = if args.official {
+            None
+        } else {
+            crate::deployment::config::resolve_active_frontend_lenient()
+        };
+        if let Some(source) = custom_source {
+            apply_frontend_remote(&root, &installed, &source, None).await?;
+        } else {
+            let choice = match &args.repository {
+                Some(choice) => choice.clone(),
+                None => crate::deployment::config::resolve_default_choice()?,
+            };
+            let spec = choice.resolve()?;
+            let provider = crate::release::repository::provider_for(spec.kind, &spec.location)?;
+            repair_static(&root, &provider, &installed, args.official).await?;
+        }
+        return Ok(0);
+    }
     let choice = match &args.repository {
         Some(choice) => choice.clone(),
         None => crate::deployment::config::resolve_default_choice()?,
     };
     let spec = choice.resolve()?;
     let provider = crate::release::repository::provider_for(spec.kind, &spec.location)?;
-    if record.kind == Kind::Static {
-        repair_static(&root, &provider, &installed, args.official).await?;
-        return Ok(0);
-    }
     let manager = runtime.service_manager.as_ref();
     if manager.kind() != installed.service.manager
         || !matches!(
@@ -538,6 +582,283 @@ pub(crate) async fn run_assets(
         }
     }
 }
+/// daemon 原生前端操作执行入口（`lkit frontend use` / `lkit frontend apply`）。
+/// 复用 `repair static` 的 schema v7 静态替换事务、目录快照与崩溃恢复机制：
+/// - `RemoteSource` / `LocalArchive` 完全解耦后端官方仓库，不查询后端 `Release`；
+/// - `RemoteSource` / `Official` 在静态替换成功后按提交时的乐观锁指纹条件更新 `[frontend]` 配置。
+pub(crate) async fn run_frontend_operation(
+    runtime: &crate::deployment::runtime::InstallRuntime,
+    record: &crate::daemon_operations::Record,
+) -> Result<u8, InstallError> {
+    use crate::daemon_operations::FrontendOperationMode;
+
+    let args = record
+        .frontend
+        .as_ref()
+        .ok_or_else(|| InstallError::Preflight("missing frontend operation parameters".into()))?;
+    let root = crate::deployment::root::normalize_install_root(Path::new(&record.install_root))?;
+    let installed = super::state::load_state(&root)?
+        .ok_or_else(|| InstallError::Preflight("missing installation state".into()))?;
+    if installed.active_version != args.version
+        || crate::daemon_operations::installation_identity(&installed)? != args.state_identity
+    {
+        return Err(InstallError::Preflight(
+            "installation changed since frontend operation submission".into(),
+        ));
+    }
+    pipeline::run_preflight(&root.canonical, Some(&installed), false, runtime, false)?;
+
+    match &args.mode {
+        FrontendOperationMode::RemoteSource {
+            source,
+            expected_config_fingerprint,
+        } => {
+            apply_frontend_remote(
+                &root,
+                &installed,
+                source,
+                Some(expected_config_fingerprint.as_str()),
+            )
+            .await?;
+        }
+        FrontendOperationMode::Official {
+            repository,
+            expected_config_fingerprint,
+        } => {
+            let choice = match repository {
+                Some(choice) => choice.clone(),
+                None => crate::deployment::config::resolve_default_choice()?,
+            };
+            let spec = choice.resolve()?;
+            let provider = crate::release::repository::provider_for(spec.kind, &spec.location)?;
+            repair_static(&root, &provider, &installed, true).await?;
+            crate::deployment::config::update_frontend_if_unchanged(
+                expected_config_fingerprint,
+                |section| {
+                    section.active = None;
+                    Ok(())
+                },
+            )?;
+        }
+        FrontendOperationMode::LocalArchive {
+            archive_sha256,
+            archive_size,
+        } => {
+            apply_frontend_local(&root, &installed, record, archive_sha256, *archive_size)?;
+        }
+    }
+    Ok(0)
+}
+
+async fn apply_frontend_remote(
+    root: &InstallRoot,
+    state: &InstallState,
+    source: &crate::deployment::config::FrontendSource,
+    expected_config_fingerprint: Option<&str>,
+) -> Result<(), InstallError> {
+    let active = lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+        InstallError::CorruptedState(format!(
+            "invalid active version {:?}: {error}",
+            state.active_version
+        ))
+    })?;
+    let mut transaction = TransactionFile::new_repair_static(root)?;
+    transaction.schema_version = 7;
+    crate::deployment::transaction::workspace::select(&mut transaction);
+    control::associate(&transaction)?;
+    super::transaction::begin(root, &transaction)?;
+    let live_static = root.canonical.join("current/static");
+    let mut activated = false;
+
+    let result: Result<(), InstallError> = async {
+        let tx_dir = tx_dir(root, &transaction);
+        std::fs::create_dir_all(&tx_dir).map_err(InstallError::Io)?;
+        let new_static = tx_dir.join("static");
+        let backup_dir = tx_dir.join("static-backup");
+        let applied_frontend = control::download(async {
+            crate::frontend::fetch_from_source(source, &active, &tx_dir)
+                .await
+                .map_err(|error| {
+                    InstallError::FrontendSource(format!(
+                        "{error}; use `lkit repair static --official` to restore the official frontend pages"
+                    ))
+                })
+        })
+        .await?;
+        control::phase(Stage::Preparing)?;
+        let workspace = super::transaction::workspace::prepare(root, &transaction)?;
+        let staged_static = workspace.join("static-new");
+        rollback::copy_tree_into(&new_static, &staged_static)?;
+        super::repair_snapshot::sync_tree(&staged_static)?;
+        rollback::copy_tree_into(&live_static, &backup_dir)?;
+        transaction.static_backup = Some(StaticBackupRef {
+            path: format!("transactions/{}/static-backup", transaction.transaction_id),
+            target: format!("releases/{}/static", state.active_version),
+        });
+        super::repair_snapshot::save(root, &transaction, state)?;
+        super::transaction::mark_phase(root, &transaction, Phase::Prepared)?;
+
+        control::phase(Stage::Activating)?;
+        super::transaction::mark_phase(root, &transaction, Phase::Activating)?;
+        activated = true;
+        swap_static_dir(&live_static, &staged_static, &workspace)?;
+        let mut updated = state.clone();
+        updated.frontend = Some(applied_frontend);
+        updated.last_transaction_id = Some(transaction.transaction_id.clone());
+        updated.committed_at = Some(Utc::now());
+        super::state::write_state(root, &updated)?;
+        if let Some(expected_fp) = expected_config_fingerprint {
+            let source_clone = source.clone();
+            crate::deployment::config::update_frontend_if_unchanged(expected_fp, |section| {
+                if let Some(existing) = section
+                    .sources
+                    .iter_mut()
+                    .find(|item| item.id == source_clone.id)
+                {
+                    *existing = source_clone.clone();
+                } else {
+                    section.sources.push(source_clone.clone());
+                }
+                section.active = Some(source_clone.id);
+                Ok(())
+            })?;
+        }
+        super::transaction::mark_phase(root, &transaction, Phase::Committed)?;
+        Ok(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if activated => {
+            control::phase(Stage::RollingBack)?;
+            super::repair_snapshot::restore(root, &transaction)?;
+            Err(error)
+        }
+        Err(error) => {
+            cleanup_preparing(root, &transaction)?;
+            Err(error)
+        }
+    }
+}
+
+fn apply_frontend_local(
+    root: &InstallRoot,
+    state: &InstallState,
+    record: &crate::daemon_operations::Record,
+    archive_sha256: &str,
+    archive_size: u64,
+) -> Result<(), InstallError> {
+    let active = lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
+        InstallError::CorruptedState(format!(
+            "invalid active version {:?}: {error}",
+            state.active_version
+        ))
+    })?;
+    let mut transaction = TransactionFile::new_repair_static(root)?;
+    transaction.schema_version = 7;
+    crate::deployment::transaction::workspace::select(&mut transaction);
+    control::associate(&transaction)?;
+    super::transaction::begin(root, &transaction)?;
+    let live_static = root.canonical.join("current/static");
+    let mut activated = false;
+
+    let result: Result<(), InstallError> = (|| {
+        control::phase(Stage::Preparing)?;
+        let tx_dir = tx_dir(root, &transaction);
+        std::fs::create_dir_all(&tx_dir).map_err(InstallError::Io)?;
+        let local_zip = tx_dir.join("local-frontend.zip");
+        crate::daemon_operations::frontend::take_staged_archive(
+            record,
+            archive_sha256,
+            archive_size,
+            &local_zip,
+        )?;
+        let new_static = tx_dir.join("static");
+        crate::release::repository::download::extract_frontend_archive(
+            &active,
+            &local_zip,
+            archive_size,
+            &new_static,
+        )?;
+        let metadata = crate::frontend::read_frontend_metadata(&new_static);
+        if let Some(warning) =
+            crate::frontend::compatibility_warning("local frontend", &new_static, &active)
+        {
+            eprintln!("{warning}");
+        }
+        let tree_sha256 = super::repair_snapshot::tree_digest(&new_static).ok();
+        let applied_frontend = FrontendState {
+            origin: FrontendOrigin::Local,
+            source_id: None,
+            location: None,
+            resolved_tag: None,
+            asset_sha256: Some(archive_sha256.to_string()),
+            tree_sha256,
+            name: metadata.name,
+            version: metadata.version,
+            applied_at: Some(Utc::now()),
+        };
+
+        let backup_dir = tx_dir.join("static-backup");
+        let workspace = super::transaction::workspace::prepare(root, &transaction)?;
+        let staged_static = workspace.join("static-new");
+        rollback::copy_tree_into(&new_static, &staged_static)?;
+        super::repair_snapshot::sync_tree(&staged_static)?;
+        rollback::copy_tree_into(&live_static, &backup_dir)?;
+        transaction.static_backup = Some(StaticBackupRef {
+            path: format!("transactions/{}/static-backup", transaction.transaction_id),
+            target: format!("releases/{}/static", state.active_version),
+        });
+        super::repair_snapshot::save(root, &transaction, state)?;
+        super::transaction::mark_phase(root, &transaction, Phase::Prepared)?;
+
+        control::phase(Stage::Activating)?;
+        super::transaction::mark_phase(root, &transaction, Phase::Activating)?;
+        activated = true;
+        swap_static_dir(&live_static, &staged_static, &workspace)?;
+        let mut updated = state.clone();
+        updated.frontend = Some(applied_frontend);
+        updated.last_transaction_id = Some(transaction.transaction_id.clone());
+        updated.committed_at = Some(Utc::now());
+        super::state::write_state(root, &updated)?;
+        super::transaction::mark_phase(root, &transaction, Phase::Committed)?;
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if activated => {
+            control::phase(Stage::RollingBack)?;
+            super::repair_snapshot::restore(root, &transaction)?;
+            Err(error)
+        }
+        Err(error) => {
+            cleanup_preparing(root, &transaction)?;
+            Err(error)
+        }
+    }
+}
+
+fn swap_static_dir(
+    live_static: &Path,
+    staged_static: &Path,
+    workspace: &Path,
+) -> Result<(), InstallError> {
+    if let Some(parent) = live_static.parent()
+        && crate::frontend::replace_static_dir(parent, staged_static).is_ok()
+    {
+        return Ok(());
+    }
+    let replaced = workspace.join("static-replaced");
+    std::fs::rename(live_static, &replaced).map_err(InstallError::Io)?;
+    std::fs::rename(staged_static, live_static).map_err(|error| {
+        let _ = std::fs::rename(&replaced, live_static);
+        InstallError::Io(error)
+    })?;
+    Ok(())
+}
+
 pub(crate) fn cleanup_preparing(
     root: &InstallRoot,
     tx: &TransactionFile,
@@ -855,6 +1176,7 @@ mod tests {
                     size: static_size,
                 },
             },
+            frontend: None,
             initialization: InitializationState {
                 status: init_status,
                 lock_present: init_status == InitStatus::Complete,
@@ -1781,6 +2103,108 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(updated.initialization.status, InitStatus::Pending);
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn custom_frontend_repair_static_decouples_from_backend_repo_and_supports_prerelease() {
+        use std::io::Write;
+
+        let (root, _guard) = temp_root("custom-fe-decoupled");
+        let install_root = InstallRoot {
+            install_root: root.clone(),
+            canonical: root.clone(),
+        };
+        let prerelease_ver = "0.30.0-dev.1";
+        activate_version(&install_root, prerelease_ver);
+        std::fs::write(
+            install_root
+                .canonical
+                .join("releases")
+                .join(prerelease_ver)
+                .join("static/index.html"),
+            b"<h1>old</h1>",
+        )
+        .unwrap();
+
+        // 构造扁平根目录布局的第三方前端包（无 static/ 前缀）
+        let flat_zip = {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            zip.start_file("index.html", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"<h1>vista-flat</h1>").unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        let (fe_sha, fe_size) = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(&flat_zip);
+            (
+                h.finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                flat_zip.len() as u64,
+            )
+        };
+        let fe_files = HashMap::from([
+            ("/repository.json".to_string(), br#"{"protocol_version":1}"#.to_vec()),
+            (
+                "/channels/stable.json".to_string(),
+                br#"{"protocol_version":1,"version":"0.1.0"}"#.to_vec(),
+            ),
+            (
+                "/releases/0.1.0/manifest.json".to_string(),
+                format!(
+                    r#"{{"protocol_version":1,"version":"0.1.0","assets":{{"webserver":{{}},"static":{{"url":"static.zip","sha256":"{fe_sha}","size":{fe_size}}}}}}}"#
+                )
+                .into_bytes(),
+            ),
+            ("/releases/0.1.0/static.zip".to_string(), flat_zip),
+        ]);
+        let fe_server = TestServer::start(move |path| match fe_files.get(path) {
+            Some(body) => TestResponse::ok(body.clone()),
+            None => TestResponse::status(404, "Not Found", Vec::new()),
+        });
+
+        // 写入自定义前端配置，同时将后端仓库指向一个不可达地址
+        std::fs::write(
+            layout::territory_config_file(),
+            format!(
+                "schema_version = 1\n[repository]\nkind = \"http\"\nlocation = \"http://127.0.0.1:1/dead-backend/\"\n[frontend]\nactive = \"vista\"\n[[frontend.sources]]\nid = \"vista\"\nkind = \"http\"\nlocation = \"{}\"\n",
+                fe_server.base
+            ),
+        )
+        .unwrap();
+
+        let mut state = install_state(
+            &install_root,
+            StateServiceManager::Systemd,
+            InitStatus::Complete,
+            &"b".repeat(64),
+            10,
+        );
+        state.active_version = prerelease_ver.into();
+        super::super::state::write_state(&install_root, &state).unwrap();
+
+        let dead_backend =
+            provider_for(ProviderKind::Http, "http://127.0.0.1:1/dead-backend/").unwrap();
+        repair_static(&install_root, &dead_backend, &state, false)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(install_root.canonical.join("current/static/index.html")).unwrap(),
+            b"<h1>vista-flat</h1>"
+        );
+        let updated = super::super::state::load_state(&install_root)
+            .unwrap()
+            .unwrap();
+        let deployed = updated.frontend.expect("frontend state must be recorded");
+        assert_eq!(deployed.origin, FrontendOrigin::Http);
+        assert_eq!(deployed.source_id.as_deref(), Some("vista"));
+        assert_eq!(deployed.asset_sha256.as_deref(), Some(fe_sha.as_str()));
+        assert!(deployed.tree_sha256.is_some());
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }

@@ -57,7 +57,12 @@ pub(crate) async fn build_release(
     if let Some(built) = reuse_existing_release(&final_path, release)? {
         control::step(Step::ReusingCache);
         control::step(Step::PreparingFrontend);
-        crate::frontend::apply_frontend(version, &final_path).await?;
+        if crate::frontend::apply_frontend(version, &final_path)
+            .await?
+            .is_none()
+        {
+            crate::frontend::ensure_official_static_dir(version, &final_path)?;
+        }
         return Ok(built);
     }
     let tmp = releases_dir.join(format!(
@@ -300,7 +305,16 @@ mod tests {
     use crate::release::repository::{Asset, AssetEncoding, Release, ReleaseAssets};
 
     const BINARY: &[u8] = b"webserver-binary";
-    const STATIC_ZIP: &[u8] = b"zip-content";
+
+    fn valid_static_zip(index_html: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("static/index.html", options).unwrap();
+        writer.write_all(index_html).unwrap();
+        writer.finish().unwrap().into_inner()
+    }
 
     fn version() -> semver::Version {
         semver::Version::new(1, 2, 3)
@@ -366,8 +380,14 @@ mod tests {
         let (root, _guard) = temp_root("reuse-trusted");
         let final_dir = root.canonical.join("releases/1.2.3");
         std::fs::create_dir_all(&final_dir).unwrap();
-        write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
-        // Zstd 传输编码:manifest 摘要是压缩产物,与落盘二进制无关,只按存在性校验。
+        let static_zip = valid_static_zip(b"<html>official</html>");
+        write_trusted_dir(&final_dir, BINARY, &static_zip);
+        // 写入旧第三方页面，验证切回官方后复用缓存会从官方 static.zip 重建 static/，不会复活旧第三方页面。
+        std::fs::write(
+            final_dir.join(STATIC_DIR).join("index.html"),
+            b"<html>stale-custom</html>",
+        )
+        .unwrap();
         let release = release(
             Asset::checked(
                 Url::parse("https://example.com/landscape-webserver.zst").unwrap(),
@@ -376,7 +396,7 @@ mod tests {
                 AssetEncoding::Zstd,
             )
             .unwrap(),
-            asset("https://example.com/static.zip", STATIC_ZIP),
+            asset("https://example.com/static.zip", &static_zip),
         );
         let (expected_sha, expected_size) = sha256_bytes(BINARY);
         let built = build_release(&root, &release).await.unwrap();
@@ -385,6 +405,11 @@ mod tests {
         assert_eq!(
             std::fs::read(final_dir.join(WEBSERVER_BINARY)).unwrap(),
             BINARY
+        );
+        assert_eq!(
+            std::fs::read(final_dir.join(STATIC_DIR).join("index.html")).unwrap(),
+            b"<html>official</html>",
+            "reusing a cached release with official frontend must rebuild static/ from official static.zip"
         );
         assert!(!has_install_staging_dirs(&root.canonical.join("releases")));
         let _ = std::fs::remove_dir_all(&root.install_root);
@@ -395,10 +420,11 @@ mod tests {
         let (root, _guard) = temp_root("reuse-identity");
         let final_dir = root.canonical.join("releases/1.2.3");
         std::fs::create_dir_all(&final_dir).unwrap();
-        write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+        let static_zip = valid_static_zip(b"<html>official</html>");
+        write_trusted_dir(&final_dir, BINARY, &static_zip);
         let release = release(
             asset("https://example.com/landscape-webserver", BINARY),
-            asset("https://example.com/static.zip", STATIC_ZIP),
+            asset("https://example.com/static.zip", &static_zip),
         );
         let (expected_sha, expected_size) = sha256_bytes(BINARY);
         let built = build_release(&root, &release).await.unwrap();
@@ -412,7 +438,8 @@ mod tests {
         let (root, _guard) = temp_root("reuse-static-mismatch");
         let final_dir = root.canonical.join("releases/1.2.3");
         std::fs::create_dir_all(&final_dir).unwrap();
-        write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+        let static_zip = valid_static_zip(b"<html>official</html>");
+        write_trusted_dir(&final_dir, BINARY, &static_zip);
         let release = release(
             asset("https://example.com/landscape-webserver", BINARY),
             asset("https://example.com/static.zip", b"other-content"),
@@ -429,13 +456,14 @@ mod tests {
         let (root, _guard) = temp_root("reuse-binary-drift");
         let final_dir = root.canonical.join("releases/1.2.3");
         std::fs::create_dir_all(&final_dir).unwrap();
-        write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+        let static_zip = valid_static_zip(b"<html>official</html>");
+        write_trusted_dir(&final_dir, BINARY, &static_zip);
         let release = release(
             asset(
                 "https://example.com/landscape-webserver",
                 b"manifest-binary",
             ),
-            asset("https://example.com/static.zip", STATIC_ZIP),
+            asset("https://example.com/static.zip", &static_zip),
         );
         assert!(matches!(
             build_release(&root, &release).await,
@@ -452,9 +480,10 @@ mod tests {
         let outside = root.canonical.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, releases.join("1.2.3")).unwrap();
+        let static_zip = valid_static_zip(b"<html>official</html>");
         let release = release(
             asset("https://example.com/landscape-webserver", BINARY),
-            asset("https://example.com/static.zip", STATIC_ZIP),
+            asset("https://example.com/static.zip", &static_zip),
         );
         assert!(matches!(
             build_release(&root, &release).await,
@@ -465,16 +494,17 @@ mod tests {
 
     #[test]
     fn reuse_existing_release_rejects_symlinked_required_entries() {
+        let static_zip = valid_static_zip(b"<html>official</html>");
         let rel = release(
             asset("https://example.com/landscape-webserver", BINARY),
-            asset("https://example.com/static.zip", STATIC_ZIP),
+            asset("https://example.com/static.zip", &static_zip),
         );
 
         // 1. Symlinked landscape-webserver
         {
             let (root, _guard) = temp_root("reuse-symlink-binary");
             let final_dir = root.canonical.join("releases/1.2.3");
-            write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+            write_trusted_dir(&final_dir, BINARY, &static_zip);
             let outside = root.canonical.join("outside-binary");
             std::fs::write(&outside, BINARY).unwrap();
             std::fs::remove_file(final_dir.join(WEBSERVER_BINARY)).unwrap();
@@ -490,7 +520,7 @@ mod tests {
         {
             let (root, _guard) = temp_root("reuse-symlink-static-dir");
             let final_dir = root.canonical.join("releases/1.2.3");
-            write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+            write_trusted_dir(&final_dir, BINARY, &static_zip);
             let outside_static = root.canonical.join("outside-static");
             std::fs::create_dir_all(&outside_static).unwrap();
             std::fs::write(outside_static.join("index.html"), b"<html></html>").unwrap();
@@ -507,7 +537,7 @@ mod tests {
         {
             let (root, _guard) = temp_root("reuse-symlink-index");
             let final_dir = root.canonical.join("releases/1.2.3");
-            write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+            write_trusted_dir(&final_dir, BINARY, &static_zip);
             let outside_index = root.canonical.join("outside-index.html");
             std::fs::write(&outside_index, b"<html></html>").unwrap();
             std::fs::remove_file(final_dir.join(STATIC_DIR).join("index.html")).unwrap();
@@ -527,9 +557,9 @@ mod tests {
         {
             let (root, _guard) = temp_root("reuse-symlink-static-zip");
             let final_dir = root.canonical.join("releases/1.2.3");
-            write_trusted_dir(&final_dir, BINARY, STATIC_ZIP);
+            write_trusted_dir(&final_dir, BINARY, &static_zip);
             let outside_zip = root.canonical.join("outside-static.zip");
-            std::fs::write(&outside_zip, STATIC_ZIP).unwrap();
+            std::fs::write(&outside_zip, &static_zip).unwrap();
             std::fs::remove_file(final_dir.join("static.zip")).unwrap();
             std::os::unix::fs::symlink(&outside_zip, final_dir.join("static.zip")).unwrap();
             assert!(matches!(
@@ -544,9 +574,10 @@ mod tests {
     async fn blocks_incomplete_existing_release_directory() {
         let (root, _guard) = temp_root("reuse-incomplete");
         std::fs::create_dir_all(root.canonical.join("releases/1.2.3")).unwrap();
+        let static_zip = valid_static_zip(b"<html>official</html>");
         let release = release(
             asset("https://example.com/landscape-webserver", BINARY),
-            asset("https://example.com/static.zip", STATIC_ZIP),
+            asset("https://example.com/static.zip", &static_zip),
         );
         assert!(matches!(
             build_release(&root, &release).await,
@@ -690,6 +721,7 @@ mod tests {
             None => TestResponse::status(404, "Not Found", Vec::new()),
         });
         let (corrupt_sha, corrupt_size) = sha256_bytes(&corrupt_zstd);
+        let static_zip = valid_static_zip(b"<html>official</html>");
         let release = release(
             Asset::checked(
                 Url::parse(&format!("{}/landscape-webserver.zst", server.base)).unwrap(),
@@ -698,7 +730,7 @@ mod tests {
                 AssetEncoding::Zstd,
             )
             .unwrap(),
-            asset("https://example.com/static.zip", STATIC_ZIP),
+            asset("https://example.com/static.zip", &static_zip),
         );
         let (root, _guard) = temp_root("zstd-fail-cleanup");
         let target_dir = root.canonical.join("stage");
@@ -729,7 +761,8 @@ mod tests {
             None => TestResponse::status(404, "Not Found", Vec::new()),
         });
         let (binary_sha, binary_size) = sha256_bytes(BINARY);
-        let (static_sha, static_size) = sha256_bytes(STATIC_ZIP);
+        let static_zip = valid_static_zip(b"<html>official</html>");
+        let (static_sha, static_size) = sha256_bytes(&static_zip);
         let release = release(
             Asset::checked(
                 Url::parse(&format!("{}/landscape-webserver", server.base)).unwrap(),

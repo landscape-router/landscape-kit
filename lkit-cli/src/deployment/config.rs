@@ -50,11 +50,36 @@ pub(crate) struct FrontendSource {
     pub name: Option<String>,
     pub kind: RepositorySourceKind,
     pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prerelease: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_sha256: Option<String>,
 }
 
 impl FrontendSource {
     pub(crate) fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(self.id.as_str())
+    }
+}
+
+fn default_auto_probe() -> bool {
+    true
+}
+
+/// `[verification]` 配置段：控制非官方或未核验后端在联网操作时的按需官方对照探测。
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct VerificationSection {
+    #[serde(default = "default_auto_probe")]
+    pub auto_probe: bool,
+}
+
+impl Default for VerificationSection {
+    fn default() -> Self {
+        Self { auto_probe: true }
     }
 }
 
@@ -136,6 +161,8 @@ pub(crate) struct ConfigFile {
     pub flare: Option<FlareSection>,
     #[serde(default)]
     pub frontend: Option<FrontendSection>,
+    #[serde(default)]
+    pub verification: Option<VerificationSection>,
 }
 
 /// 读取仓库来源配置。文件不存在时返回 `Ok(None)`,调用方按官方 GitHub 默认处理;
@@ -246,9 +273,62 @@ fn validate_frontend(
     let mut seen = std::collections::HashSet::new();
     let mut sources = Vec::with_capacity(section.sources.len());
     for source in &section.sources {
-        if source.id.is_empty() || !seen.insert(source.id.clone()) {
+        if source.id.is_empty() || source.id == FRONTEND_OFFICIAL || !seen.insert(source.id.clone())
+        {
             return Err(InstallError::CorruptedState(format!(
-                "{} contains a frontend source with a missing or duplicate id {id:?}; fix or delete the [frontend] section to fall back to the official frontend",
+                "{} contains a frontend source with a missing, reserved, or duplicate id {id:?}; fix or delete the [frontend] section to fall back to the official frontend",
+                path.display(),
+                id = source.id
+            )));
+        }
+        if source.tag.is_some() && source.prerelease {
+            return Err(InstallError::CorruptedState(format!(
+                "{} frontend source {id:?} cannot set both tag and prerelease = true; fix or delete the [frontend] section to fall back to the official frontend",
+                path.display(),
+                id = source.id
+            )));
+        }
+        if source.kind == RepositorySourceKind::Http
+            && (source.tag.is_some() || source.prerelease || source.asset.is_some())
+        {
+            return Err(InstallError::CorruptedState(format!(
+                "{} HTTP frontend source {id:?} does not support tag, prerelease, or asset fields; fix or delete the [frontend] section to fall back to the official frontend",
+                path.display(),
+                id = source.id
+            )));
+        }
+        if let Some(tag) = source.tag.as_deref()
+            && (tag.is_empty()
+                || tag
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                || tag.contains('/'))
+        {
+            return Err(InstallError::CorruptedState(format!(
+                "{} frontend source {id:?} has an invalid tag {tag:?}; fix or delete the [frontend] section to fall back to the official frontend",
+                path.display(),
+                id = source.id
+            )));
+        }
+        if let Some(asset) = source.asset.as_deref()
+            && (asset.is_empty()
+                || asset == "."
+                || asset == ".."
+                || asset.contains('/')
+                || asset.contains('\\')
+                || asset.bytes().any(|b| b.is_ascii_control()))
+        {
+            return Err(InstallError::CorruptedState(format!(
+                "{} frontend source {id:?} has an invalid asset name {asset:?}; fix or delete the [frontend] section to fall back to the official frontend",
+                path.display(),
+                id = source.id
+            )));
+        }
+        if let Some(pin) = source.pin_sha256.as_deref()
+            && !lkit_repository::is_valid_sha256(pin)
+        {
+            return Err(InstallError::CorruptedState(format!(
+                "{} frontend source {id:?} has an invalid pin_sha256 {pin:?}; fix or delete the [frontend] section to fall back to the official frontend",
                 path.display(),
                 id = source.id
             )));
@@ -272,6 +352,10 @@ fn validate_frontend(
             name: source.name.clone(),
             kind: source.kind,
             location: provider.location().to_string(),
+            tag: source.tag.clone(),
+            prerelease: source.prerelease,
+            asset: source.asset.clone(),
+            pin_sha256: source.pin_sha256.clone(),
         });
     }
     if let Some(active) = section
@@ -296,6 +380,49 @@ fn validate_frontend(
         active: section.active.clone(),
         sources,
     }))
+}
+
+/// 读取 `[verification]` 配置段。文件缺失或段缺失时返回默认值（`auto_probe = true`）；
+/// 文件损坏时宽容返回默认值（不阻断纯本地命令，由仓库/前端解析阻断损坏配置）。
+pub(crate) fn resolve_auto_probe_lenient() -> bool {
+    let path = layout::territory_config_file();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return true;
+    };
+    let Ok(config) = toml::from_str::<ConfigFile>(&text) else {
+        return true;
+    };
+    config
+        .verification
+        .map(|section| section.auto_probe)
+        .unwrap_or(true)
+}
+
+/// 计算当前 `[frontend]` 段的规范化 SHA-256 指纹，供 `frontend use` 做乐观锁并发校验。
+pub(crate) fn frontend_section_fingerprint() -> Result<String, InstallError> {
+    let section = load_frontend()?.unwrap_or_default();
+    let json = serde_json::to_string(&section)
+        .map_err(|error| InstallError::Io(std::io::Error::other(error)))?;
+    Ok(crate::release::artifacts::hash_str(&json))
+}
+
+/// 在 `config.lock` 内核对 `[frontend]` 段指纹未发生变化后，条件更新 `[frontend]` 段。
+pub(crate) fn update_frontend_if_unchanged(
+    expected_fingerprint: &str,
+    update: impl FnOnce(&mut FrontendSection) -> Result<(), InstallError>,
+) -> Result<(), InstallError> {
+    let _lock = config_lock()?;
+    let mut section = load_frontend()?.unwrap_or_default();
+    let json = serde_json::to_string(&section)
+        .map_err(|error| InstallError::Io(std::io::Error::other(error)))?;
+    let current = crate::release::artifacts::hash_str(&json);
+    if current != expected_fingerprint {
+        return Err(InstallError::UserRefused(
+            "the [frontend] section in config.toml changed while applying the frontend; re-run `lkit frontend use` to confirm the updated configuration".into(),
+        ));
+    }
+    update(&mut section)?;
+    save_frontend_locked(&section)
 }
 
 /// 解析激活的自定义前端源。返回 `Ok(None)` 表示官方前端（段缺失、无 source 或
@@ -573,6 +700,18 @@ fn set_frontend_section(document: &mut toml_edit::DocumentMut, section: &Fronten
                 RepositorySourceKind::Http => "http",
             });
             item["location"] = toml_edit::value(source.location.clone());
+            if let Some(tag) = source.tag.as_deref() {
+                item["tag"] = toml_edit::value(tag);
+            }
+            if source.prerelease {
+                item["prerelease"] = toml_edit::value(true);
+            }
+            if let Some(asset) = source.asset.as_deref() {
+                item["asset"] = toml_edit::value(asset);
+            }
+            if let Some(pin) = source.pin_sha256.as_deref() {
+                item["pin_sha256"] = toml_edit::value(pin);
+            }
             array.push(item);
         }
         table["sources"] = toml_edit::Item::ArrayOfTables(array);
@@ -737,6 +876,10 @@ mod tests {
                                     name: None,
                                     kind: RepositorySourceKind::Github,
                                     location: "example/frontend".into(),
+                                    tag: None,
+                                    prerelease: false,
+                                    asset: None,
+                                    pin_sha256: None,
                                 });
                                 Ok(())
                             })
@@ -780,6 +923,10 @@ mod tests {
                             name: None,
                             kind: RepositorySourceKind::Github,
                             location: "example/frontend".into(),
+                            tag: None,
+                            prerelease: false,
+                            asset: None,
+                            pin_sha256: None,
                         });
                         Ok(())
                     })
@@ -1269,6 +1416,10 @@ key = "value"
                 name: Some("community-ui".into()),
                 kind: RepositorySourceKind::Http,
                 location: "https://frontend.example.com/ui/".into(),
+                tag: None,
+                prerelease: false,
+                asset: None,
+                pin_sha256: None,
             }],
         };
         save_frontend(&section).unwrap();
@@ -1295,6 +1446,10 @@ key = "value"
                 name: None,
                 kind: RepositorySourceKind::Github,
                 location: "someone/dark-ui".into(),
+                tag: None,
+                prerelease: false,
+                asset: None,
+                pin_sha256: None,
             }],
         };
         save_frontend(&section).unwrap();
@@ -1754,5 +1909,96 @@ token = "old-token"
         proxy.no_proxy = vec!["10.0.0.1/33".into()];
         assert!(save_proxy(&proxy).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    }
+
+    #[test]
+    fn frontend_extended_fields_validate_and_round_trip() {
+        let (_guard, dir) = setup("frontend-ext");
+        let pin = "a".repeat(64);
+        save_frontend(&FrontendSection {
+            active: Some("vista".into()),
+            sources: vec![FrontendSource {
+                id: "vista".into(),
+                name: Some("Landscape Vista".into()),
+                kind: RepositorySourceKind::Github,
+                location: "Cloud370/landscape-vista".into(),
+                tag: Some("v0.1.0-alpha.1".into()),
+                prerelease: false,
+                asset: Some("landscape-vista.zip".into()),
+                pin_sha256: Some(pin.clone()),
+            }],
+        })
+        .unwrap();
+        let loaded = load_frontend().unwrap().unwrap();
+        assert_eq!(loaded.active.as_deref(), Some("vista"));
+        assert_eq!(loaded.sources[0].tag.as_deref(), Some("v0.1.0-alpha.1"));
+        assert_eq!(
+            loaded.sources[0].asset.as_deref(),
+            Some("landscape-vista.zip")
+        );
+        assert_eq!(loaded.sources[0].pin_sha256.as_deref(), Some(pin.as_str()));
+
+        // tag 与 prerelease 互斥
+        std::fs::write(
+            dir.join("config.toml"),
+            "schema_version = 1\n[repository]\nkind = \"github\"\nlocation = \"ThisSeanZhang/landscape\"\n[frontend]\nactive = \"vista\"\n[[frontend.sources]]\nid = \"vista\"\nkind = \"github\"\nlocation = \"Cloud370/landscape-vista\"\ntag = \"v0.1.0\"\nprerelease = true\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_frontend(),
+            Err(InstallError::CorruptedState(_))
+        ));
+
+        // 保留字 official 禁止作为 source id
+        std::fs::write(
+            dir.join("config.toml"),
+            "schema_version = 1\n[repository]\nkind = \"github\"\nlocation = \"ThisSeanZhang/landscape\"\n[frontend]\n[[frontend.sources]]\nid = \"official\"\nkind = \"github\"\nlocation = \"Cloud370/landscape-vista\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_frontend(),
+            Err(InstallError::CorruptedState(_))
+        ));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn verification_auto_probe_defaults_true_and_respects_config() {
+        let (_guard, dir) = setup("verification-probe");
+        assert!(resolve_auto_probe_lenient());
+        std::fs::write(
+            dir.join("config.toml"),
+            "schema_version = 1\n[repository]\nkind = \"github\"\nlocation = \"ThisSeanZhang/landscape\"\n[verification]\nauto_probe = false\n",
+        )
+        .unwrap();
+        assert!(!resolve_auto_probe_lenient());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn update_frontend_if_unchanged_detects_concurrent_changes() {
+        let (_guard, dir) = setup("frontend-cas");
+        let fp = frontend_section_fingerprint().unwrap();
+        update_frontend(|section| {
+            section.sources.push(FrontendSource {
+                id: "other".into(),
+                name: None,
+                kind: RepositorySourceKind::Github,
+                location: "someone/other".into(),
+                tag: None,
+                prerelease: false,
+                asset: None,
+                pin_sha256: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let err = update_frontend_if_unchanged(&fp, |section| {
+            section.active = Some("other".into());
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, InstallError::UserRefused(_)));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

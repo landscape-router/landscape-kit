@@ -105,6 +105,7 @@ pub(super) fn submit(
         reinit: Some(args),
         install: None,
         migrate: None,
+        frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
         revision: 1,
@@ -140,13 +141,16 @@ pub(super) fn cleanup_orphan_inputs() -> Result<(), InstallError> {
     let _guard = queue_lock()?;
     for entry in std::fs::read_dir(directory()).map_err(InstallError::Io)? {
         let file = entry.map_err(InstallError::Io)?.path();
-        if file.extension().is_none_or(|ext| ext != "password") {
+        let ext = file.extension().and_then(|ext| ext.to_str());
+        if !matches!(ext, Some("password" | "pkg")) {
             continue;
         }
         let Some(id) = file.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        validate_id(id)?;
+        if validate_id(id).is_err() {
+            continue;
+        }
         match std::fs::metadata(path(id)?) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

@@ -1,7 +1,12 @@
 //! Durable, typed operations executed by the daemon without an lkit child.
+pub(crate) mod frontend;
 mod install;
 mod migrate;
 pub(crate) mod timeline;
+pub(crate) use frontend::{
+    FrontendOperationMode, FrontendOperationRequest, submit_frontend_and_wait,
+    submit_local_frontend_and_wait,
+};
 pub(crate) use install::{InstallRequest, submit_install_and_wait};
 pub(crate) use migrate::{MigrateRequest, SourceIdentity, submit_migrate_and_wait};
 pub(crate) mod reinit;
@@ -57,6 +62,7 @@ pub(crate) enum Kind {
     Reinit,
     Install,
     Migrate,
+    Frontend,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +149,8 @@ pub(crate) struct Record {
     pub install: Option<InstallRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrate: Option<MigrateRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontend: Option<FrontendOperationRequest>,
     #[serde(default)]
     pub resolved_version: Option<String>,
     #[serde(default)]
@@ -222,7 +230,7 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
     let bytes = std::fs::read(path(id)?).map_err(InstallError::Io)?;
     let record: Record = serde_json::from_slice(&bytes)
         .map_err(|e| error(format!("invalid operation record: {e}")))?;
-    if !(1..=9).contains(&record.schema_version) || record.id != id {
+    if !(1..=10).contains(&record.schema_version) || record.id != id {
         return Err(error("operation identity or schema mismatch"));
     }
     if let Some(id) = &record.transaction_id {
@@ -230,6 +238,13 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
     }
     if matches!(record.kind, Kind::Static | Kind::Binary) && record.schema_version != 2 {
         return Err(error("asset repair requires operation schema v2"));
+    }
+    if record.kind == Kind::Frontend {
+        frontend::validate_record(&record)?;
+        return Ok(record);
+    }
+    if record.frontend.is_some() {
+        return Err(error("unexpected frontend payload"));
     }
     if record.kind == Kind::Migrate {
         migrate::validate_record(&record)?;
@@ -450,6 +465,7 @@ fn submit_operation(
         reinit: None,
         install: None,
         migrate: None,
+        frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
         revision: 1,
@@ -470,6 +486,7 @@ pub(crate) fn cancel(id: &str) -> Result<Record, InstallError> {
         Status::Cancelled => return Ok(record),
         Status::Queued => {
             reinit::remove_input(&record)?;
+            frontend::remove_pkg(&record)?;
             record.status = Status::Cancelled;
             record.stage = Stage::Finished;
             record.cancel_cleaned = true;
@@ -578,7 +595,7 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                     })
             }
             Kind::Service => tx.operation == transaction::Operation::RepairService,
-            Kind::Static => {
+            Kind::Static | Kind::Frontend => {
                 tx.operation == transaction::Operation::Repair
                     && tx.schema_version == 7
                     && tx.target_version.is_none()
@@ -875,6 +892,10 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
             executor.block_on(crate::workflows::restore::run_operation(runtime, record))?
         } else if record.kind == Kind::Switch {
             executor.block_on(crate::workflows::switch::run_operation(runtime, record))?
+        } else if record.kind == Kind::Frontend {
+            executor.block_on(crate::workflows::repair::run_frontend_operation(
+                runtime, record,
+            ))?
         } else {
             executor.block_on(crate::workflows::repair::run_assets(runtime, record))?
         };
@@ -915,6 +936,7 @@ fn execute_record(
             record.kind,
             Kind::Static
                 | Kind::Binary
+                | Kind::Frontend
                 | Kind::Switch
                 | Kind::Restore
                 | Kind::Uninstall
@@ -1012,6 +1034,7 @@ fn submit_uninstall(root: String, args: UninstallRequest) -> Result<Record, Inst
         reinit: None,
         install: None,
         migrate: None,
+        frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
         revision: 1,
@@ -1076,6 +1099,7 @@ fn submit_restore(root: String, args: RestoreRequest) -> Result<Record, InstallE
         reinit: None,
         install: None,
         migrate: None,
+        frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
         revision: 1,
@@ -1353,6 +1377,7 @@ fn submit_network(
         reinit: None,
         install: None,
         migrate: None,
+        frontend: None,
         resolved_version: None,
         stage: Stage::Checking,
         revision: 1,

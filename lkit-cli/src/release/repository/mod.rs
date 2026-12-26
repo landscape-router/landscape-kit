@@ -89,6 +89,20 @@ impl Asset {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FrontendQuery<'a> {
+    pub(crate) tag: Option<&'a str>,
+    pub(crate) prerelease: bool,
+    pub(crate) asset: Option<&'a str>,
+    pub(crate) pin_sha256: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedFrontendAsset {
+    pub(crate) asset: Asset,
+    pub(crate) resolved_tag: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ReleaseAssets {
     pub(crate) webserver: Asset,
@@ -151,12 +165,46 @@ impl ReleaseProvider {
         }
     }
 
-    /// 解析前端源 latest/stable 的 `static` 资产（静态-only，不要求 webserver）。
-    pub(crate) async fn latest_static_archive(&self) -> Result<Asset, RepositoryError> {
-        match self {
-            Self::Github(provider) => provider.latest_static_archive().await,
-            Self::Http(provider) => provider.latest_static_archive().await,
+    /// 解析前端源（支持固定 tag、prerelease、显式资产名与 SHA-256 锁定），
+    /// 只解析静态资产，不要求后端二进制。
+    pub(crate) async fn resolve_frontend_archive(
+        &self,
+        query: &FrontendQuery<'_>,
+    ) -> Result<ResolvedFrontendAsset, RepositoryError> {
+        let resolved = match self {
+            Self::Github(provider) => provider.resolve_frontend_archive(query).await?,
+            Self::Http(provider) => {
+                if query.tag.is_some() || query.prerelease || query.asset.is_some() {
+                    return Err(RepositoryError::InvalidRelease(
+                        "HTTP frontend repositories do not support tag, prerelease, or asset selection"
+                            .into(),
+                    ));
+                }
+                let asset = provider.latest_static_archive().await?;
+                ResolvedFrontendAsset {
+                    asset,
+                    resolved_tag: None,
+                }
+            }
+        };
+        if let Some(pin) = query.pin_sha256
+            && resolved.asset.sha256 != pin
+        {
+            return Err(RepositoryError::InvalidRelease(format!(
+                "frontend asset sha256 {} does not match pinned sha256 {pin}",
+                resolved.asset.sha256
+            )));
         }
+        Ok(resolved)
+    }
+
+    /// 解析前端源 latest/stable 的 `static` 资产（静态-only，不要求 webserver）。
+    #[cfg(test)]
+    pub(crate) async fn latest_static_archive(&self) -> Result<Asset, RepositoryError> {
+        Ok(self
+            .resolve_frontend_archive(&FrontendQuery::default())
+            .await?
+            .asset)
     }
 
     pub(crate) fn kind(&self) -> ProviderKind {

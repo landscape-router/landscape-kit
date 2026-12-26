@@ -1,16 +1,23 @@
 use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use lkit_repository::zip_path_parts;
+use lkit_repository::{strict_zip_path_parts, zip_path_parts};
 use semver::Version;
 use uuid::Uuid;
 
 use super::RepositoryError;
 
 pub(crate) const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_ZIP_ENTRIES: usize = 50_000;
+pub(crate) const MAX_ZIP_DEPTH: usize = 64;
+
+/// 典型前端源码仓库根特征条目：`frontend apply <DIR>` 与 `package create --static <DIR>`
+/// 拒绝直接把源码仓库根目录打包进公开 `web_root`。
+const FORBIDDEN_FRONTEND_SOURCE_MARKERS: &[&str] =
+    &[".git", ".env", ".env.local", "node_modules", "package.json"];
 
 struct FileCleanup {
     path: Option<PathBuf>,
@@ -129,9 +136,187 @@ pub(crate) fn decompress_zstd(
     Ok(written)
 }
 
-/// 解包 `static.zip`：所有条目必须位于 `static/` 前缀下，只允许目录和普通文件，
-/// 拒绝绝对路径、`..` 穿越、设备文件和符号链接。去掉前缀后解压到 `target_dir`。
-/// 解压总字节数不得超过压缩资产声明大小的 20 倍和 1 GiB 中较小者。
+/// 扫描原始 ZIP 中央目录（支持标准 EOCD 与 ZIP64 EOCD），在 `zip` 库的
+/// `IndexMap` 合并精确同名条目之前拒绝重复文件名与超限条目数。
+pub(crate) fn reject_duplicate_zip_central_directory_entries(
+    archive: &Path,
+    expected_len: usize,
+    version: &Version,
+) -> Result<(), RepositoryError> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
+    const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
+    const CD_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+    const MAX_EOCD_SEARCH: u64 = 65_535 + 22;
+
+    let mut file = std::fs::File::open(archive).map_err(RepositoryError::Io)?;
+    let file_len = file.metadata().map_err(RepositoryError::Io)?.len();
+    if file_len < 22 {
+        return Err(RepositoryError::Extract {
+            version: version.clone(),
+            reason: "archive is too small to contain a ZIP central directory".into(),
+        });
+    }
+    let tail_len = std::cmp::min(file_len, MAX_EOCD_SEARCH) as usize;
+    let tail_start = file_len - tail_len as u64;
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(RepositoryError::Io)?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail).map_err(RepositoryError::Io)?;
+
+    // 从末尾向前寻找合法的 EOCD（comment_len 与文件尾精确对齐）。
+    let mut eocd_rel = None;
+    for pos in (0..=tail_len - 22).rev() {
+        if tail[pos..pos + 4] == EOCD_SIG {
+            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+            if pos + 22 + comment_len == tail_len {
+                eocd_rel = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd_rel = eocd_rel.ok_or_else(|| RepositoryError::Extract {
+        version: version.clone(),
+        reason: "unable to locate ZIP end-of-central-directory record".into(),
+    })?;
+    let eocd = &tail[eocd_rel..eocd_rel + 22];
+    let mut total_entries = u16::from_le_bytes([eocd[10], eocd[11]]) as u64;
+    let mut cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
+    let mut cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
+
+    if total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+        let eocd_abs = tail_start + eocd_rel as u64;
+        if eocd_abs < 20 {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: "missing ZIP64 end-of-central-directory locator".into(),
+            });
+        }
+        let mut locator = [0u8; 20];
+        file.seek(SeekFrom::Start(eocd_abs - 20))
+            .map_err(RepositoryError::Io)?;
+        file.read_exact(&mut locator).map_err(RepositoryError::Io)?;
+        if locator[0..4] != ZIP64_LOCATOR_SIG {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: "invalid ZIP64 locator signature".into(),
+            });
+        }
+        let z64_offset = u64::from_le_bytes(locator[8..16].try_into().unwrap());
+        let mut z64 = [0u8; 56];
+        file.seek(SeekFrom::Start(z64_offset))
+            .map_err(RepositoryError::Io)?;
+        file.read_exact(&mut z64).map_err(RepositoryError::Io)?;
+        if z64[0..4] != ZIP64_EOCD_SIG {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: "invalid ZIP64 end-of-central-directory signature".into(),
+            });
+        }
+        total_entries = u64::from_le_bytes(z64[32..40].try_into().unwrap());
+        cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap());
+        cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap());
+    }
+
+    if total_entries > MAX_ZIP_ENTRIES as u64 {
+        return Err(RepositoryError::Extract {
+            version: version.clone(),
+            reason: format!(
+                "archive contains {total_entries} entries, exceeding the {MAX_ZIP_ENTRIES} limit"
+            ),
+        });
+    }
+    if total_entries as usize != expected_len {
+        return Err(RepositoryError::Extract {
+            version: version.clone(),
+            reason: format!(
+                "archive central directory declares {total_entries} entries but reader exposed {expected_len} (possible duplicate filenames)"
+            ),
+        });
+    }
+    if cd_offset
+        .checked_add(cd_size)
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(RepositoryError::Extract {
+            version: version.clone(),
+            reason: "ZIP central directory bounds exceed archive size".into(),
+        });
+    }
+
+    file.seek(SeekFrom::Start(cd_offset))
+        .map_err(RepositoryError::Io)?;
+    let mut remaining = cd_size;
+    let mut seen = HashSet::with_capacity(total_entries as usize);
+    let mut count: u64 = 0;
+    while remaining > 0 {
+        if remaining < 46 {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: "truncated ZIP central directory header".into(),
+            });
+        }
+        let mut header = [0u8; 46];
+        file.read_exact(&mut header).map_err(RepositoryError::Io)?;
+        if header[0..4] != CD_HEADER_SIG {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: "invalid ZIP central directory entry signature".into(),
+            });
+        }
+        let name_len = u16::from_le_bytes([header[28], header[29]]) as u64;
+        let extra_len = u16::from_le_bytes([header[30], header[31]]) as u64;
+        let comment_len = u16::from_le_bytes([header[32], header[33]]) as u64;
+        let record_len = 46u64
+            .saturating_add(name_len)
+            .saturating_add(extra_len)
+            .saturating_add(comment_len);
+        if record_len > remaining {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: "ZIP central directory entry exceeds central directory size".into(),
+            });
+        }
+        let mut raw_name = vec![0u8; name_len as usize];
+        file.read_exact(&mut raw_name)
+            .map_err(RepositoryError::Io)?;
+        if !seen.insert(raw_name.clone()) {
+            let display = String::from_utf8_lossy(&raw_name);
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: format!(
+                    "archive contains duplicate raw central directory entry {display:?}"
+                ),
+            });
+        }
+        let skip = extra_len + comment_len;
+        if skip > 0 {
+            file.seek(SeekFrom::Current(skip as i64))
+                .map_err(RepositoryError::Io)?;
+        }
+        remaining -= record_len;
+        count += 1;
+        if count > MAX_ZIP_ENTRIES as u64 {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: format!("archive exceeds the {MAX_ZIP_ENTRIES} entry limit"),
+            });
+        }
+    }
+    if count != total_entries {
+        return Err(RepositoryError::Extract {
+            version: version.clone(),
+            reason: format!(
+                "ZIP central directory entry count mismatch: expected {total_entries}, found {count}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 解包官方 `static.zip`：所有条目必须位于 `static/` 前缀下，只允许目录和普通文件，
+/// 拒绝原始重复条目、绝对路径、`..` 穿越、设备文件和符号链接。去掉前缀后解压到
+/// `target_dir`。解压总字节数不得超过压缩资产声明大小的 20 倍和 1 GiB 中较小者。
 pub(crate) fn extract_static_archive(
     version: &Version,
     archive: &Path,
@@ -144,6 +329,7 @@ pub(crate) fn extract_static_archive(
         version: version.clone(),
         reason: error.to_string(),
     })?;
+    reject_duplicate_zip_central_directory_entries(archive, zip.len(), version)?;
     std::fs::create_dir(target_dir).map_err(|error| RepositoryError::Extract {
         version: version.clone(),
         reason: format!(
@@ -154,6 +340,296 @@ pub(crate) fn extract_static_archive(
     let mut cleanup = DirCleanup::new(target_dir.to_path_buf());
     extract_static_entries(version, &mut zip, limit, target_dir)?;
     cleanup.disarm();
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrontendZipLayout {
+    NestedStatic,
+    FlatRoot,
+}
+
+/// 解包第三方前端 zip（兼容标准 `static/index.html` 嵌套布局与扁平根目录
+/// `index.html` 布局）：先扫描全部原始中央目录并完成全部路径与类型校验，
+/// 再按确定性布局解压到 `target_dir`。
+pub(crate) fn extract_frontend_archive(
+    version: &Version,
+    archive: &Path,
+    declared_size: u64,
+    target_dir: &Path,
+) -> Result<(), RepositoryError> {
+    let limit = std::cmp::min(declared_size.saturating_mul(20), MAX_DECOMPRESSED_BYTES);
+    let file = std::fs::File::open(archive).map_err(RepositoryError::Io)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|error| RepositoryError::Extract {
+        version: version.clone(),
+        reason: error.to_string(),
+    })?;
+    reject_duplicate_zip_central_directory_entries(archive, zip.len(), version)?;
+
+    // 预扫描全部条目，先确定布局并拒绝所有非法类型与路径。
+    let layout = classify_frontend_zip_layout(version, &mut zip)?;
+
+    std::fs::create_dir(target_dir).map_err(|error| RepositoryError::Extract {
+        version: version.clone(),
+        reason: format!(
+            "target directory must not exist and must be creatable exclusively: {error}"
+        ),
+    })?;
+
+    let mut cleanup = DirCleanup::new(target_dir.to_path_buf());
+    extract_frontend_entries(version, &mut zip, layout, limit, target_dir)?;
+    cleanup.disarm();
+    Ok(())
+}
+
+fn classify_frontend_zip_layout(
+    version: &Version,
+    zip: &mut zip::ZipArchive<std::fs::File>,
+) -> Result<FrontendZipLayout, RepositoryError> {
+    let mut all_under_static = true;
+    let mut has_root_index = false;
+    let mut has_static_index = false;
+    let mut saw_any_non_empty = false;
+
+    for index in 0..zip.len() {
+        let entry = zip
+            .by_index_raw(index)
+            .map_err(|error| RepositoryError::Extract {
+                version: version.clone(),
+                reason: error.to_string(),
+            })?;
+        check_zip_entry_mode(version, entry.name(), entry.is_symlink(), entry.unix_mode())?;
+        let name = entry.name();
+        let parts = strict_zip_path_parts(name).map_err(|reason| RepositoryError::Extract {
+            version: version.clone(),
+            reason: format!("entry {name} has an unsafe path: {reason}"),
+        })?;
+        if parts.len() > MAX_ZIP_DEPTH {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: format!("entry {name} exceeds the {MAX_ZIP_DEPTH} path depth limit"),
+            });
+        }
+        if parts.is_empty() {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: format!("entry {name} has no valid relative path"),
+            });
+        }
+        saw_any_non_empty = true;
+        if parts[0] != "static" {
+            all_under_static = false;
+        }
+        if !entry.is_dir() {
+            if parts == ["index.html"] {
+                has_root_index = true;
+            } else if parts == ["static", "index.html"] {
+                has_static_index = true;
+            }
+        }
+    }
+
+    if !saw_any_non_empty {
+        return Err(RepositoryError::Extract {
+            version: version.clone(),
+            reason: "frontend archive is empty".into(),
+        });
+    }
+    if has_root_index && has_static_index {
+        return Err(RepositoryError::Extract {
+            version: version.clone(),
+            reason: "frontend archive contains both index.html and static/index.html".into(),
+        });
+    }
+    if all_under_static && has_static_index {
+        return Ok(FrontendZipLayout::NestedStatic);
+    }
+    if has_root_index {
+        return Ok(FrontendZipLayout::FlatRoot);
+    }
+    Err(RepositoryError::Extract {
+        version: version.clone(),
+        reason: "frontend archive must contain either static/index.html (all entries under static/) or a root index.html".into(),
+    })
+}
+
+fn check_zip_entry_mode(
+    version: &Version,
+    name: &str,
+    is_symlink: bool,
+    unix_mode: Option<u32>,
+) -> Result<(), RepositoryError> {
+    if is_symlink {
+        return Err(RepositoryError::Extract {
+            version: version.clone(),
+            reason: format!("entry {name} is a symbolic link"),
+        });
+    }
+    if let Some(mode) = unix_mode {
+        const S_IFMT: u32 = 0o170000;
+        if matches!(mode & S_IFMT, 0o020000 | 0o060000 | 0o010000 | 0o140000) {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: format!("entry {name} is a device file or special file"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn extract_frontend_entries(
+    version: &Version,
+    zip: &mut zip::ZipArchive<std::fs::File>,
+    layout: FrontendZipLayout,
+    limit: u64,
+    target_dir: &Path,
+) -> Result<(), RepositoryError> {
+    let mut total_written: u64 = 0;
+    let mut output_paths = HashSet::new();
+    let mut file_paths = HashSet::new();
+    let mut dir_paths = HashSet::new();
+    for index in 0..zip.len() {
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|error| RepositoryError::Extract {
+                version: version.clone(),
+                reason: error.to_string(),
+            })?;
+        check_zip_entry_mode(version, entry.name(), entry.is_symlink(), entry.unix_mode())?;
+        let name = entry.name().to_string();
+        let all_parts =
+            strict_zip_path_parts(&name).map_err(|reason| RepositoryError::Extract {
+                version: version.clone(),
+                reason: format!("entry {name} has an unsafe path: {reason}"),
+            })?;
+        let parts: Vec<&str> = match layout {
+            FrontendZipLayout::NestedStatic => {
+                if all_parts.len() == 1 && all_parts[0] == "static" && entry.is_dir() {
+                    continue;
+                }
+                all_parts[1..].to_vec()
+            }
+            FrontendZipLayout::FlatRoot => all_parts,
+        };
+        if parts.is_empty() {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: format!("entry {name} has no valid relative path"),
+            });
+        }
+        let normalized = parts.join("/");
+        if !output_paths.insert(normalized.clone()) {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: format!("entry {name} duplicates existing path {normalized}"),
+            });
+        }
+        let mut ancestors = Vec::with_capacity(parts.len().saturating_sub(1));
+        let mut prefix = String::new();
+        for part in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if file_paths.contains(&prefix) {
+                return Err(RepositoryError::Extract {
+                    version: version.clone(),
+                    reason: format!("entry {name} collides with existing file {prefix}"),
+                });
+            }
+            ancestors.push(prefix.clone());
+        }
+        if entry.is_dir() {
+            if file_paths.contains(&normalized) {
+                return Err(RepositoryError::Extract {
+                    version: version.clone(),
+                    reason: format!("entry {name} collides with existing file {normalized}"),
+                });
+            }
+            dir_paths.extend(ancestors);
+            dir_paths.insert(normalized);
+            let mut path = target_dir.to_path_buf();
+            for part in parts {
+                path.push(part);
+            }
+            std::fs::create_dir_all(path).map_err(RepositoryError::Io)?;
+            continue;
+        }
+        if dir_paths.contains(&normalized) {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: format!("entry {name} collides with existing directory {normalized}"),
+            });
+        }
+        file_paths.insert(normalized);
+        dir_paths.extend(ancestors);
+        if entry.size() > limit.saturating_sub(total_written) {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: format!("entry {name} exceeds the decompression byte limit"),
+            });
+        }
+        let mut path = target_dir.to_path_buf();
+        for part in parts {
+            path.push(part);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(RepositoryError::Io)?;
+        }
+        let mut output = std::fs::File::create(&path).map_err(RepositoryError::Io)?;
+        let mut buffer = [0u8; 128 * 1024];
+        loop {
+            let read = entry
+                .read(&mut buffer)
+                .map_err(|error| RepositoryError::Extract {
+                    version: version.clone(),
+                    reason: error.to_string(),
+                })?;
+            if read == 0 {
+                break;
+            }
+            total_written = total_written.saturating_add(read as u64);
+            if total_written > limit {
+                return Err(RepositoryError::Extract {
+                    version: version.clone(),
+                    reason: "total decompressed bytes exceed the limit".into(),
+                });
+            }
+            output
+                .write_all(&buffer[..read])
+                .map_err(RepositoryError::Io)?;
+        }
+    }
+    if !std::fs::symlink_metadata(target_dir.join("index.html"))
+        .is_ok_and(|metadata| metadata.file_type().is_file())
+    {
+        return Err(RepositoryError::Extract {
+            version: version.clone(),
+            reason: "decompressed frontend archive is missing index.html".into(),
+        });
+    }
+    Ok(())
+}
+
+/// 校验本地前端构建目录，防止误把源码仓库根目录（含 `.git`、`.env`、`node_modules`、
+/// `package.json`）打包进公开 `web_root`。
+pub(crate) fn reject_frontend_source_repo_markers(dir: &Path) -> Result<(), RepositoryError> {
+    let entries = std::fs::read_dir(dir).map_err(RepositoryError::Io)?;
+    for entry in entries {
+        let entry = entry.map_err(RepositoryError::Io)?;
+        let name = entry.file_name();
+        if let Some(name) = name.to_str()
+            && FORBIDDEN_FRONTEND_SOURCE_MARKERS.contains(&name)
+        {
+            return Err(RepositoryError::Extract {
+                version: Version::new(0, 0, 0),
+                reason: format!(
+                    "directory {} contains source repository marker {name:?}; pass the built static output directory (for example `dist/` or `dist/web/`) instead",
+                    dir.display()
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1032,5 +1508,142 @@ mod tests {
         out.extend_from_slice(&central_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn rejects_raw_duplicate_central_directory_entries() {
+        let temp = unique_temp_dir("dup-cd");
+        let archive = temp.join("dup.zip");
+        let regular_mode = 0o100644u32 << 16;
+        let bytes = build_raw_zip(&[
+            ("static/index.html", b"first", regular_mode),
+            ("static/index.html", b"second", regular_mode),
+        ]);
+        std::fs::write(&archive, &bytes).unwrap();
+        let target = temp.join("out");
+
+        let err = extract_static_archive(
+            &Version::new(1, 0, 0),
+            &archive,
+            bytes.len() as u64,
+            &target,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate") || err.to_string().contains("central directory"),
+            "unexpected error: {err}"
+        );
+        assert!(!target.exists());
+
+        let err = extract_frontend_archive(
+            &Version::new(1, 0, 0),
+            &archive,
+            bytes.len() as u64,
+            &target,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate") || err.to_string().contains("central directory"),
+            "unexpected error: {err}"
+        );
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn extracts_both_nested_and_flat_frontend_zip_layouts() {
+        let temp = unique_temp_dir("frontend-layouts");
+        let regular_mode = 0o100644u32 << 16;
+
+        // 嵌套 static/ 布局
+        let nested_zip = temp.join("nested.zip");
+        let nested_bytes = build_raw_zip(&[
+            ("static/index.html", b"<h1>nested</h1>", regular_mode),
+            ("static/assets/app.js", b"console.log(1)", regular_mode),
+        ]);
+        std::fs::write(&nested_zip, &nested_bytes).unwrap();
+        let nested_out = temp.join("nested-out");
+        extract_frontend_archive(
+            &Version::new(1, 0, 0),
+            &nested_zip,
+            nested_bytes.len() as u64,
+            &nested_out,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(nested_out.join("index.html")).unwrap(),
+            b"<h1>nested</h1>"
+        );
+        assert_eq!(
+            std::fs::read(nested_out.join("assets/app.js")).unwrap(),
+            b"console.log(1)"
+        );
+
+        // 扁平根目录布局，且允许普通 static/assets/ 子目录
+        let flat_zip = temp.join("flat.zip");
+        let flat_bytes = build_raw_zip(&[
+            ("index.html", b"<h1>flat</h1>", regular_mode),
+            ("static/assets/logo.svg", b"<svg/>", regular_mode),
+        ]);
+        std::fs::write(&flat_zip, &flat_bytes).unwrap();
+        let flat_out = temp.join("flat-out");
+        extract_frontend_archive(
+            &Version::new(1, 0, 0),
+            &flat_zip,
+            flat_bytes.len() as u64,
+            &flat_out,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(flat_out.join("index.html")).unwrap(),
+            b"<h1>flat</h1>"
+        );
+        assert_eq!(
+            std::fs::read(flat_out.join("static/assets/logo.svg")).unwrap(),
+            b"<svg/>"
+        );
+
+        // 双入口（同时含 index.html 与 static/index.html）拒绝
+        let dual_zip = temp.join("dual.zip");
+        let dual_bytes = build_raw_zip(&[
+            ("index.html", b"a", regular_mode),
+            ("static/index.html", b"b", regular_mode),
+        ]);
+        std::fs::write(&dual_zip, &dual_bytes).unwrap();
+        assert!(
+            extract_frontend_archive(
+                &Version::new(1, 0, 0),
+                &dual_zip,
+                dual_bytes.len() as u64,
+                &temp.join("dual-out"),
+            )
+            .is_err()
+        );
+
+        // 仅 dist/index.html 拒绝
+        let dist_zip = temp.join("dist.zip");
+        let dist_bytes = build_raw_zip(&[("dist/index.html", b"a", regular_mode)]);
+        std::fs::write(&dist_zip, &dist_bytes).unwrap();
+        assert!(
+            extract_frontend_archive(
+                &Version::new(1, 0, 0),
+                &dist_zip,
+                dist_bytes.len() as u64,
+                &temp.join("dist-out"),
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn rejects_frontend_source_repo_markers() {
+        let temp = unique_temp_dir("repo-markers");
+        std::fs::write(temp.join("index.html"), b"ok").unwrap();
+        assert!(reject_frontend_source_repo_markers(&temp).is_ok());
+        std::fs::write(temp.join("package.json"), b"{}").unwrap();
+        assert!(reject_frontend_source_repo_markers(&temp).is_err());
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

@@ -3,18 +3,24 @@
 //! `static.zip` 官方基线文件保持不变;结构安全校验与来源无关、永远强制。
 //! 源不可达或元数据非法时阻断整个命令(调用方提示逃生路径)。
 
+use std::ffi::CString;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use chrono::Utc;
 use semver::Version;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::deployment::config::{self, FrontendSource};
+use crate::deployment::config::{self, FrontendSource, RepositorySourceKind};
 use crate::deployment::plan::InstallError;
+use crate::deployment::state::{FrontendOrigin, FrontendState};
 use crate::release::artifacts::STATIC_DIR;
-use crate::release::repository::download::{DownloadClient, extract_static_archive};
-use crate::release::repository::{Asset, ProviderKind, provider_for};
+use crate::release::repository::download::{
+    DownloadClient, extract_frontend_archive, extract_static_archive,
+};
+use crate::release::repository::{Asset, FrontendQuery, ProviderKind, provider_for};
 
 struct DirCleanup(PathBuf);
 
@@ -35,15 +41,15 @@ fn parent_dir(path: &Path) -> io::Result<&Path> {
     }
 }
 
-/// 若配置了激活的自定义前端源,解析其 latest/stable 资产并应用到 `target`:
-/// 下载校验解压后原子替换 `target/static`。`target` 是事务临时目录
-/// (`.install-<version>-*.tmp`)或已存在的版本目录,均以 `static` 子目录为操作面。
-/// 未配置前端源时不做任何事。
+/// 若配置了激活的自定义前端源，解析其资产并应用到 `target`：
+/// 下载校验解压后原子替换 `target/static`（`static/` 100% 归前端所有）。
+/// 返回 `Ok(Some(FrontendState))` 表示已应用自定义前端；`Ok(None)` 表示未配置
+/// 自定义前端源（官方前端）。
 pub(crate) async fn apply_frontend(
     backend_version: &Version,
     target: &Path,
-) -> Result<(), InstallError> {
-    // 工作目录放在 target 同级(与 `.install-<version>-*.tmp` 同区),不依赖地盘。
+) -> Result<Option<FrontendState>, InstallError> {
+    // 工作目录放在 target 同级（与 `.install-<version>-*.tmp` 同区），不依赖地盘。
     let parent = parent_dir(target).map_err(InstallError::Io)?;
     let work = parent.join(format!(
         ".frontend-{backend_version}-{}-{}.tmp",
@@ -52,36 +58,63 @@ pub(crate) async fn apply_frontend(
     ));
     std::fs::create_dir(&work).map_err(InstallError::Io)?;
     let _cleanup = DirCleanup(work.clone());
-    if !fetch_active_frontend(backend_version, &work).await? {
-        return Ok(());
-    }
+    let Some(frontend_state) = fetch_active_frontend(backend_version, &work).await? else {
+        return Ok(None);
+    };
+    replace_static_dir(target, &work.join(STATIC_DIR))?;
+    Ok(Some(frontend_state))
+}
+
+/// 当未配置自定义前端且复用了既有版本目录时，从已校验的官方 `target/static.zip`
+/// 重建 `target/static/`，防止切回 `official` 后缓存复用复活旧第三方前端页面。
+pub(crate) fn ensure_official_static_dir(
+    backend_version: &Version,
+    target: &Path,
+) -> Result<(), InstallError> {
+    let static_zip = target.join("static.zip");
+    let size = std::fs::metadata(&static_zip)
+        .map_err(InstallError::Io)?
+        .len();
+    let parent = parent_dir(target).map_err(InstallError::Io)?;
+    let work = parent.join(format!(
+        ".frontend-official-{backend_version}-{}-{}.tmp",
+        std::process::id(),
+        Uuid::now_v7()
+    ));
+    std::fs::create_dir(&work).map_err(InstallError::Io)?;
+    let _cleanup = DirCleanup(work.clone());
+    extract_static_archive(backend_version, &static_zip, size, &work.join(STATIC_DIR))?;
     replace_static_dir(target, &work.join(STATIC_DIR))
 }
 
 /// 解析激活的自定义前端源并下载校验解压到 `target_dir/static`。
-/// 返回 `Ok(false)` 表示未配置自定义前端源（官方前端）；`Ok(true)` 表示已应用。
-/// 源不可达或元数据非法时返回 `FrontendSource` 错误并附逃生路径提示。
+/// 返回 `Ok(None)` 表示未配置自定义前端源（官方前端）；`Ok(Some(state))` 表示已应用。
 pub(crate) async fn fetch_active_frontend(
     backend_version: &Version,
     target_dir: &Path,
-) -> Result<bool, InstallError> {
+) -> Result<Option<FrontendState>, InstallError> {
     let Some(source) = config::resolve_active_frontend()? else {
-        return Ok(false);
+        return Ok(None);
     };
-    fetch_from_source(&source, backend_version, target_dir).await?;
-    Ok(true)
+    let state = fetch_from_source(&source, backend_version, target_dir).await?;
+    Ok(Some(state))
 }
 
-/// 按已解析的前端源下载校验解压到 `target_dir/static`。repair 等宽容路径在
-/// 外部解析 source（配置损坏时按官方处理）后直接调用,不重复读取配置。
+/// 按已解析的前端源下载校验解压到 `target_dir/static`，并返回实际落盘前端身份。
 pub(crate) async fn fetch_from_source(
     source: &FrontendSource,
     backend_version: &Version,
     target_dir: &Path,
-) -> Result<(), InstallError> {
+) -> Result<FrontendState, InstallError> {
     let provider = provider_for(source.provider_kind(), &source.location)?;
-    let asset = provider
-        .latest_static_archive()
+    let query = FrontendQuery {
+        tag: source.tag.as_deref(),
+        prerelease: source.prerelease,
+        asset: source.asset.as_deref(),
+        pin_sha256: source.pin_sha256.as_deref(),
+    };
+    let resolved = provider
+        .resolve_frontend_archive(&query)
         .await
         .map_err(|error| {
             InstallError::FrontendSource(format!(
@@ -89,13 +122,30 @@ pub(crate) async fn fetch_from_source(
                 source.display_name()
             ))
         })?;
-    fetch_frontend_static(backend_version, &asset, target_dir).await?;
-    warn_api_min_version(source, &target_dir.join(STATIC_DIR), backend_version);
-    Ok(())
+    fetch_frontend_static(backend_version, &resolved.asset, target_dir).await?;
+    let static_dir = target_dir.join(STATIC_DIR);
+    let metadata = read_frontend_metadata(&static_dir);
+    warn_api_compatibility(source, &static_dir, backend_version);
+    let tree_sha256 = crate::workflows::repair_snapshot::tree_digest(&static_dir).ok();
+    let origin = match source.kind {
+        RepositorySourceKind::Github => FrontendOrigin::Github,
+        RepositorySourceKind::Http => FrontendOrigin::Http,
+    };
+    Ok(FrontendState {
+        origin,
+        source_id: Some(source.id.clone()),
+        location: Some(source.location.clone()),
+        resolved_tag: resolved.resolved_tag,
+        asset_sha256: Some(resolved.asset.sha256),
+        tree_sha256,
+        name: metadata.name.or_else(|| source.name.clone()),
+        version: metadata.version,
+        applied_at: Some(Utc::now()),
+    })
 }
 
-/// 下载并校验前端 `static.zip`,解压到 `target_dir/static`。与官方静态资产
-/// 使用同一套校验:声明大小与 SHA-256 流式校验 + 结构安全解压。
+/// 下载并校验第三方前端压缩包，解压到 `target_dir/static`（兼容嵌套 `static/` 与
+/// 扁平根目录 `index.html` 两种布局，并强制原始中央目录防重复检查）。
 async fn fetch_frontend_static(
     version: &Version,
     asset: &Asset,
@@ -117,7 +167,7 @@ async fn fetch_frontend_static(
     crate::workflows::operation_control::step(
         crate::daemon_operations::timeline::Step::UnpackingStatic,
     );
-    extract_static_archive(
+    extract_frontend_archive(
         version,
         &static_zip,
         asset.size,
@@ -126,8 +176,9 @@ async fn fetch_frontend_static(
     Ok(())
 }
 
-/// 原子替换 `target/static`:旧目录改名让位,新目录 rename 到位,失败时恢复旧目录。
-fn replace_static_dir(target: &Path, new_static: &Path) -> Result<(), InstallError> {
+/// 原子替换 `target/static`：同文件系统优先使用 Linux `renameat2(RENAME_EXCHANGE)`
+/// 实现无缺失窗口交换，内核或文件系统不支持时回退至改名让位并在失败时恢复旧目录。
+pub(crate) fn replace_static_dir(target: &Path, new_static: &Path) -> Result<(), InstallError> {
     let live = target.join(STATIC_DIR);
     match std::fs::symlink_metadata(&live) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -136,6 +187,10 @@ fn replace_static_dir(target: &Path, new_static: &Path) -> Result<(), InstallErr
         }
         Err(error) => Err(InstallError::Io(error)),
         Ok(metadata) if metadata.file_type().is_dir() => {
+            if try_rename_exchange(new_static, &live)? {
+                let _ = std::fs::remove_dir_all(new_static);
+                return Ok(());
+            }
             let backup = target.join(format!(
                 ".frontend-old-static-{}-{}",
                 std::process::id(),
@@ -159,37 +214,88 @@ fn replace_static_dir(target: &Path, new_static: &Path) -> Result<(), InstallErr
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct FrontendMetadata {
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
-    api_min_version: Option<String>,
+fn try_rename_exchange(a: &Path, b: &Path) -> Result<bool, InstallError> {
+    let a_cstr = CString::new(a.as_os_str().as_bytes()).map_err(|_| {
+        InstallError::Io(io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))
+    })?;
+    let b_cstr = CString::new(b.as_os_str().as_bytes()).map_err(|_| {
+        InstallError::Io(io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))
+    })?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            a_cstr.as_ptr(),
+            libc::AT_FDCWD,
+            b_cstr.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EXDEV) => Ok(false),
+        _ => Err(InstallError::Io(error)),
+    }
 }
 
-/// 读取解压后的 `static/frontend.json`（存在时）,对 `api_min_version` 高于当前
-/// 后端版本的情况输出警告。元数据在 zip 内、随包 SHA-256 校验,声明是绑定的。
-fn warn_api_min_version(source: &FrontendSource, static_dir: &Path, backend: &Version) {
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct FrontendMetadata {
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    #[serde(default)]
+    pub(crate) version: Option<String>,
+    #[serde(default)]
+    pub(crate) api_min_version: Option<String>,
+    #[serde(default)]
+    pub(crate) api_max_version: Option<String>,
+}
+
+pub(crate) fn read_frontend_metadata(static_dir: &Path) -> FrontendMetadata {
     let path = static_dir.join("frontend.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
+        return FrontendMetadata::default();
     };
-    let Ok(metadata) = serde_json::from_str::<FrontendMetadata>(&text) else {
-        return;
-    };
-    let Some(minimum) = metadata.api_min_version.as_deref().and_then(|value| {
-        Version::parse(value)
-            .ok()
-            .filter(|parsed| parsed.to_string() == value)
-    }) else {
-        return;
-    };
-    if minimum > *backend {
-        eprintln!(
-            "frontend: {} {} declares api_min_version {minimum}, which is newer than the installed Landscape {backend}; the frontend may be incompatible",
-            source.display_name(),
-            metadata.version.as_deref().unwrap_or("(no version)")
-        );
+    serde_json::from_str::<FrontendMetadata>(&text).unwrap_or_default()
+}
+
+/// 检查已解压前端的 `frontend.json` 兼容区间（`api_min_version` / `api_max_version`）
+/// 是否覆盖目标后端版本；不兼容时返回可读警告文本。
+pub(crate) fn compatibility_warning(
+    display_name: &str,
+    static_dir: &Path,
+    backend: &Version,
+) -> Option<String> {
+    let metadata = read_frontend_metadata(static_dir);
+    let version_label = metadata.version.as_deref().unwrap_or("(no version)");
+    if let Some(minimum) = metadata
+        .api_min_version
+        .as_deref()
+        .and_then(|value| lkit_repository::parse_deploy_version(value).ok())
+        && minimum > *backend
+    {
+        return Some(format!(
+            "frontend: {display_name} {version_label} declares api_min_version {minimum}, which is newer than Landscape {backend}; the frontend may be incompatible"
+        ));
+    }
+    if let Some(maximum) = metadata
+        .api_max_version
+        .as_deref()
+        .and_then(|value| lkit_repository::parse_deploy_version(value).ok())
+        && *backend > maximum
+    {
+        return Some(format!(
+            "frontend: {display_name} {version_label} declares api_max_version {maximum}, which is older than Landscape {backend}; the frontend may be incompatible"
+        ));
+    }
+    None
+}
+
+fn warn_api_compatibility(source: &FrontendSource, static_dir: &Path, backend: &Version) {
+    if let Some(warning) = compatibility_warning(source.display_name(), static_dir, backend) {
+        eprintln!("{warning}");
     }
 }
 
@@ -360,17 +466,33 @@ mod tests {
             name: None,
             kind: config::RepositorySourceKind::Http,
             location: "https://example.com/ui/".into(),
+            tag: None,
+            prerelease: false,
+            asset: None,
+            pin_sha256: None,
         };
         let backend = Version::new(0, 19, 2);
-        warn_api_min_version(&source, &temp, &backend);
+        warn_api_compatibility(&source, &temp, &backend);
         std::fs::write(temp.join("frontend.json"), b"not json").unwrap();
-        warn_api_min_version(&source, &temp, &backend);
+        warn_api_compatibility(&source, &temp, &backend);
         std::fs::write(
             temp.join("frontend.json"),
             b"{\"api_min_version\":\"0.20.0\"}",
         )
         .unwrap();
-        warn_api_min_version(&source, &temp, &backend);
+        assert!(compatibility_warning("test", &temp, &backend).is_some());
+        std::fs::write(
+            temp.join("frontend.json"),
+            b"{\"api_min_version\":\"0.18.0\",\"api_max_version\":\"0.19.0\"}",
+        )
+        .unwrap();
+        assert!(compatibility_warning("test", &temp, &backend).is_some());
+        std::fs::write(
+            temp.join("frontend.json"),
+            b"{\"api_min_version\":\"0.18.0\",\"api_max_version\":\"0.20.0\"}",
+        )
+        .unwrap();
+        assert!(compatibility_warning("test", &temp, &backend).is_none());
         let _ = std::fs::remove_dir_all(&temp);
     }
 

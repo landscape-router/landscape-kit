@@ -378,6 +378,7 @@ fn backup_delete_confirms_and_removes_the_backup() {
                 size: 1,
             },
         },
+        frontend: None,
         initialization: crate::deployment::state::InitializationState {
             status: crate::deployment::state::InitStatus::Complete,
             lock_present: true,

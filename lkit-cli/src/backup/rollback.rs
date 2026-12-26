@@ -1927,6 +1927,7 @@ fn build_restored_state(
                 size: static_size,
             },
         },
+        frontend: snapshot.frontend.clone(),
         initialization,
         service,
         last_transaction_id: Some(transaction.transaction_id.clone()),
@@ -2432,6 +2433,7 @@ mod tests {
                     size: 1,
                 },
             },
+            frontend: None,
             initialization: state::InitializationState {
                 status: state::InitStatus::Complete,
                 lock_present: true,
@@ -2607,6 +2609,7 @@ mod tests {
                         size: 25,
                     },
                 },
+                frontend: None,
                 initialization: state::InitializationState {
                     status: state::InitStatus::Complete,
                     lock_present: true,

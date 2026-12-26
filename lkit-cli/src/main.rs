@@ -147,7 +147,7 @@ async fn run_command(command: Commands, from_console: bool) -> ExitCode {
         Commands::Uninstall(args) => commands::uninstall::run(&args).await,
         Commands::Self_(args) => commands::lkit_self::run(&args).await,
         Commands::Flare(args) => commands::flare::run(&args).await,
-        Commands::Frontend(args) => commands::frontend::run(&args),
+        Commands::Frontend(args) => commands::frontend::run(&args).await,
         Commands::Operation(args) => commands::operation::run(&args),
         Commands::Daemon(args) => daemon::run(&args).await,
     }
