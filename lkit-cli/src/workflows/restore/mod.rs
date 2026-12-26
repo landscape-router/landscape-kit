@@ -894,8 +894,9 @@ mod tests {
             yes: false,
             console_confirmed: false,
         };
+        let systemd = crate::service::systemd::workflow_fixture::new(&root.join("fake-systemd"));
         assert!(matches!(
-            restore_version(&install_root, &state, &Systemd::host(), &args, &options).await,
+            restore_version(&install_root, &state, &systemd, &args, &options).await,
             Err(InstallError::ParameterUsage(_))
         ));
         assert!(

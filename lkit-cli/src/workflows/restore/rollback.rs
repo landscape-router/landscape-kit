@@ -478,8 +478,7 @@ mod tests {
 
     #[tokio::test]
     async fn rollback_failure_marks_the_transaction_failed() {
-        // 回滚任一步失败(这里让 restore_current 失败)必须把事务标记为 failed,
-        // 不能留在 rolling_back 让下一条命令反复自动回滚。
+        // Legacy restore transactions fail permanently when current cannot be restored.
         let root = temp_root("rollback-failed");
         let territory = root.join("territory");
         std::fs::create_dir_all(&territory).unwrap();
@@ -515,16 +514,22 @@ mod tests {
         std::fs::create_dir_all(tx_dir.join("previous-data")).unwrap();
         std::fs::write(tx_dir.join("previous-data/landscape_db.sqlite"), b"old-db").unwrap();
         mark_phase(&install_root, &transaction, Phase::Activating).unwrap();
-        // current 变成普通目录:restore_current 的 rename 必然失败。
+        // Start with a valid executable. Only the rollback should see a blocked current link.
+        let systemd = installed_systemd(&install_root);
         let current = install_root.canonical.join("current");
         std::fs::remove_file(&current).unwrap();
         std::fs::create_dir_all(current.join("occupied")).unwrap();
 
-        let systemd = installed_systemd(&install_root);
+        let error = rollback_restore(&install_root, &transaction, &systemd, &none_health())
+            .await
+            .unwrap_err();
         assert!(
-            rollback_restore(&install_root, &transaction, &systemd, &none_health(),)
-                .await
-                .is_err()
+            matches!(&error, InstallError::Io(e) if e.kind() == std::io::ErrorKind::IsADirectory),
+            "expected the rename over current to fail, got {error}"
+        );
+        assert_eq!(
+            std::fs::read(tx_dir.join("previous-data/landscape_db.sqlite")).unwrap(),
+            b"old-db"
         );
 
         let phase_file = layout::territory_transactions_dir()

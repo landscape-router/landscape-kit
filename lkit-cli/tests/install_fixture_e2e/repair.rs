@@ -1,6 +1,6 @@
 use super::support::{
-    E2E_LOCK, InstallHarness, RepositoryServer, TestPorts, e2e_enabled, operation_is_terminal,
-    repository_files, sha256, wait_for_checkpoint,
+    E2E_LOCK, InstallHarness, RepositoryServer, TestPorts, e2e_enabled, repository_files, sha256,
+    wait_for_checkpoint,
 };
 use std::{
     os::{
@@ -349,7 +349,11 @@ fn disconnected_asset_downloads_can_be_cancelled_or_recovered_without_replay() {
                         .unwrap(),
                 );
             }
-            wait_until(|| records(&h)[0]["status"] == if crash { "failed" } else { "cancelled" });
+            h.wait_for_status(
+                &operation,
+                if crash { "failed" } else { "cancelled" },
+                Duration::from_secs(40),
+            );
             assert_eq!(std::fs::read(&asset).unwrap(), before);
             let result = records(&h)[0].clone();
             if !crash {
@@ -458,7 +462,7 @@ fn crashed_daemon_rolls_back_binary_replacement_and_preserves_original_state() {
     assert!(interrupted["pending_start_boot_id"].is_string());
     std::fs::remove_file(gate).unwrap();
     let _daemon = h.spawn_daemon(&runtime);
-    wait_until(|| operation_is_terminal(&operation_by_id(&h, id)));
+    h.wait_for_status(&operation, "failed", Duration::from_secs(40));
     let result = operation_by_id(&h, id);
     assert_eq!(result["status"], "failed", "{result}");
     assert_eq!(result["exit_code"], 5);

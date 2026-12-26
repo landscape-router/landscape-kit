@@ -236,18 +236,7 @@ fn native_uninstall_preserves_keep_data_across_crashes_and_retains_its_receipt()
                 .spawn()
                 .unwrap(),
         );
-        let wait = |condition: &mut dyn FnMut() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(50);
-            while !condition() {
-                assert!(std::time::Instant::now() < deadline, "uninstall timed out");
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        };
-        wait(&mut || {
-            h.run_dir()
-                .join(format!("test-repair-{point}.reached"))
-                .exists()
-        });
+        wait_for_checkpoint(&h, point, "uninstall");
         let record = || -> serde_json::Value {
             let files: Vec<_> = std::fs::read_dir(h.run_dir().join("operations"))
                 .unwrap()
@@ -270,7 +259,7 @@ fn native_uninstall_preserves_keep_data_across_crashes_and_retains_its_receipt()
         daemon.crash();
         std::fs::remove_file(gate).unwrap();
         let _daemon = h.spawn_daemon(&runtime);
-        wait(&mut || record()["status"] == "succeeded");
+        h.wait_for_status(&before, "succeeded", std::time::Duration::from_secs(50));
         assert!(!h.state_path().exists());
         assert!(!h.install_root.join("releases").exists());
         assert_eq!(std::fs::read(&marker).unwrap(), b"keep across recovery");

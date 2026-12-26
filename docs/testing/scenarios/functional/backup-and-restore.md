@@ -107,8 +107,8 @@
 
 - 测试层：Rust 事务测试、CI fixture E2E
 - 状态：`部分覆盖`
-- 证据：[事务中断恢复](../../../deployment/transactions-and-recovery.md#中断恢复)、[原生恢复 fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)、[目录移动与重试单元测试](../../../../lkit-cli/src/workflows/restore/confirmation_tests.rs)
-- 说明：fixture 在目标激活后中断 daemon，重启后恢复原 data、current 和 state，事务标记 `rolled_back`；单元验证正常目录移动及移回 data 后中断的重试。原生回滚失败保留 `rolling_back` 和恢复依据，由 daemon 重试；结束 CLI 观察不会触发回滚。
+- 证据：[事务中断恢复](../../../deployment/transactions-and-recovery.md#中断恢复)、[原生恢复 fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)、[目录移动与重试单元测试](../../../../lkit-cli/src/workflows/restore/confirmation_tests.rs)、[旧格式事务回滚单测](../../../../lkit-cli/src/workflows/restore/rollback.rs)
+- 说明：fixture 在目标激活后中断 daemon，重启后恢复原 data、current 和 state，事务标记 `rolled_back`。原生回滚失败保留 `rolling_back` 和恢复依据，由 daemon 重试。结束 CLI 观察不会触发回滚。单测覆盖移回 data 后中断重试，以及旧格式事务在服务启动后遇到 `current` 被目录占用的情况。后者必须在恢复链接时失败，保留原数据并标记 `failed`。
 - 缺口：原生 restore 回滚失败后再次恢复的端到端场景。
 
 ## RST-06
@@ -276,7 +276,7 @@
 - 测试层：CI fixture E2E
 - 状态：`部分覆盖`
 - 证据：[restore fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
-- 说明：激活后重启恢复原 data，检查仅原数据具有的内容重新出现，不能把目标 data 当作回滚完成；等待确认的结果落盘前中断，重启后保留原确认截止时间并补写等待状态；确认已进入 finalizing 或已写 state 后中断，重启继续提交，即使截止时间已经过去也不回滚。保持同一操作和事务 ID，不重复创建保护备份，领取后的取消被拒绝。
+- 说明：在指定检查点强杀 daemon，重启前核对事务阶段。激活时原数据标记应已消失，重启回滚后标记应恢复。等待确认的结果落盘前中断，重启后保留原确认截止时间并补写等待状态。确认已进入 finalizing 或已写 state 后中断，重启继续提交，即使截止时间已经过去也不回滚。按[分阶段等待规则](../../reliability.md#fixture-操作等待)核对同一操作和事务 ID，不重复创建保护备份，领取后的取消被拒绝。
 - 缺口：恢复失败后重试与所有持久化边界的故障注入矩阵。
 
 ## RST-18

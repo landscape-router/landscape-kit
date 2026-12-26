@@ -452,21 +452,7 @@ fn native_reinit_recovers_activation_and_releases_the_queue_for_network_confirma
                 .spawn()
                 .unwrap(),
         );
-        let wait = |condition: &mut dyn FnMut() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(50);
-            while !condition() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "reinit timed out at {point}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        };
-        wait(&mut || {
-            h.run_dir()
-                .join(format!("test-repair-{point}.reached"))
-                .exists()
-        });
+        wait_for_checkpoint(&h, point, "reinit");
         let reinit_record = || -> serde_json::Value {
             std::fs::read_dir(h.run_dir().join("operations"))
                 .unwrap()
@@ -502,14 +488,18 @@ fn native_reinit_recovers_activation_and_releases_the_queue_for_network_confirma
         std::fs::remove_file(gate).unwrap();
         let _daemon = h.spawn_daemon(&runtime);
         if point == "reinit-activated" {
-            wait(&mut || reinit_record()["status"] == "failed");
+            h.wait_for_status(&before, "failed", std::time::Duration::from_secs(50));
             assert_eq!(reinit_record()["exit_code"], 5);
             assert_eq!(
                 std::fs::read(h.install_root.join("data/original-marker")).unwrap(),
                 b"original"
             );
         } else {
-            wait(&mut || reinit_record()["status"] == "awaiting_confirmation");
+            h.wait_for_status(
+                &before,
+                "awaiting_confirmation",
+                std::time::Duration::from_secs(50),
+            );
             assert_eq!(
                 transaction_of_operation(&h.territory, "reinit")["network_takeover"]["confirmation_deadline"],
                 before_tx["network_takeover"]["confirmation_deadline"]
@@ -521,7 +511,7 @@ fn native_reinit_recovers_activation_and_releases_the_queue_for_network_confirma
                     .output()
                     .unwrap(),
             );
-            wait(&mut || reinit_record()["status"] == "succeeded");
+            h.wait_for_status(&before, "succeeded", std::time::Duration::from_secs(50));
             assert_eq!(reinit_record()["exit_code"], 0);
         }
         assert_eq!(reinit_record()["id"], before["id"]);
