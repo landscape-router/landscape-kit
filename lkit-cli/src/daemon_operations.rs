@@ -91,6 +91,8 @@ pub(crate) struct AssetRequest {
     pub state_identity: String,
     pub repository: Option<crate::deployment::plan::RepositoryChoice>,
     pub official: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +393,11 @@ fn validate_request(kind: Kind, assets: Option<&AssetRequest>) -> Result<(), Ins
             }
             semver::Version::parse(&args.version)
                 .map_err(|_| error("invalid requested version"))?;
+            if let Some(digest) = &args.replace_sha256
+                && (kind != Kind::Binary || !lkit_repository::is_valid_sha256(digest))
+            {
+                return Err(error("invalid binary replacement approval"));
+            }
             if kind == Kind::Binary && args.official {
                 return Err(error("binary repair does not accept official"));
             }
@@ -457,6 +464,7 @@ fn validate_switch(args: &SwitchRequest) -> Result<(), InstallError> {
             state_identity: args.state_identity.clone(),
             repository: args.repository.clone(),
             official: false,
+            replace_sha256: None,
         }),
     )
 }
@@ -664,7 +672,7 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
             }
             Kind::Binary => {
                 tx.operation == transaction::Operation::Repair
-                    && tx.schema_version == 7
+                    && matches!(tx.schema_version, 7 | 16)
                     && tx.target_version.as_deref()
                         == record.assets.as_ref().map(|a| a.version.as_str())
             }
@@ -824,7 +832,7 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
         Ok(None) => match result.as_ref() {
             Some(Ok(()))
                 if record.transaction_id.is_none()
-                    && matches!(record.kind, Kind::Service | Kind::Switch) =>
+                    && matches!(record.kind, Kind::Service | Kind::Switch | Kind::Binary) =>
             {
                 Status::Succeeded
             }
@@ -1045,6 +1053,7 @@ pub(crate) async fn submit_and_wait(
     kind: Kind,
     repository: Option<crate::deployment::plan::RepositoryChoice>,
     official: bool,
+    yes: bool,
 ) -> Result<u8, InstallError> {
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("repair requires root"));
@@ -1063,7 +1072,19 @@ pub(crate) async fn submit_and_wait(
         let installed =
             state::load_state(&root)?.ok_or_else(|| error("missing installation state"))?;
         let state_identity = installation_identity(&installed)?;
+        let replace_sha256 = if kind == Kind::Binary {
+            crate::workflows::repair::replacement_approval(
+                &root,
+                &installed,
+                repository.as_ref(),
+                yes,
+            )
+            .await?
+        } else {
+            None
+        };
         Some(AssetRequest {
+            replace_sha256,
             version: installed.active_version,
             state_identity,
             repository,

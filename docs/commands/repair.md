@@ -4,7 +4,7 @@
 
 ```text
 lkit repair static [--repository [<BASE_URL>]] [--official]
-lkit repair binary [--repository [<BASE_URL>]]
+lkit repair binary [--repository [<BASE_URL>]] [--yes]
 lkit repair service
 ```
 
@@ -19,9 +19,10 @@ lkit repair service
   [后端合法性与官方对照](../deployment/backend-legality.md#转正与逃生路径)），按三分支执行：
   1. 落盘字节与受信官方摘要一致且运行进程一致 → 执行带轻量可恢复事务证据的**纯元数据
      转正**（更新 `official_verification` 为 `verified`，不下载、不停服、不创建 `.lkb`）；
-     若磁盘已一致但运行进程仍为旧构建，明确提示并走受控重启/替换；
+     若磁盘已一致但运行进程仍为旧构建，阻止转正并要求先处理进程和磁盘不一致；
   2. 官方主线存在活动版本但落盘不一致（`custom` 或 `drifted`）→ 经显式确认后下载并
-     校验官方后端，创建保护 `.lkb`、替换并执行完整健康检查（失败自动回滚）；
+     校验官方后端，创建保护 `.lkb`、替换并执行完整健康检查（失败自动回滚）。
+     非交互替换须指定 `--yes`，daemon 按确认时的磁盘摘要复核，纯元数据转正无需授权替换；
   3. 官方主线不存在活动版本（如 prerelease 开发版）→ 明确提示无法原地转正，引导使用
      `update --accept-custom-backend`、`restore` 或 `uninstall`。
 - 所有修复都只允许现有安装，并且不会隐式切换版本。landscape 根从
@@ -33,11 +34,16 @@ lkit repair service
 - static/binary repair 始终验证本次实际使用的资产：下载物与本次解析来源的元数据（manifest /
   `SHASUM256sum.txt`）严格一致；官方路径成功后更新 state 中的 static archive 身份
   并刷新版本目录 `static.zip`（恢复备份/手工替换造成的身份漂移）。binary repair
-  对比解压后的后端身份；不一致则拒绝。成功后不写入、不修改 `config.toml`。
+  使用第三方仓库时要求解压后的后端身份与安装锚点一致。成功后不写入、不修改 `config.toml`。
 - 自定义前端源不可达时，本次操作失败并提示使用 `--official`。交互前端可在用户
   确认后提交新的官方修复请求；daemon 不读取终端，也不隐式回退。
 
 自定义前端包的格式、发布协议与校验规则见[前端开发规范](../frontend/developer.md)。
+
+纯元数据转正使用 schema v16 的同版本 `repair` 事务。允许的阶段为
+`preparing`、`committed`、`failed`，禁止资产备份、服务操作与网络接管。中断恢复依据
+`install-state.json` 的事务 ID、版本及现场官方摘要判断是否已发布，未发布时结束为
+`failed`，已发布且一致时补记 `committed`。
 
 ## 执行、查询与取消
 

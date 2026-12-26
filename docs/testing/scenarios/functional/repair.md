@@ -121,7 +121,7 @@
 
 - 测试层：单元、workflow、daemon
 - 状态：`部分覆盖`
-- 证据：[`lkit repair`](../../../commands/repair.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md#转正与逃生路径)、`repair_binary_refuses_prerelease_version_with_guidance`（lkit-cli/src/workflows/repair.rs）
+- 证据：[`lkit repair`](../../../commands/repair.md)、[后端合法性与官方对照](../../../deployment/backend-legality.md#转正与逃生路径)、`repair_binary_refuses_prerelease_version_with_guidance`、`metadata_promotion_commits_and_recovers_on_either_side_of_state_publication`（lkit-cli/src/workflows/repair.rs）、`metadata_promotion_and_already_verified_noop_report_success`（lkit-cli/src/daemon_operations/tests.rs）
 - 说明：落盘字节与受信官方摘要一致且运行进程一致时通过轻量事务证据纯元数据转正（不停服、不下载、不建 `.lkb`）；磁盘一致但运行进程为旧构建时拒绝仅改元数据；主线存在但不一致时确认后走完整替换事务；主线不存在时给出退出指引。
 
 ## REP-11

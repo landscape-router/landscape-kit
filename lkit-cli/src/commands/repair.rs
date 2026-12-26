@@ -23,13 +23,17 @@ pub struct Repair {
     /// Restore the official frontend pages unconditionally, ignoring any configured custom frontend source
     #[arg(long)]
     pub official: bool,
+    /// Authorize replacement of a different backend by the official build
+    #[arg(long)]
+    pub yes: bool,
     #[cfg(feature = "test-support")]
     #[arg(long, value_name = "PATH", hide = true)]
     pub test_runtime: Option<PathBuf>,
 }
 
 pub async fn run(args: &Repair) -> ExitCode {
-    if (args.target == RepairTarget::Service && (args.repository.is_some() || args.official))
+    if (args.yes && args.target != RepairTarget::Binary)
+        || (args.target == RepairTarget::Service && (args.repository.is_some() || args.official))
         || (args.target == RepairTarget::Binary && args.official)
     {
         eprintln!("lkit: invalid options for repair target");
@@ -61,6 +65,7 @@ pub async fn run(args: &Repair) -> ExitCode {
             kind,
             super::manage::repository_override(&args.repository),
             args.official,
+            args.yes,
         )
         .await
         {

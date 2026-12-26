@@ -106,7 +106,7 @@
 
 - 测试层：单元、workflow
 - 状态：`部分覆盖`
-- 证据：[升级门槛与知情确认](../../../deployment/backend-legality.md#升级门槛与知情确认)、`rejects_switch_on_non_official_backend_without_accept_flag_zero_side_effects`
+- 证据：[升级门槛与知情确认](../../../deployment/backend-legality.md#升级门槛与知情确认)、`protection_rejects_mixed_process_disk_identity_and_pid_changes`（lkit-cli/src/deployment/legality.rs）
 - 说明：磁盘文件与运行进程哈希不同时，自动保护备份拒绝静默混装运行进程配置与磁盘未知二进制；结构性损坏、服务归属与初始化锁检查不可被 `--accept-drift` 豁免。
 
 ## CUS-13

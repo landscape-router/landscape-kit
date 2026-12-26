@@ -19,7 +19,7 @@ use super::state::{
 };
 use super::transaction::{Phase, StaticBackupRef, TransactionFile};
 use crate::daemon_operations::Stage;
-use crate::deployment::layout;
+use crate::deployment::{layout, legality};
 
 #[derive(Debug)]
 pub(crate) enum RepairOutcome {
@@ -211,9 +211,130 @@ fn restore_static(live_static: &Path, tx_dir: &Path) -> Result<(), InstallError>
     rollback::copy_tree_into(&tx_dir.join("static-backup"), live_static)
 }
 
-/// 后端 repair:从状态记录的可信仓库重新获取完全相同的资产,
-/// 在停止服务前通过导出 API 创建并完整校验 `.lkb`,替换并验证同版本后端。
-/// 修复前二进制另存到事务诊断目录;systemd 环境启动失败时按配置级流程回滚。
+async fn official_target(
+    provider: &ReleaseProvider,
+    version: &semver::Version,
+    arch: Architecture,
+) -> Result<Release, InstallError> {
+    match provider.release(version, arch).await {
+        Err(super::repository::RepositoryError::VersionUnavailable { .. }) => {
+            Err(InstallError::UserRefused(format!(
+                "no official release exists for {version}. Use lkit update --accept-custom-backend, restore a trusted .lkb backup or reinstall"
+            )))
+        }
+        result => Ok(result?),
+    }
+}
+
+fn release_disk_hash(release: &Release) -> Option<&str> {
+    let binary = &release.assets.webserver;
+    match binary.encoding {
+        super::repository::AssetEncoding::Identity => Some(&binary.sha256),
+        super::repository::AssetEncoding::Zstd => binary.sha256_decompressed.as_deref(),
+    }
+}
+
+/// CLI approval is bound to the current bytes. A queued confirmation cannot be
+/// reused after the executable changes outside lkit.
+pub(crate) async fn replacement_approval(
+    root: &InstallRoot,
+    installed: &InstallState,
+    repository: Option<&crate::deployment::plan::RepositoryChoice>,
+    yes: bool,
+) -> Result<Option<String>, InstallError> {
+    let Ok(version) = lkit_repository::parse_stable_version(&installed.active_version) else {
+        return Ok(None);
+    };
+    let inspection = legality::inspect_backend(root, installed)?;
+    if yes {
+        return Ok(Some(inspection.disk_sha256));
+    }
+    if crate::interaction::interactive::is_non_interactive() || inspection.status.is_official() {
+        return Ok(None);
+    }
+    let source = match repository {
+        Some(choice) => choice.clone(),
+        None => crate::deployment::config::resolve_default_choice()?,
+    }
+    .resolve()?;
+    let provider = super::repository::provider_for(source.kind, &source.location)?;
+    if !legality::is_trusted_official_source(provider.kind(), provider.location()) {
+        return Ok(None);
+    }
+    let release = official_target(&provider, &version, architecture_from_state(installed)).await?;
+    if release_disk_hash(&release) == Some(&inspection.disk_sha256) {
+        return Ok(None);
+    }
+    if !crate::interaction::interactive::confirm(&format!(
+        "Replace the {} backend {} with the official {version} build and restart Landscape?",
+        inspection.status.label(),
+        inspection.disk_sha256
+    ))? {
+        return Err(InstallError::UserRefused(
+            "backend replacement declined".into(),
+        ));
+    }
+    Ok(Some(inspection.disk_sha256))
+}
+
+fn promote_metadata(
+    root: &InstallRoot,
+    state: &InstallState,
+    inspection: &legality::BackendInspection,
+    source: String,
+) -> Result<(), InstallError> {
+    let version = lkit_repository::parse_stable_version(&state.active_version)
+        .map_err(crate::strict_tar::invalid)?;
+    let mut tx = TransactionFile::new_repair_binary(root, &version)?;
+    tx.schema_version = 16;
+    control::associate(&tx)?;
+    super::transaction::begin(root, &tx)?;
+    let mut updated = state.clone();
+    let binary = &mut updated.assets.webserver;
+    if binary.sha256 != inspection.disk_sha256 {
+        binary.build_id = None;
+        binary.commit = None;
+    }
+    binary.sha256 = inspection.disk_sha256.clone();
+    binary.size = inspection.disk_size;
+    binary.official_verification = Some(super::state::OfficialVerification::Verified {
+        official_sha256: inspection.disk_sha256.clone(),
+        source: Some(source),
+    });
+    updated.last_transaction_id = Some(tx.transaction_id.clone());
+    updated.committed_at = Some(Utc::now());
+    super::state::write_state(root, &updated)?;
+    super::transaction::mark_phase(root, &tx, Phase::Committed)
+}
+
+pub(crate) fn recover_promotion(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+) -> Result<(), InstallError> {
+    let installed = super::state::load_state(root)?
+        .ok_or_else(|| InstallError::Preflight("missing promotion state".into()))?;
+    let published = installed.last_transaction_id.as_ref() == Some(&tx.transaction_id);
+    if published
+        && (Some(&installed.active_version) != tx.target_version.as_ref()
+            || !legality::inspect_backend(root, &installed)?
+                .status
+                .is_official())
+    {
+        return Err(InstallError::CorruptedTransaction(
+            "promotion state does not match the active backend".into(),
+        ));
+    }
+    super::transaction::mark_phase(
+        root,
+        tx,
+        if published {
+            Phase::Committed
+        } else {
+            Phase::Failed
+        },
+    )
+}
+
 pub(crate) async fn repair_binary<P: DocsProbe>(
     root: &InstallRoot,
     provider: &ReleaseProvider,
@@ -235,47 +356,35 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
     }
     pipeline::check_initialization(root, state)?;
 
-    // 分支 1：先检查磁盘二进制是否已与受信官方摘要逐字节一致；若一致则执行纯元数据转正
-    // （通过轻量事务记录更新 state，不下载、不停服、不创建 `.lkb`）。
-    let inspection = crate::deployment::legality::inspect_backend(root, state)?;
-    if crate::deployment::legality::is_trusted_official_source(provider.kind(), provider.location())
-        && let Ok(official_release) = provider.release(&active, architecture).await
-    {
-        let official_disk_sha = match official_release.assets.webserver.encoding {
-            super::repository::AssetEncoding::Identity => {
-                Some(official_release.assets.webserver.sha256.as_str())
+    let inspection = legality::inspect_backend(root, state)?;
+    let trusted = legality::is_trusted_official_source(provider.kind(), provider.location());
+    let official_release = if trusted {
+        let release = official_target(provider, &active, architecture).await?;
+        if release_disk_hash(&release) == Some(&inspection.disk_sha256) {
+            legality::verify_running_backend(manager, &inspection.disk_sha256)?;
+            if !inspection.status.is_official() {
+                promote_metadata(
+                    root,
+                    state,
+                    &inspection,
+                    format!("{}:{}", provider.kind().key(), provider.location()),
+                )?;
             }
-            super::repository::AssetEncoding::Zstd => official_release
-                .assets
-                .webserver
-                .sha256_decompressed
-                .as_deref(),
-        };
-        if let Some(official_sha) = official_disk_sha
-            && inspection.disk_sha256 == official_sha
-        {
-            crate::deployment::legality::verify_running_backend(manager, official_sha)?;
-            if inspection.status == crate::deployment::legality::BackendStatus::Official {
-                return Ok(RepairOutcome::Committed);
-            }
-            let mut transaction = TransactionFile::new_repair_binary(root, &active)?;
-            transaction.schema_version = 7;
-            control::associate(&transaction)?;
-            super::transaction::begin(root, &transaction)?;
-            let mut new_state = state.clone();
-            new_state.assets.webserver.sha256 = inspection.disk_sha256.clone();
-            new_state.assets.webserver.size = inspection.disk_size;
-            new_state.assets.webserver.official_verification =
-                Some(crate::deployment::state::OfficialVerification::Verified {
-                    official_sha256: official_sha.to_string(),
-                    source: Some(format!("{}:{}", provider.kind().key(), provider.location())),
-                });
-            new_state.last_transaction_id = Some(transaction.transaction_id.clone());
-            new_state.committed_at = Some(Utc::now());
-            super::state::write_state(root, &new_state)?;
-            super::transaction::mark_phase(root, &transaction, Phase::Committed)?;
             return Ok(RepairOutcome::Committed);
         }
+        if !inspection.status.is_official()
+            && !(options.confirm)("Replace this backend with the official build?")?
+        {
+            return Err(InstallError::UserRefused(
+                "backend replacement requires confirmation, use lkit repair binary --yes".into(),
+            ));
+        }
+        Some(release)
+    } else {
+        None
+    };
+    if control::active() && inspection.status == legality::BackendStatus::Drifted {
+        legality::verify_running_backend(manager, &inspection.disk_sha256)?;
     }
 
     let mut transaction = TransactionFile::new_repair_binary(root, &active)?;
@@ -292,7 +401,10 @@ pub(crate) async fn repair_binary<P: DocsProbe>(
         let new_binary_dir = tx_dir.join("new-binary");
         std::fs::create_dir_all(&new_binary_dir).map_err(InstallError::Io)?;
         let built = control::download(async {
-            let release = provider.release(&active, architecture).await?;
+            let release = match official_release {
+                Some(release) => release,
+                None => provider.release(&active, architecture).await?,
+            };
             let built = pipeline::fetch_webserver_asset(&release, &new_binary_dir).await?;
             Ok(built)
         })
@@ -641,9 +753,8 @@ pub(crate) async fn run_assets(
             )
         },
         confirm: &|_| {
-            Err(InstallError::Preflight(
-                "daemon repair cannot request terminal input".into(),
-            ))
+            let disk = legality::inspect_backend(&root, &installed)?;
+            Ok(args.replace_sha256.as_ref() == Some(&disk.disk_sha256))
         },
         health: &health,
     };
@@ -2329,5 +2440,54 @@ mod tests {
         assert!(matches!(err, InstallError::UserRefused(_)));
         assert!(err.to_string().contains("prerelease"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn metadata_promotion_commits_and_recovers_on_either_side_of_state_publication() {
+        use crate::deployment::{state, transaction};
+        let w = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&w.0.join("territory"));
+        let root = crate::deployment::root::normalize_install_root(&w.0.join("install")).unwrap();
+        let dir = root.canonical.join("releases/1.2.3");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("releases/1.2.3", root.canonical.join("current")).unwrap();
+        let binary = dir.join(WEBSERVER_BINARY);
+        std::fs::write(&binary, TRUSTED_PAYLOAD).unwrap();
+        let original = install_state(
+            &root,
+            StateServiceManager::Systemd,
+            InitStatus::Complete,
+            &"c".repeat(64),
+            123,
+        );
+        state::write_state(&root, &original).unwrap();
+        let inspection = legality::inspect_backend(&root, &original).unwrap();
+        let mut interrupted =
+            TransactionFile::new_repair_binary(&root, &semver::Version::new(1, 2, 3)).unwrap();
+        interrupted.schema_version = 16;
+        transaction::begin(&root, &interrupted).unwrap();
+        recover_promotion(&root, &interrupted).unwrap();
+        assert!(transaction::find_unfinished(&root).unwrap().is_none());
+        assert_eq!(state::load_state(&root).unwrap().unwrap(), original);
+        promote_metadata(&root, &original, &inspection, "github:official".into()).unwrap();
+        let updated = state::load_state(&root).unwrap().unwrap();
+        assert!(
+            legality::inspect_backend(&root, &updated)
+                .unwrap()
+                .status
+                .is_official()
+        );
+        let mut tx = transaction::find_committed_operation(&root, transaction::Operation::Repair)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tx.schema_version, 16);
+        assert!(tx.backup.is_none());
+        assert!(transaction::mark_phase(&root, &tx, Phase::Stopping).is_err());
+        tx.phase = Phase::Preparing;
+        transaction::persist(&root, &tx).unwrap();
+        recover_promotion(&root, &tx).unwrap();
+        assert!(transaction::find_unfinished(&root).unwrap().is_none());
+        assert_eq!(state::load_state(&root).unwrap().unwrap(), updated);
+        assert!(!layout::territory_backups_dir().exists());
+        assert_eq!(std::fs::read(&binary).unwrap(), TRUSTED_PAYLOAD);
     }
 }

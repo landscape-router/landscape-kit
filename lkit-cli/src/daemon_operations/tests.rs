@@ -213,6 +213,7 @@ fn asset_request() -> AssetRequest {
         state_identity: "a".repeat(64),
         repository: None,
         official: false,
+        replace_sha256: None,
     }
 }
 fn queued_asset(f: &Fixture, kind: Kind) -> Record {
@@ -1471,4 +1472,31 @@ fn frontend_local_archive_stages_cancels_cleans_orphans_and_verifies_sha256() {
     let dest = f.dir.join("out.zip");
     assert!(frontend::take_staged_archive(&record2, &archive_sha256, archive_size, &dest).is_err());
     assert!(!dest.exists());
+}
+
+#[test]
+fn metadata_promotion_and_already_verified_noop_report_success() {
+    let f = Fixture::new();
+    queued_asset(&f, Kind::Binary);
+    let mut record = claim().unwrap().unwrap();
+    reconcile(&mut record, Some(Ok(()))).unwrap();
+    assert_eq!(record.status, Status::Succeeded);
+    queued_asset(&f, Kind::Binary);
+    let mut record = claim().unwrap().unwrap();
+    let root = normalize_install_root(&f.dir.join("landscape")).unwrap();
+    let mut tx =
+        transaction::TransactionFile::new_repair_binary(&root, &semver::Version::new(1, 2, 3))
+            .unwrap();
+    tx.schema_version = 16;
+    associate(&mut record, &tx).unwrap();
+    transaction::begin(&root, &tx).unwrap();
+    transaction::mark_phase(&root, &tx, transaction::Phase::Committed).unwrap();
+    reconcile(&mut record, None).unwrap();
+    assert_eq!(record.status, Status::Succeeded);
+    let mut bad = asset_request();
+    bad.replace_sha256 = Some("bad".into());
+    assert!(validate_request(Kind::Binary, Some(&bad)).is_err());
+    bad.replace_sha256 = Some("a".repeat(64));
+    assert!(validate_request(Kind::Static, Some(&bad)).is_err());
+    assert!(validate_request(Kind::Binary, Some(&bad)).is_ok());
 }

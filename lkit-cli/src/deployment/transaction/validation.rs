@@ -23,6 +23,30 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
             transaction.schema_version
         )));
     }
+    if transaction.schema_version == 16
+        && (transaction.operation != Operation::Repair
+            || !matches!(
+                transaction.phase,
+                Phase::Preparing | Phase::Committed | Phase::Failed
+            )
+            || transaction.from_version != transaction.target_version
+            || transaction
+                .target_version
+                .as_deref()
+                .is_none_or(|v| lkit_repository::parse_stable_version(v).is_err())
+            || transaction.previous_current.is_some()
+            || transaction.target_release.is_some()
+            || transaction.backup.is_some()
+            || transaction.static_backup.is_some()
+            || transaction.systemd_before.is_some()
+            || transaction.resolv_conf_backup.is_some()
+            || transaction.install_workspace.is_some()
+            || transaction.legacy_unit.is_some())
+    {
+        return Err(corrupted(
+            "schema v16 requires a metadata-only backend verification".into(),
+        ));
+    }
     if transaction.schema_version == 15 {
         if transaction.operation != Operation::Switch
             || transaction.no_backup
@@ -351,7 +375,8 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
                 && transaction.target_version.is_none()
                 && transaction.previous_current.is_none()
                 && transaction.target_release.is_none();
-            if (!observation || transaction.schema_version == 7)
+            if transaction.schema_version != 16
+                && (!observation || transaction.schema_version == 7)
                 && has_backup == has_static_backup
                 && !matches!(transaction.phase, Phase::Preparing | Phase::Failed)
             {

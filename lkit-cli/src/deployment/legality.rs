@@ -134,12 +134,23 @@ pub(crate) fn verify_running_backend(
     expected: &str,
 ) -> Result<(), InstallError> {
     use crate::service::manager::ManagedService;
-    let pid = manager.main_pid(ManagedService::LandscapeRouter)?;
-    let path = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
-    if pid == 0
-        || crate::release::artifacts::hash_file(&path)?.0 != expected
-        || manager.main_pid(ManagedService::LandscapeRouter)? != pid
-    {
+    verify_running_identity(
+        expected,
+        || manager.main_pid(ManagedService::LandscapeRouter),
+        |pid| {
+            let path = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
+            crate::release::artifacts::hash_file(&path).map(|v| v.0)
+        },
+    )
+}
+
+fn verify_running_identity(
+    expected: &str,
+    pid: impl Fn() -> Result<u32, InstallError>,
+    digest: impl FnOnce(u32) -> Result<String, InstallError>,
+) -> Result<(), InstallError> {
+    let before = pid()?;
+    if before == 0 || digest(before)? != expected || pid()? != before {
         return Err(InstallError::Preflight("running backend differs from disk, refusing a mixed protection backup or metadata promotion".into()));
     }
     Ok(())
@@ -397,5 +408,13 @@ mod tests {
         )
         .await;
         assert_eq!(pre, ProbeOutcome::NotOnMainline);
+    }
+    #[test]
+    fn protection_rejects_mixed_process_disk_identity_and_pid_changes() {
+        assert!(verify_running_identity("A", || Ok(1), |_| Ok("A".into())).is_ok());
+        assert!(verify_running_identity("B", || Ok(1), |_| Ok("A".into())).is_err());
+        assert!(verify_running_identity("A", || Ok(0), |_| panic!()).is_err());
+        let next = std::cell::Cell::new(10);
+        assert!(verify_running_identity("A", || Ok(next.replace(11)), |_| Ok("A".into())).is_err());
     }
 }
