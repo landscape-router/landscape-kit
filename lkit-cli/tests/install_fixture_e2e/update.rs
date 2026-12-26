@@ -11,7 +11,7 @@ fn update_with_confirmation(harness: &InstallHarness, args: &[&str]) -> std::pro
     pty.master.write_all(b"yes\n").unwrap();
     let mut command = harness.command();
     command
-        .arg("update")
+        .args(["update", "--accept-custom-backend", "--no-probe"])
         .args(args)
         .arg("--repository")
         .arg(&next.base_url)
@@ -102,7 +102,7 @@ fn update_refused_confirmation_leaves_the_installation_untouched() {
     pty.master.write_all(b"no\n").unwrap();
     let mut command = harness.command();
     command
-        .arg("update")
+        .args(["update", "--accept-custom-backend", "--no-probe"])
         .arg("--repository")
         .arg(&next.base_url)
         .args(["--test-runtime"])
@@ -161,7 +161,14 @@ fn start(
     repository: Option<&str>,
 ) -> Frontend {
     let mut command = h.command();
-    command.args(["update", "--test-runtime"]).arg(runtime);
+    command
+        .args([
+            "update",
+            "--accept-custom-backend",
+            "--no-probe",
+            "--test-runtime",
+        ])
+        .arg(runtime);
     if let Some(repository) = repository {
         command.arg("--repository").arg(repository);
     }

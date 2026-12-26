@@ -22,7 +22,7 @@ lkit switch --version <VERSION> [--repository [<BASE_URL>]]
 
 生产环境中，CLI／TUI 提交结构化操作，由常驻 daemon 直接执行。请求绑定安装根、
 当前版本与安装状态摘要，并携带目标版本、仓库选择及显式授权标志。daemon 领取后
-重新校验现场，解析一次目标版本；`latest` 的解析结果保存在操作记录中。
+重新校验现场，解析一次目标版本。交互确认替换非官方后端时，CLI 固定展示的目标版本与仓库；`latest` 的解析结果保存在操作记录中。
 SSH 断开或前端退出不终止操作，查询和重新连接不创建新的切换。事务在 stop 前写入
 `stopping`；daemon 重启后恢复未完成事务，不重放工作流。
 landscape 根从 `install-state.json` 发现，命令不接收 `--install-dir`。
@@ -47,12 +47,13 @@ landscape 根从 `install-state.json` 发现，命令不接收 `--install-dir`�
 - 确认为非官方（`custom`、`custom (unverified)` 或 `drifted`）时默认拒绝（退出码
   `1`，不创建事务、不下载资产）；交互模式须追加后端替换确认并输入完整 `yes`，
   非交互与 daemon 结构化提交必须显式携带 `--accept-custom-backend`；
+- 授权替换漂移后端时，仅放行受管服务的主进程，要求执行路径与参数属于本安装，且摘要匹配旧状态锚点或本次磁盘检查结果；
 - 处于 `drifted` 且运行进程身份与磁盘二进制不一致时，拒绝静默生成混合自动保护备份；
 - 升级成功后目标资产来自受信任官方主线时提交为 `official`（门槛只生效一次）；来自
   自定义第三方仓库的升级提交为 `custom (unverified)`；
 - 若机器激活了第三方前端且目标后端版本超出其 `frontend.json` 声明的兼容范围，输出
   明确兼容告警；
-- 同版本 `switch --version <CURRENT>` 仍保持严格主线校验，`custom` 与 `drifted`
+- 同版本 `switch --version <CURRENT>` 要求核验为 `official`，`--accept-custom-backend` 仅授权升级。其他状态
   直接拒绝（提示使用 `lkit repair binary` 或 `lkit custom --allow-same-version`）。
 
 ## 停止服务后的切换

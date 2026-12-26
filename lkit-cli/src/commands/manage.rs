@@ -11,7 +11,10 @@ use crate::workflows::install as pipeline;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestMode {
     Install,
-    Switch,
+    Switch {
+        accept_custom_backend: bool,
+        no_probe: bool,
+    },
     RepairStatic,
     RepairBinary,
     Reconcile,

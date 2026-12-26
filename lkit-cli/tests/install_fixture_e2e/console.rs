@@ -367,7 +367,7 @@ fn console_update_submits_once_and_obeys_detach_and_cancellation_boundaries() {
         std::fs::write(
             h.config_path(),
             format!(
-                "schema_version = 1\n[repository]\nkind = \"http\"\nlocation = \"{}\"\n",
+                "schema_version = 1\n[repository]\nkind = \"http\"\nlocation = \"{}\"\n[verification]\nauto_probe = false\n",
                 next.base_url
             ),
         )

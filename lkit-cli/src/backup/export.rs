@@ -18,6 +18,30 @@ pub(crate) struct ExportResult {
     pub content: String,
 }
 
+impl ExportResult {
+    pub(crate) fn validate_content(&self) -> Result<(), InstallError> {
+        let invalid = || {
+            InstallError::ExportFailed(
+                "expected a non-empty TOML export (maximum 8 MiB) matching the deployed version"
+                    .into(),
+            )
+        };
+        if self.content.len() > 8 << 20 || self.content.trim().is_empty() {
+            return Err(invalid());
+        }
+        // TOML diagnostics may include credentials from the export.
+        let document = toml::from_str::<toml::Table>(&self.content).map_err(|_| invalid())?;
+        if document.is_empty()
+            || document
+                .get("version")
+                .is_some_and(|v| v.as_str() != Some(self.version.as_str()))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn read_api_token(path: &Path, required_uid: u32) -> Result<String, InstallError> {
     let file = OpenOptions::new()
         .read(true)
@@ -95,7 +119,7 @@ pub(crate) async fn export_config(
             InstallError::ExportFailed(format!("failed to build HTTP client: {error}"))
         })?;
     let url = format!("{base_url}{EXPORT_PATH}");
-    let response = client
+    let mut response = client
         .get(&url)
         .bearer_auth(token)
         .header(ACCEPT, "application/json")
@@ -117,10 +141,19 @@ pub(crate) async fn export_config(
             response.status()
         )));
     }
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| InstallError::ExportFailed(format!("failed to read response: {error}")))?;
+        .map_err(|error| InstallError::ExportFailed(format!("failed to read response: {error}")))?
+    {
+        if bytes.len() + chunk.len() > 16 << 20 {
+            return Err(InstallError::ExportFailed(
+                "config export response exceeds 16 MiB".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     let body: Value = serde_json::from_slice(&bytes).map_err(|error| {
         InstallError::ExportFailed(format!("response is not valid JSON: {error}"))
     })?;
@@ -242,6 +275,31 @@ mod tests {
     fn ok_body() -> Vec<u8> {
         br#"{"data":{"filename":"landscape_init_v1.2.3.toml","version":"1.2.3","content":"version = \"1.2.3\"\n"}}"#
             .to_vec()
+    }
+
+    #[test]
+    fn custom_export_requires_nonempty_valid_matching_toml() {
+        let validate = |content: &str| {
+            ExportResult {
+                version: "1.2.3".into(),
+                content: content.into(),
+            }
+            .validate_content()
+        };
+        for invalid in [
+            "",
+            "  ",
+            "# comment",
+            "password = SECRET",
+            "version = 1",
+            "version = '1.2.4'",
+        ] {
+            let err = validate(invalid).unwrap_err();
+            assert!(!err.to_string().contains("SECRET"));
+        }
+        assert!(validate(&"x".repeat((8 << 20) + 1)).is_err());
+        assert!(validate("version = '1.2.3'").is_ok());
+        assert!(validate("name = 'router'").is_ok());
     }
 
     #[tokio::test]

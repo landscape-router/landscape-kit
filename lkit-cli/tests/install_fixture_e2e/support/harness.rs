@@ -377,7 +377,7 @@ esac
     pub(crate) fn update_command(&self) -> Command {
         let mut command = self.command();
         command
-            .arg("update")
+            .args(["update", "--accept-custom-backend", "--no-probe"])
             .arg("--test-runtime")
             .arg(&self.runtime_config);
         command

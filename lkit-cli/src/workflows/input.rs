@@ -181,6 +181,11 @@ impl ReleaseInput {
             let m = &package.manifest;
             let export = super::export::export_config(base, &token()?).await?;
             check_contract(&export.version, &m.version)?;
+            export.validate_content()?;
+            verify_published_binary(
+                Path::new(&installed.canonical_install_root),
+                &m.assets.webserver,
+            )?;
             let asset = &mut installed.assets.webserver;
             let check = BackendInspection {
                 status: BackendStatus::CustomUnverified,
@@ -202,6 +207,18 @@ impl ReleaseInput {
         Ok(())
     }
 }
+fn verify_published_binary(root: &Path, expected: &ArchiveAsset) -> Result<(), InstallError> {
+    let path = root.join("current").join(WEBSERVER_BINARY);
+    let file = crate::package::open(&path, expected.size)?;
+    let (sha, size) = crate::release::artifacts::hash_reader(file)?;
+    if sha != expected.sha256 || size != expected.size {
+        return Err(InstallError::Preflight(
+            "active backend differs from the authorized package".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn check_contract(running: &str, expected: &str) -> Result<(), InstallError> {
     if running != expected {
         return Err(InstallError::ExportFailed(format!(
@@ -215,6 +232,18 @@ fn check_contract(running: &str, expected: &str) -> Result<(), InstallError> {
 mod tests {
     use super::*;
     use crate::package::{self, Format, Work};
+    #[test]
+    fn published_binary_must_match_authorized_bytes() {
+        let w = crate::package::Work::new().unwrap();
+        std::fs::create_dir(w.0.join("current")).unwrap();
+        let binary = w.0.join("current").join(WEBSERVER_BINARY);
+        std::fs::write(&binary, b"approved").unwrap();
+        let expected = identity(&binary).unwrap();
+        verify_published_binary(&w.0, &expected).unwrap();
+        std::fs::write(&binary, b"tampered").unwrap();
+        assert!(verify_published_binary(&w.0, &expected).is_err());
+    }
+
     #[tokio::test]
     async fn stages_prerelease_offline_and_preserves_live_pages_only_by_policy() {
         let w = Work::new().unwrap();

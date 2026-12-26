@@ -13,11 +13,19 @@ fn switch_to_the_active_version_verifies_without_a_transaction() {
     let harness = InstallHarness::new("switch-already-active", "healthy", 10_000);
     assert_success(&harness.run());
 
+    // SW-03 exercises successful verification of an already verified installation.
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(harness.state_path()).unwrap()).unwrap();
+    let binary = &mut state["assets"]["webserver"];
+    binary["official_verification"] = serde_json::json!({
+        "status":"verified", "official_sha256": binary["sha256"].clone()
+    });
+    std::fs::write(harness.state_path(), serde_json::to_vec(&state).unwrap()).unwrap();
     let runtime = harness.daemon_runtime();
     let _daemon = harness.spawn_daemon(&runtime);
     let output = harness
         .command()
-        .args(["switch", "--version", VERSION, "--repository"])
+        .args(["switch", "--no-probe", "--version", VERSION, "--repository"])
         .arg(&harness.repository.base_url)
         .args(["--test-runtime"])
         .arg(&runtime)
@@ -53,6 +61,46 @@ fn switch_to_the_active_version_verifies_without_a_transaction() {
     );
 }
 
+#[test]
+fn switch_requires_authorization_to_upgrade_an_unverified_backend() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("switch-unverified", "healthy", 10_000);
+    assert_success(&h.run());
+    let initial = snapshot_state(&h);
+    let repo = RepositoryServer::start(repository_files_for("2.0.0"));
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let output = h
+        .command()
+        .args([
+            "switch",
+            "--non-interactive",
+            "--no-probe",
+            "--version",
+            "2.0.0",
+            "--repository",
+            &repo.base_url,
+            "--test-runtime",
+        ])
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let record = records(&h).pop().unwrap();
+    assert!(
+        record["message"]
+            .as_str()
+            .unwrap()
+            .contains("--accept-custom-backend")
+    );
+    assert!(record["transaction_id"].is_null());
+    assert_eq!(snapshot_state(&h), initial);
+    assert!(!repo.request_paths().iter().any(|p| p.ends_with(".zst")));
+}
+
 /// SW-10:服务运行中传入 `--allow-no-backup` → 忽略该标志、给出警告并照常创建
 /// `.lkb`,切换成功,服务保持运行。
 #[test]
@@ -72,6 +120,8 @@ fn switch_ignores_allow_no_backup_while_the_service_runs() {
         .command()
         .args([
             "switch",
+            "--accept-custom-backend",
+            "--no-probe",
             "--version",
             "2.0.0",
             "--repository",
@@ -154,6 +204,8 @@ fn start_switch(
     command
         .args([
             "switch",
+            "--accept-custom-backend",
+            "--no-probe",
             "--version",
             "2.0.0",
             "--repository",

@@ -48,7 +48,10 @@ pub async fn run(args: &Switch) -> ExitCode {
     }
 
     super::manage::run_request(&InstallRequest {
-        mode: RequestMode::Switch,
+        mode: RequestMode::Switch {
+            accept_custom_backend: args.accept_custom_backend,
+            no_probe: args.no_probe,
+        },
         version: Some(args.version.clone()),
         repository: super::manage::repository_override(&args.repository),
         install_dir: None,
@@ -90,20 +93,58 @@ async fn submit(
     runtime: &crate::deployment::runtime::InstallRuntime,
 ) -> Result<u8, crate::deployment::plan::InstallError> {
     use crate::deployment::{plan::InstallError, state};
-    crate::deployment::plan::TargetVersion::parse(&args.version)?;
+    let target = crate::deployment::plan::TargetVersion::parse(&args.version)?;
     let installed = state::read_state()?
         .ok_or_else(|| InstallError::ParameterUsage("no Landscape installation".into()))?;
+    let mut accept_custom_backend = args.accept_custom_backend;
+    let mut repository = super::manage::repository_override(&args.repository);
+    let mut version = args.version.clone();
+    if !accept_custom_backend && let Ok(mut tty) = crate::interaction::interactive::Tty::open() {
+        use crate::deployment::legality;
+        let root = state::discover_landscape_root()?
+            .ok_or_else(|| InstallError::Preflight("no Landscape installation".into()))?;
+        let inspection = legality::inspect_backend(&root, &installed)?;
+        let current = lkit_repository::parse_deploy_version(&installed.active_version)
+            .map_err(|e| InstallError::CorruptedState(e.to_string()))?;
+        let (status, _) = legality::evaluate_with_probe(
+            &inspection,
+            &current,
+            crate::workflows::install::architecture_from_state(&installed),
+            legality::probe_enabled(args.no_probe),
+        )
+        .await;
+        if !status.is_official() {
+            let choice = match repository.clone() {
+                Some(choice) => choice,
+                None => crate::deployment::config::resolve_default_choice()?,
+            };
+            let resolved =
+                super::update::resolve_update_target(&installed, &choice, &target).await?;
+            if resolved.target > current {
+                if !tty.confirm(&format!(
+                    "Current backend is {}. Type yes to replace it with Landscape {}",
+                    status.label(),
+                    resolved.target
+                ))? {
+                    return Err(InstallError::UserRefused("switch cancelled".into()));
+                }
+                accept_custom_backend = true;
+                version = resolved.target.to_string();
+                repository = Some(resolved.repository);
+            }
+        }
+    }
     crate::daemon_operations::submit_switch_and_wait(
         runtime,
         crate::daemon_operations::SwitchRequest {
             official_frontend: false,
             state_identity: crate::daemon_operations::installation_identity(&installed)?,
             from_version: installed.active_version,
-            target: args.version.clone(),
-            repository: super::manage::repository_override(&args.repository),
+            target: version,
+            repository,
             accept_service_change: args.accept_service_change,
             allow_no_backup: args.allow_no_backup,
-            accept_custom_backend: args.accept_custom_backend,
+            accept_custom_backend,
             no_probe: args.no_probe,
         },
     )

@@ -32,6 +32,8 @@ fn install_and_switch_boundary_errors_restore_the_original_state() {
         if switch {
             command.args([
                 "switch",
+                "--accept-custom-backend",
+                "--no-probe",
                 "--version",
                 "2.0.0",
                 "--repository",

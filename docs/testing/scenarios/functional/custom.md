@@ -61,7 +61,7 @@
 
 - 测试层：workflow、e2e fixture
 - 状态：`部分覆盖`
-- 证据：[运行版本与导出契约闭环](../../../commands/custom.md#运行版本与导出契约闭环)、`stages_prerelease_offline_and_preserves_live_pages_only_by_policy`
+- 证据：`custom_export_requires_nonempty_valid_matching_toml`、`published_binary_must_match_authorized_bytes`、[运行版本与导出契约闭环](../../../commands/custom.md#运行版本与导出契约闭环)、`stages_prerelease_offline_and_preserves_live_pages_only_by_policy`
 - 说明：`manifest.version` 与实际运行后端导出版本不一致或导出契约不满足时，提交前拒绝并自动回滚到旧版本（退出码 `5`）。
 
 ## CUS-08
@@ -106,7 +106,7 @@
 
 - 测试层：单元、workflow
 - 状态：`部分覆盖`
-- 证据：[升级门槛与知情确认](../../../deployment/backend-legality.md#升级门槛与知情确认)、`protection_rejects_mixed_process_disk_identity_and_pid_changes`（lkit-cli/src/deployment/legality.rs）
+- 证据：`authorized_drift_requires_managed_pid_paths_and_known_digest`、[升级门槛与知情确认](../../../deployment/backend-legality.md#升级门槛与知情确认)、`protection_rejects_mixed_process_disk_identity_and_pid_changes`（lkit-cli/src/deployment/legality.rs）
 - 说明：磁盘文件与运行进程哈希不同时，自动保护备份拒绝静默混装运行进程配置与磁盘未知二进制；结构性损坏、服务归属与初始化锁检查不可被 `--accept-drift` 豁免。
 
 ## CUS-13

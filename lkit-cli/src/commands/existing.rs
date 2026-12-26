@@ -145,6 +145,13 @@ async fn run_installed_inner(
     } else {
         None
     };
+    let (accept_custom_backend, no_probe) = match args.mode {
+        super::manage::RequestMode::Switch {
+            accept_custom_backend,
+            no_probe,
+        } => (accept_custom_backend, no_probe),
+        _ => (false, false),
+    };
     if let Some((release, provider_identity)) = release_with_provider
         && release.version.to_string() != state.active_version
     {
@@ -174,8 +181,8 @@ async fn run_installed_inner(
             release,
             &pipeline::SwitchArgs {
                 allow_no_backup: args.allow_no_backup,
-                accept_custom_backend: false,
-                no_probe: false,
+                accept_custom_backend,
+                no_probe,
                 provider_identity: Some(provider_identity),
             },
             runtime.service_manager.as_ref(),
@@ -235,6 +242,25 @@ async fn run_installed_inner(
         };
     }
 
+    if matches!(args.mode, super::manage::RequestMode::Switch { .. }) {
+        use crate::deployment::legality;
+        let version = lkit_repository::parse_deploy_version(&state.active_version)
+            .map_err(|e| plan::InstallError::CorruptedState(e.to_string()))?;
+        let inspection = legality::inspect_backend(&plan.root, &state)?;
+        let (status, _) = legality::evaluate_with_probe(
+            &inspection,
+            &version,
+            architecture,
+            legality::probe_enabled(no_probe),
+        )
+        .await;
+        crate::workflows::switch::authorize_repository_switch(
+            status,
+            &version,
+            &version,
+            accept_custom_backend,
+        )?;
+    }
     let data = plan.root.canonical.join("data");
     if state.initialization.status == InitStatus::Pending
         && data.join("landscape_init.lock").is_file()

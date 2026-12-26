@@ -684,6 +684,31 @@ fn restored_enablement_state(
     Ok(restored)
 }
 
+pub(crate) fn authorize_repository_switch(
+    status: crate::deployment::legality::BackendStatus,
+    current: &semver::Version,
+    target: &semver::Version,
+    accept_custom_backend: bool,
+) -> Result<(), InstallError> {
+    if target < current {
+        return Err(InstallError::ParameterUsage(crate::tr!(
+            crate::keys::SWITCH_DOWNGRADE_NOT_SUPPORTED,
+            from_version = current,
+            version = target
+        )));
+    }
+    if status.is_official() || (target > current && accept_custom_backend) {
+        return Ok(());
+    }
+    if target == current {
+        return Err(InstallError::UserRefused("same-version switch requires a verified official backend; run lkit repair binary first".into()));
+    }
+    Err(InstallError::UserRefused(format!(
+        "current backend status is {}. Pass --accept-custom-backend to replace it during upgrade or run lkit repair binary first",
+        status.label()
+    )))
+}
+
 /// Called with the installation lock held on the daemon's operation thread.
 pub(crate) async fn run_operation(
     runtime: &crate::deployment::runtime::InstallRuntime,
@@ -709,8 +734,6 @@ pub(crate) async fn run_operation(
         .iter()
         .map(|p| (p.protocol, p.port))
         .collect();
-    super::process::check_conflicts(&root.canonical, &installed, &ports)?;
-    super::preflight::run_preflight(&root.canonical, Some(&installed), false, runtime, false)?;
     let manager = runtime.service_manager.as_ref();
     if manager.kind() != installed.service.manager
         || !matches!(
@@ -751,6 +774,34 @@ pub(crate) async fn run_operation(
     }
     check_initialization(&root, &installed)?;
     let inspection = crate::deployment::legality::inspect_backend(&root, &installed)?;
+    let authorized_drift = inspection.status == crate::deployment::legality::BackendStatus::Drifted
+        && record
+            .custom
+            .as_ref()
+            .map_or(args.accept_custom_backend, |a| a.accept_drift);
+    if authorized_drift {
+        let pid = if manager.is_active(ManagedService::LandscapeRouter)? {
+            manager.main_pid(ManagedService::LandscapeRouter)?
+        } else {
+            0
+        };
+        super::process::check_replacement_conflicts(
+            &root.canonical,
+            &installed,
+            &ports,
+            pid,
+            &inspection.disk_sha256,
+        )?;
+    } else {
+        super::process::check_conflicts(&root.canonical, &installed, &ports)?;
+    }
+    super::preflight::run_preflight(
+        &root.canonical,
+        Some(&installed),
+        authorized_drift,
+        runtime,
+        false,
+    )?;
     let (input, provider_identity) = if let Some(a) = &record.custom {
         if inspection.status == crate::deployment::legality::BackendStatus::Drifted
             && !a.accept_drift
@@ -774,12 +825,6 @@ pub(crate) async fn run_operation(
             probe_allowed,
         )
         .await;
-        if !backend_status.is_official() && !args.accept_custom_backend {
-            return Err(InstallError::UserRefused(format!(
-                "current backend status is `{}` (not verified official mainline); pass `--accept-custom-backend` to replace it during upgrade, or run `lkit repair binary` first",
-                backend_status.label()
-            )));
-        }
         let choice = match &args.repository {
             Some(choice) => choice.clone(),
             None => super::config::resolve_default_choice()?,
@@ -794,7 +839,13 @@ pub(crate) async fn run_operation(
             TargetVersion::Version(version) => provider.release(&version, architecture).await?,
         };
         control::resolved_version(&release.version.to_string())?;
-        if release.version.to_string() == installed.active_version {
+        authorize_repository_switch(
+            backend_status,
+            &current_version,
+            &release.version,
+            args.accept_custom_backend,
+        )?;
+        if release.version == current_version {
             crate::commands::existing::same_version_install(
                 args.accept_service_change,
                 false,
@@ -852,6 +903,28 @@ pub(crate) async fn run_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn same_version_switch_requires_official_even_with_replacement_authorization() {
+        use crate::deployment::legality::BackendStatus;
+        let current = semver::Version::new(1, 0, 0);
+        let higher = semver::Version::new(2, 0, 0);
+        assert!(
+            authorize_repository_switch(BackendStatus::Custom, &higher, &current, true).is_err()
+        );
+        for status in [
+            BackendStatus::Custom,
+            BackendStatus::CustomUnverified,
+            BackendStatus::Drifted,
+        ] {
+            assert!(authorize_repository_switch(status, &current, &current, true).is_err());
+            assert!(authorize_repository_switch(status, &current, &higher, false).is_err());
+            assert!(authorize_repository_switch(status, &current, &higher, true).is_ok());
+        }
+        assert!(
+            authorize_repository_switch(BackendStatus::Official, &current, &current, false).is_ok()
+        );
+    }
+
     #[test]
     fn early_recovery_updates_expired_runtime_enablement_without_replacing_commit() {
         use super::super::manager::{
