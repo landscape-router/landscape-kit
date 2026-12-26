@@ -73,6 +73,33 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  network-base:
+    needs: plan
+    if: |
+      contains(fromJSON(needs.plan.outputs.suites), 'rescue') ||
+      contains(fromJSON(needs.plan.outputs.suites), 'network')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare one clean Debian system for this run
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mmdebstrap zstd
+          sudo bash scripts/qemu/network/build-rootfs.sh "$RUNNER_TEMP/rootfs"
+          sudo tar --numeric-owner --acls --xattrs -I 'zstd -T0 -3' \
+            -cf "$RUNNER_TEMP/network-rootfs.tar.zst" -C "$RUNNER_TEMP/rootfs" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: network-rootfs
+          path: ${{ runner.temp }}/network-rootfs.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
   rust:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.suites), 'rust')
@@ -132,14 +159,14 @@ jobs:
       prebuilt: true
 
   rescue:
-    needs: [plan, production]
+    needs: [plan, production, network-base]
     if: contains(fromJSON(needs.plan.outputs.suites), 'rescue')
     uses: ./.github/workflows/test-flare-rescue-vm.yml
     with:
       prebuilt: true
 
   network:
-    needs: [plan, production]
+    needs: [plan, production, network-base]
     if: contains(fromJSON(needs.plan.outputs.suites), 'network')
     uses: ./.github/workflows/test-qemu-network-takeover.yml
     with:
@@ -151,7 +178,7 @@ jobs:
     if: always()
     # Network takeover reports separately. Its real expiration window must not
     # delay the required suites' verdict. The full run still records its result.
-    needs: [plan, production, rust, fixture, hostnet, publish, musl, software, lifecycle, flare, alpine, sysvinit, rescue]
+    needs: [plan, production, network-base, rust, fixture, hostnet, publish, musl, software, lifecycle, flare, alpine, sysvinit, rescue]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -167,6 +194,8 @@ jobs:
           selected = set(json.loads(jobs['plan']['outputs']['suites']))
           if selected & {'network', 'rescue', 'sysvinit'}:
               selected.add('production')
+          if selected & {'network', 'rescue'}:
+              selected.add('network-base')
           if 'network' in selected:
               print('Network takeover reports separately as an observational check.')
               selected.remove('network')

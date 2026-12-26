@@ -25,9 +25,14 @@ case "${LKIT_QEMU_USE_HOST_RESOLVED:-0}" in
 esac
 
 required_commands=(
-  curl dpkg-deb ip jq mke2fs mmdebstrap python3 qemu-img qemu-system-x86_64
+  curl ip jq mke2fs python3 qemu-img qemu-system-x86_64
   scp sha256sum ssh ssh-keygen timeout
 )
+if [[ -n ${LKIT_QEMU_ROOTFS:-} ]]; then
+  required_commands+=(tar zstd)
+else
+  required_commands+=(dpkg-deb mmdebstrap)
+fi
 if [[ $qemu_use_host_resolved == true ]]; then
   required_commands+=(mount unshare)
 fi
@@ -218,28 +223,17 @@ ssh_key=$test_root/id_ed25519
 ssh-keygen -q -t ed25519 -N '' -f "$ssh_key"
 public_key=$(<"$ssh_key.pub")
 rootfs=$test_root/rootfs
-keyring_deb=$test_root/debian-archive-keyring.deb
-keyring_root=$test_root/debian-keyring
-curl --fail --location --silent --show-error \
-  https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb \
-  --output "$keyring_deb"
-printf '%s  %s\n' \
-  9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac \
-  "$keyring_deb" | sha256sum --check --status
-dpkg-deb --extract "$keyring_deb" "$keyring_root"
-archive_keyring=$keyring_root/usr/share/keyrings/debian-archive-keyring.gpg
-[[ -f $archive_keyring ]] || {
-  echo "verified Debian archive keyring package did not contain its keyring" >&2
+if [[ -n ${LKIT_QEMU_ROOTFS:-} ]]; then
+  mkdir "$rootfs"
+  tar --zstd --numeric-owner --xattrs --xattrs-include='*' --acls -xpf "$LKIT_QEMU_ROOTFS" -C "$rootfs"
+else
+  bash "$repo_root/scripts/qemu/network/build-rootfs.sh" "$rootfs"
+fi
+[[ -x $rootfs/usr/lib/systemd/systemd && -x $rootfs/usr/sbin/sshd ]] || {
+  echo 'Invalid Debian network guest rootfs' >&2
   exit 1
 }
-
-mmdebstrap \
-  --variant=minbase \
-  --architectures=amd64 \
-  --keyring="$archive_keyring" \
-  --include=systemd,systemd-sysv,dbus,linux-image-cloud-amd64,openssh-server,network-manager,firewalld,systemd-resolved,ppp,iproute2,nftables,curl,ca-certificates,jq,procps,kmod,python3 \
-  trixie "$rootfs" https://deb.debian.org/debian
-
+ssh-keygen -A -f "$rootfs"
 install -D -m 0755 "$lkit_binary" "$rootfs/usr/local/bin/lkit"
 install -d -m 0700 "$rootfs/root/.ssh"
 printf '%s\n' "$public_key" >"$rootfs/root/.ssh/authorized_keys"

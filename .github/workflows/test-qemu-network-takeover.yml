@@ -33,26 +33,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Require hardware virtualization
-        run: |
-          sudo test -c /dev/kvm
-          sudo test -r /dev/kvm
-          sudo test -w /dev/kvm
-
-      - name: Install QEMU test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y e2fsprogs jq mmdebstrap openssh-client python3 qemu-system-x86 qemu-utils shellcheck
+      - uses: ./.github/actions/prepare-vm
+        with:
+          prebuilt: ${{ inputs.prebuilt || false }}
+          network-rootfs: 'true'
 
       - name: Check VM scripts
         run: |
           shellcheck scripts/test-qemu-network-takeover.sh scripts/qemu/network/*.sh
           python3 -c 'import ast,pathlib; [ast.parse(p.read_text(), filename=str(p)) for p in pathlib.Path("scripts/qemu/network").glob("*.py")]'
           python3 -m unittest discover -s scripts/qemu/network -p 'test_*.py'
-
-      - uses: ./.github/actions/prepare-vm
-        with:
-          prebuilt: ${{ inputs.prebuilt || false }}
 
       - name: Run selected network acceptance scenarios
         env:
@@ -71,7 +61,7 @@ jobs:
             full/combined) args=() ;;
             *) echo "Unknown network mode or group" >&2; exit 2 ;;
           esac
-          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED \
+          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ROOTFS,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED \
             scripts/test-qemu-network-takeover.sh "${args[@]}"
 
       - name: Upload VM assertions and diagnostics

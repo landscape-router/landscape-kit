@@ -8,7 +8,7 @@ riscv64、loongarch64 分别通过 QEMU user-mode 执行。测试入口为
 每个模块串行执行，只操作隔离临时目录；CLI 明确使用 `--bin lkit`，不启用
 `test-support`，不编译运行 fixture 服务。每个筛选器必须实际通过至少一个测试，
 零测试结果会使 CI 失败。测试日志作为 Actions artifact 保存 7 天。
-测试 profile 使用 `opt-level=1`、保留调试断言；scrypt 环境开销覆盖设为 10，
+测试使用工作区的 `ci` 配置，保留调试断言和溢出检查。scrypt 环境开销覆盖设为 10，
 显式指定开销的加密测试仍使用其自身参数。
 
 ## MUSL-01

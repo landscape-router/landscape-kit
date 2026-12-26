@@ -1,8 +1,8 @@
 name: Set up musl build tools
 description: Install Zig and cargo-zigbuild and reuse host tools and Cargo downloads across target architectures.
 inputs:
-  test-target:
-    description: Cache compiled functional test dependencies for this target triple.
+  target-cache:
+    description: Isolate compiled dependencies by profile and target triple.
     default: ''
   save-cache:
     description: Save downloads and host tools when the job succeeds.
@@ -10,23 +10,23 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Restore compiled test dependencies for ${{ inputs.test-target }}
-      id: tests
-      if: inputs.test-target != ''
+    - name: Restore compiled dependencies for ${{ inputs.target-cache }}
+      id: compiled
+      if: inputs.target-cache != ''
       uses: Swatinem/rust-cache@v2
       with:
-        shared-key: musl-test-ubuntu24-${{ inputs.test-target }}
-        key: ${{ hashFiles('scripts/test-musl.sh', '.github/actions/setup-musl-tools/action.yml') }}
+        shared-key: musl-ubuntu24-${{ inputs.target-cache }}
         save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     - name: Share host tools with cold builds and release jobs
-      if: steps.tests.outputs.cache-hit != 'true'
+      if: steps.compiled.outputs.cache-hit != 'true'
       uses: Swatinem/rust-cache@v2
       with:
         # Cargo downloads and this Ubuntu host tool are independent of the target compiler.
-        shared-key: musl-tools-ubuntu24-${{ hashFiles('.github/actions/setup-musl-tools/action.yml') }}
+        shared-key: musl-tools-ubuntu24-zigbuild-0.23.4
         cache-targets: false
         save-if: ${{ inputs.save-cache }}
     - shell: bash
       run: |
         python3 -m pip install --user --break-system-packages ziglang==0.16.0
-        cargo install --locked cargo-zigbuild --version 0.23.4
+        # Only the host-side Cargo wrapper uses this override, never a target binary.
+        CARGO_PROFILE_RELEASE_OPT_LEVEL=0 cargo install --locked cargo-zigbuild --version 0.23.4

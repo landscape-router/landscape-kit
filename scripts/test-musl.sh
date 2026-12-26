@@ -24,9 +24,7 @@ if [[ -n $runner ]]; then
 else
   unset "CARGO_TARGET_${target_env}_RUNNER"
 fi
-# Keep emulated crypto tests fast, including debug assertions in the test profile.
-export CARGO_PROFILE_TEST_OPT_LEVEL=1
-export CARGO_PROFILE_TEST_DEBUG=0
+# Keep debug assertions and reuse the workspace's targeted CI optimizations.
 export LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10
 
 workdir=$(mktemp -d)
@@ -39,7 +37,7 @@ mkdir -p "$results_dir"
 run_tests() {
   local name=$1
   shift
-  cargo-zigbuild test --locked --target "$target" "$@" -- --test-threads=1 \
+  cargo-zigbuild test --locked --profile ci --target "$target" "$@" -- --test-threads=1 \
     | tee "$results_dir/$name.log"
   # A stale module filter must fail CI instead of silently running zero tests.
   grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$results_dir/$name.log"

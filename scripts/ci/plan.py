@@ -20,9 +20,9 @@ SUITES = {
 # Long domains run alone. Pack short domains into the same runner while
 # keeping separate libtest processes and selecting only the affected domains.
 FIXTURE_RUNNERS = (
-    ('switch',), ('restore',), ('repair',), ('install',), ('migrate',),
+    ('switch',), ('restore', 'fault-matrix'), ('repair',), ('migrate',),
     ('update', 'frontend'), ('console', 'daemon'), ('reinit', 'network'),
-    ('uninstall', 'self', 'repair-service', 'manager-backends'), ('fault-matrix',),
+    ('install', 'uninstall', 'self', 'repair-service', 'manager-backends'),
 )
 SHARDS = {domain for runner in FIXTURE_RUNNERS for domain in runner}
 # Short PR scenarios can share Docker's local build cache. Containerlab
@@ -234,8 +234,8 @@ def actions(path):
     return json.loads(data)
 
 
-def incremental_blocker(event, marker):
-    """Explain why the preceding revision cannot be reused, or return None."""
+def incremental_blocker(event):
+    """Reject updates that cannot reuse any previous run."""
     pr = event['pull_request']
     before = event.get('before', '')
     if event['action'] != 'synchronize':
@@ -246,28 +246,45 @@ def incremental_blocker(event, marker):
         return 'fork PR'
     if os.environ.get('GITHUB_RUN_ATTEMPT', '1') != '1':
         return 'workflow rerun'
-    query = urlencode({'event': 'pull_request', 'head_sha': before, 'per_page': 100})
-    # The new workflow may exist only on the PR branch. Query by revision
-    # and match its path explicitly instead of resolving it on the default branch.
+    return None
+
+
+def pr_baseline(event, marker):
+    reason = incremental_blocker(event)
+    if reason:
+        return None, reason
+    pr = event['pull_request']
+    before = event['before']
+    # A newer push can cancel an unfinished job. Compare against a successful
+    # revision, never just the unverified event.before or a failed run's diff.
+    query = urlencode({'event': 'pull_request', 'branch': pr['head']['ref'], 'per_page': 100})
     runs = actions('runs?' + query)['workflow_runs']
-    previous = next((run for run in runs if run['path'] == '.github/workflows/ci.yml'
-                     and run['head_sha'] == before
-                     and run['head_repository']['id'] == event['repository']['id']
-                     and any(p['number'] == pr['number'] for p in run['pull_requests'])), None)
-    if not previous:
-        return 'no matching CI run for the previous revision'
-    if previous['conclusion'] != 'success':
-        return 'previous CI run did not succeed'
+    seen = {pr['head']['sha']}
+    for previous in runs:
+        revision = previous['head_sha']
+        if (previous['path'] != '.github/workflows/ci.yml' or revision in seen
+                or not re.fullmatch('[0-9a-f]{40}', revision)
+                or previous['head_repository']['id'] != event['repository']['id']
+                or not any(p['number'] == pr['number'] for p in previous['pull_requests'])):
+            continue
+        # Only the latest result for each revision counts.
+        seen.add(revision)
+        if previous['conclusion'] == 'success':
+            break
+    else:
+        return None, 'no successful run for this PR branch'
     # pull_requests[].base.sha in the runs API can change after a rebase.
     # Check the immutable plan artifact name. Never download code or results.
     artifacts = actions(f"runs/{previous['id']}/artifacts?per_page=100")['artifacts']
     if not any(a['name'] == marker and not a['expired'] for a in artifacts):
-        return 'no valid previous marker for the checked-out base'
+        return None, 'no valid previous marker for the checked-out base'
     try:
         git('merge-base', '--is-ancestor', before, pr['head']['sha'])
+        if revision != before:
+            git('merge-base', '--is-ancestor', revision, before)
     except subprocess.CalledProcessError:
-        return 'previous revision is not a verified ancestor'
-    return None
+        return None, 'previous revision is not a verified ancestor'
+    return revision, None
 
 
 def last_push(event):
@@ -302,10 +319,11 @@ def event_plan(kind, event):
         try:
             if base != pr['base']['sha']:
                 details = ' (event base differs from checkout)'
-            reason = incremental_blocker(event, marker)
-            if reason is None:
-                before = event['before']
-                return select(changes(before, source)), f'Incremental {before}..{source}{details}', marker
+            verified, reason = pr_baseline(event, marker)
+            if verified:
+                if verified != event['before']:
+                    details += ' (includes intervening unverified changes)'
+                return select(changes(verified, source)), f'Incremental {verified}..{source}{details}', marker
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             reason = f'previous revision unavailable ({type(exc).__name__})'
         details += f' ({reason})'

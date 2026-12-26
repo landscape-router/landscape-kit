@@ -4,9 +4,25 @@ inputs:
   prebuilt:
     description: Restore the calling workflow's VM artifact
     default: 'false'
+  network-rootfs:
+    description: Prepare the network and rescue VM host and its Debian systemd base
+    default: 'false'
 runs:
   using: composite
   steps:
+    - name: Prepare the network VM host
+      if: inputs.network-rootfs == 'true'
+      shell: bash
+      env:
+        PREBUILT: ${{ inputs.prebuilt }}
+      run: |
+        sudo test -c /dev/kvm
+        sudo test -r /dev/kvm
+        sudo test -w /dev/kvm
+        packages=(e2fsprogs jq openssh-client python3 qemu-system-x86 qemu-utils ipxe-qemu seabios shellcheck zstd)
+        if [[ $PREBUILT != true ]]; then packages+=(mmdebstrap); fi
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends "${packages[@]}"
     - uses: actions/download-artifact@v8
       if: inputs.prebuilt == 'true'
       with:
@@ -19,6 +35,17 @@ runs:
         mkdir -p target/release
         tar -C target/release -xf "$RUNNER_TEMP/vm.tar"
         test -x target/release/lkit && test -x target/release/lflare
+    - uses: actions/download-artifact@v8
+      if: inputs.prebuilt == 'true' && inputs.network-rootfs == 'true'
+      with:
+        name: network-rootfs
+        path: ${{ runner.temp }}
+    - name: Select this run's Debian rootfs
+      if: inputs.prebuilt == 'true' && inputs.network-rootfs == 'true'
+      shell: bash
+      run: |
+        test -s "$RUNNER_TEMP/network-rootfs.tar.zst"
+        echo "LKIT_QEMU_ROOTFS=$RUNNER_TEMP/network-rootfs.tar.zst" >> "$GITHUB_ENV"
     - uses: Swatinem/rust-cache@v2
       if: inputs.prebuilt != 'true'
       with:

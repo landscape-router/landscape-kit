@@ -23,10 +23,10 @@
 `scripts/test-docker-software.sh`：
 
 1. 用 `rust:1.97.1-bookworm`（固定 digest，与换源 E2E 一致）构建一次 lkit 生产
-   二进制，写入 docker 命名卷 `lkit-software-bin`；
-2. 对每个发行版运行 `docker run`：把二进制卷挂到 `/usr/local/bin`（只读），执行
+   二进制，写入本轮独立的 Docker 卷；
+2. 每个发行版使用独立容器并行安装，把二进制卷挂到 `/usr/local/bin`（只读），执行
    `scripts/docker/software/run-distro.sh <distro>`；
-3. 汇总各发行版结果，任一失败整体返回非零。
+3. 等待所有容器结束，按发行版输出各自日志。任一失败整体返回非零，收尾时删除本轮的卷。
 
 容器内验证序列：
 

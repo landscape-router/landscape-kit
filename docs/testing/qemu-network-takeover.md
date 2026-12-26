@@ -9,6 +9,12 @@ NetworkManager、firewalld、systemd-resolved、OpenSSH 与两个 virtio 网卡�
 `api.github.com` 不返回回环或未指定地址；宿主机解析器状态与挂载模式记录在
 `host-resolver.log`。
 
+统一 CI 在原生程序编译期间用 [mmdebstrap 准备基础系统](../../scripts/qemu/network/build-rootfs.sh)。
+网络接管和 Flare 救援只读取本次运行的基础包，分别解压到空目录。基础包中不包含
+候选程序、SSH 主机密钥、测试账户配置和 GitHub 凭据。每个运行机在解包后生成密钥，
+注入本次测试配置并建立独立磁盘。手动和定时单独运行网络工作流时直接在本机生成同样的
+基础系统。基础系统不跨运行复用，以便验证当前 Debian 仓库中的依赖。
+
 第一台虚拟机完成网络接管后从 `192.168.10.1` 建立 SSH，随后在未确认时重启。测试等待
 boot rollback 恢复 WAN SSH 和三个宿主服务，并断言事务为 `rolled_back`、未提交的安装状态
 和整个 `data/` 已删除。第二台虚拟机再次接管网络，从新 LAN 地址运行 `lkit network

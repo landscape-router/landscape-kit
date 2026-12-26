@@ -36,6 +36,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y e2fsprogs musl-tools openssh-client python3 qemu-system-x86 shellcheck
       - uses: ./.github/actions/setup-musl-tools
+        with:
+          target-cache: dist-x86_64-unknown-linux-musl
       - name: Check VM scripts
         run: |
           shellcheck scripts/test-qemu-alpine.sh scripts/qemu/alpine/guest-tests.sh scripts/docker/alpine/run-tests.sh scripts/install-lkit.sh scripts/test-install-lkit.sh scripts/lib/mirror-network-guard.sh scripts/test-mirror-network-guard.sh

@@ -5,9 +5,11 @@ commands::backup::create::tests
 commands::backup::tests::create_writes_manual_backup_without_any_service_manager
 commands::backup::tests::create_export_failure_leaves_no_final_file
 commands::flare::tests
+commands::frontend::tests
 flare::server::tests
 backup::rollback::tests
 check::init::tests
+check::daemon::tests
 check::openrc::tests
 service::manager::init_detection_tests
 service::host_systemd::tests

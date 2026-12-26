@@ -108,7 +108,7 @@ class BaselineTests(unittest.TestCase):
         self.base, self.before, self.head = 'a' * 40, 'b' * 40, 'c' * 40
         self.event = {
             'action': 'synchronize', 'before': self.before, 'repository': {'id': 2},
-            'pull_request': {'number': 31, 'head': {'sha': self.head, 'repo': {'id': 2}},
+            'pull_request': {'number': 31, 'head': {'sha': self.head, 'ref': 'topic/ci+jobs', 'repo': {'id': 2}},
                              'base': {'sha': self.base}},
         }
         self.run = {'id': 99, 'path': '.github/workflows/ci.yml',
@@ -131,11 +131,44 @@ class BaselineTests(unittest.TestCase):
                 self.assertEqual(marker, self.marker['name'])
                 return git.call_args, changes.call_args, scope
 
-    def test_only_verified_previous_revision_allows_incremental_diff(self):
+    def test_verified_previous_revision_allows_incremental_diff(self):
         ancestor, diff, scope = self.select_pr()
         self.assertEqual(ancestor, call('merge-base', '--is-ancestor', self.before, self.head))
         self.assertEqual(diff, call(self.before, self.head))
         self.assertEqual(scope, f'Incremental {self.before}..{self.head}')
+
+    def test_unsuccessful_updates_keep_all_changes_since_verified_ancestor(self):
+        baseline = 'd' * 40
+        valid = dict(self.run, id=96, head_sha=baseline)
+        for outcome in ['failure', 'cancelled', None]:
+            runs = [dict(self.run, conclusion=outcome),
+                    dict(self.run, head_repository={'id': 3}),
+                    dict(self.run, pull_requests=[{'number': 17}]), valid]
+            metadata = [{'workflow_runs': runs}, {'artifacts': [self.marker]}]
+            paths = ['scripts/flare/e2e-connections.sh', 'lkit-cli/tests/install_fixture_e2e/install.rs']
+            with self.subTest(outcome=outcome), patch.object(plan, 'git', return_value=self.parents) as git, \
+                 patch.object(plan, 'actions', side_effect=metadata) as api, \
+                 patch.object(plan, 'changes', return_value=paths) as changes:
+                selected, scope, _ = plan.event_plan('pull_request', self.event)
+                self.assertEqual(selected.suites, {'fixture', 'flare'})
+                self.assertEqual(selected.shards, {'install'})
+                changes.assert_called_once_with(baseline, self.head)
+                self.assertIn(f'{baseline}..{self.head}', scope)
+                self.assertIn('branch=topic%2Fci%2Bjobs', api.call_args_list[0].args[0])
+                self.assertEqual(api.call_args, call('runs/96/artifacts?per_page=100'))
+                git.assert_any_call('merge-base', '--is-ancestor', baseline, self.before)
+                git.assert_any_call('merge-base', '--is-ancestor', self.before, self.head)
+
+    def test_old_success_cannot_cross_a_rewrite_or_base_change(self):
+        runs = [dict(self.run, conclusion='cancelled'), dict(self.run, id=96, head_sha='d' * 40)]
+        self.assertEqual(self.select_pr(runs=runs, artifacts=[])[1], call(self.base, 'HEAD'))
+        for checks in [(1,), (0, 1)]:
+            statuses = [subprocess.CalledProcessError(i, 'git') if i else b'' for i in checks]
+            metadata = [{'workflow_runs': runs}, {'artifacts': [self.marker]}]
+            with self.subTest(checks=checks), patch.object(plan, 'git', side_effect=[self.parents, *statuses]), \
+                 patch.object(plan, 'actions', side_effect=metadata), patch.object(plan, 'changes', return_value=[]) as changes:
+                plan.event_plan('pull_request', self.event)
+                changes.assert_called_once_with(self.base, 'HEAD')
 
     def test_stale_event_base_allows_reuse_only_on_matching_actual_base(self):
         self.event['pull_request']['base']['sha'] = 'd' * 40
@@ -186,7 +219,7 @@ class BaselineTests(unittest.TestCase):
 
     def test_forks_new_prs_and_reruns_do_not_consult_prior_results(self):
         def reason():
-            return plan.incremental_blocker(self.event, self.marker['name'])
+            return plan.incremental_blocker(self.event)
 
         with patch.object(plan, 'actions') as actions:
             with patch.dict(self.event, action='opened'):

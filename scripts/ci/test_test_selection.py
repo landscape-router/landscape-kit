@@ -52,6 +52,15 @@ class InventoryTests(unittest.TestCase):
                 self.assertEqual(run.call_count, 1)
                 self.assertTrue(report.is_file())
 
+    def test_nested_or_similarly_named_modules_cannot_satisfy_a_missing_filter(self):
+        listing = ('check::daemon::tests::one: test\n'
+                   'daemon::tests_extra::one: test\ndaemon::tests::one_more: test\n')
+        report = selection.inventory(listing, ['daemon::tests::one', 'daemon::tests'])
+        self.assertEqual(report['empty_filters'], ['daemon::tests::one'])
+        self.assertEqual(report['filters']['daemon::tests'], ['daemon::tests::one_more'])
+        self.assertEqual(selection.inventory('check::daemon::tests::one: test\n',
+                                             ['daemon::tests'])['selected_count'], 0)
+
     def test_execution_failure_is_not_retried_or_hidden(self):
         with tempfile.TemporaryDirectory() as directory:
             argv = ['runner', '--filter', 'a::', '--filter', 'b::', '--report',
@@ -94,6 +103,22 @@ class FixtureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'LKIT_E2E=1'):
                 selection.main()
             run.assert_not_called()
+
+    @patch.dict(os.environ, LKIT_E2E='1')
+    def test_an_ordinary_failure_does_not_skip_other_fixture_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            argv = ['runner', '--fixture-domain', 'restore+fault-matrix', '--report',
+                    str(Path(directory) / 'inventory.json'), '--', 'binary']
+            for status, calls in [(101, 3), (-9, 2)]:
+                with self.subTest(status=status), patch('sys.argv', argv), \
+                     patch.object(selection.subprocess, 'run') as run:
+                    run.side_effect = [subprocess.CompletedProcess([], 0, stdout=self.listing),
+                                       subprocess.CalledProcessError(status, ['binary']),
+                                       subprocess.CompletedProcess([], 0)]
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        selection.main()
+                    self.assertEqual(error.exception.returncode, status)
+                    self.assertEqual(run.call_count, calls)
 
     @patch.dict(os.environ, LKIT_E2E='1')
     def test_selected_fixture_failure_propagates(self):
