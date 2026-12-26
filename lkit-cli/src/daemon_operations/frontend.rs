@@ -23,6 +23,7 @@ pub(crate) enum FrontendOperationMode {
     },
     RemoteSource {
         source: FrontendSource,
+        preview_sha256: String,
         expected_config_fingerprint: String,
     },
     LocalArchive {
@@ -63,8 +64,10 @@ pub(super) fn validate(args: &FrontendOperationRequest) -> Result<(), InstallErr
         }
         FrontendOperationMode::RemoteSource {
             source,
+            preview_sha256,
             expected_config_fingerprint,
         } => {
+            validate_sha256_field(preview_sha256, "frontend preview")?;
             if source.id.is_empty() || source.id == crate::deployment::config::FRONTEND_OFFICIAL {
                 return Err(error("invalid frontend source id"));
             }

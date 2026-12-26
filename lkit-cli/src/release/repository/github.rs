@@ -701,12 +701,16 @@ fn select_frontend_zip_asset<'a>(
     let zip_assets: Vec<&GithubAsset> = release
         .assets
         .iter()
-        .filter(|asset| asset.name.to_ascii_lowercase().ends_with(".zip"))
+        .filter(|asset| {
+            [".zip", ".tar", ".tar.gz", ".tar.zst"]
+                .iter()
+                .any(|ext| asset.name.to_ascii_lowercase().ends_with(ext))
+        })
         .collect();
     match zip_assets.as_slice() {
         [only] => Ok(*only),
         [] => Err(RepositoryError::InvalidRelease(format!(
-            "release {} in frontend repository {repository} has no static.zip or .zip asset",
+            "release {} in frontend repository {repository} has no uploaded zip or tar frontend asset",
             release.tag_name
         ))),
         many => {
@@ -716,7 +720,7 @@ fn select_frontend_zip_asset<'a>(
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(RepositoryError::InvalidRelease(format!(
-                "release {} in frontend repository {repository} contains multiple .zip assets ({names}); pass `--asset <NAME>` to select one",
+                "release {} in frontend repository {repository} contains multiple frontend archives ({names}); pass `--asset <NAME>` to select one",
                 release.tag_name
             )))
         }

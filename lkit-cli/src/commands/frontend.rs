@@ -33,7 +33,7 @@ pub struct FrontendAdd {
     /// Allow selecting the latest non-draft GitHub prerelease
     #[arg(long)]
     pub prerelease: bool,
-    /// Explicit zip asset filename inside the GitHub release
+    /// Explicit frontend archive filename inside the GitHub release
     #[arg(long)]
     pub asset: Option<String>,
     /// Pin the expected 64-hex lowercase SHA-256 of the frontend archive
@@ -44,7 +44,7 @@ pub struct FrontendAdd {
     pub activate: bool,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 pub struct FrontendUse {
     /// Target: GitHub URL, owner/repo, HTTP URL, registered source id, or `official`
     pub target: String,
@@ -60,7 +60,7 @@ pub struct FrontendUse {
     /// Allow selecting the latest non-draft GitHub prerelease
     #[arg(long)]
     pub prerelease: bool,
-    /// Explicit zip asset filename inside the GitHub release
+    /// Explicit frontend archive filename inside the GitHub release
     #[arg(long)]
     pub asset: Option<String>,
     /// Pin the expected 64-hex lowercase SHA-256 of the frontend archive
@@ -73,7 +73,7 @@ pub struct FrontendUse {
 
 #[derive(Debug, Args)]
 pub struct FrontendApply {
-    /// Local frontend .zip archive or built static output directory (e.g. dist/web/)
+    /// Local frontend ZIP or tar archive or built static output directory (e.g. dist/web/)
     pub path: PathBuf,
     /// Confirm one-time local frontend trust without interactive prompt
     #[arg(long)]
@@ -96,7 +96,11 @@ pub struct FrontendRemove {
 pub enum FrontendAction {
     /// Register (if new), activate, and immediately apply a frontend source via daemon
     Use(FrontendUse),
-    /// Apply a local static.zip or built static directory once (offline, does not change config.toml)
+    /// Preview frontend metadata without installing or executing the archive
+    Inspect {
+        target: String,
+    },
+    /// Apply a local frontend archive or built static directory once (offline, does not change config.toml)
     Apply(FrontendApply),
     Add(FrontendAdd),
     Select(FrontendSelect),
@@ -113,6 +117,7 @@ pub struct Frontend {
 
 pub async fn run(args: &Frontend) -> ExitCode {
     let result = match &args.action {
+        FrontendAction::Inspect { target } => inspect(target).await,
         FrontendAction::Use(args) => return run_use(args).await,
         FrontendAction::Apply(args) => return run_apply(args).await,
         FrontendAction::Add(args) => add(args),
@@ -489,6 +494,8 @@ async fn use_frontend(args: &FrontendUse) -> Result<u8, InstallError> {
 
     let section = load_frontend()?.unwrap_or_default();
     let source = resolve_use_source(args, &section)?;
+    let (metadata, preview_sha256) = crate::frontend::archive::preview_source(&source).await?;
+    show_preview(&metadata, Some(&installed.active_version));
     confirm_custom_frontend_trust(&source, args.yes)?;
 
     submit_frontend_and_wait(
@@ -498,6 +505,7 @@ async fn use_frontend(args: &FrontendUse) -> Result<u8, InstallError> {
             state_identity,
             mode: FrontendOperationMode::RemoteSource {
                 source,
+                preview_sha256,
                 expected_config_fingerprint: expected_fp,
             },
         },
@@ -506,7 +514,41 @@ async fn use_frontend(args: &FrontendUse) -> Result<u8, InstallError> {
     .await
 }
 
-fn resolve_use_source(
+fn show_preview(meta: &crate::frontend::FrontendMetadata, backend: Option<&str>) {
+    println!("{}", meta.summary());
+    if let Some(backend) = backend.and_then(|s| lkit_repository::parse_deploy_version(s).ok())
+        && let Some(w) = meta.warning("preview", &backend)
+    {
+        eprintln!("{w}")
+    }
+}
+async fn inspect(target: &str) -> Result<(), InstallError> {
+    let path = Path::new(target);
+    let meta = if path.try_exists()? {
+        crate::frontend::archive::inspect(path)?
+    } else {
+        let is_url = target.contains("://");
+        let section = if is_url {
+            Default::default()
+        } else {
+            load_frontend()?.unwrap_or_default()
+        };
+        let source = resolve_use_source(
+            &FrontendUse {
+                target: target.into(),
+                id: is_url.then(|| "preview".into()),
+                ..Default::default()
+            },
+            &section,
+        )?;
+        crate::frontend::archive::preview_source(&source).await?.0
+    };
+    show_preview(&meta, None);
+    println!("Metadata preview only. The full archive has not been validated.");
+    Ok(())
+}
+
+pub(crate) fn resolve_use_source(
     args: &FrontendUse,
     section: &crate::deployment::config::FrontendSection,
 ) -> Result<FrontendSource, InstallError> {
@@ -614,7 +656,8 @@ async fn apply_local_frontend(args: &FrontendApply) -> Result<u8, InstallError> 
         std::process::id(),
         Uuid::now_v7()
     ));
-    std::fs::create_dir(&temp_dir).map_err(InstallError::Io)?;
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(&temp_dir)?;
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -625,6 +668,8 @@ async fn apply_local_frontend(args: &FrontendApply) -> Result<u8, InstallError> 
 
     let zip_path = prepare_local_frontend_zip(&args.path, &temp_dir)?;
     let (sha256, size) = crate::release::artifacts::hash_file(&zip_path)?;
+    let meta = crate::frontend::archive::inspect(&zip_path)?;
+    show_preview(&meta, Some(&installed.active_version));
     confirm_local_frontend_trust(&args.path, &sha256, size, args.yes)?;
 
     submit_local_frontend_and_wait(
@@ -654,19 +699,29 @@ fn prepare_local_frontend_zip(input: &Path, work_dir: &Path) -> Result<PathBuf, 
         return Ok(packed);
     }
     if meta.file_type().is_file() {
-        // 预校验 ZIP 结构安全与双布局，避免把畸形包交接给 daemon。
+        let (mut file, _) = crate::frontend::archive::open_archive(input)?;
+        let private = work_dir.join("archive");
+        let mut dest = std::fs::File::create_new(&private)?;
+        let size = std::io::copy(
+            &mut std::io::Read::take(
+                &mut file,
+                crate::daemon_operations::frontend::MAX_STAGED_FRONTEND_ARCHIVE_BYTES + 1,
+            ),
+            &mut dest,
+        )?;
+        let input = &private;
         let check_dir = work_dir.join("verify-extract");
         crate::release::repository::download::extract_frontend_archive(
             &semver::Version::new(0, 0, 0),
             input,
-            meta.len(),
+            size,
             &check_dir,
         )?;
         let _ = std::fs::remove_dir_all(&check_dir);
         return Ok(input.to_path_buf());
     }
     Err(InstallError::ParameterUsage(format!(
-        "{} must be a .zip file or a built static directory",
+        "{} must be a ZIP or tar archive or a built static directory",
         input.display()
     )))
 }

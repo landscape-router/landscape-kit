@@ -3,6 +3,7 @@
 //! `static.zip` 官方基线文件保持不变;结构安全校验与来源无关、永远强制。
 //! 源不可达或元数据非法时阻断整个命令(调用方提示逃生路径)。
 
+pub(crate) mod archive;
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -151,6 +152,11 @@ async fn fetch_frontend_static(
     asset: &Asset,
     target_dir: &Path,
 ) -> Result<(), InstallError> {
+    if asset.size > crate::daemon_operations::frontend::MAX_STAGED_FRONTEND_ARCHIVE_BYTES {
+        return Err(InstallError::ParameterUsage(
+            "frontend archive exceeds 128 MiB".into(),
+        ));
+    }
     let client = DownloadClient::new()?;
     crate::workflows::operation_control::step(
         crate::daemon_operations::timeline::Step::DownloadingStatic,
@@ -241,8 +247,10 @@ fn try_rename_exchange(a: &Path, b: &Path) -> Result<bool, InstallError> {
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, Default)]
 pub(crate) struct FrontendMetadata {
+    pub(crate) description: Option<String>,
+    pub(crate) author: Option<String>,
     #[serde(default)]
     pub(crate) name: Option<String>,
     #[serde(default)]
@@ -255,10 +263,7 @@ pub(crate) struct FrontendMetadata {
 
 pub(crate) fn read_frontend_metadata(static_dir: &Path) -> FrontendMetadata {
     let path = static_dir.join("frontend.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return FrontendMetadata::default();
-    };
-    serde_json::from_str::<FrontendMetadata>(&text).unwrap_or_default()
+    archive::read_local_metadata(&path).unwrap_or_default()
 }
 
 /// 检查已解压前端的 `frontend.json` 兼容区间（`api_min_version` / `api_max_version`）
@@ -269,30 +274,35 @@ pub(crate) fn compatibility_warning(
     backend: &Version,
 ) -> Option<String> {
     let metadata = read_frontend_metadata(static_dir);
-    let version_label = metadata.version.as_deref().unwrap_or("(no version)");
-    if let Some(minimum) = metadata
-        .api_min_version
-        .as_deref()
-        .and_then(|value| lkit_repository::parse_deploy_version(value).ok())
-        && minimum > *backend
-    {
-        return Some(format!(
-            "frontend: {display_name} {version_label} declares api_min_version {minimum}, which is newer than Landscape {backend}; the frontend may be incompatible"
-        ));
-    }
-    if let Some(maximum) = metadata
-        .api_max_version
-        .as_deref()
-        .and_then(|value| lkit_repository::parse_deploy_version(value).ok())
-        && *backend > maximum
-    {
-        return Some(format!(
-            "frontend: {display_name} {version_label} declares api_max_version {maximum}, which is older than Landscape {backend}; the frontend may be incompatible"
-        ));
-    }
-    None
+    metadata.warning(display_name, backend)
 }
-
+impl FrontendMetadata {
+    pub fn warning(&self, display_name: &str, backend: &Version) -> Option<String> {
+        let metadata = self;
+        let version_label = metadata.version.as_deref().unwrap_or("(no version)");
+        if let Some(minimum) = metadata
+            .api_min_version
+            .as_deref()
+            .and_then(|value| lkit_repository::parse_deploy_version(value).ok())
+            && minimum > *backend
+        {
+            return Some(format!(
+                "frontend: {display_name} {version_label} declares api_min_version {minimum}, which is newer than Landscape {backend}; the frontend may be incompatible"
+            ));
+        }
+        if let Some(maximum) = metadata
+            .api_max_version
+            .as_deref()
+            .and_then(|value| lkit_repository::parse_deploy_version(value).ok())
+            && *backend > maximum
+        {
+            return Some(format!(
+                "frontend: {display_name} {version_label} declares api_max_version {maximum}, which is older than Landscape {backend}; the frontend may be incompatible"
+            ));
+        }
+        None
+    }
+}
 fn warn_api_compatibility(source: &FrontendSource, static_dir: &Path, backend: &Version) {
     if let Some(warning) = compatibility_warning(source.display_name(), static_dir, backend) {
         eprintln!("{warning}");

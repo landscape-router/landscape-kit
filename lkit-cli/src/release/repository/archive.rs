@@ -19,6 +19,9 @@ pub(crate) const MAX_ZIP_DEPTH: usize = 64;
 const FORBIDDEN_FRONTEND_SOURCE_MARKERS: &[&str] =
     &[".git", ".env", ".env.local", "node_modules", "package.json"];
 
+pub(crate) fn source_marker(name: &str) -> bool {
+    FORBIDDEN_FRONTEND_SOURCE_MARKERS.contains(&name) || name.starts_with(".env.")
+}
 struct FileCleanup {
     path: Option<PathBuf>,
 }
@@ -359,7 +362,18 @@ pub(crate) fn extract_frontend_archive(
     target_dir: &Path,
 ) -> Result<(), RepositoryError> {
     let limit = std::cmp::min(declared_size.saturating_mul(20), MAX_DECOMPRESSED_BYTES);
-    let file = std::fs::File::open(archive).map_err(RepositoryError::Io)?;
+    let fail = |error: crate::deployment::plan::InstallError| RepositoryError::Extract {
+        version: version.clone(),
+        reason: error.to_string(),
+    };
+    let (file, magic) = crate::frontend::archive::open_archive(archive).map_err(fail)?;
+    if magic != *b"PK\x03\x04" {
+        std::fs::create_dir(target_dir).map_err(RepositoryError::Io)?;
+        let mut cleanup = DirCleanup::new(target_dir.to_owned());
+        crate::frontend::archive::unpack_tar(file, magic, Some(target_dir), limit).map_err(fail)?;
+        cleanup.disarm();
+        return Ok(());
+    }
     let mut zip = zip::ZipArchive::new(file).map_err(|error| RepositoryError::Extract {
         version: version.clone(),
         reason: error.to_string(),
@@ -414,6 +428,12 @@ fn classify_frontend_zip_layout(
             return Err(RepositoryError::Extract {
                 version: version.clone(),
                 reason: format!("entry {name} has no valid relative path"),
+            });
+        }
+        if parts.iter().any(|part| source_marker(part)) {
+            return Err(RepositoryError::Extract {
+                version: version.clone(),
+                reason: "source repository marker".into(),
             });
         }
         saw_any_non_empty = true;
@@ -619,7 +639,7 @@ pub(crate) fn reject_frontend_source_repo_markers(dir: &Path) -> Result<(), Repo
         let entry = entry.map_err(RepositoryError::Io)?;
         let name = entry.file_name();
         if let Some(name) = name.to_str()
-            && FORBIDDEN_FRONTEND_SOURCE_MARKERS.contains(&name)
+            && source_marker(name)
         {
             return Err(RepositoryError::Extract {
                 version: Version::new(0, 0, 0),

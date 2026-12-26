@@ -582,7 +582,7 @@ pub(crate) async fn run_assets(
             crate::deployment::config::resolve_active_frontend_lenient()
         };
         if let Some(source) = custom_source {
-            apply_frontend_remote(&root, &installed, &source, None).await?;
+            apply_frontend_remote(&root, &installed, &source, None, None).await?;
         } else {
             let choice = match &args.repository {
                 Some(choice) => choice.clone(),
@@ -684,12 +684,14 @@ pub(crate) async fn run_frontend_operation(
     match &args.mode {
         FrontendOperationMode::RemoteSource {
             source,
+            preview_sha256,
             expected_config_fingerprint,
         } => {
             apply_frontend_remote(
                 &root,
                 &installed,
                 source,
+                Some(preview_sha256),
                 Some(expected_config_fingerprint.as_str()),
             )
             .await?;
@@ -727,6 +729,7 @@ async fn apply_frontend_remote(
     root: &InstallRoot,
     state: &InstallState,
     source: &crate::deployment::config::FrontendSource,
+    preview_sha256: Option<&str>,
     expected_config_fingerprint: Option<&str>,
 ) -> Result<(), InstallError> {
     let active = lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
@@ -758,6 +761,7 @@ async fn apply_frontend_remote(
                 })
         })
         .await?;
+        if preview_sha256.is_some() && applied_frontend.asset_sha256.as_deref()!=preview_sha256{return Err(InstallError::Preflight("frontend release changed since preview".into()))}
         control::phase(Stage::Preparing)?;
         let workspace = super::transaction::workspace::prepare(root, &transaction)?;
         let staged_static = workspace.join("static-new");

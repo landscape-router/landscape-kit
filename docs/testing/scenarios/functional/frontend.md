@@ -73,7 +73,7 @@
 - 测试层：单元
 - 状态：`已覆盖`
 - 证据：[`lkit frontend`](../../../commands/frontend.md#位置解析与归一化)、[前端开发规范](../../../frontend/developer.md#github-形式)、`detects_kind_by_location_shape` / `resolve_use_source_prevents_default_id_collision_across_owners`（lkit-cli/src/commands/frontend.rs）、`resolves_frontend_with_digest_fallback_single_zip_and_conflicts`（lkit-cli/src/release/repository/github.rs）
-- 说明：`https://github.com/<owner>/<repo>` 与 `/releases/tag/<tag>` 正确归一化为 GitHub 源，非法 GitHub 路径直接报参数错误不降级为 HTTP v1；`tag` 与 `--prerelease` 互斥；`static.zip` 优先，不存在时唯一上传 `.zip` 资产兜底且绝不选 GitHub 自动源码 ZIP；多 `.zip` 报错列候选，无 Release 引导本地 `frontend apply`。
+- 说明：`https://github.com/<owner>/<repo>` 与 `/releases/tag/<tag>` 正确归一化为 GitHub 源，非法 GitHub 路径直接报参数错误不降级为 HTTP v1；`tag` 与 `--prerelease` 互斥；`static.zip` 优先，不存在时唯一上传 ZIP 或 tar 系列资产兜底且绝不选 GitHub 自动源码 ZIP；多 `.zip` 报错列候选，无 Release 引导本地 `frontend apply`。
 
 ## FE-08
 
@@ -86,11 +86,11 @@
 
 ## FE-09
 
-**双布局 ZIP 校验与原始中央目录重复条目拒绝**
+**双布局 ZIP 与 tar 预览、安全校验与重复条目拒绝**
 
 - 测试层：单元
 - 状态：`已覆盖`
-- 证据：[前端开发规范](../../../frontend/developer.md#包格式)、`rejects_raw_duplicate_central_directory_entries` / `extracts_both_nested_and_flat_frontend_zip_layouts`（lkit-cli/src/release/repository/archive.rs）
+- 证据：[前端开发规范](../../../frontend/developer.md#包格式)、`inspect_and_extract_tar_variants_and_reject_unsafe_entries`（lkit-cli/src/frontend/archive.rs）、`rejects_raw_duplicate_central_directory_entries` / `extracts_both_nested_and_flat_frontend_zip_layouts`（lkit-cli/src/release/repository/archive.rs）
 - 说明：全量扫描原始中央目录，精确重复或规范化冲突文件名一律拒绝；兼容嵌套 `static/index.html` 与扁平根目录 `index.html`（含 `static/assets/` 资源子目录），拒绝同时存在双入口或仅 `dist/index.html`。
 
 ## FE-10

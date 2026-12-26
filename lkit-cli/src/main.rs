@@ -21,6 +21,7 @@ mod release;
 mod report;
 mod service;
 mod software;
+mod strict_tar;
 mod task_names;
 mod workflows;
 

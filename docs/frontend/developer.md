@@ -13,8 +13,10 @@
 
 ## 包格式
 
-前端发布物是一个 zip 压缩包，支持以下两种确定性内部布局（先扫描全部中央目录并完成
-安全校验后判定）：
+前端发布物支持 ZIP（首选）、tar、tar.gz 与 tar.zst。按文件头识别，压缩包上限 128 MiB。
+tar 首个物理条目必须是普通文件 `frontend.json`（扁平）或 `static/frontend.json`（嵌套），
+只允许普通文件与目录，不接受 GNU 长路径、PAX、多个压缩帧或非零尾部。ZIP 的元数据可选。
+两者均拒绝源码标记与重复路径，支持以下布局。
 
 ### 嵌套布局（标准 `static/` 前缀）
 
@@ -62,6 +64,7 @@ frontend.json         # 可选元数据
   "version": "2.3.1",
   "api_min_version": "0.29.0",
   "api_max_version": "0.31.0",
+  "description": "路由与网络面板",
   "author": "community"
 }
 ```
@@ -71,9 +74,9 @@ frontend.json         # 可选元数据
 - `api_min_version` / `api_max_version`：声明兼容的后端 API 版本下限与可选上限（规范
   SemVer）；切换前端或升级后端（`update`/`switch`）时，若目标后端版本超出兼容范围，
   lkit 输出明确警告（交互升级时同时提供同步切回官方前端的选择）；
-- `author`：信息性。
+- `description` 为单行说明（最多 512 字节），`author` 与 `name` 最多 128 字节，版本字段最多 64 字节。元数据上限 64 KiB，展示字段禁止控制字符。
 
-由于元数据位于 zip 内部，随包 SHA-256 一起被校验，作者的声明与资产内容绑定。
+由于元数据位于归档内部，随包 SHA-256 一起被校验，作者的声明与资产内容绑定。
 
 ## 运行时契约
 
@@ -117,9 +120,9 @@ Release 选择规则：
 1. **资产匹配顺序**：
    - 若源配置了显式 `asset` 名称，精确匹配该上传资产；
    - 否则优先精确匹配 `static.zip`；
-   - 不存在 `static.zip` 且 release 中**恰好只有一个**上传的 `.zip` 资产时，选中该资产
+   - 不存在 `static.zip` 且 release 中**恰好只有一个**上传的 ZIP 或 tar 系列资产时，选中该资产
      （绝不选择 GitHub 自动生成的源码 zipball）；
-   - 存在多个 `.zip` 资产且无 `static.zip` 时报错并列出候选名，要求显式指定 `--asset`。
+   - 存在多个候选归档且无 `static.zip` 时报错并列出候选名，要求显式指定 `--asset`。
 2. **SHA-256 校验（严格两级回退）**：
    - 同时检查同 release 的 `SHASUM256sum.txt`（若存在）与 GitHub Release API 资产对象
      的原生 `digest` 字段（要求 `state == "uploaded"` 且格式为 `sha256:<64位小写hex>`）：
@@ -163,7 +166,7 @@ Release 选择规则：
 | --- | --- | --- |
 | 完整性 | 包 SHA-256 + 大小（可选 `pin_sha256`） | `SHASUM256sum.txt` / GitHub 资产 `digest` / `manifest.json` / 本地包摘要 |
 | 结构安全 | 原始中央目录防重复、路径、条目类型、解压上限 | lkit 代码内强制，与来源无关 |
-| 兼容性 | `api_min_version` / `api_max_version` 警告 | zip 内 `frontend.json`，随包校验，不阻断 |
+| 兼容性 | `api_min_version` / `api_max_version` 警告 | 归档内 `frontend.json`，随包校验，不阻断 |
 | 落盘身份 | `origin` / `source_id` / `resolved_tag` / `asset_sha256` / `tree_sha256` / `applied_at` | 记录于 `install-state.json` 的 `frontend` 对象，与配置意图和官方基线 ZIP 分离 |
 
 ## 与 lkit 的集成行为

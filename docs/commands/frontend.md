@@ -9,7 +9,8 @@ lkit frontend use <GITHUB_URL | OWNER/REPO | SOURCE_ID | official>
                   [--id <ID>] [--name <NAME>] [--asset <NAME>]
                   [--prerelease] [--pin-sha256 <HEX>] [--yes]
 
-lkit frontend apply <LOCAL_ZIP_OR_DIR> [--yes]
+lkit frontend inspect <SOURCE_ID | URL | LOCAL_ARCHIVE>
+lkit frontend apply <LOCAL_ARCHIVE_OR_DIR> [--yes]
 
 lkit frontend add <ID> <LOCATION> [--name <NAME>] [--asset <NAME>]
                   [--prerelease] [--pin-sha256 <HEX>] [--activate]
@@ -18,6 +19,12 @@ lkit frontend remove <ID>
 lkit frontend list
 lkit frontend status
 ```
+
+## 元数据预览
+
+`inspect` 读取 ZIP 中央目录索引或 tar 首条目，展示名称、版本、说明、作者与兼容范围，不解包完整载荷。
+远程源先下载并核对归档摘要。支持 ZIP、tar、tar.gz 和 tar.zst。`use` 和 `apply`
+在授权前显示预览与兼容警告，daemon 拒绝与预览摘要不一致的远程资产。
 
 ## 位置解析与归一化
 
@@ -30,7 +37,7 @@ lkit frontend status
 | `https://github.com/...`（其他路径、含 userinfo/非标端口/query/fragment） | 参数错误（退出码 `2`） | N/A |
 | `<owner>/<repo>` | GitHub 源 `owner/repo` | `<repo>` |
 | 其他 `https://...`（及回环测试 `http://`） | HTTP protocol v1 仓库 | 需 `--id` |
-| 本地文件路径或目录 | 仅 `frontend apply` 接受 | N/A |
+| 本地文件路径或目录 | `apply` 接受文件与目录，`inspect` 接受文件 | N/A |
 
 规则：
 
@@ -55,7 +62,7 @@ lkit frontend status
 
 ## `frontend apply`（本地一次性调试）
 
-将本地 `static.zip` 或前端构建目录一次性应用到当前 `current/static/`：
+将本地 ZIP、tar 系列归档或前端构建目录一次性应用到当前 `current/static/`：
 
 - 仅针对当前具体内容授权，**不修改 `config.toml` 中的 `[frontend]` 远端配置**，也不覆盖 `releases/<version>/static.zip` 官方基线；
 - 本地目录拒绝包含源码仓库特征（`.git/`、`.env`、`node_modules/`、`package.json`）及符号链接、设备文件等非法条目；
