@@ -19,9 +19,17 @@ flare 域验证 L2 防失联通道：`lflare` 客户端与 `lkit flare` 服务�
 | `scripts/flare/e2e-multiclient.sh` | 双网段多客户端场景（teardown 隔离/空闲保活） |
 | `scripts/flare/e2e-ratelimit.sh` | 固定 v5 daemon 的限速与锁死场景（洪泛/伪造失败不冻结） |
 | `scripts/flare/e2e-daemon.sh` | daemon 托管形态（bpffs 被只读 tmpfs 占用时记录错误并继续托管 flare，lflare 客户端建立会话，不执行隧道转发） |
+| [`scripts/flare/transfer.sh`](../../scripts/flare/transfer.sh) | 容器内共用的随机数据回传检查，支持突发和限速发送 |
 | `scripts/flare/Dockerfile` | Debian 13 slim 镜像，双模式运行时依赖：有 `packages/*.deb` 时离线 dpkg 安装（本地，`docker build` 无需网络），无 `.deb` 时（CI）apt 在线安装 `iproute2 netcat-openbsd python3`；内置测试服务与协议/连接探针 |
 | `scripts/flare/fetch-packages.sh` | 在宿主用 apt 下载 `.deb` 到 `scripts/flare/packages/`（gitignored，仅保留 `.gitkeep`），供本地离线镜像构建使用 |
 | `.github/workflows/test-flare.yml` | Linux 准备作业编译当前提交，需要 v5 互通时按固定提交、工具链和构建输入恢复参照 daemon，缓存未命中才编译。各场景从本次运行保留一天的 `flare-linux` 构件解包可执行文件。containerlab 另编译供 Alpine 和 Debian 共用的静态版本。 |
+
+## 传输完整性
+
+客户端用 `nc -N` 并发收发。写完后只关闭 TCP 写端，回显服务读到 EOF 后发完剩余响应并关闭连接。
+客户端用 `cmp` 逐字节比较输入与完整回传文件，截断、内容变化和多余字节都视为失败。
+普通传输的空闲超时为 60 秒，20 MiB 持续传输为 600 秒。正常传输在连接结束时立即校验。
+持续传输按 128 KiB/s 发送，双网段的空闲保活场景单独等待 50 秒以跨过会话过期时间。
 
 ## 协议栈调度单测
 

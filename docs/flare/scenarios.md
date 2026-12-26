@@ -9,7 +9,7 @@
 - 测试层：flare e2e（Docker L2 bridge 双容器）
 - 状态：`已覆盖`
 - 证据：[flare e2e 脚本](../../scripts/flare/e2e-docker.sh)（single-segment base transfer）、[协议规范](protocol.md)
-- 说明：2 MiB 随机数据经隧道往返，md5 一致。
+- 说明：2 MiB 随机数据经隧道往返，[逐字节比对](testing.md#传输完整性)输入与回传文件。
 
 ## FLR-02
 
@@ -18,7 +18,7 @@
 - 测试层：flare e2e
 - 状态：`已覆盖`
 - 证据：[flare e2e 脚本](../../scripts/flare/e2e-docker.sh)（tc netem 10% loss）
-- 说明：服务端 eth0 注入 10% 随机丢包后重传，md5 一致。
+- 说明：服务端 eth0 注入 10% 随机丢包，重传后的 2 MiB 数据与输入逐字节一致。
 
 ## FLR-03
 

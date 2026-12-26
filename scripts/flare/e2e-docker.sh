@@ -12,7 +12,7 @@
 # Steps:
 #   1. handshake + base data integrity (2 MiB through the tunnel)
 #   2. inject 10% packet loss on the server's eth0 (tc netem)
-#   3. repeat the transfer, expect identical md5 (smoltcp retransmits)
+#   3. repeat the transfer, expect identical bytes (smoltcp retransmits)
 #   4. whitelist rejection: forward to a non-allowed port must close
 #   5. anti-scanning: client without token must not get a session
 #   6. wrong psk: client with a bad secret must be rejected (mutual auth)
@@ -66,7 +66,7 @@ docker run -d --name "$CLI" --network "$NET" \
 wait_session() {
   local name=$1
   local tries=${2:-30}
-  for i in $(seq 1 "$tries"); do
+  for _ in $(seq 1 "$tries"); do
     if docker logs "$name" 2>&1 | grep -c "session .* established" >/dev/null; then
       return 0
     fi
@@ -86,16 +86,7 @@ fi
 transfer() {
   local tag=$1
   echo "== $tag =="
-  local out
-  out=$(docker exec "$CLI" bash -c '
-    dd if=/dev/urandom of=/tmp/in.bin bs=1M count=2 status=none || exit 1
-    md5sum /tmp/in.bin | cut -d" " -f1 > /tmp/in.md5
-    nc -w 60 127.0.0.1 2222 < /tmp/in.bin > /tmp/out.bin
-    md5sum /tmp/out.bin | cut -d" " -f1 > /tmp/out.md5
-    if cmp -s /tmp/in.md5 /tmp/out.md5; then echo OK; else echo "MISMATCH: $(cat /tmp/in.md5) vs $(cat /tmp/out.md5)"; fi
-  ')
-  echo "$out"
-  [[ "$out" == OK ]]
+  docker exec "$CLI" bash /opt/transfer.sh 2222 2
 }
 
 transfer "base transfer (no loss)"
@@ -171,7 +162,7 @@ docker rm -f "$CLI4" >/dev/null 2>&1 || true
 
 echo "== teardown: SIGTERM the client, server must drop it immediately =="
 docker kill -s SIGTERM "$CLI" >/dev/null
-for i in $(seq 1 10); do
+for _ in $(seq 1 10); do
   if docker logs "$SRV" 2>&1 | grep -c "sent teardown" >/dev/null; then
     break
   fi
@@ -197,7 +188,7 @@ fi
 echo "== replay injection: stale DATA frames must be dropped =="
 docker exec -d "$CLI" bash -c 'python3 /opt/replay_inject.py 8 > /tmp/replay.log 2>&1'
 transfer "transfer with replayed frames injected"
-for i in $(seq 1 10); do
+for _ in $(seq 1 10); do
   if docker exec "$CLI" cat /tmp/replay.log 2>/dev/null | grep -c "captured" >/dev/null; then
     break
   fi
@@ -214,7 +205,7 @@ echo "replay injection OK"
 echo "== server restart: client must reconnect and transfer again =="
 docker restart "$SRV" >/dev/null
 before=$(docker logs "$CLI" 2>&1 | grep -c "session .* established")
-for i in $(seq 1 45); do
+for _ in $(seq 1 45); do
   now=$(docker logs "$CLI" 2>&1 | grep -c "session .* established")
   if [ "$now" -gt "$before" ]; then
     break

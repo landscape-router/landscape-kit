@@ -64,7 +64,7 @@ start_client() {
 wait_sessions() {
   local name=$1 want=$2
   local tries=${3:-60}
-  for i in $(seq 1 "$tries"); do
+  for _ in $(seq 1 "$tries"); do
     local now
     now=$(docker logs "$name" 2>&1 | grep -c "session .* established" || true)
     if [ "$now" -ge "$want" ]; then
@@ -80,32 +80,13 @@ transfer() {
   local rate_kib=${5:-0}
   local wait_secs=${6:-60}
   echo "== $tag =="
-  local out
-  out=$(docker exec "$name" bash -c '
-    set -o pipefail
-    dd if=/dev/urandom of=/tmp/in.bin bs=1M count='"$size"' status=none || exit 1
-    md5sum /tmp/in.bin | cut -d" " -f1 > /tmp/in.md5
-    if [ '"$rate_kib"' -gt 0 ]; then
-      python3 /opt/connection_probe.py pace --file /tmp/in.bin --rate-kib '"$rate_kib"' \
-        | nc -q 5 -w '"$wait_secs"' 127.0.0.1 '"$port"' > /tmp/out.bin
-    else
-      nc -q 5 -w '"$wait_secs"' 127.0.0.1 '"$port"' < /tmp/in.bin > /tmp/out.bin
-    fi
-    md5sum /tmp/out.bin | cut -d" " -f1 > /tmp/out.md5
-    if cmp -s /tmp/in.md5 /tmp/out.md5; then
-      echo "OK ($(wc -c < /tmp/out.bin) bytes)"
-    else
-      echo "MISMATCH: $(cat /tmp/in.md5) vs $(cat /tmp/out.md5); bytes=$(wc -c < /tmp/out.bin)/$(wc -c < /tmp/in.bin)"
-    fi
-  ')
-  echo "$out"
-  if [[ "$out" != OK* ]]; then
+  if ! docker exec "$name" bash /opt/transfer.sh "$port" "$size" "$rate_kib" "$wait_secs"; then
     echo "== client log tail ($name) =="
     docker logs "$name" 2>&1 | tail -30 || true
     echo "== server log tail ($SRV) =="
     docker logs "$SRV" 2>&1 | tail -40 || true
+    return 1
   fi
-  [[ "$out" == OK* ]]
 }
 
 echo "== start clients A and B on the same segment =="

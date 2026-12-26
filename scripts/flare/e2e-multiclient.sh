@@ -63,7 +63,7 @@ start_client() {
 wait_session() {
   local name=$1
   local tries=${2:-30}
-  for i in $(seq 1 "$tries"); do
+  for _ in $(seq 1 "$tries"); do
     if docker logs "$name" 2>&1 | grep -c "session .* established" >/dev/null; then
       return 0
     fi
@@ -98,16 +98,7 @@ echo "both clients authenticated"
 transfer() {
   local name=$1 port=$2 tag=$3
   echo "== $tag =="
-  local out
-  out=$(docker exec "$name" bash -c '
-    dd if=/dev/urandom of=/tmp/in.bin bs=1M count=2 status=none || exit 1
-    md5sum /tmp/in.bin | cut -d" " -f1 > /tmp/in.md5
-    nc -w 60 127.0.0.1 '"$port"' < /tmp/in.bin > /tmp/out.bin
-    md5sum /tmp/out.bin | cut -d" " -f1 > /tmp/out.md5
-    if cmp -s /tmp/in.md5 /tmp/out.md5; then echo OK; else echo "MISMATCH: $(cat /tmp/in.md5) vs $(cat /tmp/out.md5)"; fi
-  ')
-  echo "$out"
-  [[ "$out" == OK ]]
+  docker exec "$name" bash /opt/transfer.sh "$port" 2
 }
 
 echo "== concurrent transfers through both tunnels =="
@@ -121,7 +112,7 @@ echo "concurrent transfers OK"
 
 echo "== teardown isolation: kill client A, client B must be unaffected =="
 docker kill -s SIGTERM "$CLI_A" >/dev/null
-for i in $(seq 1 10); do
+for _ in $(seq 1 10); do
   if docker logs "$SRV" 2>&1 | grep -c "sent teardown" >/dev/null; then
     break
   fi

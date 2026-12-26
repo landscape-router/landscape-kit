@@ -104,7 +104,7 @@ docker run -d --name "$CLI" --network "$NET" \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" /opt/bin/lflare cli --psk "$PSK" --dev eth0 --forward 2222:6443
 established=""
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   if docker logs "$CLI" 2>&1 | grep -c "session .* established" >/dev/null; then
     established=1
     break
@@ -117,15 +117,7 @@ if [ -z "$established" ]; then
   docker logs "$SRV" 2>&1 | tail -20
   exit 1
 fi
-out=$(docker exec "$CLI" bash -c '
-  dd if=/dev/urandom of=/tmp/in.bin bs=1M count=1 status=none || exit 1
-  md5sum /tmp/in.bin | cut -d" " -f1 > /tmp/in.md5
-  nc -w 60 127.0.0.1 2222 < /tmp/in.bin > /tmp/out.bin
-  md5sum /tmp/out.bin | cut -d" " -f1 > /tmp/out.md5
-  if cmp -s /tmp/in.md5 /tmp/out.md5; then echo OK; else echo "MISMATCH"; fi
-')
-echo "transfer: $out"
-[[ "$out" == OK ]]
+docker exec "$CLI" bash /opt/transfer.sh 2222 1
 
 echo "== spoofed auth failures must not lock out an active session =="
 # 12 garbage AUTH_REQs sent with the legit client's own MAC (from its own
@@ -151,7 +143,7 @@ fi
 docker kill -s KILL "$CLI" >/dev/null
 docker start "$CLI" >/dev/null
 reconnected=""
-for i in $(seq 1 60); do
+for _ in $(seq 1 60); do
   if [ "$(docker logs "$CLI" 2>&1 | grep -c "session .* established" || true)" -ge 2 ]; then
     reconnected=1
     break
@@ -168,15 +160,7 @@ if docker logs "$SRV" 2>&1 | grep "ignored (lockout)" | grep -c "$mac" >/dev/nul
   echo "FAIL: spoofed failures locked out MAC $mac"
   exit 1
 fi
-out=$(docker exec "$CLI" bash -c '
-  dd if=/dev/urandom of=/tmp/in.bin bs=1M count=1 status=none || exit 1
-  md5sum /tmp/in.bin | cut -d" " -f1 > /tmp/in.md5
-  nc -w 60 127.0.0.1 2222 < /tmp/in.bin > /tmp/out.bin
-  md5sum /tmp/out.bin | cut -d" " -f1 > /tmp/out.md5
-  if cmp -s /tmp/in.md5 /tmp/out.md5; then echo OK; else echo "MISMATCH"; fi
-')
-echo "transfer after spoofed failures: $out"
-[[ "$out" == OK ]]
+docker exec "$CLI" bash /opt/transfer.sh 2222 1
 echo "spoofed failures did not lock out the active session"
 
 echo "ALL RATE-LIMIT E2E TESTS PASSED"
