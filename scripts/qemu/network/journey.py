@@ -414,25 +414,25 @@ def fault_evidence(territory, directory, scenario, stage, boot_id):
     print(f"PASS: {scenario} rolled back the exact restore, finalized its operation and recovered prior installation state", flush=True)
 
 
-def set_wan_link(path, up):
+def set_link(path, name, up):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
         monitor.settimeout(10)
         monitor.connect(str(path))
         stream = monitor.makefile("rwb", buffering=0)
         check("QMP" in json.loads(stream.readline()), "QEMU monitor greeting is missing")
-        for command in [{"execute": "qmp_capabilities"}, {"execute": "set_link", "arguments": {"name": "wan", "up": up}}]:
+        for command in [{"execute": "qmp_capabilities"}, {"execute": "set_link", "arguments": {"name": name, "up": up}}]:
             stream.write(json.dumps(command).encode() + b"\n")
             while True:
                 reply = json.loads(stream.readline())
                 if "event" not in reply:
-                    check("return" in reply and "error" not in reply, "QEMU rejected WAN link control")
+                    check("return" in reply and "error" not in reply, "QEMU rejected link control")
                     break
-    print("PASS: QEMU WAN link " + ("connected" if up else "disconnected"), flush=True)
+    print(f"PASS: QEMU {name.upper()} link " + ("connected" if up else "disconnected"), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["seed", "mutate", "assert", "assert-mutated", "verify-backup", "verify-mutated-backup", "link-up", "link-down", "fault-state"])
+    parser.add_argument("action", choices=["seed", "mutate", "assert", "assert-mutated", "verify-backup", "verify-mutated-backup", "link-up", "link-down", "lan-up", "lan-down", "fault-state"])
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--password-file", type=Path)
     parser.add_argument("--address", default="https://192.168.10.1:6443")
@@ -441,8 +441,8 @@ def main():
     parser.add_argument("--scenario", choices=FAULT_SCENARIOS)
     parser.add_argument("--stage", choices=["prepare", "pending", "deadline", "rolled-back", "runtime-save", "runtime-check"])
     args = parser.parse_args()
-    if args.action.startswith("link-"):
-        set_wan_link(args.qmp, args.action == "link-up")
+    if args.action.startswith(("link-", "lan-")):
+        set_link(args.qmp, "lan" if args.action.startswith("lan-") else "wan", args.action.endswith("-up"))
     elif args.action == "verify-backup":
         verify_backup(args.directory)
     elif args.action == "verify-mutated-backup":

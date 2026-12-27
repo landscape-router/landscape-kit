@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, dev]
+    branches: [main, dev, ci-custom-deployment-e2e]
   schedule:
     - cron: '17 20 * * *'
   workflow_dispatch:
@@ -56,6 +56,7 @@ jobs:
   production:
     needs: plan
     if: |
+      contains(fromJSON(needs.plan.outputs.suites), 'custom') ||
       contains(fromJSON(needs.plan.outputs.suites), 'rescue') ||
       contains(fromJSON(needs.plan.outputs.suites), 'sysvinit') ||
       contains(fromJSON(needs.plan.outputs.suites), 'network')
@@ -76,6 +77,7 @@ jobs:
   network-base:
     needs: plan
     if: |
+      contains(fromJSON(needs.plan.outputs.suites), 'custom') ||
       contains(fromJSON(needs.plan.outputs.suites), 'rescue') ||
       contains(fromJSON(needs.plan.outputs.suites), 'network')
     runs-on: ubuntu-24.04
@@ -164,6 +166,14 @@ jobs:
     with:
       prebuilt: true
 
+  custom:
+    needs: [plan, production, network-base]
+    if: contains(fromJSON(needs.plan.outputs.suites), 'custom')
+    uses: ./.github/workflows/test-qemu-network-takeover.yml
+    with:
+      prebuilt: true
+      mode: custom
+
   network:
     needs: [plan, production, network-base]
     if: contains(fromJSON(needs.plan.outputs.suites), 'network')
@@ -177,7 +187,7 @@ jobs:
     if: always()
     # Network takeover reports separately. Its real expiration window must not
     # delay the required suites' verdict. The full run still records its result.
-    needs: [plan, production, network-base, rust, fixture, hostnet, publish, musl, software, lifecycle, flare, alpine, sysvinit, rescue]
+    needs: [plan, production, network-base, rust, fixture, hostnet, publish, musl, software, lifecycle, flare, alpine, sysvinit, rescue, custom]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -191,9 +201,9 @@ jobs:
           if jobs['plan']['result'] != 'success':
               raise SystemExit('Test selection did not complete')
           selected = set(json.loads(jobs['plan']['outputs']['suites']))
-          if selected & {'network', 'rescue', 'sysvinit'}:
+          if selected & {'custom', 'network', 'rescue', 'sysvinit'}:
               selected.add('production')
-          if selected & {'network', 'rescue'}:
+          if selected & {'custom', 'network', 'rescue'}:
               selected.add('network-base')
           if 'network' in selected:
               print('Network takeover reports separately as an observational check.')

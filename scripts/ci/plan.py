@@ -170,7 +170,7 @@ class Plan:
         return cls(SUITES.copy(), SHARDS.copy(), {'workspace'}, 'network')
 
     def outputs(self, *, pull_request=False):
-        if not self.suites <= SUITES or not self.shards <= SHARDS:
+        if not self.suites <= SUITES | {'custom'} or not self.shards <= SHARDS:
             raise ValueError('unknown CI suite or fixture shard')
         packages = ['workspace'] if 'workspace' in self.packages else sorted(self.packages)
         # Apply timing policy after path selection, including full-diff fallbacks.
@@ -359,6 +359,9 @@ def event_plan(kind, event):
         details += f' ({reason})'
         head = 'HEAD'
     elif kind == 'push':
+        # Always exercise all fault groups here, even on a docs-only follow-up.
+        if event['ref'] == 'refs/heads/ci-custom-deployment-e2e':
+            return Plan(suites={'custom'}), 'Dedicated custom deployment acceptance', ''
         try:
             base, head = last_push(event), 'HEAD'
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):

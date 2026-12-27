@@ -28,7 +28,7 @@ fake systemctl 隔离外部 service manager，但资产发布与下载、文件�
 | 手工部署迁移 | `MIG-01` 至 `MIG-13` | [migrate.md](functional/migrate.md) |
 | 版本更新 | `UP-01` 至 `UP-12` | [update.md](functional/update.md) |
 | 版本升级与切换 | `SW-01` 至 `SW-15` | [switch.md](functional/switch.md) |
-| 自定义验证包与后端合法性 | `CUS-01` 至 `CUS-14` | [custom.md](functional/custom.md) |
+| 自定义验证包与后端合法性 | `CUS-01` 至 `CUS-21` | [custom.md](functional/custom.md) |
 | 备份与恢复 | `BKP-01` 至 `BKP-14`、`RST-01` 至 `RST-20` | [backup-and-restore.md](functional/backup-and-restore.md) |
 | 卸载 | `UNI-01` 至 `UNI-14` | [uninstall.md](functional/uninstall.md) |
 | 重新初始化 | `REI-01` 至 `REI-13` | [reinit.md](functional/reinit.md) |

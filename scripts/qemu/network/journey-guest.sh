@@ -19,6 +19,13 @@ run_and_record() {
 }
 
 case "${1:-}" in
+  custom-fault)
+    run_and_record "custom-$2" python3 "$base/custom_guest.py" start "$2"
+    ;;
+  bootstrap)
+    run_and_record bootstrap lkit --non-interactive restore --file "$base/import.lkb" \
+      --install-dir /srv/landscape --yes --accept-network-config
+    ;;
   wait-result)
     # Wait locally instead of opening a fresh SSH connection for every poll.
     result=$journey/${2:?task required}.exit

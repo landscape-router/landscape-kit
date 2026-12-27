@@ -63,8 +63,7 @@ fixture 会启动真实进程，只能在 CI 或隔离容器中显式设置 `LKI
 
 ## CI 调度与验证范围
 
-[CI](../../.github/workflows/ci.yml) 统一处理 PR、`main` 和 `dev`。开发分支推送不另开一轮
-系统验收。每天 UTC 20:17 和手动执行 `CI` 时运行完整矩阵。独立手动、发布、私有 Windows 镜像、
+[CI](../../.github/workflows/ci.yml) 统一处理 PR、`main` 和 `dev`。`ci-custom-deployment-e2e` 每次推送固定运行[自定义部署三组验收](qemu-network-takeover.md#自定义部署专用分支)，全部成功才能通过 `CI Result`。其他开发分支推送不另开一轮系统验收。每天 UTC 20:17 和手动执行 `CI` 时运行完整矩阵。独立手动、发布、私有 Windows 镜像、
 nspawn 和 `ci-mirror` 入口保留各自权限和触发边界。普通 CI 的完整矩阵不授权公共换源流量。
 
 [选测规则](../../scripts/ci/plan.py) 合并所有命中文件的影响范围。按 Cargo 包边界和

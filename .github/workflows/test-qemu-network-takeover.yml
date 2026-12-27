@@ -23,11 +23,11 @@ concurrency:
 
 jobs:
   qemu-network:
-    name: QEMU/KVM network takeover (observational, ${{ matrix.group }})
+    name: QEMU/KVM (${{ matrix.group }})
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON(github.event_name == 'pull_request' && inputs.mode == 'recovery' && '["restore","rollback-upgrade"]' || '["combined"]') }}
+        group: ${{ fromJSON(inputs.mode == 'custom' && '["custom-faults","custom-bootstrap","custom-offline"]' || github.event_name == 'pull_request' && inputs.mode == 'recovery' && '["restore","rollback-upgrade"]' || '["combined"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -54,6 +54,7 @@ jobs:
           LKIT_QEMU_USE_HOST_RESOLVED: '1'
         run: |
           case "$MODE/$GROUP" in
+            custom/custom-faults|custom/custom-bootstrap|custom/custom-offline) args=("--$GROUP") ;;
             takeover/combined) args=(--takeover-only) ;;
             recovery/restore) args=(--pr-restore) ;;
             recovery/rollback-upgrade) args=(--pr-rollback-upgrade) ;;

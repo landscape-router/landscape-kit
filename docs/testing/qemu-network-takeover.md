@@ -91,3 +91,17 @@ NetworkManager 重启恢复使用确定性的故障注入：在 daemon 拉起 WA
 与 `/run/systemd/resolve/stub-resolv.conf` 不同，脚本只在独立私有 mount 命名空间中将后者只读
 bind-mount 到 `/etc/resolv.conf` 再执行 `qemu-system-x86_64`，使 SLIRP 转发至宿主机
 `systemd-resolved` 而不修改宿主机自身的 `/etc/resolv.conf`。
+
+## 自定义部署专用分支
+
+向 `ci-custom-deployment-e2e` 推送时，[CI](../../.github/workflows/ci.yml) 跳过增量选测，
+复用生产版程序和 Debian 系统镜像，在三台独立 runner 并行执行 [CUS-15 至 CUS-21](scenarios/functional/custom.md#cus-15)。
+三组均为该分支的必测项。普通分支的网络验收保持独立观察。
+
+- `custom-faults` 使用同版本、摘要不同的 ELF 与静态页。试跑超时、断电、daemon 崩溃后，
+  按本次事务 ID 检查回滚，核验原构建、静态归档及页面、LAN 登录、DNS 和 DHCP。
+- `custom-bootstrap` 在全新磁盘和相同网卡身份上恢复已验证的外部备份，保留生产环境的
+  600 秒网络确认窗口。备份仅在临时目录中传递，不进入诊断产物。
+- `custom-offline` 按 [首装版本](../../scripts/qemu/network/offline-source.json) 与
+  [目标版本](../../scripts/qemu/network/landscape-release.json) 预取程序包，断开虚拟 WAN 后安装、升级，
+  恢复联网后执行官方后端修复及前端切换。维护版本时须保证首装版本低于目标版本。

@@ -271,6 +271,14 @@ class BaselineTests(unittest.TestCase):
         for event in ['schedule', 'workflow_dispatch']:
             self.assertEqual(plan.event_plan(event, {})[0], plan.Plan.full())
 
+    def test_custom_branch_always_selects_all_custom_groups_without_a_baseline(self):
+        event = {'ref': 'refs/heads/ci-custom-deployment-e2e'}
+        with patch.object(plan, 'last_push') as baseline:
+            selected, _, marker = plan.event_plan('push', event)
+            baseline.assert_not_called()
+        self.assertEqual(selected.outputs()['suites'], ['custom'])
+        self.assertEqual(marker, '')
+
     def test_push_uses_last_successful_ancestor_even_after_superseded_merges(self):
         event = {'ref': 'refs/heads/main', 'before': self.before, 'after': self.head}
         with patch.object(plan, 'actions', return_value={'workflow_runs': [{'head_sha': self.base}]}), \

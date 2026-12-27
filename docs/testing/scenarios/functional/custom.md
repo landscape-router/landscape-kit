@@ -127,3 +127,66 @@
 - 证据：[试跑确认窗口](../../../commands/custom.md#试跑确认窗口--trial)、`old_cli_confirmation_finishes_publication_before_the_daemon_receipt`、`trial_rollback_failure_persists_exit_six_without_ending_recovery`、`trial_startup_guard_checks_boot_expiry_and_rollback_permit`、`daemon_recovery_needs_a_live_owned_link_at_boot`（lkit-cli/src/service/host_network.rs）、`same_version_commit_removes_only_owned_staging_and_can_retry`、`trial_deadline_is_exclusive_and_boot_bound`（lkit-cli/src/workflows/trial.rs）、`parses_trial_decisions_and_rejects_unprotected_swaps`（lkit-cli/src/commands/custom.rs）、`trial_is_read_only_and_distinguishes_builds_even_for_the_same_version`（lkit-cli/src/workflows/status.rs）、`trial_screen_shows_both_builds_and_requires_an_explicit_unexpired_choice`（lkit-cli/src/console/tests/app.rs）、`cross_version_trial_restores_the_target_cache_on_rollback_retry`（lkit-cli/src/backup/rollback.rs）、`prepublication_and_interrupted_renames_restore_the_cache`、`committed_publication_cleans_cache_and_input_without_removing_evidence`、`legacy_rollback_restores_only_when_publication_can_be_proven`、`rollback_preserves_a_foreign_directory_and_the_saved_cache`（lkit-cli/src/workflows/switch/publication.rs）
 - 缺口：真实服务与守护进程的中断、重启和健康检查场景由集成测试验证。
 - 说明：携带 `--trial` 且启动验证通过后进入 `awaiting_trial_confirmation`。状态查询和控制台用摘要区分同版本的正式与候选构建。控制台默认稍后决定，确认和回滚绑定当次试跑。页面或压缩包改变时只允许回滚。`lkit custom confirm` 提交候选并清理保存的目标缓存和本次候选暂存目录，保留事务证据和保护备份。超时、确认前重启或 `lkit custom rollback` 由 daemon 恢复上一个稳定版本、保护 `.lkb` 与目标版本目录原状；目录移动中断或服务重启失败后可重试。
+
+## CUS-15
+
+**试跑失联后超时回滚**
+
+- 测试层：QEMU / systemd
+- 状态：`已覆盖`
+- 证据：[run_custom_faults](../../../../scripts/qemu/network/custom.sh)、[客户机断言](../../../../scripts/qemu/network/custom_guest.py)
+- 说明：断开 QEMU LAN 并验证 SSH 失联，恢复后核对试跑截止时间、原进程文件摘要、页面和业务配置。
+
+## CUS-16
+
+**试跑中断电后冷启动**
+
+- 测试层：QEMU / systemd
+- 状态：`已覆盖`
+- 证据：[run_custom_faults](../../../../scripts/qemu/network/custom.sh)、[客户机断言](../../../../scripts/qemu/network/custom_guest.py)
+- 说明：在 600 秒试跑窗口内强制终止 QEMU，同盘重启后须在原截止时间前完成回滚。
+
+## CUS-17
+
+**同版本替换发布后 daemon 崩溃**
+
+- 测试层：QEMU / systemd
+- 状态：`已覆盖`
+- 证据：[run_custom_faults](../../../../scripts/qemu/network/custom.sh)、[客户机断言](../../../../scripts/qemu/network/custom_guest.py)
+- 说明：候选页面已发布且事务仍处于激活或验证阶段时终止 daemon，核对新 PID 和原版本恢复结果。
+
+## CUS-18
+
+**空机恢复后网络确认超时**
+
+- 测试层：QEMU / systemd
+- 状态：`已覆盖`
+- 证据：[run_custom_bootstrap](../../../../scripts/qemu/network/custom.sh)、[客户机断言](../../../../scripts/qemu/network/custom_guest.py)
+- 说明：通过另一台相同网卡身份的全新虚拟机导入备份，验证 LAN 业务，等待 600 秒确认过期后检查原 WAN 和宿主服务。
+
+## CUS-19
+
+**自定义与官方前端反复切换**
+
+- 测试层：QEMU / systemd
+- 状态：`已覆盖`
+- 证据：[run_custom_offline](../../../../scripts/qemu/network/custom.sh)、[客户机断言](../../../../scripts/qemu/network/custom_guest.py)
+- 说明：联网后两轮切换页面，核对 HTTP 响应、来源、官方 ZIP 和后端 PID。
+
+## CUS-20
+
+**自定义后端回到官方构建**
+
+- 测试层：QEMU / systemd
+- 状态：`已覆盖`
+- 证据：[run_custom_offline](../../../../scripts/qemu/network/custom.sh)、[客户机断言](../../../../scripts/qemu/network/custom_guest.py)
+- 说明：确认同版本试跑，使用 repair binary 替换不同摘要的实际程序，验证运行进程和官方身份。
+
+## CUS-21
+
+**离线首装与跨版本升级**
+
+- 测试层：QEMU / systemd
+- 状态：`已覆盖`
+- 证据：[run_custom_offline](../../../../scripts/qemu/network/custom.sh)、[客户机断言](../../../../scripts/qemu/network/custom_guest.py)
+- 说明：预取和校验两个版本的 .lkp，断开 WAN 后首装和升级，逐次验证登录、导出版本与文件摘要。

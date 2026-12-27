@@ -245,7 +245,7 @@ printf '%s\n' '/dev/vda / ext4 defaults 0 1' '/dev/vdb /srv ext4 defaults 0 2' >
 mkdir -p "$rootfs/srv"
 printf '%s\n' 'Disposable QEMU network acceptance guest' >"$rootfs/etc/lkit-qemu-network"
 install -d -m 0700 "$rootfs/var/lib/lkit-qemu"
-if [[ ${1:-} != --flare-rollback && ${1:-} != --flare-password && ${1:-} != --takeover-only && ${1:-} != --pr-restore ]]; then
+if [[ ${1:-} != --custom-* && ${1:-} != --flare-rollback && ${1:-} != --flare-password && ${1:-} != --takeover-only && ${1:-} != --pr-restore ]]; then
   install -m 0755 "$lkit_binary" "$rootfs/var/lib/lkit-qemu/candidate-lkit"
   sha256sum "$lkit_binary" | cut -d ' ' -f 1 >"$rootfs/var/lib/lkit-qemu/candidate-lkit.sha256"
   upgrade_pin=$repo_root/scripts/qemu/network/lkit-upgrade-releases.json
@@ -396,7 +396,7 @@ collect_guest_diagnostics() {
   # shellcheck disable=SC2016
   local diagnostic_command='set +e
 echo "== recovery journal =="
-journalctl -b --no-pager -o short-precise -u lkit.service -u NetworkManager.service -u lkit-qemu-recovery-check.service
+journalctl -b --no-pager -o short-precise -u lkit.service -u NetworkManager.service -u lkit-qemu-recovery-check.service -u "custom-*.service" -u bootstrap.service
 echo "== systemd-resolved journal =="
 journalctl -b --no-pager -o short-precise -u systemd-resolved.service
 echo "== resolver state =="
@@ -1032,7 +1032,13 @@ run_legacy_upgrade() {
   cleanup_vm
 }
 
+# shellcheck source=scripts/qemu/network/custom.sh
+source "$repo_root/scripts/qemu/network/custom.sh"
+
 case ${1:-} in
+  --custom-faults) run_custom_faults ;;
+  --custom-bootstrap) run_custom_bootstrap ;;
+  --custom-offline) run_custom_offline ;;
   --pr-restore)
     run_confirmation --skip-restore-timeout
     ;;
