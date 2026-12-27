@@ -374,6 +374,41 @@ mod tests {
     }
 
     #[test]
+    fn retransmission_timeout_limits_burst_until_ack() {
+        for from_client in [true, false] {
+            let (client, server, ch, sh) = connected_pair();
+            let (mut sender, mut receiver, tx, rx) = if from_client {
+                (client, server, ch, sh)
+            } else {
+                (server, client, sh, ch)
+            };
+            receiver.socket(rx).set_ack_delay(None);
+            let now = SmolInstant::from_micros(0);
+            let payload: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+            let mut buf = vec![0; payload.len()];
+
+            // Grow the window, then drop an entire flight in this direction.
+            assert_eq!(sender.send_bytes(tx, &payload), payload.len());
+            exchange_due(&mut sender, &mut receiver, now);
+            assert_eq!(receiver.recv_bytes(rx, &mut buf), payload.len());
+            assert_eq!(sender.send_bytes(tx, &payload), payload.len());
+            assert!(sender.poll_at(now).len() > 1);
+            let delay = sender.poll_delay_at(now).unwrap();
+            assert!(delay > Duration::ZERO);
+            let deadline = now + smoltcp::time::Duration::from_micros(delay.as_micros() as u64);
+            let retry = sender.poll_at(deadline);
+            assert_eq!(retry.len(), 1, "RTO must reduce the flight to one segment");
+            assert!(sender.poll_delay_at(deadline).unwrap() > Duration::ZERO);
+
+            receiver.push_packet(&retry[0]);
+            exchange_due(&mut sender, &mut receiver, deadline);
+            assert_eq!(sender.socket(tx).send_queue(), 0);
+            assert_eq!(receiver.recv_bytes(rx, &mut buf), payload.len());
+            assert_eq!(buf, payload);
+        }
+    }
+
+    #[test]
     fn peer_fin_preserves_retransmission_of_lost_response() {
         let (mut client, mut server, client_handle, server_handle) = connected_pair();
         let now = SmolInstant::from_micros(0);
