@@ -106,6 +106,7 @@ RULES = [
     ('lkit-cli/tests/install_fixture_e2e/support/* lkit-cli/tests/install_fixture_e2e/main.rs', '', '*', ''),
     ('scripts/docker/lifecycle/* scripts/test-docker-lifecycle.sh', 'lifecycle', '', ''),
     ('scripts/lib/rustfs-test.sh', 'lifecycle publish', '', ''),
+    ('scripts/lib/qemu-boot.sh', 'alpine sysvinit', '', ''),
     ('scripts/docker/software/* scripts/test-docker-software.sh', 'software', '', ''),
     ('scripts/flare/*', 'flare', '', ''),
     ('scripts/qemu/network/* scripts/test-qemu-network-takeover.sh', 'network rescue', '', ''),

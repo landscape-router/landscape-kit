@@ -121,27 +121,15 @@ qemu-system-x86_64 -name lkit-sysvinit-ci -machine q35,accel=kvm -cpu host -smp 
   -display none -monitor none -serial stdio >"$artifacts/serial.log" 2>&1 &
 qemu_pid=$!
 
-wait_for_boot() {
-  local previous=${1:-} boot attempt
-  for ((attempt = 0; attempt < 120; attempt++)); do
-    kill -0 "$qemu_pid" 2>/dev/null || { echo 'QEMU exited' >&2; return 1; }
-    boot=$(timeout 6 ssh "${ssh_options[@]}" -p "$ssh_port" root@127.0.0.1 \
-      'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) || boot=
-    if [[ -n $boot && $boot != "$previous" ]]; then return 0; fi
-    sleep 1
-  done
-  echo 'Timed out waiting for a new guest boot' >&2
-  return 1
-}
+# shellcheck source=scripts/lib/qemu-boot.sh
+source "$repo_root/scripts/lib/qemu-boot.sh"
 
 reboot_guest() {
-  local previous
-  previous=$(guest 'cat /proc/sys/kernel/random/boot_id')
   guest 'nohup sh -c "sleep 1; /sbin/reboot" </dev/null >/var/log/lkit-qemu/reboot.log 2>&1 &' || true
-  wait_for_boot "$previous"
+  boot_id=$(wait_for_guest_boot "$qemu_pid" "$ssh_port" "$boot_id" "${ssh_options[@]}")
 }
 
-wait_for_boot
+boot_id=$(wait_for_guest_boot "$qemu_pid" "$ssh_port" "" "${ssh_options[@]}")
 guest '/root/guest-tests.sh initial' 2>&1 | tee "$artifacts/initial.log"
 reboot_guest
 guest '/root/guest-tests.sh enabled-reboot' 2>&1 | tee "$artifacts/enabled-reboot.log"

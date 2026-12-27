@@ -17,6 +17,11 @@ systemd 的补充契约由 [systemd-nspawn](nspawn-systemd.md) 验证，包括 d
 启动链接保存恢复。networkd 场景的网络发现与 Landscape 使用 fixture，不提供真实网卡
 接管后 SSH 可达的证据。
 
+OpenRC 与 SysVinit 用[同一个启动探针](../../scripts/lib/qemu-boot.sh)检查虚拟机进程
+和内核 boot ID。每次启动或重启的预算为 240 秒，单次 SSH 最多使用剩余时间中的
+6 秒。空值、错误格式和上次启动的 ID 都不能证明新系统就绪。重启命令断开 SSH 时仍须
+取得新的 boot ID。修改此探针同时验证两个后端。
+
 详细断言见 [systemd 场景](scenarios/systemd-smoke.md)、
 [Alpine 场景](scenarios/functional/alpine.md)和
 [SysVinit 场景](scenarios/functional/sysvinit.md)。场景的覆盖状态表示脚本包含直接断言；

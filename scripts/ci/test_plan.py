@@ -50,6 +50,7 @@ class SelectionTests(unittest.TestCase):
             ('lkit-cli/tests/install_fixture_e2e/self_cmd.rs', {'fixture'}, {'self'}, set()),
             ('lkit-cli/tests/install_fixture_e2e/support/repo.rs', {'fixture'}, plan.SHARDS, set()),
             ('scripts/test-qemu-network-takeover.sh', {'network', 'rescue'}, set(), set()),
+            ('scripts/lib/qemu-boot.sh', {'alpine', 'sysvinit'}, set(), set()),
             ('scripts/ci/install-runner-tools.sh', {'musl', 'alpine', 'sysvinit', 'network', 'rescue'},
              set(), set()),
         ]:

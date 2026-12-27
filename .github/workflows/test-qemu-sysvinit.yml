@@ -35,7 +35,7 @@ jobs:
             qemu-system-x86 ipxe-qemu seabios shellcheck
 
       - name: Check VM scripts
-        run: shellcheck scripts/test-qemu-sysvinit.sh scripts/qemu/sysvinit/*.sh
+        run: shellcheck scripts/lib/qemu-boot.sh scripts/test-qemu-sysvinit.sh scripts/qemu/sysvinit/*.sh
 
       - uses: ./.github/actions/prepare-vm
         with:

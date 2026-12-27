@@ -115,26 +115,14 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 1536 \
   -serial "file:$artifacts/serial.log" >"$artifacts/qemu.log" 2>&1 &
 qemu_pid=$!
 
-wait_for_boot() {
-  local previous=${1:-} boot_id deadline=$((SECONDS + 240))
-  while (( SECONDS < deadline )); do
-    kill -0 "$qemu_pid" 2>/dev/null || return 1
-    boot_id=$(guest 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) || { sleep 2; continue; }
-    if [[ -n $boot_id && $boot_id != "$previous" ]]; then
-      printf '%s\n' "$boot_id"
-      return 0
-    fi
-    sleep 2
-  done
-  echo 'Guest did not boot within 240 seconds' >&2
-  return 1
-}
+# shellcheck source=scripts/lib/qemu-boot.sh
+source "$repo_root/scripts/lib/qemu-boot.sh"
 
-boot_id=$(wait_for_boot)
+boot_id=$(wait_for_guest_boot "$qemu_pid" "$ssh_port" "" "${ssh_options[@]}")
 guest 'sh /root/guest-tests.sh initial' >"$artifacts/initial.log" 2>&1
 diagnostics
 mv "$artifacts/guest-diagnostics.log" "$artifacts/initial-diagnostics.log"
 guest 'reboot' || true
-wait_for_boot "$boot_id" > "$artifacts/reboot-id.log"
+wait_for_guest_boot "$qemu_pid" "$ssh_port" "$boot_id" "${ssh_options[@]}" > "$artifacts/reboot-id.log"
 guest 'sh /root/guest-tests.sh rebooted' >"$artifacts/rebooted.log" 2>&1
 echo 'ALPINE BPFFS AND OPENRC E2E PASSED'

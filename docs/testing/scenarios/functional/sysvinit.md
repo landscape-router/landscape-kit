@@ -56,7 +56,8 @@ QEMU 必须使用 KVM；管理 SSH 只转发到宿主随机回环端口，`restr
 - 状态：`已覆盖`
 - 证据：[guest-tests.sh initial](../../../../scripts/qemu/sysvinit/guest-tests.sh)。
 - 说明：调用 `/etc/init.d/lkit.service stop`，按实际进程参数验证 daemon 与 supervisor
-  均消失，此后每秒检查一次，持续 12 秒；观察窗口超过 10 秒退避上限。手动 start 后
+  均消失，此后每秒检查一次，持续 12 秒。观察窗口超过 10 秒退避上限。
+  进程查询必须明确返回无匹配，工具异常直接导致验收失败。手动 start 后
   再次验证父子进程及能力标记。
 
 ## SVI-04

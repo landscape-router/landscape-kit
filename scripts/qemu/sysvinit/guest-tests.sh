@@ -46,8 +46,20 @@ daemon_ready() {
 }
 
 no_daemon() {
-  # Match executable plus arguments, not stale PID files or the test shell.
-  ! pgrep -f '^/usr/local/bin/lkit daemon( --supervise)?$' >/dev/null
+  # Only pgrep status 1 proves absence. A broken probe must fail the test.
+  local status=0
+  pgrep -f '^/usr/local/bin/lkit daemon( --supervise)?$' >/dev/null || status=$?
+  case $status in
+    0) return 1 ;;
+    1) return 0 ;;
+    *) echo "Cannot check daemon processes (pgrep status $status)" >&2; exit "$status" ;;
+  esac
+}
+
+assert_stays_stopped() {
+  # Observe longer than the supervisor maximum backoff, checking every second.
+  no_daemon
+  for _ in $(seq 1 12); do sleep 1; no_daemon; done
 }
 
 startup_links() { find /etc/rc?.d -maxdepth 1 -type l -name 'S*lkit.service' -print; }
@@ -96,8 +108,7 @@ case "$stage" in
 
     /etc/init.d/lkit.service stop
     wait_for no_daemon
-    # Observe longer than the supervisor maximum backoff, checking every second.
-    for _ in $(seq 1 12); do sleep 1; no_daemon; done
+    assert_stays_stopped
     pass 'explicit stop leaves no daemon or supervisor and does not respawn'
 
     /etc/init.d/lkit.service start
@@ -121,7 +132,7 @@ case "$stage" in
   disabled-reboot)
     assert_new_boot
     [[ -z $(startup_links) ]]
-    for _ in $(seq 1 12); do sleep 1; no_daemon; done
+    assert_stays_stopped
     pass 'disabled service stays stopped after reboot'
 
     /etc/init.d/lkit.service start
