@@ -6,16 +6,13 @@ use super::support::*;
 use crate::i18n::Language;
 use crate::network::config::{NetworkMode, NetworkPlan};
 use ratatui::backend::TestBackend;
-use std::sync::Mutex;
-
-/// 串行化所有读写 `LKIT_TEST_REINIT_ELIGIBLE` 的测试,避免并行竞争。
-static ELIGIBLE_LOCK: Mutex<()> = Mutex::new(());
 
 fn reinit_ready_app() -> ConsoleApp {
     let mut app = ConsoleApp::new();
-    app.menu_index = 6;
+    app.menu_index = Menu::ALL.iter().position(|&m| m == Menu::Reinit).unwrap();
     app.focus = Focus::Panel;
     app.snapshot = installed_snapshot();
+    app.reinit.takeover_owned = Some(true);
     app.reinit.confirmation = Some(crate::commands::reinit::ReinitConfirmation {
         root: "/fixture/landscape".into(),
         from_version: "1.2.3".into(),
@@ -26,13 +23,7 @@ fn reinit_ready_app() -> ConsoleApp {
 
 #[test]
 fn reinit_panel_renders_summary_and_begin_action_when_eligible() {
-    let _guard = ELIGIBLE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let _language = LanguageGuard::set(Language::En);
-    unsafe {
-        std::env::set_var("LKIT_TEST_REINIT_ELIGIBLE", "1");
-    }
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
     let mut app = reinit_ready_app();
     assert!(app.menu_available(Menu::Reinit));
@@ -45,9 +36,15 @@ fn reinit_panel_renders_summary_and_begin_action_when_eligible() {
         content.contains("> Begin reinit"),
         "the focused panel must offer the begin action with the cursor marker"
     );
-    unsafe {
-        std::env::remove_var("LKIT_TEST_REINIT_ELIGIBLE");
-    }
+}
+
+#[test]
+fn reinit_eligibility_is_scoped_to_each_panel() {
+    let allowed = reinit_ready_app();
+    let mut denied = reinit_ready_app();
+    denied.reinit.takeover_owned = Some(false);
+    assert!(!denied.menu_available(Menu::Reinit));
+    assert!(allowed.menu_available(Menu::Reinit));
 }
 
 #[test]
@@ -55,7 +52,7 @@ fn reinit_panel_shows_unavailable_without_takeover() {
     let _language = LanguageGuard::set(Language::En);
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
     let mut app = ConsoleApp::new();
-    app.menu_index = 6;
+    app.menu_index = Menu::ALL.iter().position(|&m| m == Menu::Reinit).unwrap();
     app.focus = Focus::Panel;
     app.snapshot = Snapshot::Installed {
         version: "1.2.3".into(),
@@ -197,13 +194,7 @@ fn reinit_credentials_edit_and_confirmation_builds_command() {
 
 #[test]
 fn esc_returns_from_reinit_panel_to_navigation() {
-    let _guard = ELIGIBLE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let _language = LanguageGuard::set(Language::En);
-    unsafe {
-        std::env::set_var("LKIT_TEST_REINIT_ELIGIBLE", "1");
-    }
     let mut app = reinit_ready_app();
     assert_eq!(app.focus, Focus::Panel);
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -213,9 +204,6 @@ fn esc_returns_from_reinit_panel_to_navigation() {
         "Esc must return from the reinit panel to the navigation bar"
     );
     assert_eq!(app.exit_state, ExitState::Idle);
-    unsafe {
-        std::env::remove_var("LKIT_TEST_REINIT_ELIGIBLE");
-    }
 }
 
 #[test]
@@ -230,13 +218,7 @@ fn reinit_esc_cancels_confirmation_layer() {
 
 #[test]
 fn reinit_plan_summary_lists_wan_and_lan_interfaces() {
-    let _guard = ELIGIBLE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let _language = LanguageGuard::set(Language::En);
-    unsafe {
-        std::env::set_var("LKIT_TEST_REINIT_ELIGIBLE", "1");
-    }
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
     let mut app = reinit_ready_app();
     app.reinit.step = ReinitStep::Credentials;
@@ -270,9 +252,6 @@ fn reinit_plan_summary_lists_wan_and_lan_interfaces() {
         content.contains("Plan: WAN ens32, LAN none"),
         "a WAN-only plan must show none for the LAN part"
     );
-    unsafe {
-        std::env::remove_var("LKIT_TEST_REINIT_ELIGIBLE");
-    }
 }
 
 #[test]

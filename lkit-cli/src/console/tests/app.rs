@@ -487,65 +487,8 @@ fn pending_takeover_snapshot_is_detected_from_transaction() {
         committed_at: Some(chrono::Utc::now()),
     };
     crate::deployment::state::write_state(&root, &state).unwrap();
-    let mut transaction = crate::deployment::transaction::TransactionFile::new_install(
-        &root,
-        &semver::Version::new(1, 0, 0),
-    )
-    .unwrap();
-    transaction.phase = crate::deployment::transaction::Phase::AwaitingNetworkConfirmation;
-    let id = transaction.transaction_id.clone();
-    transaction.network_takeover =
-        Some(crate::deployment::transaction::NetworkTakeoverTransaction {
-            boot_id: None,
-            plan: NetworkPlan {
-                mode: NetworkMode::RoutedLan {
-                    wan: "ens3".into(),
-                    wan_ipv4: None,
-                    lan: vec!["ens4".into()],
-                    management: "192.168.10.1/24".parse().unwrap(),
-                    dhcp_start: "192.168.10.100".parse().unwrap(),
-                    dhcp_end: "192.168.10.254".parse().unwrap(),
-                },
-                selected_macs: vec![
-                    SelectedInterface {
-                        name: "ens3".into(),
-                        mac: "02:00:00:00:00:03".into(),
-                    },
-                    SelectedInterface {
-                        name: "ens4".into(),
-                        mac: "02:00:00:00:00:04".into(),
-                    },
-                ],
-            },
-            host_services: Vec::new(),
-            network_manager: None,
-            management_bridge_was_absent: false,
-            preserve_startup_links: false,
-            confirmation_deadline: chrono::Utc::now() + chrono::Duration::minutes(10),
-            rollback_service: format!("lkit-network-{id}-rollback.service"),
-            rollback_timer: format!("lkit-network-{id}-rollback.timer"),
-            boot_rollback_service: format!("lkit-network-{id}-boot-rollback.service"),
-            recovery_binary: "service/lkit-network-recovery".into(),
-            pending_state: format!("transactions/{id}/pending-install-state.json"),
-        });
-    crate::deployment::transaction::persist(&root, &transaction).unwrap();
-    let snapshot = Snapshot::load();
-    let _ = std::fs::remove_dir_all(&temp);
-    match snapshot {
-        // 以 root 运行测试时 Snapshot::load 返回 RootRequired，跳过检测断言。
-        Snapshot::RootRequired => {}
-        Snapshot::AwaitingNetworkConfirmation {
-            transaction_id,
-            phase,
-            management_address,
-            ..
-        } => {
-            assert_eq!(transaction_id, id);
-            assert_eq!(phase, "awaiting_network_confirmation");
-            assert_eq!(management_address.as_deref(), Some("192.168.10.1/24"));
-        }
-        _ => panic!("expected pending snapshot, got a different state"),
-    }
+    assert_pending_takeover(&root);
+    std::fs::remove_dir_all(&temp).unwrap();
 }
 
 #[test]
@@ -559,8 +502,13 @@ fn pending_takeover_without_committed_state_is_detected_from_transaction() {
     std::fs::create_dir_all(&territory).unwrap();
     let _guard = crate::deployment::layout::test_territory(&territory);
     let root = crate::deployment::root::normalize_install_root(&temp).unwrap();
+    assert_pending_takeover(&root);
+    std::fs::remove_dir_all(&temp).unwrap();
+}
+
+fn assert_pending_takeover(root: &crate::deployment::root::InstallRoot) {
     let mut transaction = crate::deployment::transaction::TransactionFile::new_install(
-        &root,
+        root,
         &semver::Version::new(1, 0, 0),
     )
     .unwrap();
@@ -600,12 +548,12 @@ fn pending_takeover_without_committed_state_is_detected_from_transaction() {
             recovery_binary: "service/lkit-network-recovery".into(),
             pending_state: format!("transactions/{id}/pending-install-state.json"),
         });
-    crate::deployment::transaction::persist(&root, &transaction).unwrap();
-    let snapshot = Snapshot::load();
-    let _ = std::fs::remove_dir_all(&temp);
-    match snapshot {
-        // 以 root 运行测试时 Snapshot::load 返回 RootRequired，跳过检测断言。
-        Snapshot::RootRequired => {}
+    crate::deployment::transaction::persist(root, &transaction).unwrap();
+    assert!(matches!(
+        Snapshot::load_with_access(false),
+        Snapshot::RootRequired
+    ));
+    match Snapshot::load_with_access(true) {
         Snapshot::AwaitingNetworkConfirmation {
             transaction_id,
             phase,
@@ -616,7 +564,7 @@ fn pending_takeover_without_committed_state_is_detected_from_transaction() {
             assert_eq!(phase, "awaiting_network_confirmation");
             assert_eq!(management_address.as_deref(), Some("192.168.10.1/24"));
         }
-        _ => panic!("expected pending snapshot from the unfinished transaction, got another state"),
+        _ => panic!("expected pending snapshot, got a different state"),
     }
 }
 
@@ -746,7 +694,7 @@ fn start_update_validates_before_background_resolution() {
         app.update.resolving.is_none(),
         "an invalid version must not start the resolver"
     );
-    assert!(!app.notice.is_empty());
+    assert!(matches!(app.notice, Notice::Error(_)));
 
     let mut app = update_ready_app();
     app.update.repository = UpdateRepositoryMode::Custom;
@@ -754,20 +702,23 @@ fn start_update_validates_before_background_resolution() {
     app.update.selected = UpdateField::Start;
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(app.update.resolving.is_none());
-    assert!(!app.notice.is_empty());
+    assert!(matches!(app.notice, Notice::Error(_)));
 
     let mut app = update_ready_app();
-    app.install.install_dir = std::env::temp_dir()
-        .join(format!("lkit-console-update-{}", std::process::id()))
-        .display()
-        .to_string();
+    let ops = std::sync::Arc::new(MockUpdateOps::manual());
+    app.update.ops = ops.clone();
     app.update.selected = UpdateField::Start;
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
         app.update.resolving.is_some(),
         "a valid form must start the background resolver"
     );
-    let _ = std::fs::remove_dir_all(&app.install.install_dir);
+    ops.resolve_sender()
+        .send(Ok(resolved("1.2.3", "1.3.0")))
+        .unwrap();
+    app.update.poll(&mut app.notice);
+    assert!(app.update.resolving.is_none());
+    assert!(app.update.confirming.is_some());
 }
 
 #[test]

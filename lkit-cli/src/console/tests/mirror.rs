@@ -10,7 +10,8 @@ use std::collections::HashMap;
 /// 面板就绪：进入 Mirror 菜单、聚焦面板并注入确定的主机身份。
 fn mirror_ready_app() -> ConsoleApp {
     let mut app = ConsoleApp::new();
-    app.menu_index = 4;
+    app.menu_index = Menu::ALL.iter().position(|&m| m == Menu::Mirror).unwrap();
+    app.mirror.ops = std::sync::Arc::new(MockMirrorOps::manual());
     app.focus = Focus::Panel;
     app.mirror.host = Some(Ok(Host {
         family: Family::Ubuntu,
@@ -406,11 +407,7 @@ fn mirror_confirmation_shows_cdrom_toggle_for_apt_families() {
 fn mirror_confirmation_dialog_executes_apply() {
     let _language = LanguageGuard::set(Language::En);
     // 注入临时路径并允许非 root：验证真实的备份、重写与恢复流程，不触碰本机源。
-    let temp = std::env::temp_dir().join(format!(
-        "lkit-console-mirror-{}-{}",
-        std::process::id(),
-        unique_suffix()
-    ));
+    let temp = std::env::temp_dir().join(format!("lkit-console-mirror-{}", uuid::Uuid::now_v7()));
     let sources = temp.join("etc/apt/sources.list");
     std::fs::create_dir_all(sources.parent().unwrap()).unwrap();
     let original = concat!(
@@ -418,18 +415,7 @@ fn mirror_confirmation_dialog_executes_apply() {
         "deb http://security.ubuntu.com/ubuntu noble-security main\n",
     );
     std::fs::write(&sources, original).unwrap();
-    let _paths = crate::mirror::test_support::TestPathsGuard::set(crate::mirror::MirrorPaths {
-        os_release: temp.join("etc/os-release"),
-        backup_root: temp.join("var/lib/lkit/mirror-backup"),
-        apk_repositories: temp.join("etc/apk/repositories"),
-        apt_sources_list: sources.clone(),
-        apt_sources_list_d: temp.join("etc/apt/sources.list.d"),
-        dnf_repos_dir: temp.join("etc/yum.repos.d"),
-        pacman_mirrorlist: temp.join("etc/pacman.d/mirrorlist"),
-        restore_root: temp.clone(),
-        allow_non_root: true,
-        skip_refresh: true,
-    });
+    let _paths = mirror_test_paths(&temp);
 
     let mut app = mirror_ready_app();
     app.mirror.confirming = Some(MirrorConfirm::Apply {
@@ -481,21 +467,8 @@ fn mirror_confirmation_dialog_executes_apply() {
 }
 
 #[cfg(feature = "test-support")]
-fn unique_suffix() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    COUNTER.fetch_add(1, Ordering::SeqCst)
-}
-
-#[cfg(feature = "test-support")]
-#[test]
-fn mirror_apply_skips_refresh_worker_under_test_injection() {
-    let temp = std::env::temp_dir().join(format!(
-        "lkit-console-mirror-refresh-{}-{}",
-        std::process::id(),
-        unique_suffix()
-    ));
-    let _paths = crate::mirror::test_support::TestPathsGuard::set(crate::mirror::MirrorPaths {
+fn mirror_test_paths(temp: &std::path::Path) -> crate::mirror::test_support::TestPathsGuard {
+    crate::mirror::test_support::TestPathsGuard::set(crate::mirror::MirrorPaths {
         os_release: temp.join("etc/os-release"),
         backup_root: temp.join("var/lib/lkit/mirror-backup"),
         apk_repositories: temp.join("etc/apk/repositories"),
@@ -503,12 +476,20 @@ fn mirror_apply_skips_refresh_worker_under_test_injection() {
         apt_sources_list_d: temp.join("etc/apt/sources.list.d"),
         dnf_repos_dir: temp.join("etc/yum.repos.d"),
         pacman_mirrorlist: temp.join("etc/pacman.d/mirrorlist"),
-        restore_root: temp.clone(),
+        restore_root: temp.to_owned(),
         allow_non_root: true,
         skip_refresh: true,
-    });
+    })
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn mirror_apply_skips_refresh_worker_under_test_injection() {
+    let _language = LanguageGuard::set(Language::En);
+    let temp = std::env::temp_dir().join(format!("lkit-console-mirror-{}", uuid::Uuid::now_v7()));
+    let _paths = mirror_test_paths(&temp);
     let mut notice = Notice::Success("applied".into());
-    let mut panel = MirrorPanel::default();
+    let mut panel = mirror_ready_app().mirror;
     panel.start_refresh(Family::Ubuntu, &mut notice);
     assert!(panel.refreshing.is_none());
     assert!(
@@ -516,33 +497,28 @@ fn mirror_apply_skips_refresh_worker_under_test_injection() {
         "test injection must complete the refresh synchronously: {}",
         notice.text()
     );
-    let _ = std::fs::remove_dir_all(&temp);
 }
 
 #[test]
 fn mirror_refresh_worker_blocks_until_done() {
-    use std::sync::mpsc;
-    let (_, receiver) = mpsc::channel();
+    let _language = LanguageGuard::set(Language::En);
+    #[cfg(feature = "test-support")]
+    let _paths = mirror_test_paths(&std::env::temp_dir().join(uuid::Uuid::now_v7().to_string()));
+    let (sender, receiver) = std::sync::mpsc::channel();
     let mut app = mirror_ready_app();
     app.mirror.refreshing = Some(MirrorRefreshRun { receiver });
+    app.mirror.poll_refresh(&mut app.notice);
+    assert!(app.mirror.refreshing.is_some());
     app.execute_mirror(MirrorConfirm::Restore);
     assert!(
         app.notice.contains("refreshing the package index"),
         "while refreshing, further mirror operations must be blocked with a hint: {}",
         app.notice.text()
     );
-}
-
-#[test]
-fn mirror_refresh_completion_writes_notice_and_unblocks() {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let _ = sender.send(Ok::<(), String>(()));
-    let mut app = mirror_ready_app();
-    app.mirror.refreshing = Some(MirrorRefreshRun { receiver });
-    let mut notice = Notice::Ready;
-    app.mirror.poll_refresh(&mut notice);
+    sender.send(Ok(())).unwrap();
+    app.mirror.poll_refresh(&mut app.notice);
     assert!(app.mirror.refreshing.is_none());
-    assert!(notice.contains("package index refreshed"));
+    assert!(app.notice.contains("package index refreshed"));
 }
 
 #[test]

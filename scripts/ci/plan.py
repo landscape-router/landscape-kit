@@ -49,7 +49,7 @@ CLI_UNIT_FILES = {
                                           'workflows::migrate::native::orphan_cleanup_tests'),
     'workflows/restore/confirmation_tests.rs': 'workflows::restore::confirmation::tests',
     **{f'console/tests/{name}.rs': f'console::tests::{name}' for name in (
-        'backup', 'cgroup', 'daemon', 'gates', 'install', 'invariants', 'ops',
+        'app', 'backup', 'cgroup', 'daemon', 'gates', 'install', 'invariants', 'mirror', 'ops',
         'proxy', 'reinit', 'snapshots', 'software', 'update', 'wizard',
     )},
 }

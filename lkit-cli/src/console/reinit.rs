@@ -64,6 +64,8 @@ impl ReinitField {
 /// 新 admin 用户与密码（两次输入确认，与 install 面板一致），确认层说明清空范围与
 /// 确认窗口后分发结构化 `Reinit` 请求。
 pub(crate) struct ReinitPanel {
+    #[cfg(test)]
+    pub(crate) takeover_owned: Option<bool>,
     pub(crate) step: ReinitStep,
     pub(crate) wizard: bool,
     pub(crate) plan: Option<NetworkPlan>,
@@ -79,6 +81,8 @@ pub(crate) struct ReinitPanel {
 impl Default for ReinitPanel {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            takeover_owned: None,
             step: ReinitStep::Overview,
             wizard: false,
             plan: None,
@@ -94,7 +98,6 @@ impl Default for ReinitPanel {
 }
 
 /// 面板只读接管归属；提交时与 daemon 重新校验宿主服务完整停用状态。
-/// 测试环境通过 `LKIT_TEST_REINIT_ELIGIBLE` 跳过系统探测。
 pub(crate) fn reinit_eligible(app: &ConsoleApp) -> bool {
     let installed_systemd = matches!(
         &app.snapshot,
@@ -104,8 +107,8 @@ pub(crate) fn reinit_eligible(app: &ConsoleApp) -> bool {
         return false;
     }
     #[cfg(test)]
-    if std::env::var_os("LKIT_TEST_REINIT_ELIGIBLE").is_some() {
-        return true;
+    if let Some(owned) = app.reinit.takeover_owned {
+        return owned;
     }
     let runtime = crate::deployment::runtime::InstallRuntime::production();
     #[cfg(feature = "test-support")]

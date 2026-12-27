@@ -235,7 +235,8 @@ pub(crate) fn backup_ready_app() -> ConsoleApp {
 
 pub(crate) fn update_ready_app() -> ConsoleApp {
     let mut app = ConsoleApp::new();
-    app.menu_index = 3;
+    app.menu_index = Menu::ALL.iter().position(|&m| m == Menu::Update).unwrap();
+    app.update.ops = Arc::new(MockUpdateOps::manual());
     app.focus = Focus::Panel;
     app.snapshot = installed_snapshot();
     app.update.current_source = Some(RepositorySource {
