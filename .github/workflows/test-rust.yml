@@ -36,14 +36,16 @@ jobs:
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && contains(fromJSON(env.PACKAGES), 'workspace') }}
       - name: Build workspace
         if: contains(fromJSON(env.PACKAGES), 'workspace')
-        run: cargo build --locked --profile ci --workspace --features test-support
+        # Enabling CLI fixture wrappers here would overwrite two binaries
+        # from lkit-test-fixture. The fixture job builds those wrappers alone.
+        run: cargo build --locked --profile ci --workspace
       - name: Verify native task tracing in an isolated test binary
         if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'landscape-terrain-proto')
         run: cargo test --locked --profile ci -p landscape-terrain-proto --test task_tracing
       - name: Run library tests
         run: |
           if [[ "$PACKAGES" == '["workspace"]' ]]; then
-            cargo test --locked --profile ci --workspace --features test-support --lib
+            cargo test --locked --profile ci --workspace --lib
           else
             args=()
             while IFS= read -r package; do
@@ -85,4 +87,4 @@ jobs:
           overwrite: true
       - name: Run CLI i18n tests
         if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'lkit-cli')
-        run: cargo test --locked --profile ci -p lkit-cli --features test-support --test i18n_cli
+        run: cargo test --locked --profile ci -p lkit-cli --test i18n_cli

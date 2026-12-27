@@ -592,22 +592,13 @@ fn committed_repairs_recover_missing_results_without_replaying_side_effects() {
 /// A second accepted request must remain queued through multiple recovery cycles.
 /// Cancel it before removing the fault so only recovery may modify the installation.
 fn assert_recovery_blocks_next_repair(h: &InstallHarness, runtime: &std::path::Path, id: &str) {
-    let _frontend = start_repair(h, runtime, "static", &h.repository.base_url);
-    wait_until(|| records(h).len() == 2);
-    let queued = records(h).into_iter().find(|r| r["id"] != id).unwrap();
-    let queued_id = queued["id"].as_str().unwrap();
     let requests = h.repository.request_paths();
-    std::thread::sleep(Duration::from_secs(4));
-    assert_eq!(operation_by_id(h, id)["status"], "recovering");
-    assert_eq!(operation_by_id(h, queued_id)["status"], "queued");
-    assert_eq!(
-        operation_by_id(h, queued_id)["transaction_id"],
-        serde_json::Value::Null
-    );
+    let _frontend = start_repair(h, runtime, "static", &h.repository.base_url);
+    let queued_id = h.wait_for_blocked_request(id, "repair_static");
     assert_eq!(h.repository.request_paths(), requests);
     assert_success(
         &h.command()
-            .args(["operation", "cancel", queued_id])
+            .args(["operation", "cancel", &queued_id])
             .output()
             .unwrap(),
     );
@@ -648,7 +639,7 @@ fn failed_static_rollback_blocks_mutations_and_resumes_after_filesystem_repair()
         .join("static-backup/index.html");
     assert_eq!(std::fs::read(&preimage).unwrap(), b"tampered asset");
     daemon.crash();
-    let _daemon = h.spawn_daemon(&runtime);
+    let _daemon = h.spawn_daemon_at_checkpoint(&runtime, "recovery-blocked");
     assert_recovery_blocks_next_repair(&h, &runtime, id);
     assert_eq!(
         std::fs::read(destination).unwrap(),
@@ -712,7 +703,7 @@ fn failed_cancellation_cleanup_survives_restart_and_resumes_without_download() {
         assert_eq!(transaction(&h, &operation)["phase"], "preparing");
         drop(frontend);
         daemon.crash();
-        let _daemon = h.spawn_daemon(&runtime);
+        let _daemon = h.spawn_daemon_at_checkpoint(&runtime, "recovery-blocked");
         assert_recovery_blocks_next_repair(&h, &runtime, id);
         assert!(saved.is_dir());
         let requests = server.request_paths();

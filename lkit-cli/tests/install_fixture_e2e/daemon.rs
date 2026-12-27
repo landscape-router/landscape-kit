@@ -180,16 +180,32 @@ fn wait_for(mut condition: impl FnMut() -> bool, message: &str) {
             started.elapsed() < Duration::from_secs(30),
             "timeout: {message}"
         );
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 fn terminate(daemon: &mut std::process::Child) {
-    unsafe {
-        libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM);
+    assert_eq!(
+        unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    wait_for_clean_exit(daemon);
+}
+
+fn wait_for_clean_exit(child: &mut std::process::Child) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "unclean exit after SIGTERM: {status}");
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("process {} did not shut down after SIGTERM", child.id());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    let status = daemon.wait().unwrap();
-    assert!(status.success(), "daemon must exit cleanly on SIGTERM");
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -309,21 +325,19 @@ fn supervisor_restarts_a_crashed_daemon_and_honors_stop() {
         );
         assert!(killed.elapsed() >= Duration::from_millis(expected_delay * 1000 - 100));
     }
+    let last_child = read_pid().unwrap();
     terminate(&mut supervisor);
     assert!(!pidfile.exists(), "stop must wait for daemon shutdown");
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(
-        !pidfile.exists(),
-        "intentional stop must not restart daemon"
-    );
+    assert!(!process_alive(last_child), "supervisor must reap its child");
 
     // Stopping during backoff also cancels the next launch.
+    let log = harness.world.path("supervisor-backoff.log");
     let mut supervisor = harness
         .command()
         .args(["daemon", "--supervise", "--test-runtime"])
         .arg(&harness.runtime_config)
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .unwrap();
     wait_for(
@@ -331,12 +345,16 @@ fn supervisor_restarts_a_crashed_daemon_and_honors_stop() {
         "explicit restart must launch daemon",
     );
     let pid = read_pid().unwrap();
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
-    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    wait_for(
+        || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("lkit daemon restarting in 1s")
+        },
+        "supervisor must observe the crash and enter backoff",
+    );
     terminate(&mut supervisor);
-    std::thread::sleep(Duration::from_secs(2));
     assert!(!process_alive(pid));
     assert_eq!(
         read_pid(),
@@ -375,12 +393,11 @@ fn daemon_handles_stop_after_pid_publication_before_startup_finishes() {
     std::thread::sleep(Duration::from_millis(200));
     let still_running = daemon.try_wait().unwrap().is_none();
     std::fs::remove_file(gate).unwrap();
-    let status = daemon.wait().unwrap();
+    wait_for_clean_exit(&mut daemon);
     assert!(
         still_running,
         "termination must be handled even during startup"
     );
-    assert!(status.success());
     assert!(!h.run_dir().join("lkit.pid").exists());
     assert!(!h.run_dir().join("operations-v3.pid").exists());
 }

@@ -830,13 +830,23 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
     if let Some(record) = claim_kind(true)? {
         return execute_record(record, |record| execute_network(runtime, record));
     }
-    if list()?.iter().any(|r| {
-        matches!(
-            r.status,
-            Status::Running | Status::Recovering | Status::AwaitingConfirmation
-        )
-    }) {
-        return Ok(true);
+    {
+        let pending = list()?;
+        if pending.iter().any(|r| {
+            matches!(
+                r.status,
+                Status::Running | Status::Recovering | Status::AwaitingConfirmation
+            )
+        }) {
+            // Observe the same queue snapshot that prevented a new claim.
+            #[cfg(feature = "test-support")]
+            if pending.iter().any(|r| r.status == Status::Recovering)
+                && pending.iter().any(|r| r.status == Status::Queued)
+            {
+                crate::workflows::operation_control::checkpoint("recovery-blocked")?;
+            }
+            return Ok(true);
+        }
     }
     let root = match state::discover_landscape_root()? {
         Some(root) => Some(root),

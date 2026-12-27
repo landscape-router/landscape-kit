@@ -116,6 +116,10 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 生产构建与 `test-support` 测试构建分离，同一轮的测试程序经 artifact 分发；
 缺少缓存仍须从当前源码构建。PR 读取默认分支构建缓存，不向默认分支写入。
 
+- Rust 工作区构建、库测试和 CLI 国际化测试使用默认功能。工作区由
+  `lkit-test-fixture` 生成 `lkit-test-init` 和 `lkit-test-systemctl`。
+  CLI 隔离单测启用 `test-support`，系统 fixture 在单独的运行机上仅针对 CLI 包构建，
+  因此同名的 CLI 辅助程序与独立 fixture 工具不会覆盖彼此。
 - Rust 按工作区、CLI 测试、Flare、发布器和生产构建区分依赖缓存。Rust 测试、fixture 与发布前
   源码校验共用 [`ci` 构建配置](../../Cargo.toml)。它保留调试断言和溢出检查，关闭调试信息和
   增量编译。压缩与校验依赖 `miniz_oxide`、`crc32fast`、`sha2` 及协议测试的
