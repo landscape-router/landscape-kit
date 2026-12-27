@@ -88,15 +88,35 @@ if [[ -f /var/lib/lkit-qemu/github.env ]]; then source /var/lib/lkit-qemu/github
 set +a
 python3 /var/lib/lkit-qemu/custom_guest.py fetch
 lan=$(ip -j link | jq -er '.[] | select(.address == "52:54:00:12:34:02") | .ifname')
-nmcli connection add type ethernet ifname "$lan" con-name isolated-lan ipv4.method manual \
-  ipv4.addresses 192.168.10.1/24 ipv4.never-default yes ipv6.method disabled
-nmcli connection up isolated-lan
+nmcli device set "$lan" managed no
+ip link set "$lan" up
+ip addr replace 192.168.10.1/24 dev "$lan"
 GUEST
   wait_for_ssh lan
   journey_api link-down
-  lan_ssh 'timeout 15 bash -c "until ! ip -4 route show default | grep -q default; do sleep 1; done"'
+  # No takeover requested. Prepare a host with no competing service or
+  # DNS listener. Only the guest LAN stays up while deploying the packages.
+  lan_ssh 'bash -se' <<'GUEST'
+test -f /etc/lkit-qemu-network
+systemctl disable --now firewalld systemd-resolved NetworkManager
+rm -f /etc/resolv.conf
+printf 'nameserver 10.0.2.3\n' >/etc/resolv.conf
+wan=$(ip -j link | jq -er '.[] | select(.address == "52:54:00:12:34:01") | .ifname')
+ip link set "$wan" up
+ip -4 addr flush dev "$wan"
+test -z "$(ip -4 route show default)"
+GUEST
   custom_guest offline
   journey_api link-up
-  wait_for_ssh wan
+  # Restore only the QEMU user-mode uplink for the official release checks.
+  lan_ssh 'bash -se' <<'GUEST'
+test -f /etc/lkit-qemu-network
+wan=$(ip -j link | jq -er '.[] | select(.address == "52:54:00:12:34:01") | .ifname')
+ip link set "$wan" up
+ip addr replace 10.0.2.15/24 dev "$wan"
+ip route replace default via 10.0.2.2 dev "$wan"
+printf 'nameserver 10.0.2.3\n' >/etc/resolv.conf
+getent ahostsv4 api.github.com >/dev/null
+GUEST
   custom_guest official
 }

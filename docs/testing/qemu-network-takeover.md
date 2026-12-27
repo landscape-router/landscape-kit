@@ -100,8 +100,10 @@ bind-mount 到 `/etc/resolv.conf` 再执行 `qemu-system-x86_64`，使 SLIRP 转
 
 - `custom-faults` 使用同版本、摘要不同的 ELF 与静态页。试跑超时、断电、daemon 崩溃后，
   按本次事务 ID 检查回滚，核验原构建、静态归档及页面、LAN 登录、DNS 和 DHCP。
+  崩溃注入使用 `lkit.pid` 和 `custom-v1.pid` 核实 daemon 子进程并用 pidfd 发送信号，监管进程须保持运行。
 - `custom-bootstrap` 在全新磁盘和相同网卡身份上恢复已验证的外部备份，保留生产环境的
   600 秒网络确认窗口。备份仅在临时目录中传递，不进入诊断产物。
 - `custom-offline` 按 [首装版本](../../scripts/qemu/network/offline-source.json) 与
-  [目标版本](../../scripts/qemu/network/landscape-release.json) 预取程序包，断开虚拟 WAN 后安装、升级，
+  [目标版本](../../scripts/qemu/network/landscape-release.json) 预取程序包。
+  来宾通过独立静态 LAN 管理，断开虚拟 WAN 并停用来宾中的冲突服务后执行无接管安装、升级，
   恢复联网后执行官方后端修复及前端切换。维护版本时须保证首装版本低于目标版本。

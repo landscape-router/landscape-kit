@@ -41,6 +41,17 @@ def pid(service):
     return value
 
 
+def daemon_pid():
+    # MainPID is the supervisor. Only its child owns the transaction.
+    run = Path('/root/.lkit/run')
+    child = int((run / 'lkit.pid').read_text())
+    check(child > 1 and child == int((run / 'custom-v1.pid').read_text()), 'stale custom capability')
+    process = Path(f'/proc/{child}')
+    parent = int((process / 'stat').read_text().rsplit(')', 1)[1].split()[1])
+    check(parent == pid(DAEMON) and (process / 'exe').samefile(CLI[0]), 'unexpected daemon identity')
+    return child
+
+
 def running(sha):
     process = pid(ROUTER)
     check(digest(LIVE / BINARY) == sha == digest(Path(f'/proc/{process}/exe')), 'wrong live backend')
@@ -79,7 +90,7 @@ def custom(package, *args):
 def start_fault(fault):
     known = set(TX.glob('*.json'))
     state = read(STATE)
-    evidence = dict(fault=fault, boot=BOOT.read_text(), daemon=pid(DAEMON),
+    evidence = dict(fault=fault, boot=BOOT.read_text(), daemon=daemon_pid(), supervisor=pid(DAEMON),
                     baseline=state['last_transaction_id'], index=digest(LIVE / 'static/index.html'))
     check(not (LIVE / 'static/candidate.txt').exists(), 'stale candidate marker')
     args = custom(BASE / 'candidate.lkp', '--allow-same-version')
@@ -87,7 +98,7 @@ def start_fault(fault):
         # Detect publication on the live path, never in a staging directory.
         # Pin the daemon by pidfd and interrupt before service validation.
         fd = os.pidfd_open(evidence['daemon'])
-        check(pid(DAEMON) == evidence['daemon'], 'daemon changed before switch')
+        check(daemon_pid() == evidence['daemon'], 'daemon changed before switch')
         with subprocess.Popen([*CLI, *args]) as command:
             limit = time.monotonic() + 150
             while not (LIVE / 'static/candidate.txt').is_file():
@@ -95,7 +106,7 @@ def start_fault(fault):
                 time.sleep(0.005)
             signal.pidfd_send_signal(fd, signal.SIGSTOP)
             try:
-                check(pid(DAEMON) == evidence['daemon'], 'daemon changed before fault')
+                check(daemon_pid() == evidence['daemon'], 'daemon changed before fault')
                 tx, = (read(p) for p in set(TX.glob('*.json')) - known)
                 check(tx['phase'] in ('activating', 'verifying'), 'missed switch crash window')
                 check(digest(LIVE / BINARY) == digest(BASE / 'candidate'), 'candidate not published')
@@ -145,7 +156,8 @@ def recovered(fault):
         sys.exit(os.EX_TEMPFAIL)
     validate_rollback(evidence, tx, BOOT.read_text())
     if fault == 'crash':
-        check(pid(DAEMON) != evidence['daemon'], 'daemon did not restart')
+        check(pid(DAEMON) == evidence['supervisor'] and daemon_pid() != evidence['daemon'],
+              'expected the same supervisor to restart its daemon')
     check(read(STATE)['last_transaction_id'] == evidence['baseline'], 'changed committed state')
     running(PIN['webserver_sha256'])
     check(digest(LIVE / 'static.zip') == PIN['static_sha256']
