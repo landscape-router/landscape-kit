@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 use landscape_terrain_proto::ipstack::{
     CLIENT_ADDR, CONNECTION_CHANNEL_CAPACITY, INTERNAL_PORT, IpStack, MAX_PENDING_TO_STACK_BYTES,
@@ -8,17 +9,19 @@ use landscape_terrain_proto::protocol::session::KEEPALIVE_INTERVAL;
 use landscape_terrain_proto::protocol::v6::Channel;
 use landscape_terrain_proto::protocol::{TYPE_DATA, TYPE_KEEPALIVE, TYPE_TEARDOWN};
 use landscape_terrain_proto::relay::{RelayWake, wait_for_poll};
-use landscape_terrain_proto::transport::Link;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use super::forward::{Conn, ConnKey, bridge_task, close_connections, spawn_listener};
 use super::{
-    ClientConfig, ClientEvent, FailBudget, Forward, ForwardCommand, ForwardRejection, LogLevel,
-    MAX_MISSED_KEEPALIVES, emit_event, pump,
+    ClientConfig, ClientEvent, FailBudget, Forward, ForwardCommand, ForwardRejection, FrameLink,
+    LogLevel, emit_event, pump,
 };
 
 const FIRST_LOCAL_PORT: u16 = 40000;
+const KEEPALIVE_RETRY: Duration = Duration::from_secs(1);
+const LINK_SILENCE_TIMEOUT: Duration = KEEPALIVE_INTERVAL.saturating_mul(3);
 
 /// Allocate an internal source port without colliding with a live or
 /// TIME-WAIT socket. The old monotonic allocator eventually wrapped and
@@ -54,7 +57,7 @@ pub(super) enum SessionEnd {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn session_loop(
-    tx: &mut Link,
+    tx: &mut impl FrameLink,
     server_mac: &[u8; 6],
     sid: u32,
     mut crypto: Channel,
@@ -85,18 +88,25 @@ pub(super) async fn session_loop(
     }
 
     let relay_wake = RelayWake::<ConnKey>::default();
-    let mut last_keepalive = tokio::time::Instant::now();
-    let mut missed = 0u32;
+    let mut last_authenticated = Instant::now();
+    let mut last_keepalive = last_authenticated;
     let mut next_local_port = FIRST_LOCAL_PORT;
     let mut next_generation = 1u64;
     let mut fail_budget = FailBudget::default();
 
     let result: Result<SessionEnd, Box<dyn std::error::Error>> = 'session: loop {
-        let deadline = stack
-            .poll_delay()
-            .map(|delay| tokio::time::Instant::now() + delay);
+        let deadline = stack.poll_delay().map(|delay| Instant::now() + delay);
+        // A sent probe is still awaiting a reply. Retry within the same silence
+        // budget without counting sends as misses or extending the deadline.
+        let expires = last_authenticated + LINK_SILENCE_TIMEOUT;
+        let interval = if last_keepalive > last_authenticated {
+            KEEPALIVE_RETRY
+        } else {
+            KEEPALIVE_INTERVAL
+        };
+        let probe_at = last_keepalive + interval;
         tokio::select! {
-            r = tx.recv(cfg.ethertype) => {
+            r = tx.recv_frame() => {
                 let f = match r {
                     Ok(frame) => frame,
                     Err(error) => break 'session Err(error),
@@ -125,7 +135,7 @@ pub(super) async fn session_loop(
                             // are alive. Under heavy forwarding traffic a
                             // keepalive echo may be delayed or dropped even
                             // while DATA is still arriving.
-                            missed = 0;
+                            last_authenticated = Instant::now();
                             if l.msg_type == TYPE_DATA {
                                 stack.push_packet(&plain);
                             }
@@ -248,20 +258,25 @@ pub(super) async fn session_loop(
             }
             _ = relay_wake.recv() => {}
             _ = wait_for_poll(deadline) => {}
-            _ = tokio::time::sleep_until(last_keepalive + KEEPALIVE_INTERVAL) => {
-                let raw = match crypto.seal(TYPE_KEEPALIVE, sid, &[]) { Ok(raw)=>raw, Err(e)=>break 'session Err(e.into()) };
-                if let Err(error) = tx.send(server_mac, cfg.ethertype, &raw) {
-                    break 'session Err(error);
-                }
-                last_keepalive = tokio::time::Instant::now();
-                missed += 1;
-                if missed >= MAX_MISSED_KEEPALIVES {
+            _ = tokio::time::sleep_until(probe_at.min(expires)) => {
+                if Instant::now() >= expires {
                     cfg.log.emit(
                         LogLevel::Info,
-                        format!("  no keepalive echo for {missed} rounds, link assumed lost"),
+                        format!(
+                            "  no authenticated traffic for {}s, link assumed lost",
+                            LINK_SILENCE_TIMEOUT.as_secs(),
+                        ),
                     );
                     break 'session Ok(SessionEnd::LinkLost);
                 }
+                let raw = match crypto.seal(TYPE_KEEPALIVE, sid, &[]) {
+                    Ok(raw) => raw,
+                    Err(e) => break 'session Err(e.into()),
+                };
+                if let Err(error) = tx.send_frame(server_mac, &raw) {
+                    break 'session Err(error);
+                }
+                last_keepalive = Instant::now();
             }
             _ = notify.notified() => {
                 cfg.log.emit(LogLevel::Info, "  shutdown requested, sending teardown".into());
@@ -274,7 +289,6 @@ pub(super) async fn session_loop(
             server_mac,
             sid,
             &mut crypto,
-            cfg.ethertype,
             &mut conns,
             &mut pending_tx,
             &mut pending_tx_bytes,
@@ -286,7 +300,7 @@ pub(super) async fn session_loop(
     // Best-effort teardown so the server drops us immediately instead of
     // waiting for the stale timeout.
     if let Ok(raw) = crypto.seal(TYPE_TEARDOWN, sid, &[]) {
-        let _ = tx.send(server_mac, cfg.ethertype, &raw);
+        let _ = tx.send_frame(server_mac, &raw);
     }
     for task in listeners.into_values() {
         task.abort();

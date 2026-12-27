@@ -125,12 +125,14 @@
 
 ## FLR-15
 
-**空闲会话超过 stale 清扫窗口仍存活（keepalive 回显）**
+**空闲会话通过保活跨过 stale 清扫窗口，持续失联时断开**
 
-- 测试层：flare e2e
+- 测试层：flare e2e、客户端会话单测（模拟时间）
 - 状态：`已覆盖`
-- 证据：[flare e2e 脚本](../../scripts/flare/e2e-multiclient.sh)（multiclient 场景）
-- 说明：50 秒空闲长于服务端 45 秒 stale 窗口，keepalive 保持对端存活。
+- 证据：[多客户端脚本](../../scripts/flare/e2e-multiclient.sh)、
+  [客户端会话测试](../../landscape-flare/src/client/rescue.rs)（`keepalive_`）
+- 说明：50 秒空闲长于服务端 45 秒 stale 窗口。模拟丢失前两次回包后，保活回显或认证数据均能恢复正常探测。
+  重放、损坏和其他会话的帧不能延期，持续静默时按[协议期限](protocol.md#隧道与端口转发)断开。
 
 ## FLR-16
 
