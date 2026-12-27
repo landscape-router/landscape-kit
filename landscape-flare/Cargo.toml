@@ -25,3 +25,4 @@ libc.workspace = true
 
 [dev-dependencies]
 insta = { workspace = true, features = ["filters"] }
+tokio = { workspace = true, features = ["test-util"] }

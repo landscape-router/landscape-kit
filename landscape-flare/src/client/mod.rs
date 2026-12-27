@@ -24,7 +24,6 @@ use session::{SessionEnd, session_loop};
 
 pub const BROADCAST: [u8; 6] = [0xff; 6];
 const RETRY_BACKOFF: Duration = Duration::from_secs(3);
-const MAX_MISSED_KEEPALIVES: u32 = 3;
 /// Max failed session-frame opens per second (bad tag or replay). Bounds
 /// the decrypt work a spoofed-frame flood can force on the session loop; a
 /// legitimate session never fails opens.
@@ -57,6 +56,34 @@ impl FailBudget {
         }
         self.fails += 1;
         self.fails <= MAX_FAILED_OPENS_PER_SEC
+    }
+}
+
+trait FrameLink {
+    fn send_frame(
+        &mut self,
+        dst: &[u8; 6],
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>>;
+    async fn recv_frame(&mut self) -> Result<Frame, Box<dyn std::error::Error>>;
+}
+
+struct EthLink<'a> {
+    link: &'a mut Link,
+    eth: u16,
+}
+
+impl FrameLink for EthLink<'_> {
+    fn send_frame(
+        &mut self,
+        dst: &[u8; 6],
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.link.send(dst, self.eth, payload)
+    }
+
+    async fn recv_frame(&mut self) -> Result<Frame, Box<dyn std::error::Error>> {
+        self.link.recv(self.eth).await
     }
 }
 
@@ -265,7 +292,10 @@ pub async fn run(mut cfg: ClientConfig<'_>) -> Result<(), Box<dyn std::error::Er
                 .into(),
         );
         let end = session_loop(
-            &mut tx,
+            &mut EthLink {
+                link: &mut tx,
+                eth: cfg.ethertype,
+            },
             &server_mac,
             sid,
             landscape_terrain_proto::protocol::v6::Channel::Legacy(SessionCrypto::new(
@@ -540,18 +570,17 @@ async fn recv_until(
 #[allow(clippy::too_many_arguments)]
 fn pump(
     stack: &mut IpStack,
-    tx: &mut Link,
+    tx: &mut impl FrameLink,
     server_mac: &[u8; 6],
     sid: u32,
     crypto: &mut landscape_terrain_proto::protocol::v6::Channel,
-    ethertype: u16,
     conns: &mut HashMap<SocketHandle, Conn>,
     pending_tx: &mut HashMap<SocketHandle, VecDeque<Vec<u8>>>,
     pending_tx_bytes: &mut usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for pkt in stack.poll() {
         let raw = crypto.seal(TYPE_DATA, sid, &pkt)?;
-        tx.send(server_mac, ethertype, &raw)?;
+        tx.send_frame(server_mac, &raw)?;
     }
 
     let handles: Vec<SocketHandle> = conns.keys().copied().collect();
@@ -614,7 +643,7 @@ fn pump(
     // sleeping; there is no periodic tick to finish this work for us.
     for pkt in stack.poll() {
         let raw = crypto.seal(TYPE_DATA, sid, &pkt)?;
-        tx.send(server_mac, ethertype, &raw)?;
+        tx.send_frame(server_mac, &raw)?;
     }
     Ok(())
 }

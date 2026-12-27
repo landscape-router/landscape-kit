@@ -1,7 +1,9 @@
-use super::{ClientConfig, ClientEvent, LogLevel, SessionEnd, emit_event, session_loop};
+use super::{
+    ClientConfig, ClientEvent, EthLink, FrameLink, LogLevel, SessionEnd, emit_event, session_loop,
+};
 use landscape_terrain_proto::{
     protocol::{frame, v6},
-    transport::{Frame, Link, fmt_mac},
+    transport::{Link, fmt_mac},
 };
 use std::{collections::BTreeMap, io, time::Duration};
 use zeroize::Zeroizing;
@@ -90,26 +92,6 @@ const MAX_HANDSHAKE_SENDS: usize = HANDSHAKE_TIMEOUT_RETRIES + MAX_REJECTED_WELC
 const HANDSHAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDSHAKE_OVERALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-trait HandshakeLink {
-    fn send_frame(&mut self, dst: &[u8; 6], payload: &[u8]) -> Result<()>;
-    async fn recv_frame(&mut self) -> Result<Frame>;
-}
-
-struct EthHandshakeLink<'a> {
-    link: &'a mut Link,
-    eth: u16,
-}
-
-impl HandshakeLink for EthHandshakeLink<'_> {
-    fn send_frame(&mut self, dst: &[u8; 6], payload: &[u8]) -> Result<()> {
-        self.link.send(dst, self.eth, payload)
-    }
-
-    async fn recv_frame(&mut self) -> Result<Frame> {
-        self.link.recv(self.eth).await
-    }
-}
-
 fn next_sid(prev: u32) -> u32 {
     loop {
         let sid = rand::random::<u32>().max(1);
@@ -119,7 +101,7 @@ fn next_sid(prev: u32) -> u32 {
     }
 }
 
-async fn handshake_connect<L: HandshakeLink>(
+async fn handshake_connect<L: FrameLink>(
     link: &mut L,
     gate: &v6::Discovery,
     device: &mut Device,
@@ -204,7 +186,7 @@ pub async fn connect(
 ) -> Result<Connection> {
     let mut link = Link::open(devs, eth, mac)?;
     let (sid, channel) = {
-        let mut eth_link = EthHandshakeLink {
+        let mut eth_link = EthLink {
             link: &mut link,
             eth,
         };
@@ -326,7 +308,10 @@ impl Connection {
         let mut controls = cfg.forward_control.take();
         let mut forwards = cfg.forwards.to_vec();
         let end = session_loop(
-            &mut self.link,
+            &mut EthLink {
+                link: &mut self.link,
+                eth: self.eth,
+            },
             &self.device.mac,
             self.sid,
             v6::Channel::Noise(self.channel),
@@ -348,6 +333,7 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use landscape_terrain_proto::transport::Frame;
     use std::collections::VecDeque;
 
     fn frame(src: [u8; 6], payload: Vec<u8>) -> Frame {
@@ -399,7 +385,7 @@ mod tests {
         }
     }
 
-    impl<F> HandshakeLink for ScriptedLink<F>
+    impl<F> FrameLink for ScriptedLink<F>
     where
         F: FnMut(usize, &[u8], &mut VecDeque<Frame>),
     {
@@ -427,6 +413,129 @@ mod tests {
             mac,
             public,
         }
+    }
+
+    // Exercise the session loop with a real Noise peer, no interfaces or listeners.
+    async fn keepalive_session(
+        mut reply: impl FnMut(usize, u32, &mut v6::Transport) -> Option<Vec<u8>>,
+    ) -> (SessionEnd, Vec<Duration>, Duration) {
+        let gate = v6::Discovery::new(None);
+        let key = [7; 32];
+        let mut device = test_device(&key, [0xaa; 6]);
+        let mac = device.mac;
+        let start = tokio::time::Instant::now();
+        let mut probes = Vec::new();
+        let mut peer = None;
+        let mut link = ScriptedLink::new(|_, raw, inbound| {
+            let f = v6::decode(raw).unwrap();
+            let response = match f.msg_type {
+                v6::HELLO => {
+                    let (_, welcome, transport) = responder_welcome(&gate, raw, &key);
+                    peer = Some(transport);
+                    Some(welcome)
+                }
+                frame::TYPE_KEEPALIVE => {
+                    let peer = peer.as_mut().unwrap();
+                    assert!(peer.open(&f).unwrap().is_empty());
+                    probes.push(start.elapsed());
+                    reply(probes.len(), f.session_id, peer)
+                }
+                frame::TYPE_TEARDOWN => None,
+                other => panic!("unexpected client frame {other}"),
+            };
+            if let Some(payload) = response {
+                inbound.push_back(frame(mac, payload));
+            }
+        });
+        let (sid, channel) = handshake_connect(
+            &mut link,
+            &gate,
+            &mut device,
+            HANDSHAKE_ATTEMPT_TIMEOUT,
+            HANDSHAKE_OVERALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let cfg = ClientConfig {
+            devs: &[],
+            ethertype: 0x88b6,
+            mac: None,
+            user: "",
+            psk: "",
+            client_name: "",
+            forwards: &[],
+            token: "",
+            log: crate::client::LogSink::Stdio,
+            shutdown: None,
+            forward_control: None,
+            events: None,
+        };
+        let end = tokio::time::timeout(
+            Duration::from_secs(30),
+            session_loop(
+                &mut link,
+                &mac,
+                sid,
+                v6::Channel::Noise(channel),
+                &cfg,
+                Default::default(),
+                &mut None,
+                &mut Vec::new(),
+                &[],
+            ),
+        )
+        .await
+        .expect("session must detect a silent peer")
+        .unwrap();
+        (end, probes, start.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_recovers_when_the_first_two_replies_are_lost() {
+        for reply_type in [frame::TYPE_KEEPALIVE, frame::TYPE_DATA] {
+            let (end, probes, _) = keepalive_session(|n, sid, peer| {
+                let kind = match n {
+                    1 | 2 => return None,
+                    3 => reply_type,
+                    4 => frame::TYPE_KEEPALIVE,
+                    _ => frame::TYPE_TEARDOWN,
+                };
+                Some(peer.seal(kind, sid, &[]).unwrap())
+            })
+            .await;
+            assert!(matches!(end, SessionEnd::PeerClosed), "probes: {probes:?}");
+            assert_eq!(probes, [5, 6, 7, 12, 17].map(Duration::from_secs));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_silent_peer_expires_without_a_final_probe() {
+        let (end, probes, elapsed) = keepalive_session(|_, _, _| None).await;
+        assert!(matches!(end, SessionEnd::LinkLost));
+        assert_eq!(elapsed, Duration::from_secs(15));
+        assert_eq!(probes, (5..15).map(Duration::from_secs).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_retries_and_invalid_replies_do_not_extend_the_deadline() {
+        let mut replay = None;
+        let (end, probes, elapsed) = keepalive_session(|n, sid, peer| {
+            match n {
+                1 => replay = Some(peer.seal(frame::TYPE_KEEPALIVE, sid, &[]).unwrap()),
+                2 => return Some(peer.seal(frame::TYPE_KEEPALIVE, sid ^ 1, &[]).unwrap()),
+                3 => {
+                    let mut corrupt = peer.seal(frame::TYPE_KEEPALIVE, sid, &[]).unwrap();
+                    *corrupt.last_mut().unwrap() ^= 1;
+                    return Some(corrupt);
+                }
+                _ => {}
+            }
+            replay.clone()
+        })
+        .await;
+        assert!(matches!(end, SessionEnd::LinkLost));
+        assert_eq!(elapsed - probes[0], Duration::from_secs(15));
+        assert_eq!(probes[1] - probes[0], Duration::from_secs(5));
     }
 
     #[test]

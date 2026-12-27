@@ -62,6 +62,7 @@ cargo test -p landscape-terrain-proto --lib ipstack::tests
 cargo test -p landscape-terrain-proto --lib relay::tests
 cargo test -p lkit-cli --features test-support --bin lkit flare::server::tests
 cargo test -p landscape-flare --bin lflare client::session::tests
+cargo test -p landscape-flare --bin lflare client::rescue::tests::keepalive_
 ```
 
 ## 场景拓扑
