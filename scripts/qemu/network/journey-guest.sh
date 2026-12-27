@@ -7,7 +7,28 @@ journey=$base/journey
 mkdir -p "$journey"
 chmod 0700 "$journey"
 
+# The LAN can disappear while a restore is running. Publish the complete
+# result atomically so a reconnect can never read a partially written exit code.
+run_and_record() {
+  local task=$1 status=0
+  shift
+  "$@" || status=$?
+  printf '%s\n' "$status" >"$journey/$task.exit.tmp"
+  mv "$journey/$task.exit.tmp" "$journey/$task.exit"
+  exit "$status"
+}
+
 case "${1:-}" in
+  wait-result)
+    # Wait locally instead of opening a fresh SSH connection for every poll.
+    result=$journey/${2:?task required}.exit
+    deadline=$((SECONDS + $3))
+    until [[ -f $result ]]; do
+      (( SECONDS < deadline )) || exit 1
+      sleep 0.25
+    done
+    cat "$result"
+    ;;
   identity)
     systemctl is-active --quiet lkit.service
     systemctl is-active --quiet landscape-router.service
@@ -71,11 +92,7 @@ PY
     nohup bash "$0" _fault-rollback </dev/null >"$journey/rollback.log" 2>&1 &
     ;;
   _fault-rollback)
-    set +e
-    lkit network rollback
-    result=$?
-    printf '%s\n' "$result" >"$journey/rollback.exit"
-    exit "$result"
+    run_and_record rollback lkit network rollback
     ;;
   runtime-enable)
     cp /root/.lkit/state/install-state.json "$journey/state-before-runtime.json"
@@ -155,19 +172,12 @@ PY
     rm -f "$journey/restore-$mode.exit"
     # Submission survives the temporary loss of LAN SSH while real Landscape restarts.
     nohup bash "$0" "_restore-$mode" </dev/null >"$journey/restore-$mode.log" 2>&1 &
-    echo "$!" >"$journey/observer.pid"
     ;;
-  _restore-id|_restore-file)
-    mode=${1#_restore-}
-    set +e
-    if [[ $mode == id ]]; then
-      lkit --non-interactive restore --backup "$(cat "$journey/backup-id")" --yes
-    else
-      lkit --non-interactive restore --file "$journey/original.lkb" --yes
-    fi
-    result=$?
-    printf '%s\n' "$result" >"$journey/restore-$mode.exit"
-    exit "$result"
+  _restore-id)
+    run_and_record restore-id lkit --non-interactive restore --backup "$(cat "$journey/backup-id")" --yes
+    ;;
+  _restore-file)
+    run_and_record restore-file lkit --non-interactive restore --file "$journey/original.lkb" --yes
     ;;
   pending-id|pending-file|committed)
     if [[ $1 == committed ]]; then

@@ -823,21 +823,8 @@ journey_guest() {
 restore_real_backup() {
   local mode=$1
   journey_guest "restore-$mode"
-  local deadline=$((SECONDS + 240))
-  local pending=false
-  while (( SECONDS < deadline )); do
-    if journey_guest "pending-$mode" 2>/dev/null; then
-      pending=true
-      break
-    fi
-    if lan_ssh "test -f /var/lib/lkit-qemu/journey/restore-$mode.exit && test \"\$(cat /var/lib/lkit-qemu/journey/restore-$mode.exit)\" -ne 0" >/dev/null 2>&1; then
-      echo "restore by $mode failed before external confirmation" >&2
-      return 1
-    fi
-    kill -0 "$active_qemu_pid" >/dev/null 2>&1 || return 1
-    sleep 2
-  done
-  [[ $pending == true ]] || { echo "restore by $mode never reached confirmation" >&2; return 1; }
+  wait_for_restore_cli "restore-$mode"
+  journey_guest "pending-$mode"
   journey_guest offline
   # These are independent LAN-client assertions while the new state is uncommitted.
   journey_api assert
@@ -990,6 +977,7 @@ GUEST
   wan_ssh 'test ! -e /root/.lkit/state/install-state.json'
   wan_ssh 'test ! -e /srv/landscape/data'
   wan_ssh 'test -f /var/lib/lkit-qemu/retry-checked && test -f /var/lib/lkit-qemu/ra-observed'
+  wan_ssh 'LC_ALL=C nmcli -g connection.autoconnect connection show uuid 1c776a18-1caf-4ac8-8f46-5573fb8db501 | grep -Fx no'
   wan_ssh 'nmcli -t -f UUID,DEVICE connection show --active | grep -q "^1c776a18-1caf-4ac8-8f46-5573fb8db501:"'
   # Variables and command substitutions are evaluated inside the guest.
   # shellcheck disable=SC2016

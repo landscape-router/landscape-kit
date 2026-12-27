@@ -17,6 +17,7 @@ from pathlib import Path
 import socket
 import ssl
 import struct
+import sys
 import tarfile
 import time
 import tomllib
@@ -331,12 +332,20 @@ def runtime_link_evidence(directory, stage, etc, run):
         print("PASS: rollback restored runtime-only startup members and equivalent managed targets without persistent membership", flush=True)
 
 
+class RollbackPending(Exception):
+    """Only a known in-progress transition may be polled again."""
+
+
 def fault_evidence(territory, directory, scenario, stage, boot_id):
     check(scenario in FAULT_SCENARIOS, "unknown restore fault scenario")
     context_path = directory / f"fault-{scenario}.json"
     state_path = territory / "state/install-state.json"
-    records = [json.loads(path.read_text()) for path in (territory / "transactions").glob("*.json")]
+
+    def transactions():
+        return [json.loads(path.read_text()) for path in (territory / "transactions").glob("*.json")]
+
     if stage == "prepare":
+        records = transactions()
         check(all(record["phase"] in ["committed", "rolled_back", "failed"] for record in records),
               "a previous transaction is unfinished before the fault scenario")
         before = state_path.read_bytes()
@@ -352,7 +361,7 @@ def fault_evidence(territory, directory, scenario, stage, boot_id):
         print(max(0, math.ceil(remaining)))
         return
     if stage == "pending":
-        candidates = [record for record in records if record["transaction_id"] not in context["known_transactions"]]
+        candidates = [record for record in transactions() if record["transaction_id"] not in context["known_transactions"]]
         check(len(candidates) == 1, "expected exactly one new restore transaction")
         transaction = candidates[0]
         check(transaction["operation"] == "restore" and transaction["schema_version"] == 14, "fault transaction is not a guarded native restore")
@@ -373,17 +382,23 @@ def fault_evidence(territory, directory, scenario, stage, boot_id):
         return
     check(stage == "rolled-back", "unknown restore fault evidence stage")
     transaction = json.loads((territory / "transactions" / (context["transaction_id"] + ".json")).read_text())
-    check(transaction["transaction_id"] == context["transaction_id"] and transaction["phase"] == "rolled_back", "the fault transaction has not rolled back")
+    check(transaction["transaction_id"] == context["transaction_id"], "fault transaction identity changed")
     check(transaction["restore_confirmation"]["confirmation_deadline"] == context["deadline"], "fault test transaction deadline changed")
+    if transaction["phase"] in ("awaiting_network_confirmation", "rolling_back"):
+        raise RollbackPending(f"transaction is {transaction['phase']}")
+    check(transaction["phase"] == "rolled_back", f"unexpected rollback phase: {transaction['phase']}")
     operation = json.loads((territory / "run/operations" / (context["operation_id"] + ".json")).read_text())
-    check(operation["transaction_id"] == context["transaction_id"] and operation["kind"] == "restore", "restore operation identity changed")
+    check(operation["id"] == context["operation_id"] and operation["transaction_id"] == context["transaction_id"]
+          and operation["kind"] == "restore", "restore operation identity changed")
+    if operation["status"] in ("awaiting_confirmation", "recovering"):
+        raise RollbackPending(f"operation is {operation['status']}")
     check(operation["status"] == "failed" and operation["stage"] == "finished" and operation["exit_code"] == 5,
           "rolled-back restore operation did not finish with the recovery outcome")
     installed = json.loads(state_path.read_text())
     check(installed["last_transaction_id"] == context["transaction_id"], "rollback state is associated with another transaction")
     stable = lambda state: {key: value for key, value in state.items() if key not in ["last_transaction_id", "committed_at"]}
     check(stable(installed) == stable(context["state"]), "rollback changed committed installation identity/configuration")
-    check(all(record["phase"] in ["committed", "rolled_back", "failed"] for record in records), "unfinished transaction remains after rollback")
+    check(all(record["phase"] in ["committed", "rolled_back", "failed"] for record in transactions()), "unfinished transaction remains after rollback")
     if scenario in ["reboot", "powercut"]:
         check(boot_id != context["boot_id"], "fault did not restart the whole VM")
     else:
@@ -437,8 +452,12 @@ def main():
         if args.stage in ["runtime-save", "runtime-check"]:
             runtime_link_evidence(args.directory, args.stage, Path("/etc/systemd/system"), Path("/run/systemd/system"))
         else:
-            fault_evidence(Path("/root/.lkit"), args.directory, args.scenario, args.stage,
-                           Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+            try:
+                fault_evidence(Path("/root/.lkit"), args.directory, args.scenario, args.stage,
+                               Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+            except RollbackPending as pending:
+                print(pending, file=sys.stderr)
+                raise SystemExit(os.EX_TEMPFAIL) from None
     else:
         # A native service becomes active before its HTTPS listener is ready.
         # Retry transport readiness, while rejecting authentication/API failures.
