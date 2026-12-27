@@ -34,14 +34,34 @@ FLARE_RUNNERS = (
 # Ordered by coverage. "network" is the complete VM run, including the
 # production 600-second timeout. A narrower match can never lower this level.
 NETWORK_MODES = ('', 'takeover', 'recovery', 'network')
+# Only cfg(test) files with a complete, reviewed module in the unit manifest
+# can bypass their production directory's integration jobs. No *_tests globs.
+CLI_UNIT_FILES = {
+    'check/service_tests.rs': 'check::service::tests',
+    'commands/self_upgrade_tests.rs': 'commands::lkit_self::upgrade_tests',
+    'daemon_operations/tests.rs': 'daemon_operations::tests',
+    'service/manager_enablement_restore_tests.rs': 'service::manager::enablement_restore_tests',
+    'service/systemd_boot_tests.rs': 'service::systemd::boot::tests',
+    'service/systemd_enablement_tests.rs': 'service::systemd::enablement::tests',
+    'software/base/alpine_tests.rs': 'software::base::alpine_tests',
+    'software/docker/apk_tests.rs': 'software::docker::apk_tests',
+    'workflows/orphan_cleanup_tests.rs': ('workflows::uninstall::cleanup::orphan_cleanup_tests '
+                                          'workflows::migrate::native::orphan_cleanup_tests'),
+    'workflows/restore/confirmation_tests.rs': 'workflows::restore::confirmation::tests',
+    **{f'console/tests/{name}.rs': f'console::tests::{name}' for name in (
+        'backup', 'cgroup', 'daemon', 'gates', 'install', 'invariants', 'ops',
+        'proxy', 'reinit', 'snapshots', 'software', 'update', 'wizard',
+    )},
+}
+
 # path(s), additional suites, fixture shards. Every production CLI edit also
 # runs the reviewed CLI manifest and i18n tests. Shared paths use broader rules.
 CLI = [
     ('mirror/* commands/set_mirror.rs', '', ''),
     ('software/* commands/software.rs', 'software alpine', ''),
     ('flare/* commands/flare.rs', 'flare rescue alpine', 'daemon self network'),
-    ('console/* interaction/presentation/* i18n.rs', '', 'console'),
-    ('console/network_wizard/* console/tests/wizard.rs', 'takeover', 'network install reinit'),
+    ('console/* interaction/presentation/* i18n.rs keys/*.rs', '', 'console'),
+    ('console/network_wizard/*', 'takeover', 'network install reinit'),
     ('frontend/* commands/frontend.rs', 'lifecycle', 'console frontend switch update repair'),
     ('workflows/migrate/* commands/migrate*.rs', 'lifecycle', 'console migrate'),
     ('workflows/repair*.rs commands/repair.rs', 'lifecycle', 'console repair repair-service'),
@@ -96,6 +116,7 @@ RULES = [
      'musl alpine', '', ''),
     ('scripts/test-publish-http-repository.sh', 'publish', '', ''),
     ('scripts/ci/lkit-unit-tests.txt', '', '', 'lkit-cli'),
+    ('scripts/ci/install-runner-tools.sh', 'musl alpine sysvinit network rescue', '', ''),
     ('scripts/lib/mirror-network-guard.sh scripts/test-mirror-network-guard.sh', 'alpine', '', ''),
     ('.github/workflows/test-flare-rescue-vm.yml', 'rescue', '', ''),
     ('.github/workflows/test-qemu-network-takeover.yml', 'network', '', ''),
@@ -111,7 +132,8 @@ RULES = [
     ('.github/workflows/test-publish-http-repository.yml', 'publish', '', 'lkit-publish'),
     ('.github/workflows/test-musl.yml', 'musl', '', ''),
     ('.github/workflows/test-rust.yml', '', '', 'workspace'),
-    ('docs/* README*.md CONTRIBUTING*.md AGENTS.md LICENSE .github/*.md', '', '', ''),
+    ('docs/* README*.md CONTRIBUTING*.md AGENTS.md LICENSE .github/*.md '
+     '.github/ISSUE_TEMPLATE/*.yml .gitignore', '', '', ''),
 ]
 
 
@@ -187,6 +209,9 @@ def select(paths):
     for path in paths:
         if path.endswith('/Cargo.toml'):
             return Plan.full()
+        if re.fullmatch(r'scripts/ci/test_\w+\.py', path):
+            # The plan job always runs these tests, including on a docs-only PR.
+            continue
         if matches(path, 'landscape-flare/src/tui/* landscape-flare/src/i18n.rs landscape-flare/locales/*'):
             plan.add('', '', 'landscape-flare')
             continue
@@ -196,8 +221,12 @@ def select(paths):
             continue
         matched = False
         if path.startswith('lkit-cli/src/'):
+            source = path.removeprefix('lkit-cli/src/')
+            if source in CLI_UNIT_FILES or matches(source, 'console/tests/snapshots/*.snap'):
+                plan.add('', '', 'lkit-cli')
+                continue
             for patterns, suites, shards in CLI:
-                if matches(path.removeprefix('lkit-cli/src/'), patterns):
+                if matches(source, patterns):
                     plan.add(suites, shards, 'lkit-cli')
                     matched = True
             if not matched and path.startswith('lkit-cli/src/service/'):

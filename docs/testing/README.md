@@ -26,6 +26,11 @@ workflow 使用原生 Node.js 24 的 Actions：`actions/checkout@v7`、
 无需设置强制切换 Node.js 版本的兼容环境变量。产物维持默认 ZIP 归档格式，
 下载沿用摘要校验，校验失败会阻断任务。
 
+Ubuntu x86_64 的虚拟机与 musl 任务通过 [宿主依赖安装脚本](../../scripts/ci/install-runner-tools.sh)
+准备工具。无图形界面的虚拟机只安装所需组件，原生 musl 测试无需 QEMU。宿主先用 runner 的
+仓库刷新索引并下载软件包，分别限时 45 秒和 90 秒。失败或持续慢速时用临时配置从 Ubuntu
+官方仓库再取一次，沿用发行版签名验证。安装阶段只用本地下载，不中断解包，不重试测试。
+
 ## 工作流与入口脚本
 
 下表的 workflow 位于 `.github/workflows/`，脚本和构建器目录相对于 `scripts/`。
@@ -64,6 +69,9 @@ nspawn 和 `ci-mirror` 入口保留各自权限和触发边界。普通 CI 的�
 
 [选测规则](../../scripts/ci/plan.py) 合并所有命中文件的影响范围。按 Cargo 包边界和
 业务依赖选择 Rust、fixture 分组、Docker、Flare、musl 与虚拟机任务。常规文档只做轻量检查，hostnet 契约文档也触发对应的兼容测试。
+问题模板、Git 忽略规则和 CI 策略单测由计划阶段检查。翻译键和语言资源执行 CLI 单测、
+国际化检查和控制台 fixture。单独修改已审核且整模块列入单测清单的测试文件或控制台预期快照时，
+只运行 CLI 的 Rust 检查。测试文件与生产文件一起修改时保留生产文件要求的全部验证。
 未知路径、无法确认的差异及全局构建输入变动按完整矩阵处理。删除和重命名
 同时考虑旧路径。`CI Result` 汇总选中的必测任务，跳过、取消或失败都不能通过。
 QEMU 网络接管独立报告观察结果，不延迟该汇总。只有整个 CI 成功，含观察任务，
@@ -110,7 +118,9 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 
 - Rust 按工作区、CLI 测试、Flare、发布器和生产构建区分依赖缓存。Rust 测试、fixture 与发布前
   源码校验共用 [`ci` 构建配置](../../Cargo.toml)。它保留调试断言和溢出检查，关闭调试信息和
-  增量编译，只优化保护备份和文件校验常用的 `miniz_oxide`、`crc32fast` 和 `sha2`。
+  增量编译。压缩与校验依赖 `miniz_oxide`、`crc32fast`、`sha2` 及协议测试的
+  `scrypt`、`salsa20` 单独启用优化。四个 musl 目标保留相同的协议测试和派生参数，
+  互相独立的协议用例使用测试框架的并发度。CLI 测试仍按模块串行执行。
   CLI 每轮只构建一次测试程序，按清单用完整名称运行。日常开发和正式发布使用各自的配置。
 - 系统虚拟机使用当次构建的原生 `lkit`、`lflare`。网络接管与 Flare 救援从本轮同一份
   [Debian 基础系统](qemu-network-takeover.md)各自创建磁盘。系统包准备和程序构建并行，
@@ -121,8 +131,9 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
   宿主工具的缓存键独立于任务编排。冷构建仅对 `cargo-zigbuild` 自身关闭优化，保持交叉编译参数不变。
 - Flare 的 v5 互通参照按固定提交、平台、工具链和 Cargo 构建配置复用，场景调度与测试脚本不影响该缓存。
   Containerlab 的 musl 依赖缓存与原生程序分开，当前提交的程序仍由 Cargo 校验。
-- Docker 的 BuildKit 缓存按用途和原生架构分开。生命周期镜像先构建发布器和 fixture 辅助程序，
-  再复制 CLI 源码。只改 CLI 时可以复用前一层。两步都使用 `ci` 配置，在同一构建器上共享
+- Docker 的 BuildKit 缓存按用途和原生架构分开。生命周期镜像用一次 Cargo 调用共同构建
+  发布器和 fixture 辅助程序，统一公共依赖的功能集合，再复制 CLI 源码。只改 CLI 时可以
+  复用前一层。两步都使用 `ci` 配置，在同一构建器上共享
   Cargo 的第三方编译依赖。每次执行编译步骤前清理挂载目录中的工作区产物。
   [缓存挂载](https://docs.docker.com/reference/dockerfile/#run---mounttypecache)仅保存在构建器本地，
   GitHub Actions 跨运行复用的是镜像层。软件镜像只向运行阶段复制生产程序。

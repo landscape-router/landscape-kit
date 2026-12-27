@@ -86,8 +86,7 @@ jobs:
           persist-credentials: false
       - name: Prepare one clean Debian system for this run
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mmdebstrap zstd
+          bash scripts/ci/install-runner-tools.sh mmdebstrap zstd
           sudo bash scripts/qemu/network/build-rootfs.sh "$RUNNER_TEMP/rootfs"
           sudo tar --numeric-owner --acls --xattrs -I 'zstd -T0 -3' \
             -cf "$RUNNER_TEMP/network-rootfs.tar.zst" -C "$RUNNER_TEMP/rootfs" .

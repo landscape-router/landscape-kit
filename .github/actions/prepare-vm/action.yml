@@ -21,8 +21,7 @@ runs:
         sudo test -w /dev/kvm
         packages=(e2fsprogs jq openssh-client python3 qemu-system-x86 qemu-utils ipxe-qemu seabios shellcheck zstd)
         if [[ $PREBUILT != true ]]; then packages+=(mmdebstrap); fi
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends "${packages[@]}"
+        bash scripts/ci/install-runner-tools.sh "${packages[@]}"
     - uses: actions/download-artifact@v8
       if: inputs.prebuilt == 'true'
       with:

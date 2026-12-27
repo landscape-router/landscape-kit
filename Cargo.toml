@@ -61,8 +61,8 @@ zip = { version = "2", default-features = false }
 zstd = "0.13"
 
 # Share test dependencies between the CLI, fixture runners and release checks.
-# Keep the workspace in debug mode. Repeated backup and integrity checks spend
-# most of their CPU time in these small dependencies.
+# Keep workspace code and assertions in debug mode. Optimize the dependencies
+# that dominate backup, integrity and emulated protocol tests.
 [profile.ci]
 inherits = "dev"
 debug = 0
@@ -75,6 +75,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.ci.package."sha2@0.11"]
+opt-level = 3
+
+[profile.ci.package.scrypt]
+opt-level = 3
+
+[profile.ci.package."salsa20@0.10"]
 opt-level = 3
 
 [profile.dist]

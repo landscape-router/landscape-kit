@@ -106,8 +106,9 @@ scripts/test-docker-lifecycle.sh
 共享 release 历史，但不会复用上次中断或并行运行留下的发布对象；入口还会先清理同一
 Compose 项目遗留的容器和 volume。
 
-结果写入 `result.json`，stdout/stderr 同时写入 `scenario.log`。非交互 runner 直接返回
-场景退出码。
+场景输出同时写入 `scenario.log`，场景或日志管道失败都会让容器返回失败。
+Compose 取 `e2e` 容器的退出码。宿主要求 Compose 成功且本轮原子写入的 `result.json`
+符合版本 1，`outcome` 为 `passed`，`exit_code` 为零。结果缺失、损坏或不一致均失败。
 
 RustFS 仍固定镜像 digest。HTTP 仓库继续通过容器内 `127.0.0.1` TCP 代理访问，以符合
 lkit 对明文 HTTP 仅允许 loopback 的安全规则。

@@ -30,10 +30,14 @@ jobs:
             target: loongarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v7
-      - name: Install cross-compilation and emulation tools
+      - name: Install test tools
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user shellcheck
+          packages=()
+          if [[ $ARCH != x86_64 ]]; then packages+=(qemu-user); fi
+          if ! command -v shellcheck >/dev/null; then packages+=(shellcheck); fi
+          if (( ${#packages[@]} )); then bash scripts/ci/install-runner-tools.sh "${packages[@]}"; fi
       - uses: ./.github/actions/setup-musl-tools
         with:
           target-cache: ci-${{ matrix.target }}

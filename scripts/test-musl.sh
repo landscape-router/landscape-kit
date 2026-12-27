@@ -24,9 +24,6 @@ if [[ -n $runner ]]; then
 else
   unset "CARGO_TARGET_${target_env}_RUNNER"
 fi
-# Keep debug assertions and reuse the workspace's targeted CI optimizations.
-export LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10
-
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
 export TMPDIR="$workdir"
@@ -37,13 +34,16 @@ mkdir -p "$results_dir"
 run_tests() {
   local name=$1
   shift
-  cargo-zigbuild test --locked --profile ci --target "$target" "$@" -- --test-threads=1 \
+  cargo-zigbuild test --locked --profile ci --target "$target" "$@" \
     | tee "$results_dir/$name.log"
   # A stale module filter must fail CI instead of silently running zero tests.
   grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$results_dir/$name.log"
 }
 
+# Independent protocol tests can run concurrently, even under qemu-user.
 run_tests terrain-protocol -p landscape-terrain-proto --lib protocol::
+# CLI modules share process state, including the temporary territory.
+export RUST_TEST_THREADS=1
 # Do not enable test-support: the fixture TLS server is not needed by these
 # modules and would pull an unrelated crypto backend into cross-compilation.
 run_tests config -p lkit-cli --bin lkit deployment::config::tests::

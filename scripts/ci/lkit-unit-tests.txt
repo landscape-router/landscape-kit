@@ -21,6 +21,13 @@ console::tests::cgroup
 console::tests::daemon
 console::tests::gates
 console::tests::install
+console::tests::invariants
+console::tests::proxy
+console::tests::snapshots
+console::tests::software
+console::tests::wizard
+i18n::tests
+network::config::tests
 deployment::cgroup::tests
 check::ports::tests
 check::service::tests
@@ -84,6 +91,8 @@ mirror::apk::apply_tests
 mirror::availability::tests
 proxy::tests
 release::repository::download::tests
+software::base::tests
+software::base::alpine_tests
 software::docker::tests
 software::docker::apk_tests
 service::openrc::tests

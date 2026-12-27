@@ -11,7 +11,11 @@ use ratatui::backend::TestBackend;
 /// 面板就绪：进入 Software 菜单、聚焦面板并注入确定的主机身份。
 fn software_ready_app() -> ConsoleApp {
     let mut app = ConsoleApp::new();
-    app.menu_index = 5;
+    app.menu_index = Menu::ALL
+        .iter()
+        .position(|item| *item == Menu::Software)
+        .unwrap();
+    app.software.ops = std::sync::Arc::new(MockSoftwareOps::manual(true));
     app.focus = Focus::Panel;
     app.software.host = Some(Ok(Host {
         family: Family::Ubuntu,
@@ -29,7 +33,6 @@ fn alpine_software_uses_configured_repositories_without_ce_source_choices() {
         family: Family::Alpine,
         codename: None,
     }));
-    app.software.ops = std::sync::Arc::new(MockSoftwareOps::manual(true));
     app.software.confirming = Some(SoftwareConfirm {
         software: Software::Docker,
         source: DockerSource::Official,
@@ -379,33 +382,9 @@ fn software_confirmation_enter_with_non_root_policy_shows_notice() {
     );
 }
 
-fn controlled_base_dialog() -> BasePackageDialog {
-    use crate::software::base::BasePackageEntry;
-    BasePackageDialog {
-        entries: vec![
-            BasePackageEntry {
-                package: BasePackage::Ppp,
-                installed: false,
-                selected: true,
-            },
-            BasePackageEntry {
-                package: BasePackage::Iproute2,
-                installed: true,
-                selected: true,
-            },
-            BasePackageEntry {
-                package: BasePackage::Iw,
-                installed: false,
-                selected: false,
-            },
-        ],
-        cursor: 0,
-    }
-}
-
 fn choosing_base_dialog(previous: BasePackagesState) -> BasePackagesState {
     BasePackagesState::Choosing {
-        dialog: controlled_base_dialog(),
+        dialog: MockSoftwareOps::manual(true).base_dialog(),
         previous: Box::new(previous),
     }
 }
@@ -505,25 +484,35 @@ fn base_packages_dialog_toggles_and_confirms_selection() {
 #[test]
 fn base_packages_dialog_confirm_starts_install_with_selection() {
     let _language = LanguageGuard::set(Language::En);
-    let mut app = software_ready_app();
-    app.software.base_packages = choosing_base_dialog(BasePackagesState::NotChosen);
-    // 移到 iw 行勾选,再移到确认行后 Enter:弹框关闭,启动后台安装
-    // (非 root 权限策略下会拒绝并提示)。
-    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let BasePackagesState::Chosen(packages) = &app.software.base_packages else {
-        panic!("confirm must close the dialog with the selection");
-    };
-    assert_eq!(packages, &[BasePackage::Ppp, BasePackage::Iw]);
-    if app.software.base_install.is_none() {
-        assert!(
-            app.notice.contains("root privileges are required"),
-            "unexpected notice: {}",
-            app.notice.text()
-        );
+    for allowed in [true, false] {
+        let mut app = software_ready_app();
+        let ops = std::sync::Arc::new(MockSoftwareOps::manual(allowed));
+        app.software.ops = ops.clone();
+        app.software.open_base_dialog();
+        // ppp 已选，iproute2 已安装，选中 iw 再确认。
+        for key in [
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Down,
+            KeyCode::Enter,
+        ] {
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+        }
+        let BasePackagesState::Chosen(packages) = &app.software.base_packages else {
+            panic!("confirm must close the dialog with the selection");
+        };
+        assert_eq!(packages, &[BasePackage::Ppp, BasePackage::Iw]);
+        assert_eq!(app.software.base_install.is_some(), allowed);
+        if allowed {
+            let request = ops
+                .take_base_request()
+                .expect("installation must be submitted");
+            assert_eq!(&request.packages, packages);
+        } else {
+            assert!(ops.take_base_request().is_none());
+            assert!(app.notice.contains("root privileges are required"));
+        }
     }
 }
 

@@ -63,6 +63,9 @@ jobs:
             --bin lkit-fixture-release --bin lkit-test-systemctl tests::
       - name: Run reviewed CLI unit tests
         if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'lkit-cli')
+        env:
+          INSTA_UPDATE: 'no'
+          LKIT_TERRITORY: ${{ runner.temp }}/lkit-unit-territory
         run: |
           set -euo pipefail
           binary=$(cargo test --locked --profile ci -p lkit-cli --features test-support --bin lkit \

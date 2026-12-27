@@ -227,8 +227,8 @@
   [快照文件](../../../../lkit-cli/src/console/tests/snapshots/)、
   [布局不变量](../../../../lkit-cli/src/console/tests/invariants.rs)、
   [insta 快照配方](https://ratatui.rs/recipes/testing/snapshots)
-- 说明：18 张整屏快照（7 个面板、72×18 边界屏、71×17 too-small 屏、Overview
-  窄屏堆叠回退、长中文通知底栏折行、退出确认层、预检弹窗，含英文与中文）把
+- 说明：CI 按整个快照模块验收。中英文整屏快照（各面板、72×18 边界屏、71×17 too-small 屏、Overview
+  窄屏堆叠回退、长中文通知底栏折行、退出确认层、预检弹窗）把
   完整布局逐字符固定在 `snapshots/*.snap`；备份时间列在断言前规范化为
   `<DATE>`，快照与运行环境时区无关；Overview 显示的 lkit 版本号在渲染前固定
   为 `<VERSION>`（版本长度会改变右栏折行，事后过滤无法覆盖），快照不随
@@ -288,15 +288,15 @@
 - 说明：6 个面板（software、mirror、backup 列表/创建/校验、update、preflight、
   daemon 部署）各自在面板文件内定义 `XOps` trait——签名即原先 start 函数的
   spawn 部分（后台线程 + `Receiver` 返回），真实实现 `Real*Ops` 原样搬入，
-  面板持有 `Arc<dyn XOps>` 字段；门禁校验（root 检查、host 非空）留在面板层
-  不进 trait。`#[cfg(test)] Mock*Ops` 把 channel sender 收进 `Mutex`，测试经
-  `*_sender()` 以 take 语义取得后直接注入消息（drop sender 即模拟 后台线程
+  面板持有 `Arc<dyn XOps>` 字段。软件面板根据注入的权限、主机和包状态决定能否安装。
+  `#[cfg(test)] Mock*Ops` 把通道发送端保存在 `Mutex` 中，测试通过发送端或模拟安装请求
+  直接注入消息（drop sender 即模拟后台线程
   退出后的 `Disconnected`）。两层测试建立在这条接缝上：
   （1）`console::tests::ops` 的 9 个流程测试驱动完整状态机——安装确认层→
   Phase 推进→取消层→`Done(Err)` 清理→重装 `Done(Ok)`、非 root 拒绝、备份
   列表 成功/失败/断流 三态、创建进度与校验、预检回填、基础包、换源探测+刷新、
-  更新解析升级/同版本分支、daemon 部署；（2）25 张流程/夹具驱动快照（连同
-  [`UI-17`](#ui-17) 的 18 张静态屏共 43 张）把「进行中/成功瞬间」与全部
+  更新解析升级/同版本分支、daemon 部署；（2）流程和夹具驱动的快照与
+  [`UI-17`](#ui-17) 的静态屏共同把「进行中/成功瞬间」与全部
   对话框逐字符钉进 `snapshots/*.snap`——后台线程 推进中才出现的瞬态：安装
   确认层与进度（Installing packages + Gauge）、基础包进度、换源探测结果
   回填（含 unavailable/unknown 标注）、备份创建进度（0% Gauge）与校验后的
@@ -309,8 +309,7 @@
   不回填它们）。瞬态屏直接摆字段摆不出，驱动方式与流程测试一致（注入
   mock → 按键/start → 通道注入 → poll → 渲染）。注意 mock sender 必须
   绑定变量活过 `poll`：临时值语句尾即 drop，`poll` 下一条消息就是
-  `Disconnected`，会走后台线程退出清理分支（清 run 并触发真实主机状态
-  刷新，破坏快照确定性）。
+  `Disconnected`，会提前清理运行状态并改变待验证的画面。
 - 缺口：快照不含颜色（沿 [`UI-17`](#ui-17)，色彩断言由 cell 前景色测试承担）；
   瞬态的持续时间与节奏不在静态快照的表达能力内。
 

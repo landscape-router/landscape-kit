@@ -28,6 +28,9 @@ class SelectionTests(unittest.TestCase):
     def test_only_affected_crates_and_scenarios_run(self):
         for path, suites, shards, packages in [
             ('docs/testing/README.md', set(), set(), set()),
+            ('.gitignore', set(), set(), set()),
+            ('.github/ISSUE_TEMPLATE/bug-report.en.yml', set(), set(), set()),
+            ('scripts/ci/test_plan.py', set(), set(), set()),
             ('crates/lkit-hostnet/src/ifupdown/edit.rs', {'rust', 'hostnet'}, set(), {'lkit-hostnet'}),
             ('crates/lkit-publish/src/lib.rs', {'rust', 'publish', 'lifecycle'}, set(), {'lkit-publish'}),
             ('crates/lkit-test-fixture/src/bin/lkit-fixture-release.rs',
@@ -40,14 +43,41 @@ class SelectionTests(unittest.TestCase):
              set(), {'landscape-flare'}),
             ('lkit-cli/src/software/base.rs', {'rust', 'alpine', 'software'}, set(), {'lkit-cli'}),
             ('lkit-cli/src/console/preflight.rs', {'rust', 'fixture'}, {'console'}, {'lkit-cli'}),
+            ('lkit-cli/src/keys/console.rs', {'rust', 'fixture'}, {'console'}, {'lkit-cli'}),
+            ('lkit-cli/src/console/tests/wizard.rs', {'rust'}, set(), {'lkit-cli'}),
+            ('lkit-cli/src/console/tests/snapshots/screen.snap', {'rust'}, set(), {'lkit-cli'}),
+            ('lkit-cli/src/daemon_operations/tests.rs', {'rust'}, set(), {'lkit-cli'}),
             ('lkit-cli/tests/install_fixture_e2e/self_cmd.rs', {'fixture'}, {'self'}, set()),
             ('lkit-cli/tests/install_fixture_e2e/support/repo.rs', {'fixture'}, plan.SHARDS, set()),
             ('scripts/test-qemu-network-takeover.sh', {'network', 'rescue'}, set(), set()),
+            ('scripts/ci/install-runner-tools.sh', {'musl', 'alpine', 'sysvinit', 'network', 'rescue'},
+             set(), set()),
         ]:
             with self.subTest(path=path):
                 selected = plan.select([path])
                 self.assertEqual((selected.suites, selected.shards, selected.packages),
                                  (suites, shards, packages))
+
+    def test_unit_only_inputs_have_whole_module_coverage(self):
+        root = Path(__file__).resolve().parents[2]
+        manifest = set((root / 'scripts/ci/lkit-unit-tests.txt').read_text().splitlines())
+        for source, modules in plan.CLI_UNIT_FILES.items():
+            path = 'lkit-cli/src/' + source
+            with self.subTest(path=path):
+                self.assertTrue((root / path).is_file())
+                self.assertTrue(set(modules.split()) <= manifest)
+                self.assertEqual(plan.select([path]), plan.Plan(suites={'rust'}, packages={'lkit-cli'}))
+
+    def test_test_only_exceptions_do_not_mask_other_inputs(self):
+        production = 'lkit-cli/src/console/network_wizard/mod.rs'
+        wizard = 'lkit-cli/src/console/tests/wizard.rs'
+        selected = plan.select([wizard, production])
+        self.assertEqual(selected, plan.select([production]))
+        self.assertEqual(selected.network_mode, 'takeover')
+        self.assertIn('network', selected.shards)
+        self.assertIn('alpine', plan.select(['lkit-cli/src/software/new_tests.rs']).suites)
+        self.assertIn('network', plan.select(['lkit-cli/src/daemon_operations/main.rs']).suites)
+        self.assertEqual(plan.select([wizard, 'Cargo.lock']), plan.Plan.full())
 
     def test_all_existing_fixture_modules_are_classified(self):
         directory = Path('lkit-cli/tests/install_fixture_e2e')

@@ -46,10 +46,8 @@ if [[ -n ${LKIT_E2E_IMAGE:-} ]]; then
 else
   "${compose[@]}" build e2e
 fi
-set +e
-"${compose[@]}" up --no-build --abort-on-container-exit
-compose_status=$?
-set -e
+compose_status=0
+"${compose[@]}" up --no-build --exit-code-from e2e || compose_status=$?
 
 result=$results_directory/result.json
 if [[ ! -f "$result" ]]; then
@@ -58,8 +56,19 @@ if [[ ! -f "$result" ]]; then
   exit 1
 fi
 cat "$result"
-outcome=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["outcome"])' "$result")
-if [[ $outcome != passed ]]; then
+if (( compose_status != 0 )) || ! python3 - "$result" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    result = json.load(stream)
+if (not isinstance(result, dict) or result.get("outcome") != "passed"
+        or type(result.get("schema_version")) is not int or result["schema_version"] != 1
+        or type(result.get("exit_code")) is not int or result["exit_code"] != 0):
+    sys.exit("Missing or inconsistent lifecycle result")
+PY
+then
+  echo "Docker functional E2E failed (compose exit $compose_status)" >&2
   if [[ -f "$results_directory/scenario.log" ]]; then
     cat "$results_directory/scenario.log" >&2
   fi

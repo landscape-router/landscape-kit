@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-set -uo pipefail
+set -euo pipefail
 
 result=${LKIT_E2E_RESULTS:-/results/result.json}
 mkdir -p "$(dirname "$result")"
 started_at=$(date --utc +%Y-%m-%dT%H:%M:%SZ)
 
 scenario_log=$(dirname "$result")/scenario.log
-set +e
-/usr/local/lib/lkit-e2e/run-scenarios.sh 2>&1 | tee "$scenario_log"
-status=${PIPESTATUS[0]}
-set -e
+status=0
+/usr/local/lib/lkit-e2e/run-scenarios.sh 2>&1 | tee "$scenario_log" || status=$?
 
 if [[ $status -eq 0 ]]; then
   outcome=passed
@@ -37,5 +35,4 @@ with open(temporary, "w", encoding="utf-8") as stream:
     stream.write("\n")
 os.replace(temporary, path)
 PY
-sync
 exit "$status"

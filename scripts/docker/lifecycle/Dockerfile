@@ -16,9 +16,8 @@ COPY landscape-flare/Cargo.toml ./landscape-flare/
 # builder may have seen another checkout, so rebuild local crates on a layer miss.
 RUN --mount=type=cache,id=lkit-lifecycle-ci-${TARGETARCH},target=/workspace/target,sharing=locked \
     cargo clean --locked --profile ci --workspace \
-    && cargo build --locked --profile ci -p lkit-publish --bin lkit-publish \
-    && cargo build --locked --profile ci -p lkit-test-fixture \
-       --bin lkit-fixture-release --bin landscape-webserver --bin lkit-test-systemctl \
+    && cargo build --locked --profile ci -p lkit-publish -p lkit-test-fixture \
+       --bin lkit-publish --bin lkit-fixture-release --bin landscape-webserver --bin lkit-test-systemctl \
     && mkdir -p /output/bin \
     && cp target/ci/lkit-publish target/ci/lkit-fixture-release \
        target/ci/landscape-webserver target/ci/lkit-test-systemctl /output/bin/ \
