@@ -203,7 +203,7 @@ fn software_base_install_flow_through_mock_ops() {
 
     app.software.start_base_install().unwrap();
     assert!(app.software.base_install.is_some());
-    mock.base_sender().send(Ok(())).unwrap();
+    mock.take_base_request().unwrap().done.send(Ok(())).unwrap();
     let ConsoleApp {
         software, notice, ..
     } = &mut app;

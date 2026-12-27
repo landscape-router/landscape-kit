@@ -270,8 +270,7 @@ fn reinit_refused_confirmation_leaves_no_side_effects() {
     );
 }
 
-/// REI-08:激活后健康检查失败 → 自动回滚恢复原数据与服务状态
-/// (退出码 5),事务终止且不进入确认窗口。
+/// REI-08:激活和回滚复检都命中故障探针，原数据恢复，事务保留在回滚中。
 #[test]
 fn reinit_rolls_back_when_activation_health_check_fails() {
     if !e2e_enabled() {
@@ -295,10 +294,11 @@ fn reinit_rolls_back_when_activation_health_check_fails() {
     std::fs::write(&new_password, b"NewSecret456\n").unwrap();
     std::fs::set_permissions(&new_password, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    // 健康检查注入失败:base_url 指向不可达端口,其余探针保持 fixture 现场。
+    // The repository records each probe and returns 404 for this missing route.
     let mut runtime: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&harness.runtime_config).unwrap()).unwrap();
-    runtime["health"]["base_url"] = serde_json::Value::String("https://127.0.0.1:1".into());
+    runtime["health"]["base_url"] = format!("{}reinit-fault", harness.repository.base_url).into();
+    runtime["health"]["startup_timeout_ms"] = 1_500.into();
     let broken_runtime = harness.world.path("reinit-broken-health.json");
     std::fs::write(
         &broken_runtime,
@@ -326,10 +326,28 @@ fn reinit_rolls_back_when_activation_health_check_fails() {
     assert_eq!(
         reinit.status.code(),
         Some(6),
-        "the rollback health check must fail with the injected dead base_url\nstdout:\n{}\nstderr:\n{}\nservice log:\n{}",
+        "the rollback health check must fail with the injected 404\nstdout:\n{}\nstderr:\n{}\nservice log:\n{}",
         String::from_utf8_lossy(&reinit.stdout),
         String::from_utf8_lossy(&reinit.stderr),
         harness.service_log()
+    );
+    let stderr = String::from_utf8_lossy(&reinit.stderr);
+    let probes = harness
+        .repository
+        .request_paths()
+        .into_iter()
+        .filter(|path| path == "/reinit-fault/api/docs")
+        .count();
+    assert!(
+        probes >= 2,
+        "expected health probes, got {probes}: {stderr}"
+    );
+    assert_eq!(
+        stderr
+            .matches("startup did not reach all conditions within")
+            .count(),
+        2,
+        "both activation and rollback must hit the injected probe timeout: {stderr}"
     );
     assert_eq!(
         std::fs::read_to_string(&init_path).unwrap(),
@@ -337,11 +355,7 @@ fn reinit_rolls_back_when_activation_health_check_fails() {
         "the rollback must restore the previous data directory"
     );
     let transaction = transaction_of_operation(&harness.territory, "reinit");
-    assert_ne!(
-        transaction["phase"], "awaiting_network_confirmation",
-        "a failed reinit must not enter the confirmation window"
-    );
-    assert_ne!(transaction["phase"], "committed");
+    assert_eq!(transaction["phase"], "rolling_back");
     let active = systemctl(&harness.world, &["is-active", "landscape-router.service"]);
     assert_eq!(
         String::from_utf8_lossy(&active.stdout).trim(),

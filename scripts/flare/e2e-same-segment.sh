@@ -13,12 +13,12 @@
 #   3. graceful restart (SIGTERM): client A reconnects with the same MAC
 #   4. hard kill (SIGKILL, no teardown): client B's stale session must be
 #      replaced by a new handshake, transfer works again
-#   5. a larger sustained transfer (20 MiB) completes intact
+#   5. in full mode, a larger sustained transfer (20 MiB) completes intact
 #
 # Usage: test/e2e-same-segment.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-source scripts/flare/fixture-login.sh
+source scripts/flare/docker-fixture.sh
 
 NET=lndp-seg
 IMAGE=lndp-test:latest
@@ -59,65 +59,30 @@ start_client() {
     "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --auth root --password-file /opt/fixture-password --psk "$PSK" --dev eth0 --token "$TOKEN" --forward "$port":6443
 }
 
-# Wait until the client has logged at least `want` session-establishments.
-# `docker logs` accumulates across restarts of the same container (same MAC).
-wait_sessions() {
-  local name=$1 want=$2
-  local tries=${3:-60}
-  for i in $(seq 1 "$tries"); do
-    local now
-    now=$(docker logs "$name" 2>&1 | grep -c "session .* established" || true)
-    if [ "$now" -ge "$want" ]; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 transfer() {
   local name=$1 port=$2 size=$3 tag=$4
   local rate_kib=${5:-0}
-  local wait_secs=${6:-60}
   echo "== $tag =="
-  local out
-  out=$(docker exec "$name" bash -c '
-    set -o pipefail
-    dd if=/dev/urandom of=/tmp/in.bin bs=1M count='"$size"' status=none || exit 1
-    md5sum /tmp/in.bin | cut -d" " -f1 > /tmp/in.md5
-    if [ '"$rate_kib"' -gt 0 ]; then
-      python3 /opt/connection_probe.py pace --file /tmp/in.bin --rate-kib '"$rate_kib"' \
-        | nc -q 5 -w '"$wait_secs"' 127.0.0.1 '"$port"' > /tmp/out.bin
-    else
-      nc -q 5 -w '"$wait_secs"' 127.0.0.1 '"$port"' < /tmp/in.bin > /tmp/out.bin
-    fi
-    md5sum /tmp/out.bin | cut -d" " -f1 > /tmp/out.md5
-    if cmp -s /tmp/in.md5 /tmp/out.md5; then
-      echo "OK ($(wc -c < /tmp/out.bin) bytes)"
-    else
-      echo "MISMATCH: $(cat /tmp/in.md5) vs $(cat /tmp/out.md5); bytes=$(wc -c < /tmp/out.bin)/$(wc -c < /tmp/in.bin)"
-    fi
-  ')
-  echo "$out"
-  if [[ "$out" != OK* ]]; then
+  if ! docker exec "$name" python3 /opt/connection_probe.py transfer \
+    --port "$port" --mib "$size" --rate-kib "$rate_kib"; then
     echo "== client log tail ($name) =="
     docker logs "$name" 2>&1 | tail -30 || true
     echo "== server log tail ($SRV) =="
     docker logs "$SRV" 2>&1 | tail -40 || true
+    return 1
   fi
-  [[ "$out" == OK* ]]
 }
 
 echo "== start clients A and B on the same segment =="
 start_client "$CLI_A" 2222
 start_client "$CLI_B" 2223
-if ! wait_sessions "$CLI_A" 1; then
+if ! wait_sessions "$CLI_A" 1 60; then
   echo "FAIL: client A never connected"
   docker logs "$CLI_A" 2>&1 | tail -20
   docker logs "$SRV" 2>&1 | tail -20
   exit 1
 fi
-if ! wait_sessions "$CLI_B" 1; then
+if ! wait_sessions "$CLI_B" 1 60; then
   echo "FAIL: client B never connected"
   docker logs "$CLI_B" 2>&1 | tail -20
   docker logs "$SRV" 2>&1 | tail -20
@@ -140,8 +105,9 @@ wait "$pid_b" || { echo "FAIL: client B concurrent transfer"; docker logs "$SRV"
 echo "concurrent transfers OK"
 
 echo "== graceful restart of A (SIGTERM teardown + reconnect, same MAC) =="
+before=$(fixture_session_count "$CLI_A")
 docker restart "$CLI_A" >/dev/null
-if ! wait_sessions "$CLI_A" 2; then
+if ! wait_sessions "$CLI_A" "$((before + 1))" 60; then
   echo "FAIL: client A did not reconnect after restart"
   docker logs "$CLI_A" 2>&1 | tail -10
   docker logs "$SRV" 2>&1 | tail -10
@@ -151,9 +117,10 @@ transfer "$CLI_A" 2222 2 "client A transfer after restart"
 echo "graceful restart OK"
 
 echo "== hard kill of B (SIGKILL, stale session must be replaced) =="
+before=$(fixture_session_count "$CLI_B")
 docker kill -s KILL "$CLI_B" >/dev/null
 docker start "$CLI_B" >/dev/null
-if ! wait_sessions "$CLI_B" 2 60; then
+if ! wait_sessions "$CLI_B" "$((before + 1))" 60; then
   echo "FAIL: client B did not recover after SIGKILL"
   docker logs "$CLI_B" 2>&1 | tail -10
   docker logs "$SRV" 2>&1 | tail -10
@@ -162,7 +129,9 @@ fi
 transfer "$CLI_B" 2223 2 "client B transfer after SIGKILL recovery"
 echo "hard-kill session replacement OK"
 
-echo "== larger sustained transfer (20 MiB) =="
-transfer "$CLI_A" 2222 20 "client A 20MiB transfer" 128 600
+if [[ "$FLARE_E2E_MODE" == full ]]; then
+  echo "== larger sustained transfer (20 MiB) =="
+  transfer "$CLI_A" 2222 20 "client A 20MiB transfer" 128
+fi
 
 echo "ALL SAME-SEGMENT E2E TESTS PASSED"

@@ -454,22 +454,17 @@ fn switch_rollback_failure_blocks_next_request_until_backup_is_repaired() {
     daemon.crash();
     std::fs::remove_file(gate).unwrap();
     std::fs::write(&backup, b"damaged backup").unwrap();
-    let mut daemon = h.spawn_daemon(&runtime);
+    let mut daemon = h.spawn_daemon_at_checkpoint(&runtime, "recovery-blocked");
     h.wait_for_status(&operation, "recovering", Duration::from_secs(45));
     assert_eq!(transaction(&h, &operation)["phase"], "rolling_back");
-    let queued = start_switch(&h, &runtime, &next.base_url, false);
-    wait_until(&h, "second queued operation", || records(&h).len() == 2);
     let requests = next.request_paths();
-    std::thread::sleep(Duration::from_secs(4));
-    assert_eq!(records(&h)[1]["status"], "queued");
+    let queued = start_switch(&h, &runtime, &next.base_url, false);
+    let active_id = operation["id"].as_str().unwrap();
+    let queued_id = h.wait_for_blocked_request(active_id, "switch");
     assert_eq!(next.request_paths(), requests);
     assert_success(
         &h.command()
-            .args([
-                "operation",
-                "cancel",
-                records(&h)[1]["id"].as_str().unwrap(),
-            ])
+            .args(["operation", "cancel", &queued_id])
             .output()
             .unwrap(),
     );
@@ -478,7 +473,11 @@ fn switch_rollback_failure_blocks_next_request_until_backup_is_repaired() {
     std::fs::write(&backup, bytes).unwrap();
     let _daemon = h.spawn_daemon(&runtime);
     h.wait_for_status(&operation, "failed", Duration::from_secs(45));
-    assert_eq!(records(&h)[0]["exit_code"], 5);
+    let result = records(&h)
+        .into_iter()
+        .find(|r| r["id"] == active_id)
+        .unwrap();
+    assert_eq!(result["exit_code"], 5);
     assert_eq!(transaction(&h, &operation)["phase"], "rolled_back");
     let state: serde_json::Value = serde_json::from_slice(&snapshot_state(&h)).unwrap();
     assert_eq!(state["active_version"], VERSION);

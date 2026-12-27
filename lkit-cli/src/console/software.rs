@@ -66,11 +66,12 @@ pub(crate) enum BasePackagesState {
     Chosen(Vec<BasePackage>),
 }
 
-/// 软件面板的后台操作接缝:同步 root 检查与安装 worker 的启动。
-/// UI 只消费返回的 `Receiver`(`poll` 轮询),不关心 worker 如何执行。
-/// 生产实现走真实包管理器;单测注入脚本化 `MockSoftwareOps`。
+/// 软件面板通过统一接口读取权限和安装状态、初始化包选择并提交安装请求。
+/// 生产实现使用真实包管理器，单测注入 `MockSoftwareOps`。
 pub(crate) trait SoftwareOps {
     fn root_allowed(&self) -> bool;
+    fn installed(&self) -> (Vec<bool>, Vec<bool>);
+    fn base_dialog(&self) -> BasePackageDialog;
     fn install(
         &self,
         host: Host,
@@ -88,6 +89,22 @@ pub(crate) trait SoftwareOps {
 pub(crate) struct RealSoftwareOps;
 
 impl SoftwareOps for RealSoftwareOps {
+    fn installed(&self) -> (Vec<bool>, Vec<bool>) {
+        let software = Software::all()
+            .into_iter()
+            .map(|software| software.installed())
+            .collect();
+        let base = BasePackage::all()
+            .into_iter()
+            .map(|package| package.installed())
+            .collect();
+        (software, base)
+    }
+
+    fn base_dialog(&self) -> BasePackageDialog {
+        BasePackageDialog::open()
+    }
+
     fn root_allowed(&self) -> bool {
         crate::software::root_allowed()
     }
@@ -148,13 +165,18 @@ fn default_software_ops() -> Arc<dyn SoftwareOps> {
     Arc::new(RealSoftwareOps)
 }
 
-/// 单测注入用的手动 mock:worker 不产生任何消息,测试通过 `install_sender`/
-/// `base_sender` 直接向通道注入(包括 drop 发送端触发 Disconnected 路径)。
+#[cfg(test)]
+pub(crate) struct BaseInstallRequest {
+    pub(crate) packages: Vec<BasePackage>,
+    pub(crate) done: mpsc::Sender<Result<(), String>>,
+}
+
+/// 单测手动发送进度和结果，并核对实际提交的包列表。
 #[cfg(test)]
 pub(crate) struct MockSoftwareOps {
     root: bool,
     install_tx: std::sync::Mutex<Option<mpsc::Sender<SoftwareInstallMessage>>>,
-    base_tx: std::sync::Mutex<Option<mpsc::Sender<Result<(), String>>>>,
+    base_request: std::sync::Mutex<Option<BaseInstallRequest>>,
 }
 
 #[cfg(test)]
@@ -164,7 +186,7 @@ impl MockSoftwareOps {
         Self {
             root,
             install_tx: std::sync::Mutex::new(None),
-            base_tx: std::sync::Mutex::new(None),
+            base_request: std::sync::Mutex::new(None),
         }
     }
 
@@ -178,18 +200,44 @@ impl MockSoftwareOps {
             .expect("install() must be called before grabbing the sender")
     }
 
-    /// 拿走最近一次 `base_install()` 的通道发送端(所有权转移)。
-    pub(crate) fn base_sender(&self) -> mpsc::Sender<Result<(), String>> {
-        self.base_tx
-            .lock()
-            .unwrap()
-            .take()
-            .expect("base_install() must be called before grabbing the sender")
+    pub(crate) fn take_base_request(&self) -> Option<BaseInstallRequest> {
+        self.base_request.lock().unwrap().take()
     }
 }
 
 #[cfg(test)]
 impl SoftwareOps for MockSoftwareOps {
+    fn installed(&self) -> (Vec<bool>, Vec<bool>) {
+        (
+            vec![false; Software::all().len()],
+            vec![false; BasePackage::all().len()],
+        )
+    }
+
+    fn base_dialog(&self) -> BasePackageDialog {
+        use crate::software::base::BasePackageEntry;
+        BasePackageDialog {
+            entries: vec![
+                BasePackageEntry {
+                    package: BasePackage::Ppp,
+                    installed: false,
+                    selected: true,
+                },
+                BasePackageEntry {
+                    package: BasePackage::Iproute2,
+                    installed: true,
+                    selected: true,
+                },
+                BasePackageEntry {
+                    package: BasePackage::Iw,
+                    installed: false,
+                    selected: false,
+                },
+            ],
+            cursor: 0,
+        }
+    }
+
     fn root_allowed(&self) -> bool {
         self.root
     }
@@ -207,11 +255,14 @@ impl SoftwareOps for MockSoftwareOps {
 
     fn base_install(
         &self,
-        _packages: Vec<BasePackage>,
+        packages: Vec<BasePackage>,
         _cancel: Arc<AtomicBool>,
     ) -> Receiver<Result<(), String>> {
         let (sender, receiver) = mpsc::channel();
-        *self.base_tx.lock().unwrap() = Some(sender);
+        *self.base_request.lock().unwrap() = Some(BaseInstallRequest {
+            packages,
+            done: sender,
+        });
         receiver
     }
 }
@@ -270,14 +321,7 @@ impl SoftwarePanel {
     }
 
     fn refresh_status(&mut self) {
-        self.installed = Software::all()
-            .into_iter()
-            .map(|software| software.installed())
-            .collect();
-        self.base_installed = BasePackage::all()
-            .into_iter()
-            .map(|package| package.installed())
-            .collect();
+        (self.installed, self.base_installed) = self.ops.installed();
     }
 
     /// 缺失的基础包数量。
@@ -332,7 +376,7 @@ impl SoftwarePanel {
     pub(crate) fn open_base_dialog(&mut self) {
         let previous = std::mem::take(&mut self.base_packages);
         self.base_packages = BasePackagesState::Choosing {
-            dialog: BasePackageDialog::open(),
+            dialog: self.ops.base_dialog(),
             previous: Box::new(previous),
         };
     }

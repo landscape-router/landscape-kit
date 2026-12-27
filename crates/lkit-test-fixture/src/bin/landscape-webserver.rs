@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -45,6 +46,7 @@ enum Command {
 struct AppState {
     config: LandscapeFixtureConfig,
     config_dir: PathBuf,
+    first_probe: Option<Arc<tokio::sync::Notify>>,
 }
 
 pub fn main() -> ExitCode {
@@ -112,12 +114,15 @@ async fn run() -> Result<()> {
         .await
         .with_context(|| format!("bind HTTP port {}", config.http_port))?;
 
+    let first_probe = (config.scenario == Scenario::ExitDuringStability)
+        .then(|| Arc::new(tokio::sync::Notify::new()));
     let router = Router::new()
         .route(DOCS_PATH, get(docs))
         .route(EXPORT_PATH, get(export_config))
         .with_state(AppState {
             config: config.clone(),
             config_dir,
+            first_probe: first_probe.clone(),
         });
     let tls = tls_config().await?;
     let https_address = SocketAddr::new(config.listen_address, config.https_port);
@@ -156,11 +161,16 @@ async fn run() -> Result<()> {
         .spawn(hold_udp_socket(dns_udp))
         .context("spawn fixture DNS UDP task")?;
 
-    if config.scenario == Scenario::ExitDuringStability {
+    if let Some(first_probe) = first_probe {
         tokio::task::Builder::new()
             .name(task_names::EXIT_TIMER)
             .spawn(async move {
+                first_probe.notified().await;
                 tokio::time::sleep(Duration::from_millis(config.exit_after_ms)).await;
+                eprintln!(
+                    "fixture {} exiting after first docs probe",
+                    config.export_version
+                );
                 std::process::exit(1);
             })
             .context("spawn fixture exit timer")?;
@@ -296,6 +306,9 @@ async fn docs(State(state): State<AppState>) -> impl IntoResponse {
     if state.config.scenario == Scenario::HealthError {
         return (StatusCode::SERVICE_UNAVAILABLE, Html("fixture unhealthy"));
     }
+    if let Some(first_probe) = state.first_probe {
+        first_probe.notify_one();
+    }
     (StatusCode::OK, Html("Landscape fixture API documentation"))
 }
 
@@ -370,6 +383,34 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_docs_probe_arms_the_exit_timer() {
+        let first_probe = Arc::new(tokio::sync::Notify::new());
+        let mut state = AppState {
+            config: LandscapeFixtureConfig {
+                scenario: Scenario::HealthError,
+                ..LandscapeFixtureConfig::default()
+            },
+            config_dir: PathBuf::new(),
+            first_probe: Some(first_probe.clone()),
+        };
+        let failed = docs(State(state.clone())).await.into_response();
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        tokio::select! {
+            biased;
+            () = first_probe.notified() => panic!("failed health probe triggered exit"),
+            () = std::future::ready(()) => {}
+        }
+        state.config.scenario = Scenario::ExitDuringStability;
+        let ready = docs(State(state)).await.into_response();
+        assert_eq!(ready.status(), StatusCode::OK);
+        tokio::select! {
+            biased;
+            () = first_probe.notified() => {}
+            () = std::future::ready(()) => panic!("successful probe did not trigger exit"),
+        }
     }
 
     #[test]

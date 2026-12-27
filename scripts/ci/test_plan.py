@@ -10,25 +10,75 @@ import plan
 
 
 class SelectionTests(unittest.TestCase):
+    def test_flare_matrix_runs_each_linux_scenario_once(self):
+        directory = Path(__file__).resolve().parents[1] / 'flare'
+        expected = [file.stem.removeprefix('e2e-') for file in directory.glob('e2e-*.sh')]
+        quick = plan.flare_matrix('quick')
+        self.assertIn('containerlab', quick)
+        self.assertLess(len(quick), len(expected))
+        self.assertCountEqual([name for group in quick for name in group.split('+')], expected)
+        self.assertCountEqual(plan.flare_matrix('full'), expected)
+        for scenario in expected:
+            self.assertEqual(plan.flare_matrix('full', scenario), [scenario])
+        with self.assertRaises(ValueError):
+            plan.flare_matrix('quick', 'unknown')
+        with self.assertRaises(ValueError):
+            plan.flare_matrix('unknown')
+
     def test_only_affected_crates_and_scenarios_run(self):
         for path, suites, shards, packages in [
             ('docs/testing/README.md', set(), set(), set()),
+            ('.gitignore', set(), set(), set()),
+            ('.github/ISSUE_TEMPLATE/bug-report.en.yml', set(), set(), set()),
+            ('scripts/ci/test_plan.py', set(), set(), set()),
             ('crates/lkit-hostnet/src/ifupdown/edit.rs', {'rust', 'hostnet'}, set(), {'lkit-hostnet'}),
             ('crates/lkit-publish/src/lib.rs', {'rust', 'publish', 'lifecycle'}, set(), {'lkit-publish'}),
+            ('crates/lkit-test-fixture/src/bin/lkit-fixture-release.rs',
+             {'rust', 'lifecycle'}, set(), {'lkit-test-fixture'}),
+            ('crates/lkit-test-fixture/src/lib.rs', {'rust', 'fixture', 'lifecycle'},
+             plan.SHARDS, {'lkit-test-fixture', 'lkit-cli'}),
             ('lkit-cli/src/mirror/apt/parse.rs', {'rust'}, set(), {'lkit-cli'}),
             ('landscape-flare/src/tui/render.rs', {'rust'}, set(), {'landscape-flare'}),
             ('landscape-flare/src/client/session.rs', {'rust', 'flare', 'rescue', 'alpine'},
              set(), {'landscape-flare'}),
             ('lkit-cli/src/software/base.rs', {'rust', 'alpine', 'software'}, set(), {'lkit-cli'}),
             ('lkit-cli/src/console/preflight.rs', {'rust', 'fixture'}, {'console'}, {'lkit-cli'}),
+            ('lkit-cli/src/keys/console.rs', {'rust', 'fixture'}, {'console'}, {'lkit-cli'}),
+            ('lkit-cli/src/console/tests/wizard.rs', {'rust'}, set(), {'lkit-cli'}),
+            ('lkit-cli/src/console/tests/snapshots/screen.snap', {'rust'}, set(), {'lkit-cli'}),
+            ('lkit-cli/src/daemon_operations/tests.rs', {'rust'}, set(), {'lkit-cli'}),
             ('lkit-cli/tests/install_fixture_e2e/self_cmd.rs', {'fixture'}, {'self'}, set()),
             ('lkit-cli/tests/install_fixture_e2e/support/repo.rs', {'fixture'}, plan.SHARDS, set()),
             ('scripts/test-qemu-network-takeover.sh', {'network', 'rescue'}, set(), set()),
+            ('scripts/lib/qemu-boot.sh', {'alpine', 'sysvinit'}, set(), set()),
+            ('scripts/ci/install-runner-tools.sh', {'musl', 'alpine', 'sysvinit', 'network', 'rescue'},
+             set(), set()),
         ]:
             with self.subTest(path=path):
                 selected = plan.select([path])
                 self.assertEqual((selected.suites, selected.shards, selected.packages),
                                  (suites, shards, packages))
+
+    def test_unit_only_inputs_have_whole_module_coverage(self):
+        root = Path(__file__).resolve().parents[2]
+        manifest = set((root / 'scripts/ci/lkit-unit-tests.txt').read_text().splitlines())
+        for source, modules in plan.CLI_UNIT_FILES.items():
+            path = 'lkit-cli/src/' + source
+            with self.subTest(path=path):
+                self.assertTrue((root / path).is_file())
+                self.assertTrue(set(modules.split()) <= manifest)
+                self.assertEqual(plan.select([path]), plan.Plan(suites={'rust'}, packages={'lkit-cli'}))
+
+    def test_test_only_exceptions_do_not_mask_other_inputs(self):
+        production = 'lkit-cli/src/console/network_wizard/mod.rs'
+        wizard = 'lkit-cli/src/console/tests/wizard.rs'
+        selected = plan.select([wizard, production])
+        self.assertEqual(selected, plan.select([production]))
+        self.assertEqual(selected.network_mode, 'takeover')
+        self.assertIn('network', selected.shards)
+        self.assertIn('alpine', plan.select(['lkit-cli/src/software/new_tests.rs']).suites)
+        self.assertIn('network', plan.select(['lkit-cli/src/daemon_operations/main.rs']).suites)
+        self.assertEqual(plan.select([wizard, 'Cargo.lock']), plan.Plan.full())
 
     def test_all_existing_fixture_modules_are_classified(self):
         directory = Path('lkit-cli/tests/install_fixture_e2e')
@@ -57,6 +107,24 @@ class SelectionTests(unittest.TestCase):
         selected = plan.select(['.github/workflows/test-rust.yml', 'lkit-cli/src/mirror/apt/mod.rs'])
         self.assertEqual(selected.outputs()['packages'], ['workspace'])
 
+    def test_pr_defers_long_scenarios_without_dropping_suites(self):
+        for paths, pr_modes, branch_modes in [
+            (['Cargo.lock'], ('quick', 'recovery'), ('full', 'full')),
+            (['scripts/flare/e2e-connections.sh'], ('quick', ''), ('full', '')),
+            (['lkit-cli/src/workflows/restore/mod.rs'], ('', 'recovery'), ('', 'full')),
+            (['lkit-cli/src/proxy.rs'], ('', 'recovery'), ('', 'recovery')),
+            (['lkit-cli/src/service/preflight.rs'], ('', 'takeover'), ('', 'takeover')),
+            (['README.md'], ('', ''), ('', '')),
+        ]:
+            with self.subTest(paths=paths):
+                selected = plan.select(paths)
+                pr = selected.outputs(pull_request=True)
+                branch = selected.outputs()
+                self.assertEqual((pr['flare_mode'], pr['network_mode']), pr_modes)
+                self.assertEqual((branch['flare_mode'], branch['network_mode']), branch_modes)
+                for key in ('suites', 'packages', 'shards'):
+                    self.assertEqual(pr[key], branch[key])
+
     @patch.object(plan, 'git')
     def test_rename_includes_deleted_source_and_new_destination(self, git):
         git.return_value = b'crates/lkit-hostnet/src/lib.rs\0docs/name with\nnewline.md\0'
@@ -71,13 +139,14 @@ class BaselineTests(unittest.TestCase):
         self.base, self.before, self.head = 'a' * 40, 'b' * 40, 'c' * 40
         self.event = {
             'action': 'synchronize', 'before': self.before, 'repository': {'id': 2},
-            'pull_request': {'number': 31, 'head': {'sha': self.head, 'repo': {'id': 2}},
+            'pull_request': {'number': 31, 'head': {'sha': self.head, 'ref': 'topic/ci+jobs', 'repo': {'id': 2}},
                              'base': {'sha': self.base}},
         }
         self.run = {'id': 99, 'path': '.github/workflows/ci.yml',
                     'head_sha': self.before, 'head_repository': {'id': 2},
                     'pull_requests': [{'number': 31}], 'conclusion': 'success'}
-        self.marker = {'name': 'ci-plan-31-' + self.base, 'expired': False}
+        self.parents = f'{self.base} {self.head}\n'.encode()
+        self.marker = {'name': 'ci-plan-v2-31-' + self.base, 'expired': False}
         env = patch.dict(os.environ, GITHUB_RUN_ATTEMPT='1')
         env.start()
         self.addCleanup(env.stop)
@@ -86,16 +155,81 @@ class BaselineTests(unittest.TestCase):
         metadata = [{'workflow_runs': [self.run] if runs is None else runs},
                     {'artifacts': [self.marker] if artifacts is None else artifacts}]
         with patch.object(plan, 'actions', side_effect=metadata), patch.object(plan, 'git') as git:
-            git.side_effect = [b'' if ancestor else subprocess.CalledProcessError(1, 'git')]
+            git.side_effect = [self.parents, b'' if ancestor else subprocess.CalledProcessError(1, 'git')]
             with patch.object(plan, 'changes', return_value=['docs/test.md']) as changes:
-                selected, _ = plan.event_plan('pull_request', self.event)
+                selected, scope, marker = plan.event_plan('pull_request', self.event)
                 self.assertEqual(selected.suites, set())
-                return git.call_args, changes.call_args
+                self.assertEqual(marker, self.marker['name'])
+                return git.call_args, changes.call_args, scope
 
-    def test_only_verified_previous_revision_allows_incremental_diff(self):
-        ancestor, diff = self.select_pr()
+    def test_verified_previous_revision_allows_incremental_diff(self):
+        ancestor, diff, scope = self.select_pr()
         self.assertEqual(ancestor, call('merge-base', '--is-ancestor', self.before, self.head))
         self.assertEqual(diff, call(self.before, self.head))
+        self.assertEqual(scope, f'Incremental {self.before}..{self.head}')
+
+    def test_unsuccessful_updates_keep_all_changes_since_verified_ancestor(self):
+        baseline = 'd' * 40
+        valid = dict(self.run, id=96, head_sha=baseline)
+        for outcome in ['failure', 'cancelled', None]:
+            runs = [dict(self.run, conclusion=outcome),
+                    dict(self.run, head_repository={'id': 3}),
+                    dict(self.run, pull_requests=[{'number': 17}]), valid]
+            metadata = [{'workflow_runs': runs}, {'artifacts': [self.marker]}]
+            paths = ['scripts/flare/e2e-connections.sh', 'lkit-cli/tests/install_fixture_e2e/install.rs']
+            with self.subTest(outcome=outcome), patch.object(plan, 'git', return_value=self.parents) as git, \
+                 patch.object(plan, 'actions', side_effect=metadata) as api, \
+                 patch.object(plan, 'changes', return_value=paths) as changes:
+                selected, scope, _ = plan.event_plan('pull_request', self.event)
+                self.assertEqual(selected.suites, {'fixture', 'flare'})
+                self.assertEqual(selected.shards, {'install'})
+                changes.assert_called_once_with(baseline, self.head)
+                self.assertIn(f'{baseline}..{self.head}', scope)
+                self.assertIn('branch=topic%2Fci%2Bjobs', api.call_args_list[0].args[0])
+                self.assertEqual(api.call_args, call('runs/96/artifacts?per_page=100'))
+                git.assert_any_call('merge-base', '--is-ancestor', baseline, self.before)
+                git.assert_any_call('merge-base', '--is-ancestor', self.before, self.head)
+
+    def test_old_success_cannot_cross_a_rewrite_or_base_change(self):
+        runs = [dict(self.run, conclusion='cancelled'), dict(self.run, id=96, head_sha='d' * 40)]
+        self.assertEqual(self.select_pr(runs=runs, artifacts=[])[1], call(self.base, 'HEAD'))
+        for checks in [(1,), (0, 1)]:
+            statuses = [subprocess.CalledProcessError(i, 'git') if i else b'' for i in checks]
+            metadata = [{'workflow_runs': runs}, {'artifacts': [self.marker]}]
+            with self.subTest(checks=checks), patch.object(plan, 'git', side_effect=[self.parents, *statuses]), \
+                 patch.object(plan, 'actions', side_effect=metadata), patch.object(plan, 'changes', return_value=[]) as changes:
+                plan.event_plan('pull_request', self.event)
+                changes.assert_called_once_with(self.base, 'HEAD')
+
+    def test_stale_event_base_allows_reuse_only_on_matching_actual_base(self):
+        self.event['pull_request']['base']['sha'] = 'd' * 40
+        ancestor, diff, scope = self.select_pr()
+        self.assertEqual(ancestor, call('merge-base', '--is-ancestor', self.before, self.head))
+        self.assertEqual(diff, call(self.before, self.head))
+        self.assertIn('event base differs from checkout', scope)
+
+    def test_target_advanced_during_checkout_uses_actual_base_for_diff_and_marker(self):
+        actual = 'd' * 40
+        metadata = [{'workflow_runs': [self.run]}, {'artifacts': [self.marker]}]
+        with patch.object(plan, 'git', return_value=f'{actual} {self.head}\n'.encode()) as git, \
+             patch.object(plan, 'actions', side_effect=metadata), \
+             patch.object(plan, 'changes', return_value=['scripts/flare/e2e-docker.sh']) as changes:
+            selected, scope, marker = plan.event_plan('pull_request', self.event)
+            git.assert_called_once_with('show', '-s', '--format=%P', 'HEAD')
+            self.assertIn('no valid previous marker', scope)
+            changes.assert_called_once_with(actual, 'HEAD')
+            self.assertEqual(marker, 'ci-plan-v2-31-' + actual)
+            self.assertEqual(selected.suites, {'flare'})
+
+    def test_unverified_merge_runs_all_suites_without_an_incremental_marker(self):
+        for parents in [b'', self.base.encode(), f'{self.base} {self.before}'.encode(),
+                        f'{self.base} {self.head} {self.before}'.encode()]:
+            with self.subTest(parents=parents), patch.object(plan, 'git', return_value=parents), \
+                 patch.object(plan, 'actions') as actions:
+                selected, _, marker = plan.event_plan('pull_request', self.event)
+                self.assertEqual(selected, plan.Plan.full())
+                self.assertEqual(marker, '')
+                actions.assert_not_called()
 
     def test_incomplete_or_unrelated_verification_falls_back_to_entire_pr(self):
         for kwargs in [
@@ -103,27 +237,35 @@ class BaselineTests(unittest.TestCase):
             {'runs': [dict(self.run, conclusion='cancelled')]},
             {'runs': [dict(self.run, conclusion=None)]},
             {'runs': [dict(self.run, head_sha=self.head)]},
+            {'runs': [dict(self.run, head_repository={'id': 3})]},
             {'runs': [dict(self.run, path='.github/workflows/test-rust.yml')]},
             {'runs': [dict(self.run, pull_requests=[{'number': 30}])]},
             {'artifacts': []}, {'artifacts': [dict(self.marker, expired=True)]},
-            {'artifacts': [dict(self.marker, name='ci-plan-31-another-base')]},
+            {'artifacts': [dict(self.marker, name='ci-plan-v2-31-another-base')]},
+            {'artifacts': [dict(self.marker, name='ci-plan-31-' + self.base)]},
             {'ancestor': False},
         ]:
             with self.subTest(kwargs=kwargs):
                 self.assertEqual(self.select_pr(**kwargs)[1], call(self.base, 'HEAD'))
 
     def test_forks_new_prs_and_reruns_do_not_consult_prior_results(self):
+        def reason():
+            return plan.incremental_blocker(self.event)
+
         with patch.object(plan, 'actions') as actions:
             with patch.dict(self.event, action='opened'):
-                self.assertFalse(plan.previous_green(self.event, self.base))
+                self.assertEqual(reason(), 'not a PR update')
+            with patch.dict(self.event, before=''):
+                self.assertEqual(reason(), 'missing previous revision')
             with patch.dict(self.event['repository'], id=3):
-                self.assertFalse(plan.previous_green(self.event, self.base))
+                self.assertEqual(reason(), 'fork PR')
             with patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'):
-                self.assertFalse(plan.previous_green(self.event, self.base))
+                self.assertEqual(reason(), 'workflow rerun')
             actions.assert_not_called()
 
     def test_missing_metadata_or_history_never_turns_into_zero_checks(self):
-        with patch.object(plan, 'actions', side_effect=subprocess.TimeoutExpired('gh', 15)), \
+        with patch.object(plan, 'git', return_value=self.parents), \
+             patch.object(plan, 'actions', side_effect=subprocess.TimeoutExpired('gh', 15)), \
              patch.object(plan, 'changes', side_effect=subprocess.CalledProcessError(1, 'git')):
             self.assertEqual(plan.event_plan('pull_request', self.event)[0], plan.Plan.full())
         for event in ['schedule', 'workflow_dispatch']:

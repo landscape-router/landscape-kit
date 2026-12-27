@@ -77,6 +77,30 @@ pub(crate) fn wait_for_checkpoint(h: &InstallHarness, name: &str, operation_kind
 }
 
 impl InstallHarness {
+    /// Observe two different scheduler passes, not just two reads of a stalled queue.
+    #[track_caller]
+    pub(crate) fn wait_for_blocked_request(&self, recovering: &str, kind: &str) -> String {
+        let observe = || {
+            wait_for_checkpoint(self, "recovery-blocked", kind);
+            std::fs::remove_file(self.run_dir().join("test-repair-recovery-blocked.reached"))
+                .unwrap();
+            let output = self.command().args(["operation", "list"]).output().unwrap();
+            super::assert_success(&output);
+            let records: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(records.len(), 2);
+            let active = records.iter().find(|r| r["id"] == recovering).unwrap();
+            let queued = records.iter().find(|r| r["id"] != recovering).unwrap();
+            assert_eq!(active["status"], "recovering");
+            assert_eq!(queued["kind"], kind);
+            assert_eq!(queued["status"], "queued");
+            assert_eq!(queued["transaction_id"], serde_json::Value::Null);
+            queued["id"].as_str().unwrap().to_owned()
+        };
+        let id = observe();
+        assert_eq!(observe(), id, "the same request must stay queued");
+        id
+    }
+
     /// Only for already observed operations. The daemon atomically replaces
     /// each receipt, so polling it does not need a new CLI process per tick.
     #[track_caller]

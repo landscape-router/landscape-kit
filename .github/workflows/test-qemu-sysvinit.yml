@@ -31,11 +31,11 @@ jobs:
 
       - name: Install QEMU test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y e2fsprogs mmdebstrap openssh-client python3 qemu-system-x86 shellcheck
+          bash scripts/ci/install-runner-tools.sh e2fsprogs mmdebstrap openssh-client python3 \
+            qemu-system-x86 ipxe-qemu seabios shellcheck
 
       - name: Check VM scripts
-        run: shellcheck scripts/test-qemu-sysvinit.sh scripts/qemu/sysvinit/*.sh
+        run: shellcheck scripts/lib/qemu-boot.sh scripts/test-qemu-sysvinit.sh scripts/qemu/sysvinit/*.sh
 
       - uses: ./.github/actions/prepare-vm
         with:

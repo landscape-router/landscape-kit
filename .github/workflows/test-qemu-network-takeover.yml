@@ -23,22 +23,20 @@ concurrency:
 
 jobs:
   qemu-network:
-    name: QEMU/KVM network takeover (observational)
+    name: QEMU/KVM network takeover (observational, ${{ matrix.group }})
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(github.event_name == 'pull_request' && inputs.mode == 'recovery' && '["restore","rollback-upgrade"]' || '["combined"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
-      - name: Require hardware virtualization
-        run: |
-          sudo test -c /dev/kvm
-          sudo test -r /dev/kvm
-          sudo test -w /dev/kvm
-
-      - name: Install QEMU test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y e2fsprogs jq mmdebstrap openssh-client python3 qemu-system-x86 qemu-utils shellcheck
+      - uses: ./.github/actions/prepare-vm
+        with:
+          prebuilt: ${{ inputs.prebuilt || false }}
+          network-rootfs: 'true'
 
       - name: Check VM scripts
         run: |
@@ -46,32 +44,31 @@ jobs:
           python3 -c 'import ast,pathlib; [ast.parse(p.read_text(), filename=str(p)) for p in pathlib.Path("scripts/qemu/network").glob("*.py")]'
           python3 -m unittest discover -s scripts/qemu/network -p 'test_*.py'
 
-      - uses: ./.github/actions/prepare-vm
-        with:
-          prebuilt: ${{ inputs.prebuilt || false }}
-
       - name: Run selected network acceptance scenarios
         env:
           MODE: ${{ inputs.mode || 'full' }}
+          GROUP: ${{ matrix.group }}
           GITHUB_TOKEN: ${{ github.token }}
           LKIT_QEMU_PREBUILT: ${{ github.workspace }}/target/release/lkit
           LKIT_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/qemu-network-artifacts
           LKIT_QEMU_USE_HOST_RESOLVED: '1'
         run: |
-          case "$MODE" in
-            takeover) args=(--takeover-only) ;;
-            recovery) args=(--skip-restore-timeout) ;;
-            full) args=() ;;
-            *) echo "Unknown network mode" >&2; exit 2 ;;
+          case "$MODE/$GROUP" in
+            takeover/combined) args=(--takeover-only) ;;
+            recovery/restore) args=(--pr-restore) ;;
+            recovery/rollback-upgrade) args=(--pr-rollback-upgrade) ;;
+            recovery/combined) args=(--skip-restore-timeout) ;;
+            full/combined) args=() ;;
+            *) echo "Unknown network mode or group" >&2; exit 2 ;;
           esac
-          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED \
+          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ROOTFS,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED \
             scripts/test-qemu-network-takeover.sh "${args[@]}"
 
       - name: Upload VM assertions and diagnostics
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-network-diagnostics-${{ github.run_id }}
+          name: qemu-network-diagnostics-${{ github.run_id }}-${{ matrix.group }}
           path: ${{ runner.temp }}/qemu-network-artifacts
           if-no-files-found: ignore
           retention-days: 7

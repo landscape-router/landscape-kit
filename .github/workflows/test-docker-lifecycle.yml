@@ -35,6 +35,7 @@ jobs:
         run: |
           docker info
           docker compose version
+          echo "IMAGE_START=$(date +%s)" >> "$GITHUB_ENV"
 
       - id: build
         uses: ./.github/actions/build-test-image
@@ -45,4 +46,6 @@ jobs:
         env:
           LKIT_E2E_IMAGE: ${{ steps.build.outputs.image }}
           LKIT_E2E_ALLOW_ARM: ${{ matrix.allow_arm }}
-        run: scripts/test-docker-lifecycle.sh
+        run: |
+          echo "Lifecycle image preparation took $(( $(date +%s) - IMAGE_START ))s"
+          scripts/test-docker-lifecycle.sh

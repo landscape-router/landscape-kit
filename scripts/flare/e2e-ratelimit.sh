@@ -10,24 +10,23 @@
 # Steps:
 #   1. flood DISCOVER frames from a fake MAC; the server must rate limit
 #      them and the fake MAC must never authenticate
-#   2. a real client with a wrong psk must be rejected until it trips the
-#      lockout, after which its attempts are ignored
-#   3. a legitimate client is unaffected and can still transfer data
+#   2. a legitimate client remains usable and can reconnect
+#   3. discovery rejection is checked separately in e2e-docker.sh
 #
 # Usage: test/e2e-ratelimit.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/flare/docker-fixture.sh
 
 NET=lndp-ratelimit
 IMAGE=lndp-test:latest
 SRV=landscape-rl-srv
 FLOOD=landscape-rl-flood
-CLI_BAD=landscape-rl-bad
 CLI=landscape-rl-good
 PSK=secret
 
 cleanup() {
-  docker rm -f "$SRV" "$FLOOD" "$CLI_BAD" "$CLI" >/dev/null 2>&1 || true
+  docker rm -f "$SRV" "$FLOOD" "$CLI" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -74,58 +73,19 @@ fi
 echo "flood MAC never authenticated"
 docker rm -f "$FLOOD" >/dev/null 2>&1 || true
 
-echo "== wrong psk: server must stay silent (sealed DISCOVER) =="
-# The DISCOVER is sealed with the psk, so a wrong-psk client is not even
-# heard: the server never responds, never allocates a peer, and the client
-# can never reach the auth stage. The lockout mechanism itself is covered
-# by unit tests (only psk-holders can now trigger auth failures).
-docker run -d --name "$CLI_BAD" --network "$NET" \
-  --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
-  --cap-add NET_RAW \
-  -v "$PWD/target/debug:/opt/bin:ro" \
-  "$IMAGE" /opt/bin/lflare cli --psk wrong-secret --dev eth0 --forward 2325:6443
-sleep 10
-if docker logs "$CLI_BAD" 2>&1 | grep -c "session .* established" >/dev/null; then
-  echo "FAIL: wrong-psk client established a session"
-  exit 1
-fi
-if ! docker logs "$SRV" 2>&1 | grep -c "cannot open" >/dev/null; then
-  echo "FAIL: server did not log the sealed-DISCOVER rejection"
-  docker logs "$SRV" 2>&1 | tail -10
-  exit 1
-fi
-echo "wrong psk stays unauthenticated (server silent)"
-docker rm -f "$CLI_BAD" >/dev/null 2>&1 || true
-
 echo "== legitimate client is unaffected =="
 docker run -d --name "$CLI" --network "$NET" \
   --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
   --cap-add NET_RAW \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" /opt/bin/lflare cli --psk "$PSK" --dev eth0 --forward 2222:6443
-established=""
-for i in $(seq 1 30); do
-  if docker logs "$CLI" 2>&1 | grep -c "session .* established" >/dev/null; then
-    established=1
-    break
-  fi
-  sleep 1
-done
-if [ -z "$established" ]; then
+if ! wait_sessions "$CLI"; then
   echo "FAIL: legitimate client never established a session"
   docker logs "$CLI" 2>&1 | tail -20
   docker logs "$SRV" 2>&1 | tail -20
   exit 1
 fi
-out=$(docker exec "$CLI" bash -c '
-  dd if=/dev/urandom of=/tmp/in.bin bs=1M count=1 status=none || exit 1
-  md5sum /tmp/in.bin | cut -d" " -f1 > /tmp/in.md5
-  nc -w 60 127.0.0.1 2222 < /tmp/in.bin > /tmp/out.bin
-  md5sum /tmp/out.bin | cut -d" " -f1 > /tmp/out.md5
-  if cmp -s /tmp/in.md5 /tmp/out.md5; then echo OK; else echo "MISMATCH"; fi
-')
-echo "transfer: $out"
-[[ "$out" == OK ]]
+docker exec "$CLI" python3 /opt/connection_probe.py transfer --port 2222 --mib 1
 
 echo "== spoofed auth failures must not lock out an active session =="
 # 12 garbage AUTH_REQs sent with the legit client's own MAC (from its own
@@ -148,17 +108,10 @@ if [ "$rejected" -lt 5 ]; then
 fi
 # hard-kill the victim (no teardown): it must still reconnect immediately
 # even though its MAC accumulated 12 rejected auth attempts
+before=$(fixture_session_count "$CLI")
 docker kill -s KILL "$CLI" >/dev/null
 docker start "$CLI" >/dev/null
-reconnected=""
-for i in $(seq 1 60); do
-  if [ "$(docker logs "$CLI" 2>&1 | grep -c "session .* established" || true)" -ge 2 ]; then
-    reconnected=1
-    break
-  fi
-  sleep 1
-done
-if [ -z "$reconnected" ]; then
+if ! wait_sessions "$CLI" "$((before + 1))" 60; then
   echo "FAIL: victim could not reconnect after spoofed failures (lockout?)"
   docker logs "$CLI" 2>&1 | tail -10
   docker logs "$SRV" 2>&1 | tail -20
@@ -168,15 +121,7 @@ if docker logs "$SRV" 2>&1 | grep "ignored (lockout)" | grep -c "$mac" >/dev/nul
   echo "FAIL: spoofed failures locked out MAC $mac"
   exit 1
 fi
-out=$(docker exec "$CLI" bash -c '
-  dd if=/dev/urandom of=/tmp/in.bin bs=1M count=1 status=none || exit 1
-  md5sum /tmp/in.bin | cut -d" " -f1 > /tmp/in.md5
-  nc -w 60 127.0.0.1 2222 < /tmp/in.bin > /tmp/out.bin
-  md5sum /tmp/out.bin | cut -d" " -f1 > /tmp/out.md5
-  if cmp -s /tmp/in.md5 /tmp/out.md5; then echo OK; else echo "MISMATCH"; fi
-')
-echo "transfer after spoofed failures: $out"
-[[ "$out" == OK ]]
+docker exec "$CLI" python3 /opt/connection_probe.py transfer --port 2222 --mib 1
 echo "spoofed failures did not lock out the active session"
 
 echo "ALL RATE-LIMIT E2E TESTS PASSED"

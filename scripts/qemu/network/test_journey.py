@@ -160,6 +160,36 @@ class FaultEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "deadline changed"):
             self.evidence(territory, directory, "timeout", "rolled-back", boot)
 
+    def test_rollback_retries_only_in_progress_transactions_and_operation_finalization(self):
+        territory, directory, _, transaction, operation = self.fixture("explicit")
+        transaction_path = territory / "transactions/restore-one.json"
+        operation_path = territory / "run/operations/operation-one.json"
+        args = territory, directory, "explicit", "rolled-back", "boot-one"
+        for phase in ("awaiting_network_confirmation", "rolling_back"):
+            self.write(transaction_path, {**transaction, "phase": phase})
+            with self.assertRaisesRegex(journey.RollbackPending, phase):
+                self.evidence(*args)
+        self.write(transaction_path, {**transaction, "phase": "committed"})
+        with self.assertRaisesRegex(AssertionError, "unexpected rollback phase"):
+            self.evidence(*args)
+        self.write(transaction_path, {**transaction, "phase": "rolled_back"})
+        for status in ("awaiting_confirmation", "recovering"):
+            self.write(operation_path, {**operation, "status": status})
+            with self.assertRaisesRegex(journey.RollbackPending, status):
+                self.evidence(*args)
+
+    def test_rollback_rejects_wrong_identity_even_during_a_retryable_phase(self):
+        territory, directory, _, transaction, operation = self.fixture("explicit")
+        transaction_path = territory / "transactions/restore-one.json"
+        args = territory, directory, "explicit", "rolled-back", "boot-one"
+        self.write(transaction_path, {**transaction, "transaction_id": "other"})
+        with self.assertRaisesRegex(AssertionError, "transaction identity changed"):
+            self.evidence(*args)
+        self.write(transaction_path, {**transaction, "phase": "rolled_back"})
+        self.write(territory / "run/operations/operation-one.json", {**operation, "id": "other"})
+        with self.assertRaisesRegex(AssertionError, "operation identity changed"):
+            self.evidence(*args)
+
     def test_pending_restore_rejects_a_premature_state_commit(self):
         territory, directory, original, _, _ = self.fixture("explicit")
         self.write(territory / "state/install-state.json", {**original, "last_transaction_id": "restore-one"})

@@ -7,6 +7,7 @@ set -euo pipefail
 # 场景顺序为 主安装根全生命周期 → S7 以 uninstall 释放注册链接与端口后安装
 # latest 根 → S8 在 latest 根上验证中断事务恢复 → S2 再以 uninstall 释放后在
 # export 根上验证导出失败回滚。
+# shellcheck source=scripts/lib/rustfs-test.sh
 source /usr/local/lib/lkit-e2e/rustfs-test.sh
 
 endpoint=${RUSTFS_ENDPOINT:-http://rustfs:9000}
@@ -121,16 +122,14 @@ latest_transaction() {
 }
 
 latest_backup() {
-  local root=${1:-$territory_root}
-  local dir=$root/backups
+  local dir=$territory_root/backups
   [[ -d "$dir" ]] || return 0
   find "$dir" -maxdepth 1 -type f -name '*.lkb' -printf '%T@ %p\n' \
     | sort -n | tail -n1 | cut -d' ' -f2-
 }
 
 lkb_count() {
-  local root=${1:-$territory_root}
-  local dir=$root/backups
+  local dir=$territory_root/backups
   [[ -d "$dir" ]] || { echo 0; return 0; }
   find "$dir" -maxdepth 1 -type f -name '*.lkb' 2>/dev/null | wc -l
 }
@@ -394,6 +393,7 @@ proxy_port=9000
 python3 /usr/local/lib/lkit-e2e/rustfs-proxy.py \
   127.0.0.1 "$proxy_port" "$rustfs_ip" "$proxy_port" >/dev/null 2>&1 &
 proxy_pid=$!
+trap 'kill "$proxy_pid" 2>/dev/null || true' EXIT
 public_base="http://127.0.0.1:$proxy_port/$bucket"
 resolv_sha_before=$(sha256sum "$fixture_resolv_conf" | awk '{print $1}')
 resolv_mode_before=$(stat -c '%a' "$fixture_resolv_conf")
@@ -534,6 +534,8 @@ assert_backup_metadata "$backup" 2.0.0 "$state_architecture"
 publish_release 4.2.0 exit-during-stability
 run_switch 4.2.0
 [[ $switch_status -eq 5 ]] || fail "exit_during_stability switch expected exit 5, got $switch_status"
+grep -Fxq 'fixture 4.2.0 exiting after first docs probe' "$host_root/landscape.log" \
+  || fail "4.2.0 did not exit after serving the health probe"
 assert_state_version 2.0.0
 assert_service_identity
 assert_latest_phase rolled_back
@@ -789,48 +791,23 @@ PY
 # RST-05:恢复目标激活期间 kill 掉 lkit,事务停在 verifying,data 已移入 previous-data;
 # 下次命令经 phase 恢复入口完成回滚并恢复原 data。
 printf 'rst05-marker\n' >"$install_root/data/rst05-marker"
-set +e
-command /usr/local/bin/lkit restore --backup "$rst03_id" \
-  --non-interactive --yes --test-runtime "$work_directory/restore-short-startup.json" &
+checkpoint=$territory_root/run/test-repair-restore-verifying
+rm -f "$checkpoint.reached"
+touch "$checkpoint.gate"
+LKIT_TEST_REPAIR_CHECKPOINT=restore-verifying /usr/local/bin/lkit restore --backup "$rst03_id" \
+  --non-interactive --yes --test-runtime "$runtime_config" &
 restore_pid=$!
-set -e
-python3 - "$territory_root" "$restore_pid" <<'PY' || fail "restore did not reach the verifying phase"
-import json
-import os
-import subprocess
-import sys
-import time
-
-root, pid = sys.argv[1], int(sys.argv[2])
-transactions = os.path.join(root, "transactions")
-deadline = time.time() + 30
-while time.time() < deadline:
-    files = subprocess.run(
-        ["find", transactions, "-maxdepth", "1", "-type", "f", "-name", "*.json"],
-        capture_output=True,
-        text=True,
-    ).stdout.split()
-    active = None
-    for path in files:
-        with open(path, encoding="utf-8") as stream:
-            tx = json.load(stream)
-        if tx["phase"] not in ("committed", "rolled_back", "failed"):
-            if active is None or os.path.getmtime(path) > os.path.getmtime(active):
-                active = path
-    if active is None:
-        time.sleep(0.05)
-        continue
-    with open(active, encoding="utf-8") as stream:
-        tx = json.load(stream)
-    if tx["phase"] == "verifying":
-        # verifying 必然发生在 data 移入 previous-data 之后;确认落盘后杀死 lkit。
-        time.sleep(0.2)
-        os.kill(pid, 9)
-        sys.exit(0)
-    time.sleep(0.05)
-sys.exit(1)
-PY
-wait "$restore_pid" 2>/dev/null || true
+deadline=$((SECONDS + 30))
+until [[ -f $checkpoint.reached ]]; do
+  kill -0 "$restore_pid" 2>/dev/null || fail "restore exited before reaching verifying"
+  (( SECONDS < deadline )) || fail "restore did not reach verifying"
+  sleep .05
+done
+kill -KILL "$restore_pid"
+restore_status=0
+wait "$restore_pid" 2>/dev/null || restore_status=$?
+rm -f "$checkpoint.gate" "$checkpoint.reached"
+[[ $restore_status == 137 ]] || fail "restore was not killed at verifying (status $restore_status)"
 transaction=$(latest_transaction)
 python3 - "$transaction" <<'PY' || fail "killed restore must leave a non-terminal transaction"
 import json
@@ -839,10 +816,9 @@ import sys
 with open(sys.argv[1], encoding="utf-8") as stream:
     tx = json.load(stream)
 assert tx["operation"] == "restore"
-assert tx["phase"] in ("activating", "verifying", "rolling_back")
+assert tx["phase"] == "verifying"
 PY
-lkit reconcile
-[[ $? -eq 0 ]] || fail "reconcile recovery after interrupted restore returned nonzero"
+lkit reconcile || fail "reconcile recovery after interrupted restore returned nonzero"
 assert_state_version 5.0.0
 assert_service_identity
 assert_latest_phase rolled_back
@@ -1046,12 +1022,12 @@ run_install "$install_root_export" \
 assert_state_version 4.0.0 "$install_root_export"
 write_repository_config "$territory_root"
 assert_service_identity "$install_root_export"
-lkb_before=$(lkb_count "$install_root_export")
+lkb_before=$(lkb_count)
 run_switch 4.1.0
 [[ $switch_status -ne 0 ]] || fail "switch from export_error must fail at export"
 assert_state_version 4.0.0 "$install_root_export"
 assert_latest_phase failed
-[[ $(lkb_count "$install_root_export") -eq "$lkb_before" ]] \
+[[ $(lkb_count) -eq "$lkb_before" ]] \
   || fail "failed export must not create a new .lkb"
 assert_service_identity "$install_root_export"
 

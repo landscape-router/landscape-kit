@@ -26,14 +26,10 @@ jobs:
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
-      - name: Install QEMU dependencies
-        run: |
-          sudo test -w /dev/kvm
-          sudo apt-get update
-          sudo apt-get install -y e2fsprogs jq mmdebstrap openssh-client qemu-system-x86 qemu-utils
       - uses: ./.github/actions/prepare-vm
         with:
           prebuilt: ${{ inputs.prebuilt || false }}
+          network-rootfs: 'true'
 
       - name: Run ${{ matrix.scenario }} acceptance
         env:
@@ -43,7 +39,7 @@ jobs:
           LKIT_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/flare-qemu
           LKIT_QEMU_USE_HOST_RESOLVED: '1'
         run: |
-          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_LFLARE,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED \
+          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ROOTFS,LKIT_QEMU_LFLARE,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED \
             scripts/test-qemu-network-takeover.sh --flare-${{ matrix.scenario }}
       - uses: actions/upload-artifact@v7
         if: failure()

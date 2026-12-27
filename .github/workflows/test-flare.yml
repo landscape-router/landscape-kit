@@ -3,6 +3,9 @@ name: Test flare e2e
 on:
   workflow_call:
     inputs:
+      mode:
+        type: string
+        default: full
       scenario:
         type: string
         default: all
@@ -43,8 +46,23 @@ jobs:
     name: Prepare flare e2e build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      scenarios: ${{ steps.matrix.outputs.scenarios }}
     steps:
       - uses: actions/checkout@v7
+      - name: Group short PR scenarios
+        id: matrix
+        working-directory: scripts/ci
+        env:
+          MODE: ${{ inputs.mode || 'full' }}
+          SCENARIO: ${{ inputs.scenario || 'all' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from plan import flare_matrix
+          groups = flare_matrix(os.environ['MODE'], os.environ['SCENARIO'])
+          print('scenarios=' + json.dumps([g for g in groups if g != 'containerlab']))
+          PY
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: flare-dev
@@ -58,7 +76,8 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: target/debug/lkit-v5
-          key: flare-v5-ubuntu24-${{ runner.arch }}-${{ env.V5_REF }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**', '.github/workflows/test-flare.yml') }}
+          # V5_REF pins the source and lockfile. Scheduling edits do not change this binary.
+          key: flare-v5-ubuntu24-${{ runner.arch }}-${{ env.V5_REF }}-dev-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_INCREMENTAL }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**') }}
       - uses: actions/checkout@v7
         if: steps.legacy.outcome == 'success' && steps.legacy.outputs.cache-hit != 'true'
         with:
@@ -119,14 +138,14 @@ jobs:
           retention-days: 2
 
   e2e:
-    if: github.event_name != 'workflow_dispatch' || inputs.scenario != 'windows-npcap'
+    if: needs.prepare.outputs.scenarios != '[]'
     name: Flare e2e (${{ matrix.scenario }})
     needs: prepare
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.scenario != 'all' && format('["{0}"]', inputs.scenario) || '["containerlab","connections","docker","double-capture","same-segment","multiclient","ratelimit","daemon"]') }}
+        scenario: ${{ fromJSON(needs.prepare.outputs.scenarios) }}
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v7
@@ -138,16 +157,74 @@ jobs:
         run: |
           mkdir -p target/debug
           tar -C target/debug -xzf "$RUNNER_TEMP/flare-linux.tar.gz"
-      - name: Prepare containerlab and the static Linux binaries
-        if: matrix.scenario == 'containerlab'
-        run: bash scripts/flare/prepare-containerlab.sh
       - name: Run ${{ matrix.scenario }} e2e
         # The e2e image installs runtime dependencies via apt inside the
         # Dockerfile (no .deb files are present in CI); locally the scripts
         # use the offline .deb set from scripts/flare/fetch-packages.sh.
         env:
           FLARE_E2E_SKIP_BUILD: "1"
-        run: scripts/flare/e2e-${{ matrix.scenario }}.sh
+          FLARE_E2E_MODE: ${{ inputs.mode || 'full' }}
+          SCENARIOS: ${{ matrix.scenario }}
+        run: |
+          IFS=+ read -r -a scenarios <<< "$SCENARIOS"
+          failed=0
+          for scenario in "${scenarios[@]}"; do
+            echo "::group::Flare $scenario"
+            if ! "scripts/flare/e2e-$scenario.sh"; then
+              echo "::error::Flare $scenario failed"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
+  lab-build:
+    if: inputs.scenario == 'all' || inputs.scenario == 'containerlab'
+    name: Build static Flare programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: flare-lab-musl
+          key: ${{ hashFiles('scripts/flare/prepare-containerlab.sh') }}
+          cache-bin: false
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Compile without waiting for the native or v5 build
+        run: |
+          bash scripts/flare/prepare-containerlab.sh --build-only
+          tar -C target/x86_64-unknown-linux-musl/debug -czf "$RUNNER_TEMP/lab.tar.gz" lkit lflare
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flare-lab-linux
+          path: ${{ runner.temp }}/lab.tar.gz
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  containerlab:
+    needs: [prepare, lab-build]
+    name: Flare e2e (containerlab)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: flare-*linux
+          merge-multiple: true
+          path: ${{ runner.temp }}
+      - name: Run the multi-router topology with the static client and pinned v5 daemon
+        env:
+          FLARE_E2E_MODE: ${{ inputs.mode || 'full' }}
+        run: |
+          mkdir -p target/debug target/x86_64-unknown-linux-musl/debug
+          tar -C target/debug -xzf "$RUNNER_TEMP/flare-linux.tar.gz" lkit-v5
+          tar -C target/x86_64-unknown-linux-musl/debug -xzf "$RUNNER_TEMP/lab.tar.gz"
+          bash scripts/flare/prepare-containerlab.sh --install-only
+          scripts/flare/e2e-containerlab.sh
 
   windows-npcap:
     name: Windows/Npcap guest on the containerlab LAN

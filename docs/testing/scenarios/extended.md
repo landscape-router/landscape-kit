@@ -188,9 +188,8 @@ install: the managed service is not running: ... start it with
 恢复目标激活期间 kill 掉 lkit，事务停在 `verifying`，`data` 已移入
 `previous-data`；下次命令经 phase 恢复入口完成回滚并恢复原 `data`：
 
-1. 以 `restore-short-startup.json`（2000ms 超时）后台执行 restore；
-2. python 轮询事务目录，事务进入 `verifying` 后 kill restore 进程
-   （verifying 必然发生在 data 移入 previous-data 之后）；
+1. 使用测试运行时后台执行 restore，设置 `restore-verifying` 检查点。
+2. 等待事务写入 `verifying` 且进程在检查点暂停，强制终止该进程并核对退出状态及事务阶段。
 3. `lkit reconcile` 触发恢复：退出码 0，事务最终 phase `rolled_back`，
    `data/rst05-marker` 恢复（previous data 还原）。
 

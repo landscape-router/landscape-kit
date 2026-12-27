@@ -15,9 +15,11 @@ def inventory(output, filters):
                    if line.endswith(': test'))
     if not names or len(names) != len(set(names)):
         raise ValueError('empty or duplicate test inventory')
-    if not filters or len(filters) != len(set(filters)):
+    paths = [f.removesuffix('::') for f in filters]
+    if not paths or not all(paths) or len(paths) != len(set(paths)):
         raise ValueError('empty or duplicate test filters')
-    matches = {f: [n for n in names if f in n] for f in filters}
+    matches = {f: [n for n in names if n == path or n.startswith(path + '::')]
+               for f, path in zip(filters, paths)}
     selected = {n for group in matches.values() for n in group}
     return {'total': len(names), 'selected_count': len(selected),
             'filters': matches, 'empty_filters': [f for f, ns in matches.items() if not ns],
@@ -91,13 +93,21 @@ def main():
         raise ValueError(f"filters match zero tests: {report['empty_filters']}")
     if not args.list_only:
         # Preserve process isolation across reviewed groups. Never run a
-        # substring twice or select names outside the validated inventory.
+        # test twice or select names outside the validated inventory.
         seen = set()
+        failure = None
         for group in report['filters'].values():
             names = [name for name in group if name not in seen]
             if names:
-                subprocess.run(command + separator + ['--exact', *names], check=True)
+                try:
+                    subprocess.run(command + separator + ['--exact', *names], check=True)
+                except subprocess.CalledProcessError as error:
+                    if args.fixture_domain is None or error.returncode < 0:
+                        raise
+                    failure = failure or error
                 seen.update(names)
+        if failure:
+            raise failure
 
 
 if __name__ == '__main__':

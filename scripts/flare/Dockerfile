@@ -21,7 +21,7 @@ RUN if ls /opt/pkgs/*.deb >/dev/null 2>&1; then \
     else \
       apt-get update \
       && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-         iproute2 netcat-openbsd python3 \
+         iproute2 python3 \
       && apt-get clean \
       && rm -rf /var/lib/apt/lists/*; \
     fi \

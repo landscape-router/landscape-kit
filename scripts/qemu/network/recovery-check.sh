@@ -5,24 +5,30 @@ set -euo pipefail
   exit 2
 }
 [[ -e /var/lib/lkit-qemu/force-ra ]] || exit 0
-ready=false
-for _ in $(seq 1 180); do
+# A second read of the same transaction cannot prove that recovery retried it.
+saved=/var/lib/lkit-qemu/wan.saved
+uuid=$(sed -n 's/^uuid=//p' "$saved")
+[[ -n $uuid ]]
+attempts=0
+deadline=$((SECONDS + 180))
+while (( SECONDS < deadline )); do
   if [[ -e /var/lib/lkit-qemu/ra-observed ]] \
-    && systemctl is-active --quiet NetworkManager \
-    && journalctl -b -u lkit.service --no-pager | grep 'NetworkManager recovery:' >/dev/null; then
-    ready=true
-    break
+    && systemctl is-active --quiet NetworkManager; then
+    attempts=$(journalctl -b -u lkit.service --no-pager -o cat |
+      awk -v uuid="$uuid" '/NetworkManager recovery:/ && index($0, "connection up uuid " uuid " ") { n++ } END { print n+0 }')
+    if (( attempts > 0 )); then
+      pending=$(jq -er 'select(.phase == "rolling_back") | .network_takeover.pending_state' /root/.lkit/transactions/*.json)
+      test -f "/root/.lkit/$pending"
+      (( attempts >= 2 )) && break
+    fi
   fi
   sleep 1
 done
-[[ $ready == true ]]
-jq -e '.phase == "rolling_back"' /root/.lkit/transactions/*.json >/dev/null
-sleep 3
-jq -e '.phase == "rolling_back"' /root/.lkit/transactions/*.json >/dev/null
-pending=$(jq -r '.network_takeover.pending_state' /root/.lkit/transactions/*.json)
-test -f "/root/.lkit/$pending"
+(( attempts >= 2 )) || { echo "Only $attempts WAN activation failures before timeout" >&2; exit 1; }
 touch /var/lib/lkit-qemu/retry-checked
-cp /var/lib/lkit-qemu/wan.saved /etc/NetworkManager/system-connections/wan.nmconnection
-chmod 0600 /etc/NetworkManager/system-connections/wan.nmconnection
+# NetworkManager must not hide a missing daemon retry by auto-activating the profile.
+sed -i -e '/^autoconnect=/d' -e '/^\[connection\]$/a autoconnect=false' "$saved"
+grep -Fxq autoconnect=false "$saved"
+install -m 0600 "$saved" /etc/NetworkManager/system-connections/wan.nmconnection
 nmcli connection reload
-echo 'QEMU: restored missing profile; daemon must retry activation without manual connection up'
+echo "QEMU: restored WAN profile without autoconnect after $attempts failed activation attempts"

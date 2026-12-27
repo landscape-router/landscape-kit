@@ -20,22 +20,48 @@ SUITES = {
 # Long domains run alone. Pack short domains into the same runner while
 # keeping separate libtest processes and selecting only the affected domains.
 FIXTURE_RUNNERS = (
-    ('switch',), ('restore',), ('repair',), ('install',), ('migrate',),
+    ('switch',), ('restore', 'fault-matrix'), ('repair',), ('migrate',),
     ('update', 'frontend'), ('console', 'daemon'), ('reinit', 'network'),
-    ('uninstall', 'self', 'repair-service', 'manager-backends'), ('fault-matrix',),
+    ('install', 'uninstall', 'self', 'repair-service', 'manager-backends'),
 )
 SHARDS = {domain for runner in FIXTURE_RUNNERS for domain in runner}
+# Short PR scenarios can share Docker's local build cache. Containerlab
+# builds static binaries and manages its own topology on a separate runner.
+FLARE_RUNNERS = (
+    ('containerlab',), ('connections', 'double-capture'), ('docker', 'ratelimit'),
+    ('same-segment', 'multiclient', 'daemon'),
+)
 # Ordered by coverage. "network" is the complete VM run, including the
 # production 600-second timeout. A narrower match can never lower this level.
 NETWORK_MODES = ('', 'takeover', 'recovery', 'network')
+# Only cfg(test) files with a complete, reviewed module in the unit manifest
+# can bypass their production directory's integration jobs. No *_tests globs.
+CLI_UNIT_FILES = {
+    'check/service_tests.rs': 'check::service::tests',
+    'commands/self_upgrade_tests.rs': 'commands::lkit_self::upgrade_tests',
+    'daemon_operations/tests.rs': 'daemon_operations::tests',
+    'service/manager_enablement_restore_tests.rs': 'service::manager::enablement_restore_tests',
+    'service/systemd_boot_tests.rs': 'service::systemd::boot::tests',
+    'service/systemd_enablement_tests.rs': 'service::systemd::enablement::tests',
+    'software/base/alpine_tests.rs': 'software::base::alpine_tests',
+    'software/docker/apk_tests.rs': 'software::docker::apk_tests',
+    'workflows/orphan_cleanup_tests.rs': ('workflows::uninstall::cleanup::orphan_cleanup_tests '
+                                          'workflows::migrate::native::orphan_cleanup_tests'),
+    'workflows/restore/confirmation_tests.rs': 'workflows::restore::confirmation::tests',
+    **{f'console/tests/{name}.rs': f'console::tests::{name}' for name in (
+        'app', 'backup', 'cgroup', 'daemon', 'gates', 'install', 'invariants', 'mirror', 'ops',
+        'proxy', 'reinit', 'snapshots', 'software', 'update', 'wizard',
+    )},
+}
+
 # path(s), additional suites, fixture shards. Every production CLI edit also
 # runs the reviewed CLI manifest and i18n tests. Shared paths use broader rules.
 CLI = [
     ('mirror/* commands/set_mirror.rs', '', ''),
     ('software/* commands/software.rs', 'software alpine', ''),
     ('flare/* commands/flare.rs', 'flare rescue alpine', 'daemon self network'),
-    ('console/* interaction/presentation/* i18n.rs', '', 'console'),
-    ('console/network_wizard/* console/tests/wizard.rs', 'takeover', 'network install reinit'),
+    ('console/* interaction/presentation/* i18n.rs keys/*.rs', '', 'console'),
+    ('console/network_wizard/*', 'takeover', 'network install reinit'),
     ('frontend/* commands/frontend.rs', 'lifecycle', 'console frontend switch update repair'),
     ('workflows/migrate/* commands/migrate*.rs', 'lifecycle', 'console migrate'),
     ('workflows/repair*.rs commands/repair.rs', 'lifecycle', 'console repair repair-service'),
@@ -80,6 +106,7 @@ RULES = [
     ('lkit-cli/tests/install_fixture_e2e/support/* lkit-cli/tests/install_fixture_e2e/main.rs', '', '*', ''),
     ('scripts/docker/lifecycle/* scripts/test-docker-lifecycle.sh', 'lifecycle', '', ''),
     ('scripts/lib/rustfs-test.sh', 'lifecycle publish', '', ''),
+    ('scripts/lib/qemu-boot.sh', 'alpine sysvinit', '', ''),
     ('scripts/docker/software/* scripts/test-docker-software.sh', 'software', '', ''),
     ('scripts/flare/*', 'flare', '', ''),
     ('scripts/qemu/network/* scripts/test-qemu-network-takeover.sh', 'network rescue', '', ''),
@@ -90,6 +117,7 @@ RULES = [
      'musl alpine', '', ''),
     ('scripts/test-publish-http-repository.sh', 'publish', '', ''),
     ('scripts/ci/lkit-unit-tests.txt', '', '', 'lkit-cli'),
+    ('scripts/ci/install-runner-tools.sh', 'musl alpine sysvinit network rescue', '', ''),
     ('scripts/lib/mirror-network-guard.sh scripts/test-mirror-network-guard.sh', 'alpine', '', ''),
     ('.github/workflows/test-flare-rescue-vm.yml', 'rescue', '', ''),
     ('.github/workflows/test-qemu-network-takeover.yml', 'network', '', ''),
@@ -105,7 +133,8 @@ RULES = [
     ('.github/workflows/test-publish-http-repository.yml', 'publish', '', 'lkit-publish'),
     ('.github/workflows/test-musl.yml', 'musl', '', ''),
     ('.github/workflows/test-rust.yml', '', '', 'workspace'),
-    ('docs/* README*.md CONTRIBUTING*.md AGENTS.md LICENSE .github/*.md', '', '', ''),
+    ('docs/* README*.md CONTRIBUTING*.md AGENTS.md LICENSE .github/*.md '
+     '.github/ISSUE_TEMPLATE/*.yml .gitignore', '', '', ''),
 ]
 
 
@@ -140,13 +169,18 @@ class Plan:
     def full(cls):
         return cls(SUITES.copy(), SHARDS.copy(), {'workspace'}, 'network')
 
-    def outputs(self):
+    def outputs(self, *, pull_request=False):
         if not self.suites <= SUITES or not self.shards <= SHARDS:
             raise ValueError('unknown CI suite or fixture shard')
         packages = ['workspace'] if 'workspace' in self.packages else sorted(self.packages)
+        # Apply timing policy after path selection, including full-diff fallbacks.
+        network = self.network_mode
+        if network == 'network':
+            network = 'recovery' if pull_request else 'full'
+        flare = 'quick' if pull_request else 'full'
         return {'suites': sorted(self.suites), 'shards': sorted(self.shards),
                 'packages': packages,
-                'network_mode': 'full' if self.network_mode == 'network' else self.network_mode}
+                'network_mode': network, 'flare_mode': flare if 'flare' in self.suites else ''}
 
 
 def fixture_domain(module):
@@ -158,18 +192,42 @@ def fixture_matrix(selected):
             for group in FIXTURE_RUNNERS if any(name in selected for name in group)]
 
 
+def flare_matrix(mode, scenario='all'):
+    scenarios = [name for group in FLARE_RUNNERS for name in group]
+    if mode not in ('quick', 'full'):
+        raise ValueError('unknown Flare test mode')
+    if scenario != 'all':
+        if scenario not in scenarios:
+            raise ValueError('unknown Linux Flare scenario')
+        return [scenario]
+    if mode == 'quick':
+        return ['+'.join(group) for group in FLARE_RUNNERS]
+    return scenarios
+
+
 def select(paths):
     plan = Plan()
     for path in paths:
         if path.endswith('/Cargo.toml'):
             return Plan.full()
+        if re.fullmatch(r'scripts/ci/test_\w+\.py', path):
+            # The plan job always runs these tests, including on a docs-only PR.
+            continue
         if matches(path, 'landscape-flare/src/tui/* landscape-flare/src/i18n.rs landscape-flare/locales/*'):
             plan.add('', '', 'landscape-flare')
             continue
+        if path == 'crates/lkit-test-fixture/src/bin/lkit-fixture-release.rs':
+            # Only Docker lifecycle calls this binary. The install tests build their own assets.
+            plan.add('lifecycle', '', 'lkit-test-fixture')
+            continue
         matched = False
         if path.startswith('lkit-cli/src/'):
+            source = path.removeprefix('lkit-cli/src/')
+            if source in CLI_UNIT_FILES or matches(source, 'console/tests/snapshots/*.snap'):
+                plan.add('', '', 'lkit-cli')
+                continue
             for patterns, suites, shards in CLI:
-                if matches(path.removeprefix('lkit-cli/src/'), patterns):
+                if matches(source, patterns):
                     plan.add(suites, shards, 'lkit-cli')
                     matched = True
             if not matched and path.startswith('lkit-cli/src/service/'):
@@ -206,32 +264,57 @@ def actions(path):
     return json.loads(data)
 
 
-def previous_green(event, base):
-    """Only the immediately preceding, same-repository PR revision is eligible."""
+def incremental_blocker(event):
+    """Reject updates that cannot reuse any previous run."""
     pr = event['pull_request']
     before = event.get('before', '')
-    if (event['action'] != 'synchronize' or not re.fullmatch('[0-9a-f]{40}', before)
-            or pr['head']['repo']['id'] != event['repository']['id']
-            or os.environ.get('GITHUB_RUN_ATTEMPT', '1') != '1'):
-        return False
-    query = urlencode({'event': 'pull_request', 'head_sha': before, 'per_page': 100})
-    # The new workflow may exist only on the PR branch. Query by revision
-    # and match its path explicitly instead of resolving it on the default branch.
+    if event['action'] != 'synchronize':
+        return 'not a PR update'
+    if not re.fullmatch('[0-9a-f]{40}', before):
+        return 'missing previous revision'
+    if pr['head']['repo']['id'] != event['repository']['id']:
+        return 'fork PR'
+    if os.environ.get('GITHUB_RUN_ATTEMPT', '1') != '1':
+        return 'workflow rerun'
+    return None
+
+
+def pr_baseline(event, marker):
+    reason = incremental_blocker(event)
+    if reason:
+        return None, reason
+    pr = event['pull_request']
+    before = event['before']
+    # A newer push can cancel an unfinished job. Compare against a successful
+    # revision, never just the unverified event.before or a failed run's diff.
+    query = urlencode({'event': 'pull_request', 'branch': pr['head']['ref'], 'per_page': 100})
     runs = actions('runs?' + query)['workflow_runs']
-    previous = next((run for run in runs if run['path'] == '.github/workflows/ci.yml'
-                     and run['head_sha'] == before
-                     and run['head_repository']['id'] == event['repository']['id']
-                     and any(p['number'] == pr['number'] for p in run['pull_requests'])), None)
-    if not previous or previous['conclusion'] != 'success':
-        return False
+    seen = {pr['head']['sha']}
+    for previous in runs:
+        revision = previous['head_sha']
+        if (previous['path'] != '.github/workflows/ci.yml' or revision in seen
+                or not re.fullmatch('[0-9a-f]{40}', revision)
+                or previous['head_repository']['id'] != event['repository']['id']
+                or not any(p['number'] == pr['number'] for p in previous['pull_requests'])):
+            continue
+        # Only the latest result for each revision counts.
+        seen.add(revision)
+        if previous['conclusion'] == 'success':
+            break
+    else:
+        return None, 'no successful run for this PR branch'
     # pull_requests[].base.sha in the runs API can change after a rebase.
     # Check the immutable plan artifact name. Never download code or results.
-    marker = f"ci-plan-{pr['number']}-{base}"
     artifacts = actions(f"runs/{previous['id']}/artifacts?per_page=100")['artifacts']
     if not any(a['name'] == marker and not a['expired'] for a in artifacts):
-        return False
-    git('merge-base', '--is-ancestor', before, pr['head']['sha'])
-    return True
+        return None, 'no valid previous marker for the checked-out base'
+    try:
+        git('merge-base', '--is-ancestor', before, pr['head']['sha'])
+        if revision != before:
+            git('merge-base', '--is-ancestor', revision, before)
+    except subprocess.CalledProcessError:
+        return None, 'previous revision is not a verified ancestor'
+    return revision, None
 
 
 def last_push(event):
@@ -248,16 +331,32 @@ def last_push(event):
 
 
 def event_plan(kind, event):
+    marker = ''
+    details = ''
     if kind == 'pull_request':
-        base = event['pull_request']['base']['sha']
+        # A target-branch push can race the PR event. Bind both the diff and
+        # the next run's evidence to the tree that actions/checkout tested.
+        pr = event['pull_request']
         try:
-            if previous_green(event, base):
-                before = event['before']
-                head = event['pull_request']['head']['sha']
-                return select(changes(before, head)), f'Incremental {before}..{head}'
-        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
-            print('Previous run unavailable. Verifying the complete PR diff.')
-        # Checkout is the PR merge commit, whose first parent is the target base.
+            base, source = git('show', '-s', '--format=%P', 'HEAD').decode('ascii').split()
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return Plan.full(), 'Cannot verify PR merge parents, full regression', ''
+        if source != pr['head']['sha'] or not re.fullmatch('[0-9a-f]{40}', base):
+            return Plan.full(), 'Unexpected PR merge parents, full regression', ''
+        # Both v2 markers use the actual checkout. A stale event base alone
+        # cannot invalidate a match or authorize reuse across target changes.
+        marker = f"ci-plan-v2-{pr['number']}-{base}"
+        try:
+            if base != pr['base']['sha']:
+                details = ' (event base differs from checkout)'
+            verified, reason = pr_baseline(event, marker)
+            if verified:
+                if verified != event['before']:
+                    details += ' (includes intervening unverified changes)'
+                return select(changes(verified, source)), f'Incremental {verified}..{source}{details}', marker
+        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            reason = f'previous revision unavailable ({type(exc).__name__})'
+        details += f' ({reason})'
         head = 'HEAD'
     elif kind == 'push':
         try:
@@ -265,32 +364,36 @@ def event_plan(kind, event):
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
             base = None
         if not base:
-            return Plan.full(), 'No verified branch baseline, full regression'
+            return Plan.full(), 'No verified branch baseline, full regression', ''
     else:
-        return Plan.full(), 'Full regression'
+        return Plan.full(), 'Full regression', ''
     try:
-        return select(changes(base, head)), f'{kind} {base}..{head}'
+        return select(changes(base, head)), f'{kind} {base}..{head}{details}', marker
     except subprocess.CalledProcessError:
-        return Plan.full(), 'Base unavailable, full regression'
+        return Plan.full(), 'Base unavailable, full regression', ''
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base', help='Compare two local commits without Actions')
     parser.add_argument('--head', default='HEAD')
+    parser.add_argument('--pull-request', action='store_true', help='Preview PR timing with --base')
     args = parser.parse_args()
     if args.base:
-        print(json.dumps(select(changes(args.base, args.head)).outputs(), indent=2))
+        selected = select(changes(args.base, args.head))
+        print(json.dumps(selected.outputs(pull_request=args.pull_request), indent=2))
         return
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
-    plan, scope = event_plan(os.environ['GITHUB_EVENT_NAME'], event)
-    values = plan.outputs()
-    record = json.dumps(dict(scope=scope, **values), indent=2)
+    kind = os.environ['GITHUB_EVENT_NAME']
+    plan, scope, marker = event_plan(kind, event)
+    values = plan.outputs(pull_request=kind == 'pull_request')
+    record = json.dumps(dict(scope=scope, marker=marker, **values), indent=2)
     print(record)
     Path('ci-plan.json').write_text(record + '\n')
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
         print(f'### CI plan\n```json\n{record}\n```', file=summary)
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+        print(f'marker={marker}', file=output)
         for key, value in values.items():
             print(f'{key}={json.dumps(value)}', file=output)
 

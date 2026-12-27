@@ -59,30 +59,42 @@ discover_router() {
         grep -F "$1 " >/dev/null
 }
 
+session_authenticated() {
+    # The same daemon log survives both child restarts and guest reboots.
+    sid=$(sed -n 's/.*session \([0-9][0-9]*\) established with .*/\1/p' "$1" | tail -n 1)
+    [ -n "$sid" ] && awk -v after="$2" -v sid="$sid" '
+        NR > after && /authenticated, session / && $NF == sid { matched=1 }
+        END { exit !matched }
+    ' /var/log/lkit.log
+}
+
 assert_flare() {
     scenario=$1
     fingerprint=$(cat /root/ci-flare-fingerprint)
     test "$(read_router_fingerprint)" = "$fingerprint"
     wait_for discover_router "$fingerprint"
+    client_log="/var/log/client-$scenario.log"
+    server_lines=$(wc -l </var/log/lkit.log)
     timeout 40 ip netns exec ci-flare \
         /usr/local/bin/lflare cli --dev ci-client --psk alpine-qemu-recovery-secret \
         --target "$fingerprint" --auth root --password-file /root/ci-flare-password \
-        >"/var/log/client-$scenario.log" 2>&1 &
+        >"$client_log" 2>&1 &
     client_pid=$!
     attempts=0
-    until grep 'session .* established' "/var/log/client-$scenario.log" >/dev/null; do
+    until session_authenticated "$client_log" "$server_lines"; do
         attempts=$((attempts + 1))
-        if [ "$attempts" -ge 30 ] || ! kill -0 "$client_pid" 2>/dev/null; then
-            cat "/var/log/client-$scenario.log" >&2
+        if [ "$attempts" -ge 150 ] || ! kill -0 "$client_pid" 2>/dev/null; then
+            cat "$client_log" >&2
+            echo "No matching server authentication for $scenario" >&2
             kill "$client_pid" 2>/dev/null || true
             wait "$client_pid" || true
             return 1
         fi
-        sleep 1
+        sleep 0.2
     done
     kill "$client_pid" 2>/dev/null || true
     wait "$client_pid" || true
-    has_log 'authenticated, session'
+    echo "PASS: authenticated current Flare session ($scenario)"
 }
 
 assert_docker_ready() {

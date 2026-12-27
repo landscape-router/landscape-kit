@@ -21,7 +21,12 @@ runner 是普通容器，不使用：
 
 ## 被测边界
 
-Docker 中的 `lkit` 以 `test-support` 构建，所有管理命令显式传入同一个测试运行时：
+镜像中的发布器、fixture 辅助程序和 `lkit` 共用工作区的 `ci` 构建配置。
+该配置保留调试断言和溢出检查，对压缩和摘要计算使用针对性优化。
+发布包仍由发布流程使用 `dist` 构建。镜像构建的[缓存范围](README.md#ci-构建缓存)
+与运行场景分开，命中镜像缓存后仍执行完整生命周期。
+
+Docker 中的 `lkit` 启用 `test-support`，所有管理命令显式传入同一个测试运行时：
 
 ```json
 {
@@ -59,6 +64,8 @@ ELF 尾部加入版本标记；Linux 可执行加载不受影响，各发布版�
 
 慢启动场景使用测试运行时的 4 秒启动超时和 10 秒 ready delay，不再为验证同一状态机
 等待生产的 180 秒。
+稳定期退出场景在首次成功处理 `/api/docs` 后 500 毫秒退出，处于 1.2 秒的观察窗口内。
+测试检查对应版本的退出记录以及回滚结果，避免把未启动成功误认为稳定期退出。
 
 ## 场景
 
@@ -73,6 +80,9 @@ ELF 尾部加入版本标记；Linux 可执行加载不受影响，各发布版�
 - restore 中断后的 phase 恢复（S12）；
 - systemd 跨版本 restore（S13）；
 - 失败切换回滚后残留 release 目录的可信复用（S14）。
+
+S2 在导出失败前后核对 lkit 地盘的备份目录，所有安装根共用这一目录。
+S12 在 `verifying` 阶段落盘后暂停测试进程，确认中断发生在该阶段，再验证恢复。
 
 S1-S8、S11-S13 的 repair/switch/update 需要仓库来源。`install` 自 0.1.4 起不再持久化
 来源，场景在唯一安装根完成首次安装后写入 lkit 地盘的 `config.toml`
@@ -96,8 +106,9 @@ scripts/test-docker-lifecycle.sh
 共享 release 历史，但不会复用上次中断或并行运行留下的发布对象；入口还会先清理同一
 Compose 项目遗留的容器和 volume。
 
-结果写入 `result.json`，stdout/stderr 同时写入 `scenario.log`。非交互 runner 直接返回
-场景退出码。
+场景输出同时写入 `scenario.log`，场景或日志管道失败都会让容器返回失败。
+Compose 取 `e2e` 容器的退出码。宿主要求 Compose 成功且本轮原子写入的 `result.json`
+符合版本 1，`outcome` 为 `passed`，`exit_code` 为零。结果缺失、损坏或不一致均失败。
 
 RustFS 仍固定镜像 digest。HTTP 仓库继续通过容器内 `127.0.0.1` TCP 代理访问，以符合
 lkit 对明文 HTTP 仅允许 loopback 的安全规则。

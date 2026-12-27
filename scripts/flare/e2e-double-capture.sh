@@ -36,7 +36,7 @@
 # Usage: test/e2e-double-capture.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-source scripts/flare/fixture-login.sh
+source scripts/flare/docker-fixture.sh
 
 NET=lndp-dbl
 IMAGE=lndp-test:latest
@@ -83,18 +83,7 @@ docker run -d --name "$CLI" --network "$NET" \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --auth root --password-file /opt/fixture-password --psk "$PSK" --dev eth0 --token "$TOKEN" --forward 2222:6443
 
-wait_session() {
-  local tries=45
-  for i in $(seq 1 "$tries"); do
-    if [ "$(docker logs "$CLI" 2>&1 | grep -c "session .* established" || true)" -ge 1 ]; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
-if ! wait_session; then
+if ! wait_sessions "$CLI" 1 45; then
   echo "FAIL: the client never established a session under double capture"
   echo "== client log =="
   docker logs "$CLI" 2>&1 | tail -20
@@ -123,20 +112,7 @@ fi
 echo "double capture confirmed ($DISCOVER_LINES discover lines) with one authenticated session"
 
 echo "== transfer through the bridge-captured server =="
-out=$(docker exec "$CLI" bash -c '
-  set -o pipefail
-  dd if=/dev/urandom of=/tmp/in.bin bs=1M count=2 status=none || exit 1
-  md5sum /tmp/in.bin | cut -d" " -f1 > /tmp/in.md5
-  nc -q 5 -w 60 127.0.0.1 2222 < /tmp/in.bin > /tmp/out.bin
-  md5sum /tmp/out.bin | cut -d" " -f1 > /tmp/out.md5
-  if cmp -s /tmp/in.md5 /tmp/out.md5; then
-    echo "OK ($(wc -c < /tmp/out.bin) bytes)"
-  else
-    echo "MISMATCH: $(cat /tmp/in.md5) vs $(cat /tmp/out.md5)"
-  fi
-')
-echo "$out"
-if [[ "$out" != OK* ]]; then
+if ! docker exec "$CLI" python3 /opt/connection_probe.py transfer --port 2222 --mib 2; then
   echo "== client log tail ($CLI) =="
   docker logs "$CLI" 2>&1 | tail -30 || true
   echo "== server log tail ($SRV) =="

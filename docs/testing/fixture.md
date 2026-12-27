@@ -160,7 +160,7 @@ fixture 只在导出响应中将它更新为运行版本，保留用户字段、
 | `missing_init_artifacts` | 不创建初始化锁和 `landscape.toml` | 初始化完成条件 |
 | `health_error` | `/api/docs` 返回 `503` | HTTPS 健康检查失败 |
 | `export_error` | 配置导出 API 返回 `500` | backup/upgrade 导出失败 |
-| `exit_during_stability` | 就绪后经过 `exit_after_ms` 主动退出 | 稳定观察和失败清理 |
+| `exit_during_stability` | 首次健康请求成功后开始计时，经过 `exit_after_ms` 主动退出，后续请求不重置计时器 | 稳定观察和失败清理 |
 
 这些场景是声明式的，测试不需要在运行中调用控制 API，避免额外同步和竞态复杂度。
 
@@ -274,3 +274,5 @@ lkit-fixture-release \
 Docker E2E 用 `10000` 触发测试运行时 4 秒启动轮询超时。
 
 当前架构写入真实 binary，另一架构写入明确标记的不可运行占位资产。双架构 CI 分别在原生 x86_64 和 aarch64 runner 上验证真实资产。
+测试仓库中的两份资产使用 zstd 3 级压缩。生成器逐版本记录打包耗时，便于区分压缩和上传开销。
+测试校验解压后的二进制和版本标记，正式发布的压缩参数由发布工作流独立指定。

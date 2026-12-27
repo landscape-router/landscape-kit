@@ -3,12 +3,16 @@ use std::io::{BufReader, Cursor, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use lkit_test_fixture::{FIXTURE_CONFIG_FILE, LandscapeFixtureConfig, Scenario};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
+
+// Each local release repacks the same executable with its own version stamp.
+const FIXTURE_ZSTD_LEVEL: i32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Architecture {
@@ -80,6 +84,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<()> {
+    let started = Instant::now();
     let version = args
         .version
         .parse::<semver::Version>()
@@ -120,12 +125,18 @@ fn run(args: Args) -> Result<()> {
         http_port: 6_300,
         https_port: 6_443,
         ready_delay_ms: args.ready_delay_ms,
+        // The lifecycle harness observes stability for 1.2 s after the first probe.
+        exit_after_ms: 500,
         export_version: version.to_string(),
         export_content: format!("version = \"{version}\"\n"),
         ..LandscapeFixtureConfig::default()
     };
     config.validate()?;
     write_static_zip(&args.output.join("static.zip"), &config)?;
+    eprintln!(
+        "Prepared fixture release {version} in {} ms",
+        started.elapsed().as_millis()
+    );
     Ok(())
 }
 
@@ -157,7 +168,7 @@ fn compress_file(
         File::open(source).with_context(|| format!("open native binary {}", source.display()))?;
     let target_file = File::create(target)
         .with_context(|| format!("create compressed asset {}", target.display()))?;
-    let mut encoder = zstd::stream::Encoder::new(target_file, 19)
+    let mut encoder = zstd::stream::Encoder::new(target_file, FIXTURE_ZSTD_LEVEL)
         .with_context(|| format!("create zstd encoder for {}", target.display()))?;
     std::io::copy(&mut BufReader::new(source_file), &mut encoder)
         .with_context(|| format!("compress native binary {}", source.display()))?;
@@ -172,7 +183,7 @@ fn compress_file(
 fn compress_bytes(content: &[u8], target: &Path) -> Result<()> {
     let target_file = File::create(target)
         .with_context(|| format!("create compressed asset {}", target.display()))?;
-    zstd::stream::copy_encode(Cursor::new(content), target_file, 19)
+    zstd::stream::copy_encode(Cursor::new(content), target_file, FIXTURE_ZSTD_LEVEL)
         .with_context(|| format!("compress placeholder asset {}", target.display()))?;
     Ok(())
 }
@@ -282,8 +293,10 @@ mod tests {
             File::open(output.join("landscape-webserver-x86_64.zst")).unwrap(),
         )
         .unwrap();
-        assert!(native_content.starts_with(b"native fixture binary\n"));
-        assert!(native_content.ends_with(b"lkit-fixture-version=2.0.0\n"));
+        assert_eq!(
+            native_content,
+            b"native fixture binary\n\nlkit-fixture-version=2.0.0\n"
+        );
 
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -398,7 +398,11 @@ pub(crate) enum Snapshot {
 
 impl Snapshot {
     pub(crate) fn load() -> Self {
-        if !crate::console::root_access_available() {
+        Self::load_with_access(crate::console::root_access_available())
+    }
+
+    pub(super) fn load_with_access(allowed: bool) -> Self {
+        if !allowed {
             return Self::RootRequired;
         }
         use crate::workflows::status::Deployment;

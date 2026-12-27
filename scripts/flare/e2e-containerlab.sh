@@ -75,21 +75,24 @@ start_client() {
 expect_target() {
   local want=$1; shift
   start_client "$@"
-  for _ in $(seq 1 45); do
+  local deadline=$((SECONDS + 45))
+  while (( SECONDS < deadline )); do
     if [[ $(request 2>/dev/null) == "$want" ]]; then
       echo "Flare mapping returned marker $want"
       return
     fi
-    sleep 1
+    sleep .25
   done
   docker exec "$client" cat /tmp/client.log >&2
   return 1
 }
 reject() {
-  if docker exec "$client" timeout 20 /opt/bin/lflare cli --dev eth1 --forward 26443:6443 "$@" >/tmp/flare-lab-reject.log 2>&1; then
-    echo 'unexpected login success' >&2; return 1
-  fi
-  if ! grep -Eq 'authentication failed|selected fingerprint not found' /tmp/flare-lab-reject.log; then
+  local expected=$1 status=0
+  shift
+  docker exec "$client" timeout 20 /opt/bin/lflare cli --dev eth1 --forward 26443:6443 "$@" \
+    >/tmp/flare-lab-reject.log 2>&1 || status=$?
+  if [[ $status != 1 ]] || ! grep -Fq "$expected" /tmp/flare-lab-reject.log; then
+    echo "Expected '$expected' and exit 1, got exit $status" >&2
     cat /tmp/flare-lab-reject.log >&2
     return 1
   fi
@@ -114,18 +117,29 @@ if docker exec "$a" grep -q 'authenticated, session' /tmp/daemon.log; then exit 
 stop_client
 sudo tc qdisc del dev fr-b root
 expect_target A --target "$a_id" "${root[@]}"
-# Verify delivery after loss through the v6 data path.
-docker exec "$a" tc qdisc add dev eth1 root netem loss 2%
-for _ in $(seq 1 10); do test "$(request)" = A; done
-docker exec "$a" tc qdisc del dev eth1 root
+# PRs already verify a 2 MiB transfer with measured packet drops in connections.
+if [[ ${FLARE_E2E_MODE:-full} == full ]]; then
+  docker exec "$a" tc qdisc add dev eth1 root netem loss 2%
+  for ((attempt=1; attempt<=100; attempt++)); do
+    test "$(request)" = A
+    (( attempt % 10 == 0 )) || continue
+    stats=$(docker exec "$a" tc -s qdisc show dev eth1)
+    if grep -Eq 'dropped [1-9][0-9]*,' <<<"$stats"; then
+      echo "$stats"
+      break
+    fi
+  done
+  docker exec "$a" tc qdisc del dev eth1 root
+  (( attempt <= 100 )) || { echo "No HTTP packet loss observed: $stats" >&2; exit 1; }
+fi
 stop_client
-docker exec "$client" sh -ec 'apt-get update -qq; apt-get install -y -qq python3-pexpect python3-pyte'
+docker exec "$client" sh -ec 'apt-get update -qq; apt-get install -y -qq --no-install-recommends python3-pexpect python3-pyte openssh-client'
 docker exec -i "$client" /usr/bin/python3 - "$a_id" "$b_id" <scripts/flare/containerlab/tui-confirmation.py
 docker exec "$client" sh -ec 'umask 077; echo wrong-password > /tmp/wrong'
-reject --target "$a_id" --auth root --password-file /tmp/wrong
+reject 'authentication failed' --target "$a_id" --auth root --password-file /tmp/wrong
 # Lock root on the Alpine server. Existing Landscape credentials are independent.
 docker exec "$b" passwd -l root
-reject --target "$b_id" "${root[@]}"
+reject 'authentication failed' --target "$b_id" "${root[@]}"
 
 # Model a late-mounted managed install using the same root/state layout as lkit.
 # The HTTP test service is an independent destination; no Landscape web API runs here.
@@ -141,7 +155,7 @@ landscape=(--target "$b_id" --auth landscape --user operator)
 expect_target B "${landscape[@]}" --password-file /tmp/first
 stop_client
 set_landscape_password <<< $'[auth]\nadmin_user = "operator"\nadmin_pass = "new-pass"'
-reject "${landscape[@]}" --password-file /tmp/first
+reject 'authentication failed' "${landscape[@]}" --password-file /tmp/first
 expect_target B "${landscape[@]}" --password-file /tmp/current
 stop_client
 test "$(docker exec "$b" cat /root/.lkit/run/lkit.pid)" = "$pid_before"
@@ -158,13 +172,13 @@ scan --psk invalid-discovery-key | jq -e 'length==0'
 expect_target B "${landscape[@]}" --psk "$key" --password-file /tmp/current
 stop_client
 docker stop "$b" >/dev/null
-reject --target "$b_id" "${root[@]}"
+reject 'selected fingerprint not found' --target "$b_id" --psk "$key" "${root[@]}"
 expect_target A --target "$a_id" "${root[@]}"
 stop_client
 
 # SSH user authentication must take place inside an already authenticated Flare mapping.
-docker exec "$a" sh -ec 'apt-get update -qq; apt-get install -y -qq openssh-server; mkdir -p /run/sshd /root/.ssh; chmod 700 /root/.ssh'
-docker exec "$client" sh -ec 'apt-get update -qq; apt-get install -y -qq openssh-client; ssh-keygen -q -t ed25519 -N "" -f /tmp/testkey'
+docker exec "$a" sh -ec 'apt-get update -qq; apt-get install -y -qq --no-install-recommends openssh-server; mkdir -p /run/sshd /root/.ssh; chmod 700 /root/.ssh'
+docker exec "$client" ssh-keygen -q -t ed25519 -N '' -f /tmp/testkey
 docker exec "$client" cat /tmp/testkey.pub | docker exec -i "$a" sh -ec 'umask 077; cat >/root/.ssh/authorized_keys'
 docker exec -d "$a" /usr/sbin/sshd -D -o ListenAddress=127.0.0.1 -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password
 expect_target A --target "$a_id" "${root[@]}" --forward 2222:22

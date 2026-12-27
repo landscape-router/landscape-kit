@@ -4,39 +4,68 @@
 
 # Provided by the host entry: journey_guest, journey_api, lan_ssh,
 # reboot_restored_vm, powercut_restored_vm, restore_real_backup and VM variables.
-wait_for_restore_fault() {
-  local scenario=$1
-  local stage=$2
-  local seconds=$3
-  local deadline=$((SECONDS + seconds))
-  local next_progress=$((SECONDS + 60))
+# Never resubmit a command after a lost SSH connection. Only wait for its
+# receipt. Validate the pending transaction once the CLI reports success.
+wait_for_restore_cli() {
+  local task=$1 status
+  local deadline=$((SECONDS + 240))
   while (( SECONDS < deadline )); do
-    if lan_ssh "bash /var/lib/lkit-qemu/journey-guest.sh fault-$stage $scenario" >/dev/null 2>&1; then
-      journey_guest "fault-$stage $scenario"
+    if status=$(lan_ssh "bash /var/lib/lkit-qemu/journey-guest.sh wait-result $task $((deadline - SECONDS))"); then
+      if [[ $status != 0 ]]; then
+        echo "Guest $task returned an unsuccessful or invalid exit code: $status" >&2
+        return 1
+      fi
+      echo "PASS: guest $task returned success"
       return 0
-    fi
-    # Variables in this command are intentionally evaluated only in the guest.
-    # shellcheck disable=SC2016
-    if [[ $stage == pending ]] && lan_ssh 'test -f /var/lib/lkit-qemu/journey/restore-file.exit && test "$(cat /var/lib/lkit-qemu/journey/restore-file.exit)" -ne 0' >/dev/null 2>&1; then
-      echo "restore fault $scenario failed before confirmation" >&2
+    elif (( $? != 255 )); then
+      echo "Guest $task could not provide its result" >&2
       return 1
     fi
     # shellcheck disable=SC2154
     kill -0 "$active_qemu_pid" >/dev/null 2>&1 || return 1
+    sleep 1
+  done
+  echo "Guest $task did not publish a result before timeout" >&2
+  return 1
+}
+
+wait_for_rollback() {
+  local scenario=$1 status
+  local expected_at=$((SECONDS + $2))
+  local deadline=$((expected_at + 240))
+  local next_progress=$((SECONDS + 60))
+  local diagnostic=${test_root:?}/journey/rollback-check.log
+  while (( SECONDS < deadline )); do
+    if journey_guest "fault-rolled-back $scenario" 2>"$diagnostic"; then
+      return 0
+    else
+      status=$?
+    fi
+    # The guest reports EX_TEMPFAIL only for a still-progressing restore.
+    # SSH itself returns 255 if the LAN disappears during a service restart.
+    if (( status != 75 && status != 255 )); then
+      cat "$diagnostic" >&2
+      return 1
+    fi
+    kill -0 "$active_qemu_pid" >/dev/null 2>&1 || return 1
     if (( SECONDS >= next_progress )); then
-      printf 'Waiting for real restore %s %s (%ss remaining)\n' "$scenario" "$stage" "$((deadline - SECONDS))"
+      printf 'Waiting for real restore %s rollback (%ss remaining)\n' "$scenario" "$((deadline - SECONDS))"
       next_progress=$((SECONDS + 60))
     fi
-    sleep 3
+    # Keep checking for premature rollback throughout the production window.
+    if (( SECONDS + 15 < expected_at )); then
+      sleep 15
+    else
+      sleep 1
+    fi
   done
-  # Preserve a concrete assertion failure alongside the normal VM diagnostics.
-  journey_guest "fault-$stage $scenario" || true
-  echo "restore fault $scenario did not reach $stage" >&2
+  cat "$diagnostic" >&2
+  echo "restore fault $scenario did not roll back" >&2
   return 1
 }
 
 run_restore_fault_journey() {
-  local scenario wait_seconds remaining
+  local scenario remaining
   # Each rollback returns to this same edited state; do not reapply deletes.
   journey_api mutate
   journey_api assert-mutated
@@ -47,19 +76,20 @@ run_restore_fault_journey() {
     fi
     [[ $scenario != explicit ]] || journey_guest runtime-enable
     journey_guest "fault-start $scenario"
-    wait_for_restore_fault "$scenario" pending 240
+    wait_for_restore_cli restore-file
+    journey_guest "fault-pending $scenario"
     journey_guest offline
     # Prove the backup was actually applied before rejecting it.
     journey_api assert
-    wait_seconds=240
+    remaining=0
     case "$scenario" in
       explicit)
         journey_guest fault-rollback
+        wait_for_restore_cli rollback
         ;;
       timeout)
         remaining=$(lan_ssh 'bash /var/lib/lkit-qemu/journey-guest.sh fault-deadline timeout')
         [[ $remaining =~ ^[0-9]+$ ]] || { echo 'Invalid restore confirmation time remaining' >&2; return 1; }
-        wait_seconds=$((remaining + 240))
         echo 'Waiting for the production 600-second confirmation window; transaction deadlines are not modified'
         ;;
       reboot)
@@ -70,7 +100,7 @@ run_restore_fault_journey() {
         powercut_restored_vm
         ;;
     esac
-    wait_for_restore_fault "$scenario" rolled-back "$wait_seconds"
+    wait_for_rollback "$scenario" "$remaining"
     [[ $scenario != explicit ]] || journey_guest runtime-restored
     journey_guest offline
     journey_api assert-mutated
