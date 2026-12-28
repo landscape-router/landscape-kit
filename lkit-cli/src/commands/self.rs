@@ -2102,7 +2102,7 @@ mod tests {
         let guard = crate::deployment::layout::test_territory(&territory);
         crate::deployment::config::save_flare(&crate::deployment::config::FlareSection {
             psk: Some("old-secret".into()),
-            devices: Some("eth0".into()),
+            devices: "eth0".parse().unwrap(),
             ..crate::deployment::config::default_flare_section()
         })
         .unwrap();
@@ -2110,8 +2110,8 @@ mod tests {
         let section = crate::deployment::config::load_flare().unwrap();
         assert_eq!(section.psk.as_deref(), Some("a-new-operator-secret"));
         assert_eq!(
-            section.devices.as_deref(),
-            Some("eth0"),
+            section.devices.names(),
+            ["eth0"],
             "existing flare fields must be preserved"
         );
         drop(guard);

@@ -538,9 +538,11 @@ impl ConsoleApp {
         self.show_psk_confirmation.clear();
     }
 
-    /// flare 弹窗键处理:弹窗开启时消费全部按键。Enter 保存(校验失败留在
-    /// 弹窗内提示),Esc 关闭;`e`/Enter 进入 psk 编辑,编辑中直接输入字符。
     pub(super) fn handle_flare_dialog_key(&mut self, key: KeyEvent) -> Option<ConsoleAction> {
+        if self.flare.picker.is_some() {
+            self.flare.handle_picker_key(key.code);
+            return None;
+        }
         if self.flare.editing {
             match key.code {
                 KeyCode::Enter | KeyCode::Esc => {
@@ -565,6 +567,8 @@ impl ConsoleApp {
                 self.flare.public = false;
                 self.flare.editing = true;
             }
+            KeyCode::Char('d' | 'D') => self.flare.open_picker(),
+            KeyCode::Char('t' | 'T') => self.flare.disabled = !self.flare.disabled,
             KeyCode::Char(' ') => self.flare.public = !self.flare.public,
             KeyCode::Char('s' | 'S') => self.save_flare_dialog(),
             KeyCode::Esc => self.flare.open = false,

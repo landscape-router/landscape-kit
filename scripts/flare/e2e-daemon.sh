@@ -79,7 +79,7 @@ if ! docker logs "$SRV" 2>&1 | grep 'lkit daemon: flare server failed:' >/dev/nu
   exit 1
 fi
 daemon_pid=$(docker exec "$SRV" cat /tmp/territory/run/lkit.pid)
-docker exec "$SRV" /opt/bin/lkit flare setup --dev eth0
+docker exec "$SRV" /opt/bin/lkit flare setup --dev eth0,missing0
 
 echo "== start client =="
 fingerprint=$(fixture_login "$SRV")
@@ -129,5 +129,31 @@ if ! docker logs "$SRV" 2>&1 | grep "authenticated, session" >/dev/null; then
   exit 1
 fi
 echo "authentication confirmed on the daemon side"
+
+# Exercise the actual sockets on a new interface, then replace it under the
+# same name without editing config or restarting the daemon.
+if [[ $FLARE_E2E_MODE == full ]]; then
+  for attempt in 1 2; do
+    echo "== discover on hotplugged interface (round $attempt) =="
+    docker exec "$SRV" ip link add missing0 type veth peer name probe0
+    docker exec "$SRV" ip link set missing0 up
+    docker exec "$SRV" ip link set probe0 up
+    found=false
+    for _ in $(seq 1 8); do
+      if docker exec "$SRV" /opt/bin/lflare discover --dev probe0 --psk "$PSK" --token "$TOKEN" |
+          grep -F "$fingerprint  " >/dev/null; then
+        found=true
+        break
+      fi
+      sleep 1
+    done
+    if [[ $found != true ]]; then
+      docker logs "$SRV" 2>&1 | tail -20
+      exit 1
+    fi
+    docker exec "$SRV" ip link del missing0
+  done
+  test "$(docker exec "$SRV" cat /tmp/territory/run/lkit.pid)" = "$daemon_pid"
+fi
 
 echo "DAEMON-HOSTED FLARE E2E PASSED"

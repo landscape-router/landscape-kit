@@ -160,15 +160,24 @@ expect_target B "${landscape[@]}" --password-file /tmp/current
 stop_client
 test "$(docker exec "$b" cat /root/.lkit/run/lkit.pid)" = "$pid_before"
 
-# Private discovery, target disappearance, and public A remaining reachable.
-key=fixture-discovery-key
-docker exec "$b" /opt/bin/lkit flare setup --psk "$key"
+# Exclude B's LAN interface. A must still respond on the same segment.
+docker exec "$b" /opt/bin/lkit flare setup --exclude-dev eth1
 for _ in $(seq 1 30); do
   if scan | jq -e --arg a "$a_id" 'map(.fingerprint) == [$a]' >/dev/null; then break; fi
   sleep 1
 done
 scan | jq -e --arg a "$a_id" 'map(.fingerprint) == [$a]'
+# Include B's LAN interface again and require private discovery.
+key=fixture-discovery-key
+docker exec "$b" /opt/bin/lkit flare setup --dev eth1 --psk "$key"
+for _ in $(seq 1 30); do
+  if scan --psk "$key" | jq -e --arg b "$b_id" 'map(.fingerprint) == [$b]' >/dev/null; then break; fi
+  sleep 1
+done
+scan --psk "$key" | jq -e --arg b "$b_id" 'map(.fingerprint) == [$b]'
+scan | jq -e --arg a "$a_id" 'map(.fingerprint) == [$a]'
 scan --psk invalid-discovery-key | jq -e 'length==0'
+test "$(docker exec "$b" cat /root/.lkit/run/lkit.pid)" = "$pid_before"
 expect_target B "${landscape[@]}" --psk "$key" --password-file /tmp/current
 stop_client
 docker stop "$b" >/dev/null

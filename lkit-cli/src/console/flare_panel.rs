@@ -10,11 +10,19 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use super::ConsoleApp;
 use super::Notice;
 
-use crate::deployment::config::FLARE_PSK_MIN_LENGTH;
+use crate::deployment::config::{FLARE_PSK_MIN_LENGTH, FlareDevices, FlareSection};
+use crossterm::event::KeyCode;
+
+pub(super) mod devices;
+use devices::{DevicePicker, summary};
 
 #[derive(Default)]
 pub(super) struct FlareDialog {
     pub(super) open: bool,
+    pub(super) disabled: bool,
+    pub(super) picker: Option<DevicePicker>,
+    original: FlareSection,
+    devices: FlareDevices,
     pub(super) public: bool,
     pub(super) fingerprint: Option<String>,
     /// 当前 `[flare]` 段的 psk(编辑中为明文,渲染时掩码)。
@@ -27,35 +35,50 @@ pub(super) struct FlareDialog {
 impl ConsoleApp {
     /// 打开 flare 弹窗:载入当前 `[flare]` 段的 psk。
     pub(super) fn open_flare_dialog(&mut self) {
-        let section = crate::deployment::config::load_flare();
-        self.flare.public = section
-            .as_ref()
-            .is_none_or(|s| s.public_discovery.unwrap_or(s.psk.is_none()));
+        let section = crate::deployment::config::load_flare().unwrap_or_default();
+        self.flare.public = section.public_discovery.unwrap_or(section.psk.is_none());
+        self.flare.disabled = !section.enabled;
+        self.flare.devices = section.devices.clone();
+        self.flare.picker = None;
         #[cfg(target_os = "linux")]
         {
             self.flare.fingerprint = crate::flare::auth::fingerprint().ok();
         }
-        self.flare.psk = section.and_then(|section| section.psk).unwrap_or_default();
+        self.flare.psk = section.psk.clone().unwrap_or_default();
+        self.flare.original = section;
         self.flare.editing = false;
         self.flare.notice.clear();
         self.flare.open = true;
     }
 
     /// 保存弹窗内的修改:校验长度后写回 `config.toml` 的 `[flare]` 段,
-    /// 保留其它字段(设备、token 等);daemon 在下一周期拾取新配置。
+    /// 只更新用户修改的字段，daemon 在下一周期拾取新配置。
     pub(super) fn save_flare_dialog(&mut self) {
         let psk = self.flare.psk.trim().to_string();
-        if !self.flare.public && psk.is_empty() {
+        let original = &self.flare.original;
+        let enabled = !self.flare.disabled;
+        let discovery_changed = self.flare.public
+            != original.public_discovery.unwrap_or(original.psk.is_none())
+            || self.flare.psk != original.psk.as_deref().unwrap_or_default();
+        if !self.flare.disabled && !self.flare.public && psk.is_empty() {
             self.flare.notice = crate::tr!(crate::keys::CONSOLE_FLARE_PSK_REQUIRED);
             return;
         }
-        if !self.flare.public && psk.len() < FLARE_PSK_MIN_LENGTH {
+        if discovery_changed && !self.flare.public && psk.len() < FLARE_PSK_MIN_LENGTH {
             self.flare.notice = crate::tr!(crate::keys::CONSOLE_FLARE_PSK_TOO_SHORT);
             return;
         }
         match crate::deployment::config::update_flare(|section| {
-            section.public_discovery = Some(self.flare.public);
-            section.psk = (!self.flare.public).then_some(psk);
+            if discovery_changed {
+                section.public_discovery = Some(self.flare.public);
+                section.psk = (!self.flare.public).then_some(psk);
+            }
+            if enabled != original.enabled {
+                section.enabled = enabled;
+            }
+            if original.devices != self.flare.devices {
+                section.devices = self.flare.devices.clone();
+            }
         }) {
             Ok(_) => {
                 self.flare.open = false;
@@ -83,19 +106,17 @@ pub(crate) fn render_flare_dialog(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
         height,
     );
     super::render::begin_dialog(frame, area);
-    let section = crate::deployment::config::load_flare();
-    let devices = section
-        .as_ref()
-        .and_then(|section| section.devices.clone())
-        .unwrap_or_else(|| "any".into());
-    let ethertype = section.as_ref().map(|s| s.ethertype).unwrap_or(0x88B6);
-    let forward_ports = section
-        .as_ref()
-        .map(|s| s.forward_ports.clone())
-        .unwrap_or_else(|| "22,6443".into());
+    if let Some(picker) = &app.flare.picker {
+        picker.render(frame, area);
+        return;
+    }
+    let section = &app.flare.original;
+    let devices = summary(&app.flare.devices);
+    let ethertype = section.ethertype;
+    let forward_ports = section.ports_csv();
     let token = section
-        .as_ref()
-        .and_then(|s| s.token.clone())
+        .token
+        .clone()
         .unwrap_or_else(|| crate::tr!(crate::keys::CONSOLE_FLARE_TOKEN_UNSET));
     let psk_display = if app.flare.editing {
         app.flare.psk.clone()
@@ -111,7 +132,9 @@ pub(crate) fn render_flare_dialog(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
             Style::default().fg(Color::DarkGray),
         ),
         Line::raw(format!(
-            "[{}] {}",
+            "[{}] {}    [{}] {}",
+            if app.flare.disabled { " " } else { "x" },
+            crate::tr!(crate::keys::CONSOLE_FLARE_ENABLED),
             if app.flare.public { "x" } else { " " },
             crate::tr!(crate::keys::CONSOLE_FLARE_PUBLIC)
         )),
@@ -120,7 +143,7 @@ pub(crate) fn render_flare_dialog(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
         Line::from(vec![
             super::render::display_pad(&crate::tr!(crate::keys::CONSOLE_FLARE_DEVICES_LABEL), 19)
                 .into(),
-            devices.clone().into(),
+            devices.into(),
         ]),
         Line::from(vec![
             super::render::display_pad(&crate::tr!(crate::keys::CONSOLE_FLARE_ETHERTYPE_LABEL), 19)
@@ -133,7 +156,7 @@ pub(crate) fn render_flare_dialog(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
                 19,
             )
             .into(),
-            forward_ports.clone().into(),
+            forward_ports.into(),
         ]),
         Line::from(vec![
             super::render::display_pad(&crate::tr!(crate::keys::CONSOLE_FLARE_TOKEN_LABEL), 19)

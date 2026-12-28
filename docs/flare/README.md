@@ -12,6 +12,8 @@ lflare cli --dev eth0 --target "$FINGERPRINT" --auth root --forward 2222:22
 
 通过第三条命令访问 SSH 时，另开终端运行 `ssh -p 2222 root@127.0.0.1` 并完成 SSH 自己的认证。Flare 客户端不保存设备身份或登录密码。设备本机可运行 `lkit flare setup` 核对指纹。私有发现需要在扫描和连接时提供同一个发现 PSK。连接旧版 daemon 可在 TUI 按 F5，或使用 `lflare cli --legacy --psk "$OLD_CODE" --dev eth0 --forward 8443:6443`。
 
+路由器默认监听全部可用以太网接口。只允许内网连接时可运行 `lkit flare setup --dev br_lan,eth1`，也可在 lkit 控制台概览按 `f`、`d` 选择网卡。详见[恢复通道配置](../deployment/config.md#flare-恢复通道)。
+
 - [协议规范](protocol.md)
 - [CI 测试与拓扑](testing.md)
 - [链路测试目录](scenarios.md)

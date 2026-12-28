@@ -317,6 +317,69 @@ fn flare_dialog_renders_the_current_configuration() {
 }
 
 #[test]
+fn flare_dialog_selects_devices_preserves_missing_names_and_cancels_changes() {
+    use crate::console::flare_panel::devices::DevicePicker;
+    use crate::deployment::config::{FlareDevices, load_flare, update_flare};
+    let _language = LanguageGuard::set(Language::En);
+    let (_guard, territory) = territory_with_pidfile("flare-devices", "99999999\n");
+    let mut app = overview_app();
+    app.focus = Focus::Panel;
+    let section = update_flare(|s| s.devices = "old0".parse().unwrap()).unwrap();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.handle_key(key(KeyCode::Char('f')));
+    let picker = || DevicePicker::new(&section.devices, [("eth0".into(), "UP".into())]);
+    app.flare.picker = Some(picker());
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(load_flare().unwrap().devices, section.devices);
+    app.handle_key(key(KeyCode::Char('f')));
+    app.flare.picker = Some(picker());
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Char(' ')));
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let text = terminal_content(&terminal);
+    assert!(text.contains("Unavailable") && text.contains("[x]  eth0"));
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Char('t')));
+    update_flare(|s| s.token = Some("independent".into())).unwrap();
+    app.handle_key(key(KeyCode::Char('s')));
+    let saved = load_flare().unwrap();
+    assert_eq!(saved.devices, FlareDevices::exclude("eth0,old0").unwrap());
+    assert!(!saved.enabled);
+    assert_eq!(saved.token.as_deref(), Some("independent"));
+    std::fs::remove_dir_all(territory).unwrap();
+}
+
+#[test]
+fn flare_dialog_clearing_the_last_included_interface_does_not_select_all() {
+    use crate::console::flare_panel::devices::DevicePicker;
+    use crate::deployment::config::{load_flare, update_flare};
+    let _language = LanguageGuard::set(Language::En);
+    let (_guard, territory) = territory_with_pidfile("flare-empty", "99999999\n");
+    let mut app = overview_app();
+    app.focus = Focus::Panel;
+    let section = update_flare(|s| s.devices = "eth0".parse().unwrap()).unwrap();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.handle_key(key(KeyCode::Char('f')));
+    app.flare.picker = Some(DevicePicker::new(
+        &section.devices,
+        [("eth0".into(), "UP".into())],
+    ));
+    app.handle_key(key(KeyCode::Char(' ')));
+    app.handle_key(key(KeyCode::Enter));
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    assert!(terminal_content(&terminal).contains("No interfaces"));
+    app.handle_key(key(KeyCode::Char('s')));
+    let saved = load_flare().unwrap();
+    assert!(saved.enabled);
+    assert!(!saved.should_listen());
+    std::fs::remove_dir_all(territory).unwrap();
+}
+
+#[test]
 fn flare_dialog_edits_and_saves_the_psk_into_the_config() {
     let _language = LanguageGuard::set(Language::En);
     let (_guard, territory) = territory_with_pidfile("flare-save", "99999999\n");

@@ -1,6 +1,5 @@
 ---
 source: lkit-cli/src/console/tests/snapshots.rs
-assertion_line: 58
 expression: terminal.backend()
 ---
 "Landscape Kit                                              Landscape: installed  daemon: not running"
@@ -10,16 +9,16 @@ expression: terminal.backend()
 "│  Install             ││                                    │Runs privileged tasks in the         │"
 "│  Backup         ┌Flare recovery channel────────────────────────────────────────┐install, update, │"
 "│  Update         │Verify this device fingerprint in lflare before logging in.   │scape from this  │"
-"│  Mirror         │[ ] Allow public discovery                                    │                 │"
+"│  Mirror         │[x] Enable Flare    [ ] Allow public discovery                │                 │"
 "│  Common software│                                                              │ON>              │"
 "│  Reinit         │                                                              │                 │"
-"│  Download proxy │Listen devices     any                                        │ot running       │"
+"│  Download proxy │Listen devices     All interfaces                             │ot running       │"
 "│  Frontend       │Ethertype          0x88b6                                     │daemon ]         │"
 "│                 │Forward ports      22,6443                                    │                 │"
 "│                 │Discovery token    <unset>                                    │                 │"
 "│                 │Discovery PSK      ********************                       │                 │"
 "│                 │                                                              │                 │"
-"│                 │Space Public discovery  e Edit key  s Save  Esc Close         │                 │"
+"│                 │t Enable  d Devices  Space Public  e Key  s Save  Esc Close   │                 │"
 "│                 │                                                              │                 │"
 "│                 │                                                              │                 │"
 "│                 │                                                              │                 │"
@@ -30,4 +29,4 @@ expression: terminal.backend()
 "└──────────────────────┘└──────────────────────────────────────────────────────────────────────────┘"
 "────────────────────────────────────────────────────────────────────────────────────────────────────"
 "Ready                                                                         Language: English (en)"
-"Space Public discovery  e Edit key  s Save  Esc Close                                               "
+"t Enable  d Devices  Space Public  e Key  s Save  Esc Close                                         "

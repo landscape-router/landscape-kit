@@ -6,6 +6,9 @@ use super::layout;
 use super::plan::{InstallError, RepositoryChoice};
 use crate::i18n::Language;
 
+mod flare_devices;
+pub(crate) use flare_devices::FlareDevices;
+
 pub(crate) const CONFIG_SCHEMA_VERSION: u64 = 1;
 
 /// 仓库来源记录。state 不再保存来源,该类型只属于配置文件。
@@ -139,41 +142,75 @@ fn default_ethertype() -> u16 {
     0x88B6
 }
 
-fn default_forward_ports() -> String {
-    "22,6443".to_string()
+fn flare_ports<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u16>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Ports {
+        Legacy(String),
+        List(Vec<u16>),
+    }
+    let ports = match Ports::deserialize(d)? {
+        Ports::Legacy(s) => {
+            landscape_terrain_proto::cli::parse_port_list(&s).map_err(serde::de::Error::custom)?
+        }
+        Ports::List(ports) => ports,
+    };
+    if !(1..=650).contains(&ports.len()) || ports.contains(&0) {
+        return Err(serde::de::Error::custom(
+            "expected 1 to 650 non-zero Flare ports",
+        ));
+    }
+    Ok(ports)
 }
 
-/// 与 serde 缺省值对齐的 `[flare]` 段:字段缺失时的语义基准,供生成新配置
-/// (daemon 首启、`lkit flare setup`)使用,保证写出与读回一致。
 pub(crate) fn default_flare_section() -> FlareSection {
-    FlareSection {
-        device_name: default_device_name(),
-        ethertype: default_ethertype(),
-        forward_ports: default_forward_ports(),
-        ..FlareSection::default()
+    FlareSection::default()
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub(crate) struct FlareSection {
+    pub enabled: bool,
+    pub public_discovery: Option<bool>,
+    pub psk: Option<String>,
+    pub device_name: String,
+    pub mac: Option<String>,
+    pub devices: FlareDevices,
+    pub ethertype: u16,
+    #[serde(deserialize_with = "flare_ports")]
+    pub forward_ports: Vec<u16>,
+    pub token: Option<String>,
+}
+
+impl Default for FlareSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            public_discovery: None,
+            psk: None,
+            device_name: default_device_name(),
+            mac: None,
+            devices: FlareDevices::All,
+            ethertype: default_ethertype(),
+            forward_ports: vec![22, 6443],
+            token: None,
+        }
     }
 }
 
-/// `[flare]` 配置段:daemon 托管的 Landscape Terrain 服务端(L2 防失联通道)。
-/// A missing policy on an existing PSK-only configuration selects private discovery.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub(crate) struct FlareSection {
-    #[serde(default)]
-    pub public_discovery: Option<bool>,
-    #[serde(default)]
-    pub psk: Option<String>,
-    #[serde(default = "default_device_name")]
-    pub device_name: String,
-    #[serde(default)]
-    pub mac: Option<String>,
-    #[serde(default)]
-    pub devices: Option<String>,
-    #[serde(default = "default_ethertype")]
-    pub ethertype: u16,
-    #[serde(default = "default_forward_ports")]
-    pub forward_ports: String,
-    #[serde(default)]
-    pub token: Option<String>,
+impl FlareSection {
+    pub(crate) fn should_listen(&self) -> bool {
+        self.enabled
+            && !matches!(&self.devices, FlareDevices::Include { names } if names.is_empty())
+    }
+
+    pub(crate) fn ports_csv(&self) -> String {
+        self.forward_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// 安装根目录顶层的用户可编辑配置文件。
@@ -622,7 +659,8 @@ fn save_flare_locked(section: &FlareSection) -> Result<(), InstallError> {
     };
     match document.get_mut("flare") {
         Some(item) if !item.is_table() => {
-            *item = toml_edit::Item::Table(toml_edit::Table::new());
+            let table = std::mem::take(item).into_table().unwrap_or_default();
+            *item = toml_edit::Item::Table(table);
         }
         None => {
             document["flare"] = toml_edit::Item::Table(toml_edit::Table::new());
@@ -645,17 +683,34 @@ fn save_flare_locked(section: &FlareSection) -> Result<(), InstallError> {
         flare.remove("device_name");
     }
     set_optional_string(&mut *flare, "mac", section.mac.as_deref());
-    set_optional_string(&mut *flare, "devices", section.devices.as_deref());
+    flare["enabled"] = toml_edit::value(section.enabled);
+    // A scalar key can carry whitespace before '=' which would leak into the table header.
+    if !flare.get("devices").is_some_and(toml_edit::Item::is_table) {
+        flare.remove("devices");
+        flare.insert("devices", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let devices = flare["devices"]
+        .as_table_mut()
+        .expect("normalized device table");
+    devices["mode"] = toml_edit::value(section.devices.mode());
+    if section.devices != FlareDevices::All {
+        let names: toml_edit::Array = section.devices.names().iter().map(String::as_str).collect();
+        devices["names"] = toml_edit::value(names);
+    } else {
+        devices.remove("names");
+    }
     if section.ethertype != default_ethertype() {
         flare["ethertype"] = toml_edit::value(i64::from(section.ethertype));
     } else {
         flare.remove("ethertype");
     }
-    if section.forward_ports != default_forward_ports() {
-        set_string(&mut *flare, "forward_ports", &section.forward_ports);
-    } else {
-        flare.remove("forward_ports");
-    }
+    let ports: toml_edit::Array = section
+        .forward_ports
+        .iter()
+        .copied()
+        .map(i64::from)
+        .collect();
+    flare["forward_ports"] = toml_edit::value(ports);
     set_optional_string(&mut *flare, "token", section.token.as_deref());
     atomic_write(&path, &document.to_string())
 }
@@ -948,7 +1003,7 @@ mod tests {
                             }
                             2 => {
                                 update_flare(|section| {
-                                    section.devices = Some(format!("eth{index}"))
+                                    section.devices = format!("eth{index}").parse().unwrap()
                                 })
                                 .unwrap();
                             }
@@ -977,7 +1032,7 @@ mod tests {
         assert_eq!(load_language(), Some(Language::Zh));
         let flare = load_flare().unwrap();
         assert_eq!(flare.psk.as_deref(), Some("recovery-secret-19"));
-        assert_eq!(flare.devices.as_deref(), Some("eth19"));
+        assert_eq!(flare.devices.names(), ["eth19"]);
         assert_eq!(load_frontend().unwrap().unwrap().sources.len(), 20);
         assert!(
             std::fs::read_dir(territory.join("run"))
@@ -1060,16 +1115,6 @@ mod tests {
         RepositorySource {
             kind: RepositorySourceKind::Github,
             location: "ThisSeanZhang/landscape".into(),
-        }
-    }
-
-    /// 与 `load_flare` 的 serde 默认值对齐的 `[flare]` 缺省段。
-    fn serde_default_flare() -> FlareSection {
-        FlareSection {
-            device_name: default_device_name(),
-            ethertype: default_ethertype(),
-            forward_ports: default_forward_ports(),
-            ..FlareSection::default()
         }
     }
 
@@ -1820,13 +1865,84 @@ ui = 42
     }
 
     #[test]
+    fn flare_devices_migrate_legacy_strings_and_round_trip_structured_policies() {
+        let (_guard, territory) = setup("devices-roundtrip");
+        let path = territory.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"[flare]
+devices = " eth1,eth0,eth1 "
+forward_ports = "22,8443"
+token = "keep-me"
+"#,
+        )
+        .unwrap();
+        let loaded = read_flare().unwrap().unwrap();
+        assert_eq!(loaded.devices.mode(), "include");
+        assert_eq!(loaded.devices.names(), ["eth0", "eth1"]);
+        assert_eq!(loaded.forward_ports, [22, 8443]);
+        save_flare(&loaded).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("forward_ports = [22, 8443]"));
+        assert!(saved.contains("[flare.devices]"));
+        assert_eq!(read_flare().unwrap(), Some(loaded));
+        let list: FlareSection = toml::from_str("devices = ['eth1', 'eth0', 'eth1']").unwrap();
+        assert_eq!(list.devices, "eth0,eth1".parse().unwrap());
+        for policy in [FlareDevices::exclude("wan0").unwrap(), FlareDevices::All] {
+            update_flare(|s| s.devices = policy.clone()).unwrap();
+            let section = read_flare().unwrap().unwrap();
+            assert_eq!(section.devices, policy);
+            assert_eq!(section.token.as_deref(), Some("keep-me"));
+        }
+        std::fs::remove_dir_all(territory.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn flare_empty_selection_is_distinct_from_all_and_invalid_input() {
+        for input in [
+            "",
+            "devices = 'any'",
+            "devices = []",
+            "[devices]\nmode = 'all'",
+            "[devices]\nmode = 'exclude'\nnames = []",
+        ] {
+            let section: FlareSection = toml::from_str(input).unwrap();
+            assert!(section.should_listen());
+            assert!(section.devices.matches("wan0"));
+        }
+        for input in ["enabled = false", "[devices]\nmode = 'include'\nnames = []"] {
+            assert!(
+                !toml::from_str::<FlareSection>(input)
+                    .unwrap()
+                    .should_listen()
+            );
+        }
+        for input in [
+            "devices = 'any,eth0'",
+            "devices = ['any']",
+            "devices = ['']",
+            "devices = ''",
+            "forward_ports = [0]",
+            "forward_ports = []",
+            "forward_ports = [65536]",
+            "[devices]\nmode = 'include'",
+            "[devices]\nmode = 'exclude'\nnames = ['any']",
+            "[devices]\nmode = 'all'\nnames = []",
+            "[devices]\nmode = 'include'\nnames = ['bad name']",
+            "[devices]\nmode = 'unknown'",
+        ] {
+            assert!(toml::from_str::<FlareSection>(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
     fn save_flare_creates_a_minimal_config_on_missing_file() {
         use std::os::unix::fs::MetadataExt;
 
         let (_guard, territory) = setup("flare-missing");
         let section = FlareSection {
             psk: Some("a-very-long-recovery-secret".into()),
-            ..serde_default_flare()
+            ..default_flare_section()
         };
         save_flare(&section).unwrap();
         assert_eq!(load_flare().unwrap(), section);
@@ -1878,9 +1994,10 @@ devices = "eth0"
             psk: Some("new-psk-value".into()),
             device_name: "landscape-router".into(),
             mac: None,
-            devices: Some("eth1".into()),
+            enabled: true,
+            devices: "eth1".parse().unwrap(),
             ethertype: 0x88B6,
-            forward_ports: "22,6443".into(),
+            forward_ports: vec![22, 6443],
             token: None,
         };
         save_flare(&section).unwrap();
@@ -1889,7 +2006,8 @@ devices = "eth0"
         assert!(text.contains("[future]"), "unknown sections must survive");
         assert!(text.contains("key = \"value\""));
         assert!(text.contains("psk = \"new-psk-value\""));
-        assert!(text.contains("devices = \"eth1\""));
+        assert!(text.contains("[flare.devices]"));
+        assert!(text.contains("names = [\"eth1\"]"));
         assert!(!text.contains("old-psk-value"));
         assert_eq!(load_flare().unwrap(), section);
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
@@ -1914,7 +2032,7 @@ token = "old-token"
         .unwrap();
         save_flare(&FlareSection {
             psk: Some("another-long-secret".into()),
-            ..serde_default_flare()
+            ..default_flare_section()
         })
         .unwrap();
         let text = std::fs::read_to_string(territory.join("config.toml")).unwrap();
@@ -1927,7 +2045,7 @@ token = "old-token"
             load_flare().unwrap(),
             FlareSection {
                 psk: Some("another-long-secret".into()),
-                ..serde_default_flare()
+                ..default_flare_section()
             }
         );
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());

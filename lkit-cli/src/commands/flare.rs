@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 
 #[cfg(target_os = "linux")]
+use crate::deployment::config::FlareDevices;
+#[cfg(target_os = "linux")]
 use crate::flare::server::ServerConfig;
 #[cfg(target_os = "linux")]
 use landscape_terrain_proto::cli::{parse_devs, parse_ethertype, parse_mac, parse_port_list};
@@ -59,7 +61,11 @@ pub(crate) struct ServeArgs {
 
     /// Devices to listen on: 'any', one device, or a comma-separated list
     #[arg(long, value_name = "DEV[,DEV...]", default_value = "any")]
-    pub(crate) dev: String,
+    pub(crate) dev: FlareDevices,
+
+    /// Listen on all eligible interfaces except this comma-separated list
+    #[arg(long, conflicts_with = "dev", value_parser = FlareDevices::exclude, value_name = "DEV[,DEV...]")]
+    pub(crate) exclude_dev: Option<FlareDevices>,
 
     /// The ethertype value configured in Landscape (must be 0x88B5-0x88B7)
     #[arg(long, value_name = "ETHERTYPE", value_parser = parse_ethertype, default_value = "0x88b6")]
@@ -81,7 +87,8 @@ impl Default for ServeArgs {
             psk: None,
             device_name: "landscape-router".to_string(),
             mac: None,
-            dev: "any".to_string(),
+            dev: FlareDevices::All,
+            exclude_dev: None,
             ethertype: 0x88B6,
             forward_ports: "22,6443".to_string(),
             token: None,
@@ -112,6 +119,14 @@ struct SniffArgs {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Args)]
 pub(crate) struct SetupArgs {
+    /// Enable or disable the daemon-hosted Flare service
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub(crate) enabled: Option<bool>,
+
+    /// Listen on all eligible interfaces except this comma-separated list
+    #[arg(long, conflicts_with = "dev", value_name = "DEV[,DEV...]")]
+    pub(crate) exclude_dev: Option<String>,
+
     /// Allow discovery without a PSK.
     #[arg(long, conflicts_with = "psk")]
     pub(crate) public_discovery: bool,
@@ -191,13 +206,12 @@ pub(crate) async fn run_serve(
     if args.device_name.len() > 200 || args.device_name.chars().any(char::is_control) {
         return Err("invalid device name".into());
     }
-    let devs = parse_devs(&args.dev)?;
     let forward_ports = parse_port_list(&args.forward_ports)?;
     if forward_ports.len() > 650 {
         return Err("at most 650 allowed ports fit in one authentication reply".into());
     }
     let cfg = ServerConfig {
-        devs: &devs,
+        devices: args.exclude_dev.as_ref().unwrap_or(&args.dev),
         ethertype: args.ethertype,
         mac: args.mac,
         psk: psk.as_deref(),
@@ -241,6 +255,51 @@ mod tests {
     }
 
     #[test]
+    fn setup_and_serve_parse_device_policies() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            flare: Flare,
+        }
+        let (_guard, temp) = territory("device-policy");
+        let cli = Cli::try_parse_from([
+            "flare",
+            "setup",
+            "--exclude-dev",
+            "eth1,eth0",
+            "--enabled",
+            "false",
+            "--forward-ports",
+            "22,8443",
+        ])
+        .unwrap();
+        let Some(FlareCmd::Setup(args)) = cli.flare.cmd else {
+            panic!()
+        };
+        run_setup(&args).unwrap();
+        let section = load_flare().unwrap();
+        assert!(!section.enabled);
+        assert_eq!(section.forward_ports, [22, 8443]);
+        assert_eq!(section.devices, FlareDevices::exclude("eth0,eth1").unwrap());
+        let cli = Cli::try_parse_from(["flare", "serve", "--exclude-dev", "eth0"]).unwrap();
+        let Some(FlareCmd::Serve(args)) = cli.flare.cmd else {
+            panic!()
+        };
+        assert_eq!(
+            args.exclude_dev,
+            Some(FlareDevices::exclude("eth0").unwrap())
+        );
+        for command in ["setup", "serve"] {
+            assert!(
+                Cli::try_parse_from(["flare", command, "--dev", "eth0", "--exclude-dev", "eth1"])
+                    .is_err()
+            );
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
     fn setup_without_options_only_reports_the_current_configuration() {
         let (guard, temp) = territory("view");
         save_flare(&FlareSection {
@@ -249,6 +308,8 @@ mod tests {
         })
         .unwrap();
         let args = SetupArgs {
+            enabled: None,
+            exclude_dev: None,
             public_discovery: false,
             psk: None,
             device_name: None,
@@ -274,12 +335,14 @@ mod tests {
         let (guard, temp) = territory("update");
         save_flare(&FlareSection {
             psk: Some("an-existing-secret".into()),
-            devices: Some("eth0".into()),
+            devices: "eth0".parse().unwrap(),
             token: Some("old-token".into()),
             ..default_flare_section()
         })
         .unwrap();
         let args = SetupArgs {
+            enabled: None,
+            exclude_dev: None,
             public_discovery: false,
             psk: Some("a-rotated-recovery-secret".into()),
             device_name: None,
@@ -294,8 +357,8 @@ mod tests {
         assert_eq!(section.psk.as_deref(), Some("a-rotated-recovery-secret"));
         assert_eq!(section.token.as_deref(), Some("new-token"));
         assert_eq!(
-            section.devices.as_deref(),
-            Some("eth0"),
+            section.devices.names(),
+            ["eth0"],
             "unset fields must keep their current values"
         );
         drop(guard);
@@ -311,6 +374,8 @@ mod tests {
         })
         .unwrap();
         let args = SetupArgs {
+            enabled: None,
+            exclude_dev: None,
             public_discovery: false,
             psk: Some("short".into()),
             device_name: None,
@@ -334,6 +399,8 @@ mod tests {
     fn setup_creates_a_minimal_section_when_missing() {
         let (guard, temp) = territory("create");
         let args = SetupArgs {
+            enabled: None,
+            exclude_dev: None,
             public_discovery: false,
             psk: Some("a-brand-new-recovery-secret".into()),
             device_name: None,
@@ -355,6 +422,8 @@ mod tests {
     fn setup_validates_devices_and_forward_ports() {
         let (guard, temp) = territory("validate");
         let invalid_dev = SetupArgs {
+            enabled: None,
+            exclude_dev: None,
             public_discovery: false,
             psk: Some("a-recovery-secret".into()),
             device_name: None,
@@ -366,6 +435,8 @@ mod tests {
         };
         assert!(run_setup(&invalid_dev).is_err());
         let invalid_ports = SetupArgs {
+            enabled: None,
+            exclude_dev: None,
             public_discovery: false,
             psk: Some("a-recovery-secret".into()),
             device_name: None,
@@ -391,7 +462,9 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let section = read_flare()?.unwrap_or_else(default_flare_section);
-    let modifying = args.public_discovery
+    let modifying = args.enabled.is_some()
+        || args.exclude_dev.is_some()
+        || args.public_discovery
         || args.psk.is_some()
         || args.device_name.is_some()
         || args.mac.is_some()
@@ -410,11 +483,15 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
         let psk = section.psk.as_deref().unwrap_or("<not configured>");
         println!(
             "flare: device {} (ethertype 0x{:04x}), forward ports: {}",
-            section.device_name, section.ethertype, section.forward_ports
+            section.device_name,
+            section.ethertype,
+            section.ports_csv()
         );
+        println!("flare: enabled: {}", section.enabled);
         println!(
-            "flare: listening on {}",
-            section.devices.clone().unwrap_or_else(|| "any".into())
+            "flare: devices: {} [{}]",
+            section.devices.mode(),
+            section.devices.names().join(", ")
         );
         println!("flare: psk {psk}");
         match section.token.as_deref() {
@@ -432,13 +509,24 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
             format!("the flare psk must be at least {FLARE_PSK_MIN_LENGTH} characters").into(),
         );
     }
-    if let Some(dev) = &args.dev {
-        let _ = parse_devs(dev)?;
-    }
-    if let Some(ports) = &args.forward_ports {
-        let _ = parse_port_list(ports)?;
+    let devices = match (&args.dev, &args.exclude_dev) {
+        (Some(dev), None) => Some(dev.parse::<FlareDevices>()?),
+        (None, Some(dev)) => Some(FlareDevices::exclude(dev)?),
+        (None, None) => None,
+        _ => return Err("--dev and --exclude-dev are mutually exclusive".into()),
+    };
+    let ports = args
+        .forward_ports
+        .as_deref()
+        .map(parse_port_list)
+        .transpose()?;
+    if ports.as_ref().is_some_and(|p| p.len() > 650) {
+        return Err("at most 650 allowed ports fit in one authentication reply".into());
     }
     update_flare(|section| {
+        if let Some(enabled) = args.enabled {
+            section.enabled = enabled;
+        }
         if args.public_discovery {
             section.public_discovery = Some(true);
             section.psk = None;
@@ -453,14 +541,14 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(mac) = args.mac {
             section.mac = Some(landscape_terrain_proto::transport::fmt_mac(&mac));
         }
-        if let Some(dev) = &args.dev {
-            section.devices = Some(dev.clone());
+        if let Some(devices) = devices {
+            section.devices = devices;
         }
         if let Some(ethertype) = args.ethertype {
             section.ethertype = ethertype;
         }
-        if let Some(ports) = &args.forward_ports {
-            section.forward_ports = ports.clone();
+        if let Some(ports) = ports {
+            section.forward_ports = ports;
         }
         if let Some(token) = &args.token {
             section.token = Some(token.clone());

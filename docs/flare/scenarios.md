@@ -170,8 +170,8 @@
 - 状态：`已覆盖`
 - 证据：[e2e-daemon.sh](../../scripts/flare/e2e-daemon.sh)
 - 说明：服务端容器运行 `lkit daemon`（`LKIT_TERRITORY` + config.toml `[flare]` 段），
-  先配置不存在的网卡，观察任务启动失败，再通过 `flare setup --dev eth0` 修正；
-  daemon PID 保持不变，后续周期启动恢复通道并接受客户端。
+  先配置不存在的网卡，观察任务启动失败，再通过 `flare setup --dev eth0,missing0` 指定一张可用网卡和一张缺失网卡。
+  daemon PID 保持不变，后续周期启动恢复通道并接受客户端。完整模式在容器内创建并同名重建 `missing0`，两次都从 veth 对端发现同一指纹。
   容器将只读 tmpfs 挂在 `/sys/fs/bpf`，断言 daemon 报告 bpffs 准备失败后仍托管 flare；
   `lflare` 客户端完成发现、选定目标、Noise 握手及 root 密码认证并建立会话即通过。
   保活由 [FLR-15](#flr-15) 和 [FLR-25](#flr-25) 验证。日志检查完整消费 `docker logs` 输出，在 `pipefail`

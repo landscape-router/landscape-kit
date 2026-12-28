@@ -200,12 +200,34 @@ tmp + rename 完成，保留注释、未知 section/字段与原有顺序，并�
 
 ```toml
 [flare]
+enabled = true
 public_discovery = true
 device_name = "landscape-router"
-devices = "any"
 ethertype = 0x88b6
-forward_ports = "22,6443"
+forward_ports = [22, 6443]
+
+[flare.devices]
+mode = "all"
 ```
+
+`enabled = false` 停止监听并保留设置。监听范围与公开发现、端口列表独立，发现和连接都受监听范围限制。
+省略 `devices` 或在 `[flare]` 下写 `devices = []` 表示全部可用以太网接口，包括后来接入的网卡。
+`devices = ["eth0", "eth1"]` 只监听这两张网卡。简写和下面的子表二选一。
+
+| `[flare.devices]` 的 `mode` | `names` | 监听范围 |
+| --- | --- | --- |
+| `"all"` | 省略 | 全部 |
+| `"include"` | `["br_lan", "eth1"]` | 只监听列出的网卡。显式指定 `names = []` 时停止监听 |
+| `"exclude"` | `["wan0"]` | 监听列表以外的网卡。空列表表示全部 |
+
+网卡名精确匹配，允许填写暂时不存在的网卡。daemon 按可用网卡监听，没有匹配时等待重试。
+`exclude` 会监听新出现或改名后未列出的网卡。只允许从内网恢复时，建议用 `include` 指定内网接口。
+配置可读取 `devices = "any"`、`devices = "eth0,eth1"` 和 `forward_ports = "22,6443"`。
+修改 Flare 设置时统一写入子表和端口数组。端口列表允许 1 至 650 个非零 TCP 端口。
+
+控制台概览按 `f` 打开恢复通道，`t` 切换启停，`d` 选择网卡。左右切换模式，上下移动，空格勾选，Enter 应用或 Esc 取消，回到弹窗后按 `s` 保存。
+命令行可用 `lkit flare setup --dev eth0,eth1` 指定网卡，`--exclude-dev wan0` 排除网卡，`--dev any` 恢复全部监听，`--enabled false` 或 `--enabled true` 控制启停。
+前台运行的 `lkit flare serve` 也接受互斥的 `--dev` 和 `--exclude-dev`。
 
 `mac` 和 `token` 可选。公开模式中的发现令牌对同网段可见。运行 `lkit flare setup --psk "$KEY"`，或设置 `public_discovery = false` 并提供 `psk`，即可启用私有发现。切回公开模式使用 `lkit flare setup --public-discovery`。daemon 在下个检查周期应用新的有效设置。
 

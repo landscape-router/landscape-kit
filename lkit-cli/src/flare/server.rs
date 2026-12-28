@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::login::{LoginReply, Pending};
+use crate::deployment::config::FlareDevices;
 use landscape_terrain_proto::ipstack::{
     CONNECTION_CHANNEL_CAPACITY, INTERNAL_PORT, IpStack, MAX_PENDING_TO_STACK_BYTES, SERVER_ADDR,
     SocketHandle, StackMsg,
@@ -59,7 +60,7 @@ const AUTH_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 
 pub struct ServerConfig<'a> {
-    pub devs: &'a [String],
+    pub devices: &'a FlareDevices,
     pub ethertype: u16,
     pub mac: Option<[u8; 6]>,
     pub psk: Option<&'a str>,
@@ -448,11 +449,53 @@ fn send_frame(
     }
 }
 
+// Never pass an empty list to Link::open: that API chooses a default interface.
+// Keep the index too so replacing a device under the same name triggers a rebind.
+fn bindings(devices: &FlareDevices) -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
+    if *devices == FlareDevices::All {
+        return Ok(vec![("any".into(), 0)]);
+    }
+    let interfaces = landscape_terrain_proto::transport::list_interfaces()?
+        .into_iter()
+        .filter_map(|name| {
+            let c_name = std::ffi::CString::new(name.as_str()).ok()?;
+            let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+            Some((name, index))
+        });
+    select_bindings(devices, interfaces)
+}
+
+fn select_bindings(
+    devices: &FlareDevices,
+    interfaces: impl IntoIterator<Item = (String, u32)>,
+) -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
+    let selected: Vec<_> = interfaces
+        .into_iter()
+        .filter(|(name, index)| *index != 0 && name != "any" && devices.matches(name))
+        .collect();
+    if selected.is_empty() {
+        return Err("no Ethernet interface matches the Flare device selection".into());
+    }
+    Ok(selected)
+}
+
+fn open_link(
+    cfg: &ServerConfig<'_>,
+    bound: &[(String, u32)],
+) -> Result<Link, Box<dyn std::error::Error>> {
+    let names: Vec<_> = bound.iter().map(|(name, _)| name.clone()).collect();
+    Link::open(&names, cfg.ethertype, cfg.mac)
+}
+
 pub async fn run(
     cfg: &ServerConfig<'_>,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut tx = Link::open(cfg.devs, cfg.ethertype, cfg.mac)?;
+    let mut bound = bindings(cfg.devices)?;
+    let mut tx = open_link(cfg, &bound)?;
+    let mut rescan = tokio::time::interval(Duration::from_secs(2));
+    rescan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    rescan.reset();
     let private = super::auth::identity()?;
     let public = v6::public_key(&private);
     let gate = v6::Discovery::new(cfg.psk);
@@ -505,6 +548,14 @@ pub async fn run(
         let deadline = peers.values().filter_map(|peer| peer.poll_at).min();
         tokio::select! {
             _ = &mut shutdown_rx => break,
+            _ = rescan.tick(), if *cfg.devices != FlareDevices::All => {
+                let next = bindings(cfg.devices)?;
+                if next != bound {
+                    tx = open_link(cfg, &next)?;
+                    bound = next;
+                    println!("  [server] listening on {}", devs_display(tx.names()));
+                }
+            }
             Some(result) = checks.join_next_with_id(), if !checks.is_empty() => {
                 let (mac, attempt, mut pending, ok) = match result {
                     Ok((id, output)) => {
@@ -1351,6 +1402,29 @@ fn devs_display(names: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_bindings_follow_available_names_and_recreated_interfaces() {
+        let include: FlareDevices = "eth0,eth1".parse().unwrap();
+        let exclude = FlareDevices::exclude("wan0").unwrap();
+        let select = |policy: &FlareDevices, rows: &[(&str, u32)]| {
+            select_bindings(
+                policy,
+                rows.iter().map(|(name, idx)| (name.to_string(), *idx)),
+            )
+        };
+        let initial = [("wan0", 1), ("eth0", 2), ("eth1", 0), ("any", 3)];
+        assert_eq!(select(&include, &initial).unwrap(), [("eth0".into(), 2)]);
+        assert_eq!(select(&exclude, &initial).unwrap(), [("eth0".into(), 2)]);
+        for policy in [&include, &exclude] {
+            assert!(select(policy, &[("wan0", 1)]).is_err());
+            assert_eq!(
+                select(policy, &[("eth0", 4), ("eth1", 5)]).unwrap(),
+                [("eth0".into(), 4), ("eth1".into(), 5)]
+            );
+        }
+        assert_eq!(bindings(&FlareDevices::All).unwrap(), [("any".into(), 0)]);
+    }
 
     struct RelayFixture {
         from_tx: mpsc::Sender<RelayMsg>,

@@ -351,6 +351,8 @@ impl ConsoleApp {
             crate::tr!(crate::keys::CONSOLE_DEPLOY_DAEMON_HINT_CONFIRM)
         } else if self.show_psk {
             crate::tr!(crate::keys::CONSOLE_SHOW_PSK_HINT)
+        } else if self.flare.open && self.flare.picker.is_some() {
+            crate::tr!(crate::keys::CONSOLE_FLARE_DEVICES_HINT)
         } else if self.flare.open {
             crate::tr!(crate::keys::CONSOLE_FLARE_DIALOG_HINT)
         } else if self.backup.corrupt_dialog {

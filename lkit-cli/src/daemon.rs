@@ -213,6 +213,7 @@ struct FlareTask {
 #[cfg(target_os = "linux")]
 fn initial_flare() -> Option<FlareTask> {
     match effective_flare_config() {
+        Ok(section) if !section.should_listen() => None,
         Ok(section) => spawn_flare_from(&section).map(|(shutdown, handle)| FlareTask {
             shutdown,
             handle,
@@ -257,6 +258,9 @@ fn reload_flare_with(
                 return None;
             }
         };
+        if !section.should_listen() {
+            return None;
+        }
         return spawn(&section).map(|(shutdown, handle)| FlareTask {
             shutdown,
             handle,
@@ -265,9 +269,20 @@ fn reload_flare_with(
     };
     // Read corrections before retrying a failed task. Invalid/cleared configuration
     // retains the last usable section, including while that task is being retried.
-    let current = crate::deployment::config::load_flare().filter(|s| {
-        s.public_discovery == Some(true) || s.psk.as_deref().is_some_and(|p| !p.is_empty())
-    });
+    let current = crate::deployment::config::load_flare();
+    if current.as_ref().is_some_and(|s| !s.should_listen()) {
+        return None; // Dropping the shutdown sender stops the old listener.
+    }
+    let current = current
+        .map(|mut s| {
+            if running.section.public_discovery == Some(true) && s.psk.is_none() {
+                s.public_discovery.get_or_insert(true);
+            }
+            s
+        })
+        .filter(|s| {
+            s.public_discovery == Some(true) || s.psk.as_deref().is_some_and(|p| !p.is_empty())
+        });
     if !running.handle.is_finished()
         && !current
             .as_ref()
@@ -307,12 +322,15 @@ fn effective_flare_config() -> Result<crate::deployment::config::FlareSection, I
     let section = match read_flare()? {
         // A PSK without a discovery field already selects private mode. Returning
         // the saved section also keeps reload comparisons stable across cycles.
-        Some(s) if s.public_discovery.is_some() || s.psk.is_some() => s,
+        Some(s) if !s.should_listen() || s.public_discovery.is_some() || s.psk.is_some() => s,
         _ => update_flare(|s| {
             s.public_discovery.get_or_insert(s.psk.is_none());
         })?,
     };
-    if section.public_discovery != Some(true) && section.psk.as_deref().is_none_or(str::is_empty) {
+    if section.should_listen()
+        && section.public_discovery != Some(true)
+        && section.psk.as_deref().is_none_or(str::is_empty)
+    {
         return Err(InstallError::CorruptedState(
             "private discovery needs a discovery PSK".into(),
         ));
@@ -339,9 +357,10 @@ fn spawn_flare_from(
         psk,
         device_name: section.device_name.clone(),
         mac: None,
-        dev: section.devices.clone().unwrap_or_else(|| "any".to_string()),
+        dev: section.devices.clone(),
+        exclude_dev: None,
         ethertype: section.ethertype,
-        forward_ports: section.forward_ports.clone(),
+        forward_ports: section.ports_csv(),
         token: section.token.clone(),
     };
     if let Some(mac) = section.mac.as_deref() {
@@ -891,11 +910,37 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn flare_disable_and_empty_include_stop_the_listener_until_reenabled() {
+        use crate::deployment::config::{FlareDevices, update_flare};
+        let (_guard, temp) = territory("flare-policy-toggle");
+        let running = reload_flare_with(None, |_| Some(fake_flare_task())).unwrap();
+        update_flare(|s| s.enabled = false).unwrap();
+        let stopped = reload_flare_with(Some(running), |_| panic!("disabled listener"));
+        assert!(stopped.is_none());
+        update_flare(|s| {
+            s.enabled = true;
+            s.devices = FlareDevices::Include { names: vec![] };
+        })
+        .unwrap();
+        assert!(reload_flare_with(stopped, |_| panic!("empty include")).is_none());
+        update_flare(|s| s.devices = FlareDevices::exclude("wan0").unwrap()).unwrap();
+        let running = reload_flare_with(None, |s| {
+            assert!(!s.devices.matches("wan0"));
+            Some(fake_flare_task())
+        })
+        .unwrap();
+        drop(running.shutdown);
+        running.handle.await.unwrap();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn failed_flare_restarts_with_corrected_configuration() {
         let (_guard, temp) = territory("flare-corrected");
         let old = crate::deployment::config::update_flare(|section| {
             section.psk = Some("recovery-secret".into());
-            section.devices = Some("missing-device".into());
+            section.devices = "missing-device".parse().unwrap();
         })
         .unwrap();
         let (shutdown, _) = tokio::sync::oneshot::channel();
@@ -905,14 +950,16 @@ mod tests {
             section: old,
         };
         (&mut failed.handle).await.unwrap();
-        crate::deployment::config::update_flare(|section| section.devices = Some("eth0".into()))
-            .unwrap();
+        crate::deployment::config::update_flare(|section| {
+            section.devices = "eth0".parse().unwrap()
+        })
+        .unwrap();
         let restarted = reload_flare_with(Some(failed), |config| {
-            assert_eq!(config.devices.as_deref(), Some("eth0"));
+            assert_eq!(config.devices.names(), ["eth0"]);
             Some(fake_flare_task())
         })
         .unwrap();
-        assert_eq!(restarted.section.devices.as_deref(), Some("eth0"));
+        assert_eq!(restarted.section.devices.names(), ["eth0"]);
         drop(restarted.shutdown);
         restarted.handle.await.unwrap();
         std::fs::remove_dir_all(temp).unwrap();
@@ -994,7 +1041,7 @@ mod tests {
         // 其它字段(如监听设备)变化且 psk 非空:重启。
         let devices = FlareSection {
             psk: Some("first-recovery-secret".into()),
-            devices: Some("eth1".into()),
+            devices: "eth1".parse().unwrap(),
             ..first.clone()
         };
         assert!(flare_needs_restart(&first, &devices));
