@@ -299,6 +299,15 @@ def validate_commit(evidence, tx, state, boot, stage):
           and state['active_version'] == VERSION, 'wrong committed bootstrap state')
 
 
+def validate_wan(wan, mac, addresses, routes):
+    check(mac == '52:54:00:12:34:01', 'wrong physical WAN after bootstrap')
+    check(any(addr['local'] == '10.0.2.15' and addr['prefixlen'] == 24
+              for iface in addresses if iface['ifname'] == wan for addr in iface['addr_info']),
+          'QEMU WAN address missing after reboot')
+    check(any(route.get('dev') == wan and route.get('gateway') == '10.0.2.2' for route in routes),
+          'QEMU WAN default route missing after reboot')
+
+
 def bootstrap_committed(stage):
     evidence = read(EVIDENCE)
     tx, = (read(path) for path in TX.glob('*.json'))
@@ -308,6 +317,23 @@ def bootstrap_committed(stage):
         subprocess.run(['systemctl', 'is-active', '--quiet', service], check=True)
     running(PIN['webserver_sha256'])
     cli('network', 'startup-check')
+    if stage == 'rebooted':
+        # Landscape restores wan_links even when the takeover plan omits wan_ipv4.
+        wan = tx['network_takeover']['plan']['mode']['wan']
+        # Service readiness can precede the first DHCP lease on a slow runner.
+        limit = time.monotonic() + 45
+        while True:
+            addresses = subprocess.check_output(['ip', '-j', '-4', 'addr', 'show', 'dev', wan])
+            routes = subprocess.check_output(['ip', '-j', '-4', 'route', 'show', 'default'])
+            try:
+                validate_wan(wan, (Path('/sys/class/net') / wan / 'address').read_text().strip(),
+                             json.loads(addresses), json.loads(routes))
+                break
+            except AssertionError:
+                if time.monotonic() >= limit:
+                    raise
+                time.sleep(1)
+        print('PASS: confirmed bootstrap retained WAN identity, address and default route')
     print(f'PASS: bootstrap {stage} retained committed transaction, enabled services and running build')
 
 

@@ -1,7 +1,7 @@
 """Pure transaction evidence checks, without a VM or service manager."""
 import unittest
 
-from custom_guest import VERSION, validate_commit, validate_rejection, validate_rollback, validate_timeout_start
+from custom_guest import VERSION, validate_commit, validate_rejection, validate_rollback, validate_timeout_start, validate_wan
 
 
 class RollbackTests(unittest.TestCase):
@@ -54,3 +54,13 @@ class RollbackTests(unittest.TestCase):
                                         (tx | dict(phase='rolled_back'), state, 'second'), (tx, state | dict(active_version='old'), 'second')]:
             with self.assertRaises(AssertionError):
                 validate_commit(self.evidence, record, installed, boot, 'rebooted')
+
+    def test_bootstrap_checks_live_wan_even_when_plan_omits_ipv4(self):
+        mac = '52:54:00:12:34:01'
+        addresses = [dict(ifname='wan', addr_info=[dict(local='10.0.2.15', prefixlen=24)])]
+        routes = [dict(dev='wan', gateway='10.0.2.2')]
+        validate_wan('wan', mac, addresses, routes)
+        for identity, interfaces, defaults in [('other', addresses, routes), (mac, [], routes),
+                                               (mac, addresses, [dict(dev='lan', gateway='10.0.2.2')])]:
+            with self.assertRaises(AssertionError):
+                validate_wan('wan', identity, interfaces, defaults)

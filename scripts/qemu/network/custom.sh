@@ -77,7 +77,6 @@ run_custom_bootstrap() {
   reboot_restored_vm present
   custom_guest bootstrap-committed rebooted
   journey_api assert
-  assert_confirmed_wan_plan bootstrap-rebooted
   cleanup_vm
 
   restore_blank_vm bootstrap-timeout
