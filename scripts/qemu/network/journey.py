@@ -214,7 +214,8 @@ def mutate(api, directory, server):
     current = api.snapshot()
     identities = {item["id"] for item in current["redirects"]}
     check(RULE_B not in identities and RULE_LATER in identities, "delete/add mutation did not reach the real database")
-    check(current["dhcp"] != saved["dhcp"], "DHCP mutation did not persist")
+    check(current["dhcp"] != saved["dhcp"] and current["dhcp"]["config"]["address_lease_time"] == 600,
+          "DHCP mutation did not persist")
     check(current["export"] != saved["export"], "real export did not observe configuration mutations")
     assert_dns(server, DOMAIN_A, "198.51.100.99")
     assert_dns(server, DOMAIN_LATER, "198.51.100.88")

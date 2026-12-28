@@ -190,3 +190,39 @@
 - 状态：`已覆盖`
 - 证据：[run_custom_offline](../../../../scripts/qemu/network/custom.sh)、[客户机断言](../../../../scripts/qemu/network/custom_guest.py)
 - 说明：预取和校验两个版本的 .lkp，断开 WAN 后首装和升级，逐次验证登录、导出版本与文件摘要。
+
+## CUS-22
+
+**试跑期间修改业务数据后撤销**
+
+- 测试层：QEMU / systemd / LAN
+- 状态：`已覆盖`
+- 证据：[故障序列](../../../../scripts/qemu/network/custom.sh)、[真实 API 和 DNS 断言](../../../../scripts/qemu/network/journey.py)
+- 说明：试跑期间修改和删除原有 DNS 规则、新增规则并缩短 DHCP 租期，回读配置、导出和实际 DNS 应答。失联超时、断电或回滚中断后逐项比对试跑前快照，确认新规则消失、原规则和租期恢复。
+
+## CUS-23
+
+**启动即退出和实际版本不符的候选程序自动回滚**
+
+- 测试层：QEMU / systemd
+- 状态：`已覆盖`
+- 证据：[异常候选及事务断言](../../../../scripts/qemu/network/custom_guest.py)、[故障序列](../../../../scripts/qemu/network/custom.sh)
+- 说明：同版本包使用来宾的 `/usr/bin/false`，跨版本包使用实际导出版本低于声明版本的 Landscape。验证候选已发布且进入验证阶段，未进入试跑确认或提交，CLI 退出码为 5，原服务和业务配置恢复。
+
+## CUS-24
+
+**回滚期间 daemon 崩溃后继续恢复**
+
+- 测试层：QEMU / systemd
+- 状态：`已覆盖`
+- 证据：[回滚中断注入](../../../../scripts/qemu/network/custom_guest.py)、[故障序列](../../../../scripts/qemu/network/custom.sh)
+- 说明：主动撤销试跑，等同一事务处于 `rolling_back`、原程序已恢复且已写入本次启动许可时终止 daemon。监管进程不变，新 daemon 必须完成原事务并恢复试跑前数据。
+
+## CUS-25
+
+**空机恢复确认后重启保持已提交安装**
+
+- 测试层：QEMU / systemd / LAN
+- 状态：`已覆盖`
+- 证据：[空机恢复流程](../../../../scripts/qemu/network/custom.sh)、[提交和重启断言](../../../../scripts/qemu/network/custom_guest.py)
+- 说明：在新磁盘导入备份，LAN 验证后显式确认网络。重启前后核对同一安装事务、版本、运行程序和服务自启状态。重启后验证 WAN 地址、LAN 登录、DNS 和 DHCP 配置。

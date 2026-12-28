@@ -87,6 +87,56 @@ def custom(package, *args):
     return ['custom', package, '--no-probe', '--yes', '--expect-sha256', digest(package), *args]
 
 
+def validate_rejection(tx, phases, code, target):
+    check(code == 5 and tx['phase'] == 'rolled_back', 'expected automatic rollback and exit 5')
+    check(tx['target_version'] == target, 'wrong rejected candidate')
+    check('awaiting_trial_confirmation' not in phases and 'committed' not in phases,
+          'invalid candidate received a trial or commit')
+    check('verifying' in phases and 'rolling_back' in phases
+          and phases.index('verifying') < phases.index('rolling_back'), 'candidate did not reach verification')
+
+
+def reject_candidate(fault, known):
+    # Exercise real activation errors after the package passes preflight.
+    target = VERSION
+    binary = Path('/usr/bin/false')
+    flags = ['--allow-same-version']
+    if fault == 'mismatch':
+        prefix, patch = VERSION.rsplit('.', 1)
+        target = f'{prefix}.{int(patch) + 1}'
+        binary = BASE / 'candidate'
+        flags = []
+    package = BASE / (fault + '.lkp')
+    cli('package', 'create', '--binary', binary, '--version', target, '--static', BASE / 'pages',
+        '-o', package)
+    args = custom(package, *flags, '--trial', '5m')
+    with subprocess.Popen([*CLI, *args]) as command:
+        limit = time.monotonic() + 150
+        while not (LIVE / 'static/candidate.txt').is_file():
+            check(command.poll() is None and time.monotonic() < limit, 'candidate never published')
+            time.sleep(0.01)
+        check(digest(LIVE / BINARY) == digest(binary), 'wrong rejected build published')
+        if fault == 'mismatch':
+            # During stable observation, independently verify what is running.
+            while True:
+                try:
+                    exported = api().call('GET', '/api/v1/system/config/export')
+                    break
+                except OSError:
+                    check(command.poll() is None and time.monotonic() < limit, 'candidate never answered')
+                    time.sleep(0.2)
+            running(digest(binary))
+            check(exported['version'] == VERSION != target, 'expected a live version mismatch')
+        code = command.wait(timeout=150)
+    tx, = (read(p) for p in set(TX.glob('*.json')) - known)
+    phases = [line[7:] for line in (TX.parent / tx['log_path']).read_text().splitlines()
+              if line.startswith('phase: ')]
+    validate_rejection(tx, phases, code, target)
+    if target != VERSION:
+        check(not os.path.lexists(ROOT / 'releases' / target), 'rejected release survived')
+    return tx
+
+
 def start_fault(fault):
     known = set(TX.glob('*.json'))
     state = read(STATE)
@@ -94,7 +144,9 @@ def start_fault(fault):
                     baseline=state['last_transaction_id'], index=digest(LIVE / 'static/index.html'))
     check(not (LIVE / 'static/candidate.txt').exists(), 'stale candidate marker')
     args = custom(BASE / 'candidate.lkp', '--allow-same-version')
-    if fault == 'crash':
+    if fault in ('exit', 'mismatch'):
+        tx = reject_candidate(fault, known)
+    elif fault == 'crash':
         # Detect publication on the live path, never in a staging directory.
         # Pin the daemon by pidfd and interrupt before service validation.
         fd = os.pidfd_open(evidence['daemon'])
@@ -131,10 +183,70 @@ def start_fault(fault):
         evidence['deadline'] = trial['deadline']
         remaining = (timestamp(trial['deadline']) - datetime.now(timezone.utc)).total_seconds()
         check(seconds - 20 <= remaining <= seconds + 1, 'incorrect trial window')
-    check(tx['operation'] == 'switch' and tx['from_version'] == tx['target_version'] == VERSION
-          and tx['backup'], 'expected protected same-version switch')
+    check(tx['operation'] == 'switch' and tx['from_version'] == VERSION
+          and (fault == 'mismatch' or tx['target_version'] == VERSION)
+          and tx['backup'], 'expected protected switch')
     durable_save(EVIDENCE, dict(evidence, transaction=tx['transaction_id']))
     print(f"PASS: {fault} injected or armed for {tx['transaction_id']}")
+
+
+def pending(fault):
+    evidence = read(EVIDENCE)
+    tx = read(TX / (evidence['transaction'] + '.json'))
+    check(evidence['fault'] == fault and tx['phase'] == 'awaiting_trial_confirmation'
+          and tx['transaction_id'] == evidence['transaction'], 'trial ended during data mutations')
+    running(digest(BASE / 'candidate'))
+    check(datetime.now(timezone.utc) < timestamp(evidence['deadline']), 'missed trial window')
+    print(f'PASS: {fault} candidate still running with mutated DNS and DHCP')
+    return evidence
+
+
+def validate_timeout_start(evidence, tx):
+    delay = (timestamp(tx['updated_at']) - timestamp(evidence['deadline'])).total_seconds()
+    check(tx['transaction_id'] == evidence['transaction'] and tx['phase'] == 'rolling_back'
+          and 0 <= delay <= 30, 'wrong or mistimed rollback start')
+
+
+def watch():
+    # Stay in the guest while LAN is disconnected. The terminal timestamp
+    # alone cannot distinguish an early rollback from a slow one.
+    evidence = pending('timeout')
+    limit = time.monotonic() + 80
+    while True:
+        tx = read(TX / (evidence['transaction'] + '.json'))
+        if tx['phase'] != 'awaiting_trial_confirmation':
+            validate_timeout_start(evidence, tx)
+            return
+        check(time.monotonic() < limit, 'trial never started rollback')
+        time.sleep(0.1)
+
+
+def interrupt():
+    evidence = pending('rollback-crash')
+    identifier = evidence['transaction']
+    permit = TX / identifier / 'restored-boot-id'
+    check(not permit.exists(), 'stale restore permit')
+    fd = os.pidfd_open(evidence['daemon'])
+    check(daemon_pid() == evidence['daemon'], 'daemon changed before rollback')
+    with subprocess.Popen([*CLI, 'custom', 'rollback']) as command:
+        limit = time.monotonic() + 120
+        # Wait past the durable rollback decision and actual data/release
+        # restoration, before the daemon finishes its service health check.
+        while not permit.exists():
+            check(command.poll() is None and time.monotonic() < limit, 'missed restore permit')
+            time.sleep(0.01)
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        try:
+            tx = read(TX / (identifier + '.json'))
+            check(tx['transaction_id'] == identifier and tx['phase'] == 'rolling_back'
+                  and permit.read_text().strip() == evidence['boot'].strip(), 'missed active rollback')
+            check(daemon_pid() == evidence['daemon'] and digest(LIVE / BINARY) == PIN['webserver_sha256'],
+                  'original release not restored before interruption')
+        finally:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            os.close(fd)
+            if command.poll() is None:
+                command.terminate()
 
 
 def validate_rollback(evidence, tx, boot):
@@ -155,7 +267,7 @@ def recovered(fault):
     if tx['phase'] in ('activating', 'verifying', 'awaiting_trial_confirmation', 'rolling_back'):
         sys.exit(os.EX_TEMPFAIL)
     validate_rollback(evidence, tx, BOOT.read_text())
-    if fault == 'crash':
+    if fault in ('crash', 'rollback-crash'):
         check(pid(DAEMON) == evidence['supervisor'] and daemon_pid() != evidence['daemon'],
               'expected the same supervisor to restart its daemon')
     check(read(STATE)['last_transaction_id'] == evidence['baseline'], 'changed committed state')
@@ -177,6 +289,26 @@ def bootstrap_pending():
     running(PIN['webserver_sha256'])
     durable_save(EVIDENCE, dict(transaction=tx['transaction_id'], boot=BOOT.read_text(),
                                 fault='timeout', deadline=deadline))
+
+
+def validate_commit(evidence, tx, state, boot, stage):
+    check(stage in ('confirmed', 'rebooted') and (boot != evidence['boot']) == (stage == 'rebooted'),
+          'unexpected bootstrap boot identity')
+    check(tx['operation'] == 'install' and tx['phase'] == 'committed'
+          and tx['transaction_id'] == evidence['transaction'] == state['last_transaction_id']
+          and state['active_version'] == VERSION, 'wrong committed bootstrap state')
+
+
+def bootstrap_committed(stage):
+    evidence = read(EVIDENCE)
+    tx, = (read(path) for path in TX.glob('*.json'))
+    validate_commit(evidence, tx, read(STATE), BOOT.read_text(), stage)
+    for service in [DAEMON, ROUTER]:
+        subprocess.run(['systemctl', 'is-enabled', '--quiet', service], check=True)
+        subprocess.run(['systemctl', 'is-active', '--quiet', service], check=True)
+    running(PIN['webserver_sha256'])
+    cli('network', 'startup-check')
+    print(f'PASS: bootstrap {stage} retained committed transaction, enabled services and running build')
 
 
 def bootstrap_recovered():
@@ -260,6 +392,8 @@ def main():
           'requires disposable router guest')
     action, *args = sys.argv[1:]
     actions = {'bootstrap-pending': bootstrap_pending, 'bootstrap-recovered': bootstrap_recovered,
+               'bootstrap-committed': bootstrap_committed,
+               'pending': pending, 'watch': watch, 'interrupt': interrupt,
                'prepare': prepare_candidate, 'start': start_fault, 'recovered': recovered,
                'fetch': fetch, 'offline': offline, 'official': official}
     actions[action](*args)

@@ -95,14 +95,18 @@ bind-mount 到 `/etc/resolv.conf` 再执行 `qemu-system-x86_64`，使 SLIRP 转
 ## 自定义部署专用分支
 
 向 `ci-custom-deployment-e2e` 推送时，[CI](../../.github/workflows/ci.yml) 跳过增量选测，
-复用生产版程序和 Debian 系统镜像，在三台独立 runner 并行执行 [CUS-15 至 CUS-21](scenarios/functional/custom.md#cus-15)。
+复用生产版程序和 Debian 系统镜像，在三台独立 runner 并行执行 [CUS-15 至 CUS-25](scenarios/functional/custom.md#cus-15)。
 三组均为该分支的必测项。普通分支的网络验收保持独立观察。
 
 - `custom-faults` 使用同版本、摘要不同的 ELF 与静态页。试跑超时、断电、daemon 崩溃后，
   按本次事务 ID 检查回滚，核验原构建、静态归档及页面、LAN 登录、DNS 和 DHCP。
+  试跑中通过 LAN 修改、删除和新增 DNS 规则并缩短 DHCP 租期。失联期间由来宾独立检查
+  进入 `rolling_back` 的时间，允许在截止后 30 秒内开始。异常包覆盖启动即退出和实际版本不符。
+  崩溃分别注入到候选发布和回滚已发放原服务启动许可的阶段。
   崩溃注入使用 `lkit.pid` 和 `custom-v1.pid` 核实 daemon 子进程并用 pidfd 发送信号，监管进程须保持运行。
 - `custom-bootstrap` 在全新磁盘和相同网卡身份上恢复已验证的外部备份，保留生产环境的
-  600 秒网络确认窗口。备份仅在临时目录中传递，不进入诊断产物。
+  600 秒网络确认窗口。两套独立磁盘分别验证显式确认后重启和放弃确认后超时回滚。
+  备份仅在临时目录中传递，不进入诊断产物。
 - `custom-offline` 按 [首装版本](../../scripts/qemu/network/offline-source.json) 与
   [目标版本](../../scripts/qemu/network/landscape-release.json) 预取程序包。
   来宾通过独立静态 LAN 管理，断开虚拟 WAN 并停用来宾中的冲突服务后执行无接管安装、升级，

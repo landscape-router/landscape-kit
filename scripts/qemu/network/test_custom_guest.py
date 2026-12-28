@@ -1,7 +1,7 @@
 """Pure transaction evidence checks, without a VM or service manager."""
 import unittest
 
-from custom_guest import validate_rollback
+from custom_guest import VERSION, validate_commit, validate_rejection, validate_rollback, validate_timeout_start
 
 
 class RollbackTests(unittest.TestCase):
@@ -27,3 +27,30 @@ class RollbackTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             validate_rollback(self.evidence, self.tx, 'first')
         validate_rollback(self.evidence, self.tx, 'second')
+
+    def test_late_finish_cannot_hide_early_start(self):
+        start = self.tx | dict(phase='rolling_back')
+        validate_timeout_start(self.evidence, start)
+        for change in [dict(transaction_id='stale'), dict(phase='rolled_back'),
+                       dict(updated_at='2026-01-01T00:09:59Z'), dict(updated_at='2026-01-01T00:10:31Z')]:
+            with self.assertRaises(AssertionError):
+                validate_timeout_start(self.evidence, start | change)
+
+    def test_rejection_requires_verification_and_automatic_rollback(self):
+        tx = self.tx | dict(target_version=VERSION)
+        phases = ['activating', 'verifying', 'rolling_back', 'rolled_back']
+        validate_rejection(tx, phases, 5, VERSION)
+        for sequence, code in [(phases, 1), (phases, 6), (phases[2:], 5),
+                               (phases[::-1], 5), (phases + ['awaiting_trial_confirmation'], 5)]:
+            with self.assertRaises(AssertionError):
+                validate_rejection(tx, sequence, code, VERSION)
+
+    def test_bootstrap_requires_same_commit_across_distinct_boots(self):
+        tx = self.tx | dict(phase='committed', operation='install')
+        state = dict(last_transaction_id='candidate', active_version=VERSION)
+        validate_commit(self.evidence, tx, state, 'first', 'confirmed')
+        validate_commit(self.evidence, tx, state, 'second', 'rebooted')
+        for record, installed, boot in [(tx, state, 'first'), (tx, state | dict(last_transaction_id='old'), 'second'),
+                                        (tx | dict(phase='rolled_back'), state, 'second'), (tx, state | dict(active_version='old'), 'second')]:
+            with self.assertRaises(AssertionError):
+                validate_commit(self.evidence, record, installed, boot, 'rebooted')

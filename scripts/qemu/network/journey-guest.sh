@@ -19,6 +19,9 @@ run_and_record() {
 }
 
 case "${1:-}" in
+  custom-watch|custom-interrupt)
+    run_and_record "$1" python3 "$base/custom_guest.py" "${1#custom-}"
+    ;;
   custom-fault)
     run_and_record "custom-$2" python3 "$base/custom_guest.py" start "$2"
     ;;

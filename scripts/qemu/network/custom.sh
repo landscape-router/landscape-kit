@@ -19,12 +19,20 @@ run_custom_faults() {
   local fault limit rc
   custom_baseline custom-faults
   custom_guest prepare
-  for fault in timeout powercut crash; do
+  for fault in timeout powercut crash rollback-crash exit mismatch; do
     # A service restart can temporarily disconnect SSH. Start exactly once.
     lan_ssh "systemd-run --unit=custom-$fault bash /var/lib/lkit-qemu/journey-guest.sh custom-fault $fault"
     wait_for_restore_cli "custom-$fault"
     case "$fault" in
+      timeout|powercut|rollback-crash)
+        journey_api mutate
+        journey_api assert-mutated
+        custom_guest pending "$fault"
+        ;;
+    esac
+    case "$fault" in
       timeout)
+        lan_ssh 'systemd-run --unit=custom-watch bash /var/lib/lkit-qemu/journey-guest.sh custom-watch'
         # Drop the management link, independently of the guest's WAN routing.
         journey_api lan-down
         if lan_ssh true 2>/dev/null; then
@@ -33,9 +41,13 @@ run_custom_faults() {
         fi
         sleep 50
         journey_api lan-up
+        wait_for_restore_cli custom-watch
         ;;
       powercut) powercut_restored_vm ;;
-      crash) ;; # Fault injection ran inside the VM at release publication.
+      rollback-crash)
+        lan_ssh 'systemd-run --unit=custom-interrupt bash /var/lib/lkit-qemu/journey-guest.sh custom-interrupt'
+        wait_for_restore_cli custom-interrupt
+        ;;
     esac
     limit=$((SECONDS + 240))
     while true; do
@@ -59,8 +71,28 @@ run_custom_bootstrap() {
   journey_api verify-backup
   cleanup_vm
 
+  restore_blank_vm bootstrap-confirm
+  lan_ssh 'lkit network confirm'
+  custom_guest bootstrap-committed confirmed
+  reboot_restored_vm present
+  custom_guest bootstrap-committed rebooted
+  journey_api assert
+  assert_confirmed_wan_plan bootstrap-rebooted
+  cleanup_vm
+
+  restore_blank_vm bootstrap-timeout
+  echo 'Waiting for the unmodified 600-second bootstrap deadline'
+  local limit=$((SECONDS + 840))
+  until wan_ssh "jq -e '.phase == \"rolled_back\"' /root/.lkit/transactions/*.json" >/dev/null 2>&1; do
+    (( SECONDS < limit )) || return 1
+    sleep 10
+  done
+  wan_ssh 'python3 /var/lib/lkit-qemu/custom_guest.py bootstrap-recovered'
+}
+
+restore_blank_vm() {
   # Fresh system and installation disks, same virtual NIC identities.
-  boot_vm bootstrap
+  boot_vm "$1"
   wan_ssh 'test ! -e /root/.lkit/state/install-state.json && test ! -e /srv/landscape/current && lkit self install'
   # shellcheck disable=SC2154
   scp "${ssh_common[@]}" -P "$active_ssh_port" "$test_root/journey/original.lkb" root@127.0.0.1:/var/lib/lkit-qemu/import.lkb
@@ -69,13 +101,6 @@ run_custom_bootstrap() {
   wait_for_restore_cli bootstrap
   custom_guest bootstrap-pending
   journey_api assert
-  echo 'Waiting for the unmodified 600-second bootstrap deadline'
-  local limit=$((SECONDS + 840))
-  until wan_ssh "jq -e '.phase == \"rolled_back\"' /root/.lkit/transactions/*.json" >/dev/null 2>&1; do
-    (( SECONDS < limit )) || return 1
-    sleep 10
-  done
-  wan_ssh 'python3 /var/lib/lkit-qemu/custom_guest.py bootstrap-recovered'
 }
 
 run_custom_offline() {
