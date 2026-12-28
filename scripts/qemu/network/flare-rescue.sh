@@ -16,10 +16,8 @@ discover_flare_router() {
 }
 
 open_flare_ssh() {
-  local auth=$1 password_file=$2
   mapped_port=$(next_port)
-  "$lflare_binary" cli --dev "$active_tap" --target "$router_id" --auth "$auth" \
-    --password-file "$password_file" --forward "$mapped_port:22" >"$test_root/flare-client.log" 2>&1 &
+  "$lflare_binary" cli --dev "$active_tap" --target "$router_id" --forward "$mapped_port:22" >"$test_root/flare-client.log" 2>&1 &
   flare_client_pid=$!
   for _ in $(seq 1 35); do
     if ssh "${ssh_common[@]}" -o IdentitiesOnly=yes -p "$mapped_port" root@127.0.0.1 \
@@ -46,15 +44,12 @@ run_flare_rollback() {
   wan_ssh 'nmcli con mod lkit-lan-unconfigured ipv4.method manual ipv4.addresses 192.168.10.99/24 connection.autoconnect yes && nmcli con up lkit-lan-unconfigured'
   ssh "${ssh_common[@]}" "root@$original" 'test -f /etc/lkit-qemu-network'
   prepare_flare_router
-  # Set a disposable guest shadow password. sshd continues to require a key.
-  wan_ssh 'chpasswd' <<< 'root:FixtureRescue9'
-  (umask 077; echo 'FixtureRescue9' >"$test_root/root-password")
   start_takeover flare-rollback
   if ssh "${ssh_common[@]}" "root@$original" true >/dev/null 2>&1; then
     echo 'Takeover left the original management address accessible' >&2; return 1
   fi
   discover_flare_router
-  open_flare_ssh root "$test_root/root-password"
+  open_flare_ssh
   local -a tunnel=(ssh "${ssh_common[@]}" -p "$mapped_port" root@127.0.0.1)
   transaction=$("${tunnel[@]}" "jq -er 'select(.phase == \"awaiting_network_confirmation\") | .transaction_id' /root/.lkit/transactions/*.json")
   deadline=$("${tunnel[@]}" "jq -er '.network_takeover.confirmation_deadline' /root/.lkit/transactions/*.json")
@@ -87,39 +82,20 @@ GUEST
   echo 'PASS: lost management IP restored by explicit rollback over Flare before the deadline'
 }
 
-run_flare_password() {
-  local daemon_instance router_id mapped_port rotated="$test_root/rotated-password"
-  boot_vm flare-password
+run_flare_offline() {
+  local daemon_instance router_id mapped_port
+  boot_vm flare-offline
   prepare_flare_router
-  start_takeover flare-password
+  start_takeover flare-offline
   lan_ssh 'lkit network confirm'
   journey_guest identity
   discover_flare_router
-  open_flare_ssh landscape "$test_root/journey-password"
+  open_flare_ssh
   close_flare_ssh
-  (umask 077; echo 'RotatedLandscape9' >"$rotated")
-  python3 - "$repo_root/scripts/qemu/network" "$test_root/journey-password" "$rotated" <<'PY'
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-from journey import Api
-url = 'https://192.168.10.1:6443'
-old, new = map(Path, sys.argv[2:])
-password = new.read_text().strip()
-Api(url, old).call('POST', '/api/v1/system/config/edit/auth', {
-    'current_password': old.read_text().strip(), 'new_password': password, 'confirm_password': password,
-})
-Api(url, new).assert_web()
-PY
   # shellcheck disable=SC2016
   lan_ssh 'systemctl stop landscape-router.service && test "$(systemctl is-active landscape-router.service)" = inactive'
-  if timeout 25 "$lflare_binary" cli --dev "$active_tap" --target "$router_id" --auth landscape \
-    --password-file "$test_root/journey-password" --forward "$(next_port):22" >"$test_root/rejected.log" 2>&1; then
-    echo 'Old Landscape password still accepted' >&2; return 1
-  fi
-  grep -F 'authentication failed' "$test_root/rejected.log"
-  open_flare_ssh landscape "$rotated"
+  open_flare_ssh
   [[ $(ssh "${ssh_common[@]}" -p "$mapped_port" root@127.0.0.1 'systemctl show lkit.service -p InvocationID --value') == "$daemon_instance" ]]
   close_flare_ssh
-  echo 'PASS: unchanged daemon uses API-rotated Landscape password with Web offline'
+  echo 'PASS: SSH mapping works before and after stopping Landscape without restarting the daemon'
 }

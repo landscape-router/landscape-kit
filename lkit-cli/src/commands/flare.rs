@@ -46,7 +46,7 @@ enum FlareCmd {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Args)]
 pub(crate) struct ServeArgs {
-    /// Optional private discovery key; when
+    /// Optional key for discovery and port mapping. Without a key, any peer on the selected links may map allowed ports. When
     /// omitted, the LANDSCAPE_FLARE_PSK environment variable is used
     #[arg(long, value_name = "SECRET")]
     pub(crate) psk: Option<String>,
@@ -127,7 +127,7 @@ pub(crate) struct SetupArgs {
     #[arg(long, conflicts_with = "dev", value_name = "DEV[,DEV...]")]
     pub(crate) exclude_dev: Option<String>,
 
-    /// Allow discovery without a PSK.
+    /// Allow discovery and port mapping without a PSK on all selected interfaces.
     #[arg(long, conflicts_with = "psk")]
     pub(crate) public_discovery: bool,
     /// Set a private discovery PSK
@@ -207,8 +207,8 @@ pub(crate) async fn run_serve(
         return Err("invalid device name".into());
     }
     let forward_ports = parse_port_list(&args.forward_ports)?;
-    if forward_ports.len() > 650 {
-        return Err("at most 650 allowed ports fit in one authentication reply".into());
+    if forward_ports.len() > landscape_terrain_proto::protocol::v6::MAX_FORWARD_PORTS {
+        return Err("at most 650 allowed ports fit in one session reply".into());
     }
     let cfg = ServerConfig {
         devices: args.exclude_dev.as_ref().unwrap_or(&args.dev),
@@ -477,7 +477,7 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
             "flare: public discovery: {}",
             section.public_discovery.unwrap_or(section.psk.is_none())
         );
-        if let Ok(fingerprint) = crate::flare::auth::fingerprint() {
+        if let Ok(fingerprint) = crate::flare::identity::fingerprint() {
             println!("flare: device fingerprint: {fingerprint}");
         }
         let psk = section.psk.as_deref().unwrap_or("<not configured>");
@@ -520,8 +520,11 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .map(parse_port_list)
         .transpose()?;
-    if ports.as_ref().is_some_and(|p| p.len() > 650) {
-        return Err("at most 650 allowed ports fit in one authentication reply".into());
+    if ports
+        .as_ref()
+        .is_some_and(|p| p.len() > landscape_terrain_proto::protocol::v6::MAX_FORWARD_PORTS)
+    {
+        return Err("at most 650 allowed ports fit in one session reply".into());
     }
     update_flare(|section| {
         if let Some(enabled) = args.enabled {

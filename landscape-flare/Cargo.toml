@@ -11,7 +11,6 @@ path = "src/main.rs"
 serde_json.workspace = true
 rand.workspace = true
 zeroize = "1"
-rpassword = "7"
 clap = { workspace = true, features = ["derive"] }
 crossterm = { workspace = true }
 landscape-terrain-proto = { path = "../landscape-terrain-proto" }
@@ -19,9 +18,6 @@ ratatui = { workspace = true, features = ["crossterm_0_29"] }
 rust-i18n = { workspace = true }
 unicode-width = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "signal"] }
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
 
 [dev-dependencies]
 insta = { workspace = true, features = ["filters"] }

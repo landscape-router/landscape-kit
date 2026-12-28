@@ -33,8 +33,8 @@ sudo lkit --non-interactive install --password-file /root/lkit-password
 ```
 
 Deploying the daemon is required before installing Landscape. The console provides a
-deployment action; CLI users run `self install` first. With `--non-interactive`, it
-generates a recovery secret if none is configured; inspect it with `lkit flare setup`.
+deployment action. CLI users run `self install` first. Flare defaults to public access.
+Use `self install --flare-psk-file PATH` to require a shared key from first startup.
 The password file must be root-owned with mode `0400` or `0600`.
 
 To use a specific Landscape repository after deploying the daemon:
@@ -63,11 +63,11 @@ Use the command-specific documentation for all options, confirmation rules, and 
 
 Terrain is an encrypted Layer 2 recovery path between a host and a Landscape router. The `lkit` daemon hosts the router endpoint. Use `lkit flare setup` on the router to inspect its device fingerprint and discovery settings.
 
-`lflare` lists devices on the selected interface. Select a router, confirm its fingerprint and sign in with its Landscape administrator or local Linux root password. Scripts supply the fingerprint for each connection.
+`lflare` lists devices on the selected interface. Confirm the router fingerprint and select a port to forward. Flare does not ask for account credentials. In public mode, anyone on a listening Layer 2 segment can reach the allowed ports. Restrict interfaces or set a PSK on shared networks. SSH and web services handle their own logins.
 
 ```sh
 lflare discover --dev eth0 --json
-lflare cli --target "$FINGERPRINT" --auth root --dev eth0 --forward 2222:22
+lflare cli --target "$FINGERPRINT" --dev eth0 --forward 2222:22
 ```
 
 Linux clients use fully static musl builds on the four supported architectures. Windows clients require Npcap. Read the [Terrain documentation](docs/flare/README.md) for protocol details, configuration, and end-to-end scenarios.

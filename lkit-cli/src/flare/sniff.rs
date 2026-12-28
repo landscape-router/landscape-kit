@@ -106,6 +106,8 @@ pub fn parse_and_print(f: &Frame, dev: Option<&str>) {
                     | protocol::TYPE_DATA
                     | protocol::TYPE_KEEPALIVE
                     | protocol::TYPE_TEARDOWN
+                    | protocol::v6::OPEN
+                    | protocol::v6::READY
                     | protocol::TYPE_AUTH_REQ
                     | protocol::TYPE_AUTH_ACK
                     | protocol::TYPE_AUTH_NACK

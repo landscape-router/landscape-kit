@@ -40,12 +40,12 @@ docker run -d --name "$SRV" --network "$NET" \
   --cap-add NET_RAW --cap-add NET_ADMIN \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" bash -c 'python3 /opt/fake_service.py & exec /opt/bin/lkit flare serve --psk '"$PSK"' --dev any --token '"$TOKEN"' --forward-ports 6443,8080'
-fingerprint=$(fixture_login "$SRV")
+fingerprint=$(fixture_fingerprint "$SRV")
 docker run -d --name "$CLI" --network "$NET" \
   --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
   --cap-add NET_RAW \
   -v "$PWD/target/debug:/opt/bin:ro" \
-  "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --auth root --password-file /opt/fixture-password --psk "$PSK" --dev eth0 --token "$TOKEN" \
+  "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --psk "$PSK" --dev eth0 --token "$TOKEN" \
     --forward 2222:6443 --forward 2280:8080
 
 if ! wait_sessions "$CLI"; then

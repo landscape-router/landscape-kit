@@ -1,6 +1,6 @@
 # Landscape Terrain（flare）协议场景
 
-`e2e-docker.sh`、`e2e-ratelimit.sh` 和旧协议帧测试验证 v5 兼容路径。连接生命周期、双重捕获及多客户端测试使用 v6。v6 发现与认证验收见 [FLR-37 至 FLR-40](../testing/scenarios/functional/flare.md#flr-37)。
+`e2e-docker.sh`、`e2e-ratelimit.sh` 和旧协议帧测试验证 v5 兼容路径。连接生命周期、双重捕获及多客户端测试使用 v6。v6 发现与会话验收见 [FLR-37 至 FLR-40](../testing/scenarios/functional/flare.md#flr-37)。
 
 ## FLR-01
 
@@ -173,7 +173,7 @@
   先配置不存在的网卡，观察任务启动失败，再通过 `flare setup --dev eth0,missing0` 指定一张可用网卡和一张缺失网卡。
   daemon PID 保持不变，后续周期启动恢复通道并接受客户端。完整模式在容器内创建并同名重建 `missing0`，两次都从 veth 对端发现同一指纹。
   容器将只读 tmpfs 挂在 `/sys/fs/bpf`，断言 daemon 报告 bpffs 准备失败后仍托管 flare；
-  `lflare` 客户端完成发现、选定目标、Noise 握手及 root 密码认证并建立会话即通过。
+  `lflare` 客户端完成发现、选定目标、Noise 握手及设备确认并建立会话即通过。
   保活由 [FLR-15](#flr-15) 和 [FLR-25](#flr-25) 验证。日志检查完整消费 `docker logs` 输出，在 `pipefail`
    模式下不因匹配后提前关闭管道而把成功会话误判为失败。
 
@@ -197,7 +197,7 @@
 - 测试层：Debian/systemd QEMU、独立 TAP 上的真实 lflare、OpenSSH
 - 状态：`QEMU 验收`
 - 证据：[救援流程](../../scripts/qemu/network/flare-rescue.sh)、[QEMU 作业](../../.github/workflows/test-flare-rescue-vm.yml)
-- 说明：先通过原 LAN 管理地址登录，再由官方 Landscape 安装接管网络。确认原地址失联后，用控制台指纹选定设备，通过 Flare 的 root 密码和 SSH 密钥建立映射内的 SSH 会话，执行 `lkit network rollback`。验收检查同一事务在截止前显式回滚成功，并通过原地址重新登录。
+- 说明：先通过原 LAN 管理地址登录，再由官方 Landscape 安装接管网络。确认原地址失联后，用控制台指纹选定设备，在 Flare 映射内使用 SSH 密钥登录，执行 `lkit network rollback`。验收检查同一事务在截止前显式回滚成功，并通过原地址重新登录。
 - 同网段验收使用原地址 `192.168.10.99/24` 和接管地址 `192.168.10.1/24`。客户端重新登录原地址后，检查返回客户端的路由使用原管理网卡。失败时 CI 保留 SSH、路由表和事务诊断。
 
 ## FLR-22
@@ -327,7 +327,7 @@
 
 ## FLR-31
 
-**认证被明确拒绝后停止重试**
+**v5 认证被明确拒绝后停止重试**
 
 - 测试层：容器 e2e（间接）
 - 状态：`部分覆盖`
@@ -349,23 +349,5 @@
 
 - 测试层：Rust 单元、容器 e2e
 - 状态：`已覆盖`
-- 证据：[幂等 begin_discover 测试](../../landscape-terrain-proto/src/protocol/session.rs)
-  （`duplicate_discover_reuses_the_standing_nonce`、
-  `pending_discover_id_tracks_the_attempt`、
-  `rediscover_with_a_new_id_replaces_the_nonce`）、
-  [客户端任意源 ACK 测试](../../landscape-flare/src/client/mod.rs)
-  （`sealed_ack_is_accepted_from_a_different_interface_mac`）、
-  [双重捕获 e2e](../../scripts/flare/e2e-double-capture.sh)
-  （服务端容器内把 eth0 挂入 br0、br0 使用与 eth0 不同的 MAC）、
-  [协议规范·握手流程](protocol.md)
-- 说明：daemon 托管的 flare 默认 `--dev any`，路由器上 Landscape 的 `br_lan` 桥
-  会让同一广播被物理口与桥各捕获一次。服务端按 `discover_id` 幂等处理重复捕获：
-  重发以同一服务端 nonce 密封的 RESP（字节相同，无 nonce 重用风险），不换 nonce——
-  客户端已采纳先前 RESP 的 AUTH_REQ 仍可验证。回复接口同样按尝试固定：重复捕获
-  复用首次捕获的接口，AUTH_ACK/NACK 从该接口发出，因此一次握手的 RESP/ACK 源 MAC
-  一致；客户端也接受任意源 MAC 的密封 AUTH 帧（明文锁定 NACK 仍要求 RESP 源 MAC），
-  覆盖 `br_lan` 与物理口 MAC 不同的路由器。修复前表现为 discover 永远成功、AUTH
-  永远超时的死循环（服务端日志 `unauthentic auth frame ... bad handshake frame`，
-  或服务端已 `authenticated` 但 ACK 源 MAC 不匹配被客户端丢弃）。e2e 断言服务端
-  日志出现成对的 `discover from` 行（确认双捕真实发生，非空转通过）且恰好一次认证，
-  随后 2 MiB 隧道传输完整。不同 `discover_id` 仍换新 nonce。
+- 证据：[握手与回复缓存](../../lkit-cli/src/flare/handshake.rs)、[双重捕获 e2e](../../scripts/flare/e2e-double-capture.sh)、[协议规范](protocol.md)
+- 说明：当物理口和桥同时收到一份发现广播时，客户端按设备指纹合并响应。服务端复用同一握手的首次捕获接口和 `WELCOME`，重复的有效 `OPEN` 取得同一份 `READY`。容器使用不同 MAC 的 eth0 和 br0。验收要求同一发现请求在多个接口上出现，服务端仅建立一个会话，随后完整传输 2 MiB。

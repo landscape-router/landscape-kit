@@ -1,9 +1,9 @@
 //! Landscape Terrain 协议的服务端(防失联通道),Linux only。
 
 #[cfg(target_os = "linux")]
-pub(crate) mod auth;
+mod handshake;
 #[cfg(target_os = "linux")]
-mod login;
+pub(crate) mod identity;
 #[cfg(target_os = "linux")]
 pub(crate) mod server;
 #[cfg(target_os = "linux")]

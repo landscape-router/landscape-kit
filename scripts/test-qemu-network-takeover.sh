@@ -245,7 +245,7 @@ printf '%s\n' '/dev/vda / ext4 defaults 0 1' '/dev/vdb /srv ext4 defaults 0 2' >
 mkdir -p "$rootfs/srv"
 printf '%s\n' 'Disposable QEMU network acceptance guest' >"$rootfs/etc/lkit-qemu-network"
 install -d -m 0700 "$rootfs/var/lib/lkit-qemu"
-if [[ ${1:-} != --custom-* && ${1:-} != --flare-rollback && ${1:-} != --flare-password && ${1:-} != --takeover-only && ${1:-} != --pr-restore ]]; then
+if [[ ${1:-} != --custom-* && ${1:-} != --flare-rollback && ${1:-} != --flare-offline && ${1:-} != --takeover-only && ${1:-} != --pr-restore ]]; then
   install -m 0755 "$lkit_binary" "$rootfs/var/lib/lkit-qemu/candidate-lkit"
   sha256sum "$lkit_binary" | cut -d ' ' -f 1 >"$rootfs/var/lib/lkit-qemu/candidate-lkit.sha256"
   upgrade_pin=$repo_root/scripts/qemu/network/lkit-upgrade-releases.json
@@ -938,13 +938,13 @@ run_real_backup_journey() {
     | tee -a "$artifact_dir/journey-assertions.log"
 }
 
-if [[ ${1:-} == --flare-rollback || ${1:-} == --flare-password ]]; then
+if [[ ${1:-} == --flare-rollback || ${1:-} == --flare-offline ]]; then
   lflare_binary=${LKIT_QEMU_LFLARE:?provide the lflare binary built from this checkout}
   # shellcheck source=scripts/qemu/network/flare-rescue.sh
   source "$repo_root/scripts/qemu/network/flare-rescue.sh"
   case $1 in
     --flare-rollback) run_flare_rollback ;;
-    --flare-password) run_flare_password ;;
+    --flare-offline) run_flare_offline ;;
   esac
   exit 0
 fi

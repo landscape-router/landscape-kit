@@ -27,8 +27,6 @@ for router in "$a" "$b"; do
   '
   docker exec -d "$router" sh -c 'exec /opt/bin/lkit daemon >/tmp/daemon.log 2>&1'
 done
-docker exec -i "$a" chpasswd <<< 'root:fixture-root-password'
-docker exec -i "$b" chpasswd -c sha512 <<< 'root:fixture-root-password'
 docker exec "$a" sh -c 'echo A > /tmp/www/index.html'
 docker exec "$b" sh -c 'echo B > /tmp/www/index.html'
 docker exec "$b" apk add --no-cache busybox-extras
@@ -59,7 +57,7 @@ fingerprint() {
 }
 scan() { docker exec "$client" /opt/bin/lflare discover --dev eth1 --json "$@"; }
 request() {
-  docker exec "$client" python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:26443",timeout=2).read().decode().strip())'
+  docker exec "$client" python3 -c 'import sys, urllib.request; print(urllib.request.urlopen("http://127.0.0.1:26443",timeout=int(sys.argv[1])).read().decode().strip())' "${1:-2}"
 }
 stop_client() {
   docker exec "$client" sh -c 'if test -f /tmp/client.pid; then kill "$(cat /tmp/client.pid)" 2>/dev/null || :; fi'
@@ -105,23 +103,23 @@ if [[ -n ${FLARE_WINDOWS_IMAGE:-} ]]; then
   bash scripts/flare/windows-qemu.sh "$a_id" "$b_id"
   exit 0
 fi
-root=(--auth root --password-file /opt/fixture-password)
 # Both replies have the same display name. Reorder arrivals and verify the data.
 sudo tc qdisc add dev fr-b root netem delay 75ms
 scan | jq -e --arg a "$a_id" --arg b "$b_id" 'length == 2 and all(.[]; .name == "router") and ([.[].fingerprint]|sort) == ([$a,$b]|sort)'
 for router in "$a" "$b"; do
-  if docker exec "$router" grep -q 'authenticated, session' /tmp/daemon.log; then exit 1; fi
+  if docker exec "$router" grep -q 'connected, session' /tmp/daemon.log; then exit 1; fi
 done
-expect_target B --target "$b_id" "${root[@]}"
-if docker exec "$a" grep -q 'authenticated, session' /tmp/daemon.log; then exit 1; fi
+expect_target B --target "$b_id"
+if docker exec "$a" grep -q 'connected, session' /tmp/daemon.log; then exit 1; fi
 stop_client
 sudo tc qdisc del dev fr-b root
-expect_target A --target "$a_id" "${root[@]}"
+expect_target A --target "$a_id"
 # PRs already verify a 2 MiB transfer with measured packet drops in connections.
 if [[ ${FLARE_E2E_MODE:-full} == full ]]; then
+  # Allow TCP retransmissions under netem. Every request must still return A.
   docker exec "$a" tc qdisc add dev eth1 root netem loss 2%
   for ((attempt=1; attempt<=100; attempt++)); do
-    test "$(request)" = A
+    test "$(request 10)" = A
     (( attempt % 10 == 0 )) || continue
     stats=$(docker exec "$a" tc -s qdisc show dev eth1)
     if grep -Eq 'dropped [1-9][0-9]*,' <<<"$stats"; then
@@ -135,30 +133,11 @@ fi
 stop_client
 docker exec "$client" sh -ec 'apt-get update -qq; apt-get install -y -qq --no-install-recommends python3-pexpect python3-pyte openssh-client'
 docker exec -i "$client" /usr/bin/python3 - "$a_id" "$b_id" <scripts/flare/containerlab/tui-confirmation.py
-docker exec "$client" sh -ec 'umask 077; echo wrong-password > /tmp/wrong'
-reject 'authentication failed' --target "$a_id" --auth root --password-file /tmp/wrong
-# Lock root on the Alpine server. Existing Landscape credentials are independent.
-docker exec "$b" passwd -l root
-reject 'authentication failed' --target "$b_id" "${root[@]}"
-
-# Model a late-mounted managed install using the same root/state layout as lkit.
-# The HTTP test service is an independent destination; no Landscape web API runs here.
+# Neither an installed Landscape nor a usable root password is needed for mapping.
+docker exec "$b" sh -ec 'grep -q "^root:[!*]" /etc/shadow || passwd -l root'
 pid_before=$(docker exec "$b" cat /root/.lkit/run/lkit.pid)
-docker exec "$b" mkdir -p /srv/landscape/data /root/.lkit/state
-docker cp scripts/flare/containerlab/state.json "$b:/root/.lkit/state/install-state.json"
-set_landscape_password() {
-  docker exec -i "$b" sh -ec 'umask 077; cat > /srv/landscape/data/landscape.toml.new; mv /srv/landscape/data/landscape.toml.new /srv/landscape/data/landscape.toml'
-}
-set_landscape_password <<< $'[auth]\nadmin_user = "operator"\nadmin_pass = "first-pass"'
-docker exec "$client" sh -ec 'umask 077; echo first-pass >/tmp/first; echo new-pass >/tmp/current'
-landscape=(--target "$b_id" --auth landscape --user operator)
-expect_target B "${landscape[@]}" --password-file /tmp/first
+expect_target B --target "$b_id"
 stop_client
-set_landscape_password <<< $'[auth]\nadmin_user = "operator"\nadmin_pass = "new-pass"'
-reject 'authentication failed' "${landscape[@]}" --password-file /tmp/first
-expect_target B "${landscape[@]}" --password-file /tmp/current
-stop_client
-test "$(docker exec "$b" cat /root/.lkit/run/lkit.pid)" = "$pid_before"
 
 # Exclude B's LAN interface. A must still respond on the same segment.
 docker exec "$b" /opt/bin/lkit flare setup --exclude-dev eth1
@@ -178,19 +157,19 @@ scan --psk "$key" | jq -e --arg b "$b_id" 'map(.fingerprint) == [$b]'
 scan | jq -e --arg a "$a_id" 'map(.fingerprint) == [$a]'
 scan --psk invalid-discovery-key | jq -e 'length==0'
 test "$(docker exec "$b" cat /root/.lkit/run/lkit.pid)" = "$pid_before"
-expect_target B "${landscape[@]}" --psk "$key" --password-file /tmp/current
+expect_target B --target "$b_id" --psk "$key"
 stop_client
 docker stop "$b" >/dev/null
-reject 'selected fingerprint not found' --target "$b_id" --psk "$key" "${root[@]}"
-expect_target A --target "$a_id" "${root[@]}"
+reject 'selected fingerprint not found' --target "$b_id" --psk "$key"
+expect_target A --target "$a_id"
 stop_client
 
-# SSH user authentication must take place inside an already authenticated Flare mapping.
+# SSH user authentication must take place inside the encrypted Flare mapping.
 docker exec "$a" sh -ec 'apt-get update -qq; apt-get install -y -qq --no-install-recommends openssh-server; mkdir -p /run/sshd /root/.ssh; chmod 700 /root/.ssh'
 docker exec "$client" ssh-keygen -q -t ed25519 -N '' -f /tmp/testkey
 docker exec "$client" cat /tmp/testkey.pub | docker exec -i "$a" sh -ec 'umask 077; cat >/root/.ssh/authorized_keys'
 docker exec -d "$a" /usr/sbin/sshd -D -o ListenAddress=127.0.0.1 -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password
-expect_target A --target "$a_id" "${root[@]}" --forward 2222:22
+expect_target A --target "$a_id" --forward 2222:22
 ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=3 -p 2222)
 docker exec "$client" ssh "${ssh_opts[@]}" -i /tmp/testkey root@127.0.0.1 true
 if docker exec "$client" ssh "${ssh_opts[@]}" -o IdentityAgent=none -o IdentitiesOnly=yes root@127.0.0.1 true >/tmp/flare-lab-ssh.log 2>&1; then exit 1; fi

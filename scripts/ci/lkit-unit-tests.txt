@@ -20,6 +20,8 @@ commands::backup::tests::create_writes_manual_backup_without_any_service_manager
 commands::backup::tests::create_export_failure_leaves_no_final_file
 commands::flare::tests
 commands::frontend::tests
+flare::identity::tests
+flare::handshake::tests
 flare::server::tests
 backup::rollback::tests
 check::init::tests

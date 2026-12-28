@@ -1,20 +1,8 @@
 #!/usr/bin/env bash
 # Bridge double-capture end-to-end test.
 #
-# The daemon-managed flare server binds --dev any by default. On a router
-# whose LAN ports Landscape bridges into br_lan, the same broadcast DISCOVER
-# is then captured twice in one server process — once on the physical slave
-# and once on the bridge master — looping the handshake forever between
-# "discover ok" and "auth timeout" when the two captures were not kept on one
-# identity:
-#
-#   - before the discover_id idempotency fix, the second capture reminted the
-#     pending server nonce after the client had committed to the first RESP;
-#   - when br_lan and the physical port have different MACs, the RESP and the
-#     AUTH_ACK could leave through different interfaces, so the client's
-#     source-MAC filter dropped the ACK.
-#
-# br0 is given a distinct MAC here on purpose: the test now covers both.
+# A broadcast can arrive on both the physical port and its bridge. The
+# client must select one device by fingerprint and open just one session.
 #
 # Topology (the bridge lives INSIDE the server container, mirroring br_lan
 # on the router):
@@ -27,10 +15,10 @@
 # Steps:
 #   1. build br0 inside the server container, enslave eth0, give br0 a MAC
 #      distinct from eth0's, start serve with --dev any
-#   2. the client must establish a session (deadlocks before the fixes)
+#   2. the client must establish a session
 #   3. the server log shows the duplicated "discover from" lines (the
 #      double capture is real, the test is not passing vacuously) and
-#      exactly one authenticated session
+#      exactly one established session
 #   4. a 2 MiB transfer through the tunnel is intact
 #
 # Usage: test/e2e-double-capture.sh
@@ -62,7 +50,7 @@ docker network create "$NET" >/dev/null
 echo "== start server (eth0 enslaved into an in-container br0, --dev any) =="
 # br0 gets a MAC distinct from eth0's: the transport stamps frames with the
 # sending interface's MAC, so the two capture paths have different identities
-# and the server must keep RESP and AUTH_ACK on the same interface.
+# and the server must keep WELCOME and READY on the same interface.
 docker run -d --name "$SRV" --network "$NET" \
   --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
   --cap-add NET_RAW --cap-add NET_ADMIN \
@@ -76,12 +64,12 @@ docker run -d --name "$SRV" --network "$NET" \
     exec /opt/bin/lkit flare serve --psk '"$PSK"' --dev any --token '"$TOKEN"
 
 echo "== start client =="
-fingerprint=$(fixture_login "$SRV")
+fingerprint=$(fixture_fingerprint "$SRV")
 docker run -d --name "$CLI" --network "$NET" \
   --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
   --cap-add NET_RAW \
   -v "$PWD/target/debug:/opt/bin:ro" \
-  "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --auth root --password-file /opt/fixture-password --psk "$PSK" --dev eth0 --token "$TOKEN" --forward 2222:6443
+  "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --psk "$PSK" --dev eth0 --token "$TOKEN" --forward 2222:6443
 
 if ! wait_sessions "$CLI" 1 45; then
   echo "FAIL: the client never established a session under double capture"
@@ -94,22 +82,20 @@ fi
 echo "session established under double capture"
 
 echo "== confirm the double capture actually happened =="
-# The accepted-discover line carries the quoted client name; the dropped or
-# rate-limited variants do not, so this counts only real handshakes.
 # Count distinct capture interfaces for the same discovery request.
 DISCOVER_LINES=$(docker logs "$SRV" 2>&1 | awk '/^discover [0-9]+ via interface [0-9]+$/ { if (!seen[$2,$5]++) counts[$2]++ } END { for (id in counts) if (counts[id]>n) n=counts[id]; print n+0 }')
-AUTH_LINES=$(docker logs "$SRV" 2>&1 | grep -c "authenticated, session" || true)
+SESSION_LINES=$(docker logs "$SRV" 2>&1 | grep -c "connected, session" || true)
 if [ "$DISCOVER_LINES" -lt 2 ]; then
   echo "FAIL: only $DISCOVER_LINES discover line(s) — the environment did not reproduce the double capture, this run proves nothing"
   docker logs "$SRV" 2>&1 | tail -30
   exit 1
 fi
-if [ "$AUTH_LINES" -ne 1 ]; then
-  echo "FAIL: expected exactly 1 authenticated session, saw $AUTH_LINES"
+if [ "$SESSION_LINES" -ne 1 ]; then
+  echo "FAIL: expected exactly 1 established session, saw $SESSION_LINES"
   docker logs "$SRV" 2>&1 | tail -30
   exit 1
 fi
-echo "double capture confirmed ($DISCOVER_LINES discover lines) with one authenticated session"
+echo "double capture confirmed ($DISCOVER_LINES discover lines) with one established session"
 
 echo "== transfer through the bridge-captured server =="
 if ! docker exec "$CLI" python3 /opt/connection_probe.py transfer --port 2222 --mib 2; then

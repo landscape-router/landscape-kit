@@ -22,7 +22,6 @@ mkdir "$work/cd"
 cp windows-client/lflare.exe scripts/flare/windows-npcap-smoke.ps1 "$work/cd/"
 nonce=$(cat /proc/sys/kernel/random/uuid)
 jq -n --arg a "$1" --arg b "$2" --arg nonce "$nonce" '{a:$a,b:$b,nonce:$nonce}' >"$work/cd/targets.json"
-printf '%s\n' fixture-root-password >"$work/cd/password.txt"
 genisoimage -quiet -J -R -V FLARETEST -o "$work/test.iso" "$work/cd"
 sudo ip tuntap add dev "$tap" mode tap user "$(id -un)"
 tap_created=true

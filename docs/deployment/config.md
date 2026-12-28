@@ -231,7 +231,7 @@ mode = "all"
 
 `mac` 和 `token` 可选。公开模式中的发现令牌对同网段可见。运行 `lkit flare setup --psk "$KEY"`，或设置 `public_discovery = false` 并提供 `psk`，即可启用私有发现。切回公开模式使用 `lkit flare setup --public-discovery`。daemon 在下个检查周期应用新的有效设置。
 
-部署时可通过 `lkit self install --flare-psk-file PATH` 从 root 私密文件设置发现 PSK。省略此选项会保留已有设置。设备身份保存在独立的 `flare-identity.key` 文件，本机运行 `lkit flare setup` 可查看指纹。Landscape 和 Linux root 的登录密码均在认证时读取。[发现和认证协议](../flare/protocol.md)
+部署时可通过 `lkit self install --flare-psk-file PATH` 从 root 私密文件设置发现 PSK。省略此选项会保留已有设置。设备身份保存在独立的 `flare-identity.key` 文件，本机运行 `lkit flare setup` 可查看指纹。Flare 不验证 Landscape 或 root 密码。公开模式下，监听网卡所在二层网络的设备均能连接允许映射的端口。目标服务看到的连接来自本机，请勿依赖回环来源免登录。共享网络中建议配置 PSK 并限制监听网卡。[发现和映射协议](../flare/protocol.md)
 
 ## 来源变化与资产身份
 `lkit reconcile --repository` 与同版本 `install`/`switch` 的显式来源诊断：

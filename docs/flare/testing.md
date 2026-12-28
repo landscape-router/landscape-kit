@@ -5,16 +5,16 @@ flare 域验证 L2 防失联通道：`lflare` 客户端与 `lkit flare` 服务�
 宿主 `target/debug` 挂载，无需真实网卡；服务端防护场景需要 `NET_RAW`/`NET_ADMIN`
 （tc netem、原始套接字）。
 
-场景目录：[scenarios.md](scenarios.md) 和 [v6 选机与认证场景](../testing/scenarios/functional/flare.md#flr-37)
+场景目录：[scenarios.md](scenarios.md) 和 [v6 选机与映射场景](../testing/scenarios/functional/flare.md#flr-37)
 
 ## 入口
 
 | 位置 | 内容 |
 | --- | --- |
-| `scripts/flare/e2e-containerlab.sh` | Debian 与 Alpine 上的两个 v6 daemon、一个客户端及共用二层桥，测试同名选机、不同密码来源、私有发现与真实 v5 互通 |
+| `scripts/flare/e2e-containerlab.sh` | Debian 与 Alpine 上的两个 v6 daemon、一个客户端及共用二层桥，测试同名选机、SSH 独立登录、私有发现与真实 v5 互通 |
 | `scripts/flare/e2e-docker.sh` | 固定 v5 daemon 与新客户端旧版入口。 单网段全功能场景（握手/传输/丢包/白名单/令牌/错误 psk/teardown/重放/重启） |
 | `scripts/flare/e2e-connections.sh` | 单映射连接生命周期（TCP/HTTP 并发、正常与 RST 回收、慢读背压、丢包时半关闭、已建立连接空闲保活） |
-| [`scripts/flare/docker-fixture.sh`](../../scripts/flare/docker-fixture.sh) | Docker 场景共用的设备登录、会话建立等待与丢包传输校验。重启前记录会话次数，重启后等待新会话。 |
+| [`scripts/flare/docker-fixture.sh`](../../scripts/flare/docker-fixture.sh) | Docker 场景共用的指纹读取、会话建立等待与丢包传输校验。重启前记录会话次数，重启后等待新会话。 |
 | `scripts/flare/e2e-double-capture.sh` | 桥双重捕获场景（服务端容器内 eth0 挂入 br0、两者 MAC 不同，`--dev any` 双捕同一广播，握手与传输仍须完成） |
 | `scripts/flare/e2e-same-segment.sh` | 同段多客户端场景（并发/优雅重启/硬杀恢复/20 MiB） |
 | `scripts/flare/e2e-multiclient.sh` | 双网段多客户端场景（teardown 隔离/空闲保活） |
@@ -37,9 +37,9 @@ flare 域验证 L2 防失联通道：`lflare` 客户端与 `lkit flare` 服务�
 - 普通传输最多允许连续 60 秒无进展，包含按 128 KiB/s 发送的 20 MiB 持续传输。
   10% 丢包时连续重传可能跨过 60 秒退避上限，空闲窗口为 120 秒。超时按单次收发计算。
 
-Containerlab 分开断言认证失败与指定设备已离线。测试要求客户端自行返回对应错误，
-超时、进程异常或发现失败不能替代认证失败。PR 的丢包重传由连接生命周期场景验证。
-完整验收在多设备拓扑中还要验证受损链路上的 HTTP 转发，并检查实际丢包计数。
+Containerlab 检查无 Landscape、root 密码锁定时 HTTP 仍可映射。SSH 使用自己的密钥，缺少密钥时必须明确拒绝。指定设备离线时客户端必须报告找不到指纹。
+PR 的丢包重传由连接生命周期场景验证。
+完整验收在多设备拓扑中使用 2% 丢包测试 HTTP 转发。每次请求的读取超时为 10 秒，均须返回正确标记，并且实际丢包计数须大于零。
 客户端一次安装终端和 SSH 测试依赖。路由器先在没有 sshd 的环境中完成救援验证，
 进入 SSH 场景才安装服务端。
 固定 v5 的令牌不匹配、错误 PSK 和客户端断开均以本次动作之后的服务端新记录为准。
@@ -83,7 +83,7 @@ server 容器 (lkit flare serve --dev any, fake service on 127.0.0.1:6443)
 - 服务端 `discover … ignored (cannot open)`（错误 psk 静默拒绝）
 - 服务端 `token mismatch`（发现令牌不匹配）
 - 服务端 `sent teardown`（优雅断开）
-- 服务端 `rate-limited` / `auth rejected for` / `ignored (lockout)`（防护计数）
+- 固定 v5 服务端 `rate-limited` / `auth rejected for` / `ignored (lockout)`（防护计数）
 - 客户端 `captured … injected …`（replay 工具输出）
 
 ## 场景覆盖

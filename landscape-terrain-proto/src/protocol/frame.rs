@@ -120,6 +120,8 @@ pub fn type_name(t: u8) -> &'static str {
     match t {
         super::v6::HELLO => "NOISE_HELLO",
         super::v6::WELCOME => "NOISE_WELCOME",
+        super::v6::OPEN => "OPEN",
+        super::v6::READY => "READY",
         TYPE_DISCOVER => "DISCOVER",
         TYPE_RESP => "RESP",
         TYPE_AUTH_REQ => "AUTH_REQ",

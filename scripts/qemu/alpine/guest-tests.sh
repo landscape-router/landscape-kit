@@ -59,11 +59,11 @@ discover_router() {
         grep -F "$1 " >/dev/null
 }
 
-session_authenticated() {
+session_established() {
     # The same daemon log survives both child restarts and guest reboots.
     sid=$(sed -n 's/.*session \([0-9][0-9]*\) established with .*/\1/p' "$1" | tail -n 1)
     [ -n "$sid" ] && awk -v after="$2" -v sid="$sid" '
-        NR > after && /authenticated, session / && $NF == sid { matched=1 }
+        NR > after && /connected, session / && $NF == sid { matched=1 }
         END { exit !matched }
     ' /var/log/lkit.log
 }
@@ -77,15 +77,15 @@ assert_flare() {
     server_lines=$(wc -l </var/log/lkit.log)
     timeout 40 ip netns exec ci-flare \
         /usr/local/bin/lflare cli --dev ci-client --psk alpine-qemu-recovery-secret \
-        --target "$fingerprint" --auth root --password-file /root/ci-flare-password \
+        --target "$fingerprint" \
         >"$client_log" 2>&1 &
     client_pid=$!
     attempts=0
-    until session_authenticated "$client_log" "$server_lines"; do
+    until session_established "$client_log" "$server_lines"; do
         attempts=$((attempts + 1))
         if [ "$attempts" -ge 150 ] || ! kill -0 "$client_pid" 2>/dev/null; then
             cat "$client_log" >&2
-            echo "No matching server authentication for $scenario" >&2
+            echo "No matching server session for $scenario" >&2
             kill "$client_pid" 2>/dev/null || true
             wait "$client_pid" || true
             return 1
@@ -94,7 +94,7 @@ assert_flare() {
     done
     kill "$client_pid" 2>/dev/null || true
     wait "$client_pid" || true
-    echo "PASS: authenticated current Flare session ($scenario)"
+    echo "PASS: established current Flare session ($scenario)"
 }
 
 assert_docker_ready() {
@@ -132,8 +132,6 @@ case "${1:-}" in
         test "$(stat -c %a /var/log/lkit.log)" = 600
         /usr/local/bin/lkit --lang en check > /var/log/check-ready.log 2>&1 || true
         grep -F 'bpffs is mounted read-write at /sys/fs/bpf' /var/log/check-ready.log
-        (umask 077; head -c 32 /dev/urandom | sha256sum | cut -d ' ' -f1 > /root/ci-flare-password)
-        printf 'root:%s\n' "$(cat /root/ci-flare-password)" | chpasswd -c sha512
         wait_for read_router_fingerprint > /root/ci-flare-fingerprint
         assert_flare mounted
 

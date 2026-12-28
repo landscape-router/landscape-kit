@@ -3,7 +3,7 @@
 #
 # The flare server normally runs inside `lkit daemon` (config.toml `[flare]`
 # section). This scenario verifies that the daemon-hosted server accepts a
-# client through authentication and session establishment.
+# client through device confirmation and session establishment.
 # A read-only tmpfs occupies /sys/fs/bpf to verify
 # that bpffs preparation errors do not disable daemon-hosted flare.
 # Tunnel forwarding is NOT exercised here (see the
@@ -82,12 +82,12 @@ daemon_pid=$(docker exec "$SRV" cat /tmp/territory/run/lkit.pid)
 docker exec "$SRV" /opt/bin/lkit flare setup --dev eth0,missing0
 
 echo "== start client =="
-fingerprint=$(fixture_login "$SRV")
+fingerprint=$(fixture_fingerprint "$SRV")
 docker run -d --name "$CLI" --network "$NET" \
   --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
   --cap-add NET_RAW \
   -v "$PWD/target/debug:/opt/bin:ro" \
-  "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --auth root --password-file /opt/fixture-password --psk "$PSK" --dev eth0 --token "$TOKEN" --forward 2222:6443
+  "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --psk "$PSK" --dev eth0 --token "$TOKEN" --forward 2222:6443
 
 # Consume the complete log stream: grep -q can give docker logs a broken pipe
 # after a successful match, which pipefail would incorrectly treat as failure.
@@ -122,13 +122,13 @@ if ! wait_sessions "$CLI"; then
 fi
 echo "client session established through the daemon-hosted server"
 
-echo "== the server must have authenticated the client =="
-if ! docker logs "$SRV" 2>&1 | grep "authenticated, session" >/dev/null; then
-  echo "FAIL: the daemon-hosted server never authenticated the client"
+echo "== the server must have established the session =="
+if ! docker logs "$SRV" 2>&1 | grep "connected, session" >/dev/null; then
+  echo "FAIL: the daemon-hosted server never established the session"
   docker logs "$SRV" 2>&1 | tail -20
   exit 1
 fi
-echo "authentication confirmed on the daemon side"
+echo "session confirmed on the daemon side"
 
 # Exercise the actual sockets on a new interface, then replace it under the
 # same name without editing config or restarting the daemon.

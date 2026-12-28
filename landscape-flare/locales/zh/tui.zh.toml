@@ -61,5 +61,3 @@ tui.rescue_keys = "↑/↓ 选择 · Enter 连接 · r 刷新 · i 网卡 · p �
 tui.rescue_psk = "发现密钥（留空表示公开发现）"
 tui.rescue_accept = "Enter 确认 · Esc 取消"
 tui.rescue_confirm = "请与设备控制台核对完整指纹。Enter 确认本次连接 · Esc 取消"
-tui.rescue_method = "1 Landscape 管理员密码     2 Linux root 密码     Esc 取消"
-tui.rescue_password = "Flare 认证密码"

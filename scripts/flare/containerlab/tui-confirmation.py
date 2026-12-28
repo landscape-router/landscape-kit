@@ -1,6 +1,5 @@
 """Exercise the shipped TUI on the containerlab client's real terminal and Ethernet link."""
 import os
-from pathlib import Path
 import socket
 import sys
 import time
@@ -9,14 +8,14 @@ import pexpect
 import pyte
 
 
-def auth_requests(observation):
+def open_requests(observation):
     count = 0
     while True:
         try:
             header, address = observation.recvfrom(20)
         except BlockingIOError:
             return count
-        if address[2] == socket.PACKET_OUTGOING and header[12:20] == b"\x88\xb6TERR\x06\x03":
+        if address[2] == socket.PACKET_OUTGOING and header[12:20] == b"\x88\xb6TERR\x06\x0c":
             count += 1
 
 
@@ -51,17 +50,12 @@ def exercise(child, observation, fingerprints):
         wait_for(fingerprints[0], "Enter confirms")
         child.send("\x1b")
         wait_for(picker)
-        assert auth_requests(observation) == 0, "cancelling the fingerprint sent credentials"
+        assert open_requests(observation) == 0, "cancelling the fingerprint opened a session"
     child.send("\r")
     wait_for(fingerprints[0], "Enter confirms")
     child.send("\r")
-    wait_for("2 Linux root password")
-    child.send("2")
-    wait_for("Flare login password")
-    assert auth_requests(observation) == 0, "auth started before password submission"
-    child.send(Path("/opt/fixture-password").read_text().rstrip("\n") + "\r")
     wait_for("Connected · session")
-    assert auth_requests(observation) > 0, "the positive control missed the real authentication"
+    assert open_requests(observation) > 0, "no OPEN after confirmation"
 
 
 if __name__ == "__main__":
@@ -74,4 +68,4 @@ if __name__ == "__main__":
             exercise(terminal, observer, sorted(sys.argv[1:]))
         finally:
             terminal.close(force=True)
-    print("PASS: cancel twice, confirm again and authenticate only after submitting the password")
+    print("PASS: cancel twice, open the session only after confirming the fingerprint")

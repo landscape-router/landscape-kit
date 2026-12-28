@@ -288,7 +288,7 @@ pub async fn run(mut cfg: ClientConfig<'_>) -> Result<(), Box<dyn std::error::Er
 
         cfg.log.emit(
             LogLevel::Warn,
-            "Terrain v5: upgrade lkit daemon on the selected device to use password authentication"
+            "Terrain v5: upgrade lkit daemon on the selected device for device fingerprint confirmation"
                 .into(),
         );
         let end = session_loop(

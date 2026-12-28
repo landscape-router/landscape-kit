@@ -5,8 +5,7 @@ use landscape_terrain_proto::{
     protocol::{frame, v6},
     transport::{Link, fmt_mac},
 };
-use std::{collections::BTreeMap, io, time::Duration};
-use zeroize::Zeroizing;
+use std::{collections::BTreeMap, time::Duration};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -208,80 +207,63 @@ pub async fn connect(
     })
 }
 
-impl Connection {
-    pub async fn run(
-        mut self,
-        mut cfg: ClientConfig<'_>,
-        method: u8,
-        password: Zeroizing<String>,
-    ) -> Result<()> {
-        if cfg.user.is_empty()
-            || cfg.user.contains('\0')
-            || password.is_empty()
-            || password.contains('\0')
-        {
-            return Err("invalid credentials".into());
-        }
-        let mut credentials = Zeroizing::new(vec![method]);
-        credentials.extend(cfg.user.as_bytes());
-        credentials.push(0);
-        credentials.extend(password.as_bytes());
-        drop(password);
-        if credentials.len() > v6::MAX_CREDENTIAL_BYTES {
-            return Err("credentials too long".into());
-        }
-        let count = credentials.len().div_ceil(v6::AUTH_CHUNK) as u8;
-        let mut requests = Vec::with_capacity(count.into());
-        for (i, part) in credentials.chunks(v6::AUTH_CHUNK).enumerate() {
-            let mut data = Zeroizing::new(vec![i as u8, count]);
-            data.extend(part);
-            let raw = self.channel.seal(frame::TYPE_AUTH_REQ, self.sid, &data)?;
-            requests.push(raw);
-        }
-        drop(credentials);
-        let ports = tokio::time::timeout(Duration::from_secs(12), async {
-            let mut retry = tokio::time::interval(Duration::from_secs(2));
-            loop {
-                let reply = tokio::select! {
-                    reply = self.link.recv(self.eth) => reply?,
-                    _ = retry.tick() => {
-                        for packet in &requests {
-                            self.link.send(&self.device.mac, self.eth, packet)?;
-                        }
-                        continue;
-                    }
-                };
-                let Ok(f) = v6::decode(&reply.payload) else {
-                    continue;
-                };
-                if reply.src != self.device.mac
-                    || f.session_id != self.sid
-                    || !matches!(f.msg_type, frame::TYPE_AUTH_ACK | frame::TYPE_AUTH_NACK)
-                {
+async fn request_ports(
+    link: &mut impl FrameLink,
+    mac: &[u8; 6],
+    sid: u32,
+    channel: &mut v6::Transport,
+) -> Result<Vec<u16>> {
+    // Retransmit exactly the same ciphertext so a lost READY can be recovered.
+    let request = channel.seal(v6::OPEN, sid, &[])?;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let mut retry = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            let reply = tokio::select! {
+                reply = link.recv_frame() => reply?,
+                _ = retry.tick() => {
+                    link.send_frame(mac, &request)?;
                     continue;
                 }
-                let Some(data) = self.channel.open(&f) else {
-                    continue;
-                };
-                if f.msg_type == frame::TYPE_AUTH_NACK {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "authentication failed",
-                    )
-                    .into());
-                }
-                if data.len() % 2 != 0 {
-                    return Err("invalid port list".into());
-                }
-                return Ok::<Vec<u16>, Box<dyn std::error::Error>>(
-                    data.chunks_exact(2)
-                        .map(|p| u16::from_be_bytes([p[0], p[1]]))
-                        .collect(),
-                );
+            };
+            let Ok(f) = v6::decode(&reply.payload) else {
+                continue;
+            };
+            if reply.src != *mac || f.session_id != sid || f.msg_type != v6::READY {
+                continue;
             }
-        })
-        .await
-        .map_err(|_| "authentication timed out")??;
+            let Some(data) = channel.open(&f) else {
+                continue;
+            };
+            if data.is_empty()
+                || data.len() > v6::MAX_FORWARD_PORTS * 2
+                || data.len() % 2 != 0
+                || data.chunks_exact(2).any(|p| p == [0, 0])
+            {
+                return Err("invalid port list".into());
+            }
+            return Ok::<Vec<u16>, Box<dyn std::error::Error>>(
+                data.chunks_exact(2)
+                    .map(|p| u16::from_be_bytes([p[0], p[1]]))
+                    .collect(),
+            );
+        }
+    })
+    .await
+    .map_err(|_| "session setup timed out; update lkit and lflare together")?
+}
+
+impl Connection {
+    pub async fn run(mut self, mut cfg: ClientConfig<'_>) -> Result<()> {
+        let ports = request_ports(
+            &mut EthLink {
+                link: &mut self.link,
+                eth: self.eth,
+            },
+            &self.device.mac,
+            self.sid,
+            &mut self.channel,
+        )
+        .await?;
         cfg.log.emit(
             LogLevel::Info,
             format!(
@@ -413,6 +395,56 @@ mod tests {
             mac,
             public,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_ready_retries_the_same_open_after_device_confirmation() {
+        let gate = v6::Discovery::new(None);
+        let key = [7; 32];
+        let mut device = test_device(&key, [0xaa; 6]);
+        let mac = device.mac;
+        let mut peer = None;
+        let mut cached = None;
+        let mut link = ScriptedLink::new(|attempt, raw, inbound| {
+            let f = v6::decode(raw).unwrap();
+            match attempt {
+                0 => {
+                    let (_, welcome, transport) = responder_welcome(&gate, raw, &key);
+                    peer = Some(transport);
+                    inbound.push_back(frame(mac, welcome));
+                }
+                1 => {
+                    assert_eq!(f.msg_type, v6::OPEN);
+                    let peer = peer.as_mut().unwrap();
+                    assert!(peer.open(&f).unwrap().is_empty());
+                    let ready = peer
+                        .seal(v6::READY, f.session_id, &[0, 22, 0x19, 0x2b])
+                        .unwrap();
+                    cached = Some((raw.to_vec(), ready));
+                }
+                2 => {
+                    let (open, ready) = cached.take().unwrap();
+                    assert_eq!(raw, open);
+                    inbound.push_back(frame(mac, ready));
+                }
+                _ => panic!("unexpected extra retry"),
+            }
+        });
+        let (sid, mut channel) = handshake_connect(
+            &mut link,
+            &gate,
+            &mut device,
+            HANDSHAKE_ATTEMPT_TIMEOUT,
+            HANDSHAKE_OVERALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(link.sent_sids, [sid]);
+        let ports = request_ports(&mut link, &mac, sid, &mut channel)
+            .await
+            .unwrap();
+        assert_eq!(ports, [22, 6443]);
+        assert_eq!(link.sent_sids, [sid, sid, sid]);
     }
 
     // Exercise the session loop with a real Noise peer, no interfaces or listeners.

@@ -48,7 +48,7 @@ Alpine 的 sysfs 服务可能自行挂载 bpffs；测试专用 boot 服务在 VM
 - 状态：`已覆盖`
 - 证据：[guest-tests.sh initial](../../../../scripts/qemu/alpine/guest-tests.sh)。
 - 说明：分别构造只读 tmpfs 占用和只读 bpffs，断言错误诊断、原挂载类型/属性保持、
-  daemon 存活；两种故障下 lflare 均完成真实 L2 握手并得到服务端认证日志，
+  daemon 存活；两种故障下 lflare 均完成真实 L2 握手并得到服务端会话日志，
   产品服务模板下的最小 Landscape 测试进程也能启动。
 
 ## ALP-04
@@ -61,7 +61,7 @@ Alpine 的 sysfs 服务可能自行挂载 bpffs；测试专用 boot 服务在 VM
   [最小 Landscape 进程](../../../../scripts/qemu/alpine/router-fixture.c)、
   [生产模板生成器](../../../../scripts/qemu/alpine/render-services.rs)。
 - 说明：宿主断言 boot ID 改变；boot fixture 先移除 bpffs，daemon 自动挂载，两个服务
-  均启动且 lflare 可连接。客户端每次显式指定设备指纹，使用虚拟机的 root 密码登录。
+  均启动且 lflare 可连接。客户端每次显式指定设备指纹并提供相同的发现密钥。
   每次连接都核对客户端建立的会话 ID 和服务端本次追加的认证记录，旧会话不能证明登录成功。
   daemon 重启和虚拟机重启后，设备指纹均须与首次启动时相同。Landscape fixture 检查 OpenRC 已标记 daemon 和 cgroups
   启动完成，并要求 CPU controller 可读，不以 bpffs 成功作为启动条件。guest 同时核实

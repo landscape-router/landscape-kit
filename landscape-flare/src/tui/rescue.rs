@@ -1,4 +1,4 @@
-//! Transient device picker and credential prompt. A new handshake always returns here.
+//! Transient device picker and fingerprint confirmation. A new handshake always returns here.
 use super::{DefaultTerminal, FormState, Outcome, OwnedConfig, Phase, spawn_client};
 use crate::{client::rescue, tr};
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -7,7 +7,6 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-pub(super) type Login = (rescue::Connection, u8, Zeroizing<String>);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn draw(term: &mut DefaultTerminal, lines: &[String]) -> Result<()> {
@@ -222,40 +221,15 @@ pub(super) async fn choose(term: &mut DefaultTerminal, mut notice: String) -> Re
                 if !confirm_device(term, &device)? {
                     continue;
                 }
-                draw(term, &[tr!("tui.rescue_method")])?;
-                let (method, user) = match key()?.code {
-                    KeyCode::Char('1') => (
-                        v6::AUTH_LANDSCAPE,
-                        match prompt(term, tr!("tui.user"), Zeroizing::new("admin".into()), false)?
-                        {
-                            Some(s) => s.to_string(),
-                            None => continue,
-                        },
-                    ),
-                    KeyCode::Char('2') => (v6::AUTH_ROOT, "root".into()),
-                    _ => continue,
-                };
-                let Some(password) = prompt(
-                    term,
-                    tr!("tui.rescue_password"),
-                    Zeroizing::new(String::new()),
-                    true,
-                )?
-                else {
-                    continue;
-                };
                 let cfg = OwnedConfig {
                     devs,
-                    user,
+                    user: String::new(),
                     ethertype: eth,
                     token: form.token,
                     client_name: form.client_name,
                     psk: String::new(),
                 };
-                return Ok(Phase::Dash(spawn_client(
-                    cfg,
-                    Some((connection, method, password)),
-                )));
+                return Ok(Phase::Dash(spawn_client(cfg, Some(connection))));
             }
             _ => (),
         }

@@ -2,14 +2,14 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::login::{LoginReply, Pending};
+use super::handshake::{Pending, Ready};
 use crate::deployment::config::FlareDevices;
 use landscape_terrain_proto::ipstack::{
     CONNECTION_CHANNEL_CAPACITY, INTERNAL_PORT, IpStack, MAX_PENDING_TO_STACK_BYTES, SERVER_ADDR,
     SocketHandle, StackMsg,
 };
 use landscape_terrain_proto::protocol::{
-    TYPE_AUTH_REQ, TYPE_DATA, TYPE_DISCOVER, TYPE_KEEPALIVE, TYPE_TEARDOWN, frame, v6,
+    TYPE_DATA, TYPE_DISCOVER, TYPE_KEEPALIVE, TYPE_TEARDOWN, frame, v6,
 };
 use landscape_terrain_proto::relay::{RelayReceiver, RelayWake, wait_for_poll};
 use landscape_terrain_proto::transport::{Link, fmt_mac};
@@ -19,8 +19,7 @@ use tokio::sync::mpsc;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const STALE_AFTER: Duration = Duration::from_secs(45);
-/// Lifetime of an unauthenticated handshake (`Pending` or in-flight credential
-/// verification), independent of any established session's `last_seen`.
+/// Allow time to compare the fingerprint on the device before confirming.
 const PENDING_TIMEOUT: Duration = Duration::from_secs(300);
 /// Minimum interval between repeated L2 send failure warnings per interface.
 const SEND_WARN_INTERVAL: Duration = Duration::from_secs(5);
@@ -32,11 +31,11 @@ const LISTENER_POOL_SIZE: usize = 64;
 type ServerConnKey = ([u8; 6], SocketHandle, u64);
 type ServerStackMsg = (ServerConnKey, StackMsg);
 
-/// Max DISCOVER/AUTH_REQ frames per second per source MAC (anti-scanning,
-/// brute force and kick attempts). A full token bucket refills at this rate.
+/// Max discovery and handshake frames per second per source MAC (anti-scanning,
+/// session churn). A full token bucket refills at this rate.
 const RATE_PER_SEC: f64 = 10.0;
 
-/// Server-wide cap on DISCOVER/AUTH_REQ processing per second. The per-MAC
+/// Server-wide cap on discovery and handshake processing per second. The per-MAC
 /// limiter can be bypassed by forging a fresh MAC per frame, so this global
 /// bucket bounds CPU and peer-table growth regardless of spoofing.
 const GLOBAL_RATE_PER_SEC: f64 = 200.0;
@@ -51,13 +50,9 @@ const SESSION_FAIL_PER_SEC: f64 = 200.0;
 /// without bound).
 const MAX_PEERS: usize = 4096;
 
-/// AUTH_REQ failures before the source MAC is locked out, and the lockout
-/// window (brute-force protection). Failures only count against MACs
-/// WITHOUT an active session, and the server-wide budget bounds how many
-/// MACs a spoofing attacker can lock out at all.
-const MAX_AUTH_FAILS: u32 = 5;
-const AUTH_WINDOW: Duration = Duration::from_secs(60);
-const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
+/// Each established stack reserves 64 listener pairs of 64 KiB buffers.
+/// Keep this separate from the much cheaper pending handshake limit.
+const MAX_SESSIONS: usize = 16;
 
 pub struct ServerConfig<'a> {
     pub devices: &'a FlareDevices,
@@ -65,7 +60,7 @@ pub struct ServerConfig<'a> {
     pub mac: Option<[u8; 6]>,
     pub psk: Option<&'a str>,
     pub device_name: &'a str,
-    /// Ports returned in the authenticated ACK and allowed for forwarding.
+    /// Ports returned in the encrypted READY and allowed for forwarding.
     pub forward_ports: &'a [u16],
     /// Discovery token: when non-empty, DISCOVER frames without it are
     /// ignored.
@@ -77,11 +72,8 @@ struct Peer {
     sid: Option<u32>,
     pending: Option<Pending>,
     pending_since: Option<Instant>,
-    auth_in_flight: bool,
-    login_generation: u64,
-    login_sid: Option<u32>,
-    login_reply: Option<LoginReply>,
-    /// Interface used for the established session (pinned on AUTH success).
+    ready: Option<Ready>,
+    /// Interface pinned when the handshake completes.
     ifindex: i32,
     stack: Option<IpStack>,
     poll_at: Option<tokio::time::Instant>,
@@ -97,14 +89,10 @@ struct Peer {
 
 impl Peer {
     fn has_active_pending(&self, now: Instant) -> bool {
-        (self.pending.is_some() || self.auth_in_flight)
+        self.pending.is_some()
             && self
                 .pending_since
                 .is_some_and(|since| now.saturating_duration_since(since) <= PENDING_TIMEOUT)
-    }
-
-    fn has_fresh_login_reply(&self, now: Instant) -> bool {
-        self.login_reply.is_some() && now.saturating_duration_since(self.last_seen) <= STALE_AFTER
     }
 }
 
@@ -177,97 +165,6 @@ impl Default for RateBucket {
     }
 }
 
-/// Per-MAC auth-failure tracking with lockout.
-struct AuthGuard {
-    fails: u32,
-    window_start: Option<Instant>,
-    locked_until: Option<Instant>,
-    last_seen: Instant,
-}
-
-impl Default for AuthGuard {
-    fn default() -> Self {
-        Self {
-            fails: 0,
-            window_start: None,
-            locked_until: None,
-            last_seen: Instant::now(),
-        }
-    }
-}
-
-impl AuthGuard {
-    fn blocked(&mut self) -> bool {
-        self.blocked_at(Instant::now())
-    }
-
-    fn blocked_at(&mut self, now: Instant) -> bool {
-        self.last_seen = now;
-        match self.locked_until {
-            Some(t) => now < t,
-            None => false,
-        }
-    }
-
-    #[cfg(test)]
-    fn record_failure(&mut self) {
-        self.record_failure_at(Instant::now());
-    }
-
-    fn record_failure_at(&mut self, now: Instant) {
-        self.last_seen = now;
-        if let Some(t) = self.locked_until {
-            if now < t {
-                // Already locked out: further failures must not extend the
-                // lockout forever (a retrying client would never recover).
-                return;
-            }
-            self.locked_until = None;
-        }
-        match self.window_start {
-            Some(start) if now.saturating_duration_since(start) <= AUTH_WINDOW => {
-                self.fails += 1;
-                if self.fails >= MAX_AUTH_FAILS {
-                    self.locked_until = Some(now + AUTH_LOCKOUT);
-                }
-            }
-            _ => {
-                self.window_start = Some(now);
-                self.fails = 1;
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn record_success(&mut self) {
-        self.record_success_at(Instant::now());
-    }
-
-    fn record_success_at(&mut self, now: Instant) {
-        self.last_seen = now;
-        self.fails = 0;
-        self.window_start = None;
-        self.locked_until = None;
-    }
-}
-
-/// Record an authentication outcome. Per the brute-force lockout invariant,
-/// failures only count against MACs without an active session so an L2
-/// spoofer cannot lock out a live client's MAC.
-fn record_auth_result(
-    guards: &mut HashMap<[u8; 6], AuthGuard>,
-    mac: [u8; 6],
-    has_active_session: bool,
-    ok: bool,
-    now: Instant,
-) {
-    if ok {
-        guards.entry(mac).or_default().record_success_at(now);
-    } else if !has_active_session {
-        guards.entry(mac).or_default().record_failure_at(now);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SweepAction {
     Keep,
@@ -286,7 +183,7 @@ fn sweep_action(peer: &Peer, now: Instant) -> SweepAction {
         } else {
             SweepAction::Keep
         }
-    } else if peer.has_active_pending(now) || peer.has_fresh_login_reply(now) {
+    } else if peer.has_active_pending(now) {
         SweepAction::Keep
     } else {
         SweepAction::RemovePeer
@@ -324,58 +221,12 @@ fn sweep_peers(
         }
     }
     for peer in peers.values_mut() {
-        if (peer.pending.is_some() || peer.auth_in_flight) && !peer.has_active_pending(now) {
+        if peer.pending.is_some() && !peer.has_active_pending(now) {
             peer.pending = None;
-            peer.auth_in_flight = false;
             peer.pending_since = None;
-            peer.login_sid = None;
-            // Spawned login attempts always use generation >= 1, so resetting
-            // to 0 invalidates any late completion for this expired handshake.
-            peer.login_generation = 0;
         }
     }
     actions
-}
-
-fn accept_in_flight_auth(
-    peers: &mut HashMap<[u8; 6], Peer>,
-    mac: [u8; 6],
-    attempt: u64,
-    now: Instant,
-) -> Option<&mut Peer> {
-    let peer = peers.get_mut(&mac)?;
-    if !peer.auth_in_flight || peer.login_generation != attempt {
-        return None;
-    }
-    let fresh = peer
-        .pending_since
-        .is_some_and(|since| now.saturating_duration_since(since) <= PENDING_TIMEOUT);
-    peer.auth_in_flight = false;
-    peer.pending_since = None;
-    if !fresh {
-        peer.login_sid = None;
-        peer.login_generation = 0;
-        return None;
-    }
-    Some(peer)
-}
-
-fn clear_failed_auth_task(
-    peers: &mut HashMap<[u8; 6], Peer>,
-    in_flight_tasks: &mut HashMap<tokio::task::Id, ([u8; 6], u64)>,
-    task_id: tokio::task::Id,
-) {
-    let Some((mac, attempt)) = in_flight_tasks.remove(&task_id) else {
-        return;
-    };
-    if let Some(peer) = peers.get_mut(&mac)
-        && peer.login_generation == attempt
-    {
-        peer.auth_in_flight = false;
-        peer.pending_since = None;
-        peer.login_sid = None;
-        peer.login_generation = 0;
-    }
 }
 
 struct SendWarnState {
@@ -496,17 +347,13 @@ pub async fn run(
     let mut rescan = tokio::time::interval(Duration::from_secs(2));
     rescan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     rescan.reset();
-    let private = super::auth::identity()?;
+    let private = super::identity::identity()?;
     let public = v6::public_key(&private);
     let gate = v6::Discovery::new(cfg.psk);
-    let mut checks = tokio::task::JoinSet::<([u8; 6], u64, Pending, bool)>::new();
-    let mut in_flight_tasks: HashMap<tokio::task::Id, ([u8; 6], u64)> = HashMap::new();
-    let mut generation = 0u64;
-    let mut login_rate = RateBucket::new(4.);
+    let mut open_rate = RateBucket::new(4.);
     let mut peers: HashMap<[u8; 6], Peer> = HashMap::new();
     let mut rate: HashMap<[u8; 6], RateBucket> = HashMap::new();
     let mut fail_rate: HashMap<[u8; 6], RateBucket> = HashMap::new();
-    let mut guards: HashMap<[u8; 6], AuthGuard> = HashMap::new();
     let mut global_rate = RateBucket::new(GLOBAL_RATE_PER_SEC);
     let mut send_warn = SendWarnLimiter::default();
 
@@ -555,78 +402,6 @@ pub async fn run(
                     bound = next;
                     println!("  [server] listening on {}", devs_display(tx.names()));
                 }
-            }
-            Some(result) = checks.join_next_with_id(), if !checks.is_empty() => {
-                let (mac, attempt, mut pending, ok) = match result {
-                    Ok((id, output)) => {
-                        in_flight_tasks.remove(&id);
-                        output
-                    }
-                    Err(join_err) => {
-                        clear_failed_auth_task(&mut peers, &mut in_flight_tasks, join_err.id());
-                        continue;
-                    }
-                };
-                let now = Instant::now();
-                let Some(peer) = accept_in_flight_auth(&mut peers, mac, attempt, now) else {
-                    continue;
-                };
-                record_auth_result(&mut guards, mac, peer.sid.is_some(), ok, now);
-                let (kind, ports) = if ok {
-                    (
-                        frame::TYPE_AUTH_ACK,
-                        cfg.forward_ports
-                            .iter()
-                            .flat_map(|p| p.to_be_bytes())
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    (frame::TYPE_AUTH_NACK, Vec::new())
-                };
-                let encrypted = match pending.channel.seal(kind, pending.sid, &ports) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        eprintln!(
-                            "  [server] failed to seal login reply for {}: {e}",
-                            fmt_mac(&mac)
-                        );
-                        continue;
-                    }
-                };
-                pending.reply.encrypted = encrypted;
-                pending.reply.sid = pending.sid;
-                pending.reply.interface = pending.interface;
-                send_frame(
-                    &mut tx,
-                    &mut send_warn,
-                    pending.interface,
-                    &mac,
-                    cfg.ethertype,
-                    &pending.reply.encrypted,
-                );
-                peer.login_reply = Some(pending.reply);
-                if !ok {
-                    if peer.sid.is_none() {
-                        peer.last_seen = now;
-                    }
-                    continue;
-                }
-                teardown_peer(peer, &mut pending_tx_bytes);
-                let mut stack = IpStack::new(SERVER_ADDR);
-                peer.listeners = (0..LISTENER_POOL_SIZE)
-                    .map(|_| stack.add_listener(INTERNAL_PORT))
-                    .collect();
-                peer.stack = Some(stack);
-                peer.poll_at = Some(tokio::time::Instant::now());
-                peer.sid = Some(pending.sid);
-                peer.crypto = Some(pending.channel);
-                peer.ifindex = pending.interface;
-                peer.last_seen = now;
-                println!(
-                    "client {} authenticated, session {}",
-                    fmt_mac(&mac),
-                    pending.sid
-                );
             }
             r = tx.recv_with_meta(cfg.ethertype) => {
                 let (f, ifindex) = r?;
@@ -678,7 +453,8 @@ pub async fn run(
                             }
                             let needs_new = peers
                                 .get(&mac)
-                                .is_none_or(|p| p.login_sid != Some(l.session_id));
+                                .and_then(|peer| peer.pending.as_ref())
+                                .is_none_or(|p| p.sid != l.session_id);
                             if needs_new {
                                 let Some(p) = Pending::new(l.session_id, ifindex, &body[32..], &private)
                                 else {
@@ -688,13 +464,8 @@ pub async fn run(
                                 let peer = peers
                                     .entry(mac)
                                     .or_insert_with(|| new_peer(to_tx.clone(), allowed.clone()));
-                                generation += 1;
-                                peer.login_generation = generation;
-                                peer.login_sid = Some(l.session_id);
                                 peer.pending = Some(p);
                                 peer.pending_since = Some(now);
-                                peer.auth_in_flight = false;
-                                peer.login_reply = None;
                                 if peer.sid.is_none() {
                                     peer.last_seen = now;
                                 }
@@ -711,69 +482,43 @@ pub async fn run(
                             }
                         }
                     }
-                    TYPE_AUTH_REQ => {
-                        let Some(peer) = peers.get_mut(&mac) else {
-                            continue;
-                        };
-                        if let Some(reply) = peer.login_reply.as_ref().filter(|r| r.matches(&l)) {
-                            if global_rate.allow() && rate_allow(&mut rate, &mac) {
-                                send_frame(
-                                    &mut tx,
-                                    &mut send_warn,
-                                    reply.interface,
-                                    &mac,
-                                    cfg.ethertype,
-                                    &reply.encrypted,
-                                );
-                            }
+                    v6::OPEN => {
+                        let Some(peer) = peers.get(&mac) else { continue };
+                        if !global_rate.allow() || !rate_allow(&mut rate, &mac) {
                             continue;
                         }
-                        let Some(p) = peer.pending.as_mut().filter(|p| p.sid == l.session_id) else {
+                        if peer.sid == Some(l.session_id)
+                            && let Some(reply) = peer.ready.as_ref().filter(|r| r.matches(&l)) {
+                            send_frame(&mut tx, &mut send_warn, peer.ifindex, &mac, cfg.ethertype, &reply.encrypted);
                             continue;
-                        };
-                        let Some(credentials) = p.credentials(&l) else {
-                            continue;
-                        };
-                        let mut pending = peer.pending.take().expect("just checked");
+                        }
                         let now = Instant::now();
-                        if checks.len() >= 4
-                            || !login_rate.allow()
-                            || guards.get_mut(&mac).is_some_and(AuthGuard::blocked)
-                        {
-                            peer.pending_since = None;
-                            peer.auth_in_flight = false;
-                            match pending.channel.seal(frame::TYPE_AUTH_NACK, pending.sid, &[]) {
-                                Ok(encrypted) => {
-                                    pending.reply.encrypted = encrypted;
-                                    pending.reply.sid = pending.sid;
-                                    pending.reply.interface = pending.interface;
-                                    send_frame(
-                                        &mut tx,
-                                        &mut send_warn,
-                                        pending.interface,
-                                        &mac,
-                                        cfg.ethertype,
-                                        &pending.reply.encrypted,
-                                    );
-                                    peer.login_reply = Some(pending.reply);
-                                    if peer.sid.is_none() {
-                                        peer.last_seen = now;
-                                    }
-                                }
-                                Err(e) => eprintln!(
-                                    "  [server] failed to seal auth rejection for {}: {e}",
-                                    fmt_mac(&mac)
-                                ),
-                            }
+                        if !peer.has_active_pending(now)
+                            || peer.pending.as_ref().is_none_or(|p| p.sid != l.session_id)
+                            || (peer.sid.is_none() && peers.values().filter(|p| p.sid.is_some()).count() >= MAX_SESSIONS)
+                            || !open_rate.allow() {
                             continue;
                         }
-                        peer.auth_in_flight = true;
-                        peer.pending_since = Some(now);
-                        let attempt = peer.login_generation;
-                        let handle = checks.spawn_blocking(move || {
-                            (mac, attempt, pending, super::auth::verify(credentials))
-                        });
-                        in_flight_tasks.insert(handle.id(), (mac, attempt));
+                        let peer = peers.get_mut(&mac).expect("peer checked above");
+                        let Some(reply) = peer.pending.as_mut().and_then(|p| p.confirm(&l, cfg.forward_ports)) else {
+                            continue;
+                        };
+                        let pending = peer.pending.take().expect("confirmed handshake");
+                        peer.pending_since = None;
+                        teardown_peer(peer, &mut pending_tx_bytes);
+                        let mut stack = IpStack::new(SERVER_ADDR);
+                        peer.listeners = (0..LISTENER_POOL_SIZE)
+                            .map(|_| stack.add_listener(INTERNAL_PORT))
+                            .collect();
+                        peer.stack = Some(stack);
+                        peer.poll_at = Some(tokio::time::Instant::now());
+                        peer.sid = Some(pending.sid);
+                        peer.crypto = Some(pending.channel);
+                        peer.ifindex = pending.interface;
+                        peer.last_seen = now;
+                        send_frame(&mut tx, &mut send_warn, peer.ifindex, &mac, cfg.ethertype, &reply.encrypted);
+                        peer.ready = Some(reply);
+                        println!("client {} connected, session {}", fmt_mac(&mac), pending.sid);
                     }
                     TYPE_KEEPALIVE => {
                         let Some(peer) = peers.get_mut(&mac) else {
@@ -940,7 +685,6 @@ pub async fn run(
                 let now = Instant::now();
                 rate.retain(|_, b| now.saturating_duration_since(b.last_seen) <= STALE_AFTER);
                 fail_rate.retain(|_, b| now.saturating_duration_since(b.last_seen) <= STALE_AFTER);
-                guards.retain(|_, g| now.saturating_duration_since(g.last_seen) <= AUTH_WINDOW.max(AUTH_LOCKOUT));
                 send_warn.retain_recent(now);
                 let actions = sweep_peers(&mut peers, &mut pending_tx_bytes, now, |mac, peer| {
                     if let (Some(sid), Some(crypto)) = (peer.sid, peer.crypto.as_mut())
@@ -953,7 +697,7 @@ pub async fn run(
                     match action {
                         SweepAction::TeardownSession => {
                             println!(
-                                "  peer {} session timed out, keeping pending login",
+                                "  peer {} session timed out, keeping pending handshake",
                                 fmt_mac(&mac)
                             );
                         }
@@ -1055,10 +799,7 @@ fn new_peer(to_tx: mpsc::Sender<ServerStackMsg>, allowed: Arc<[u16]>) -> Peer {
         sid: None,
         pending: None,
         pending_since: None,
-        auth_in_flight: false,
-        login_generation: 0,
-        login_sid: None,
-        login_reply: None,
+        ready: None,
         ifindex: 0,
 
         stack: None,
@@ -1085,6 +826,7 @@ fn teardown_peer(peer: &mut Peer, pending_tx_bytes: &mut usize) {
         .sum::<usize>();
     *pending_tx_bytes = pending_tx_bytes.saturating_sub(dropped);
     peer.sid = None;
+    peer.ready = None;
     peer.stack = None;
     peer.poll_at = None;
     peer.listeners.clear();
@@ -1597,47 +1339,6 @@ mod tests {
         assert!(b.allow(), "bucket must refill over time");
     }
 
-    #[test]
-    fn auth_guard_locks_after_threshold() {
-        let mut g = AuthGuard::default();
-        for _ in 0..MAX_AUTH_FAILS {
-            g.record_failure();
-        }
-        assert!(g.blocked());
-        assert!(g.locked_until.is_some());
-        // Once unlocked, everything is clean again.
-        g.record_success();
-        assert!(!g.blocked());
-        assert!(g.locked_until.is_none());
-    }
-
-    #[test]
-    fn auth_guard_window_resets_stale_failures() {
-        // Failures older than the window must not accumulate.
-        let mut g = AuthGuard {
-            window_start: Some(Instant::now() - AUTH_WINDOW - Duration::from_secs(1)),
-            fails: MAX_AUTH_FAILS - 1,
-            ..AuthGuard::default()
-        };
-        g.record_failure();
-        assert_eq!(g.fails, 1);
-        assert!(!g.blocked());
-    }
-
-    #[test]
-    fn auth_guard_does_not_relock_while_locked() {
-        let mut g = AuthGuard::default();
-        for _ in 0..MAX_AUTH_FAILS {
-            g.record_failure();
-        }
-        let first = g.locked_until;
-        // Further failures while locked must not extend the lockout forever.
-        for _ in 0..10 {
-            g.record_failure();
-        }
-        assert_eq!(g.locked_until, first);
-    }
-
     fn make_pending(sid: u32) -> Pending {
         let mut client = v6::handshake(sid, None).unwrap();
         let hello = v6::write_handshake(&mut client).unwrap();
@@ -1645,216 +1346,27 @@ mod tests {
     }
 
     #[test]
-    fn sweep_keeps_in_flight_auth_after_stale_threshold() {
+    fn pending_handshake_and_established_session_expire_independently() {
         let (tx, _) = mpsc::channel(1);
-        let mac = [0x11; 6];
-        let t0 = Instant::now();
-        let mut peer = new_peer(tx, Arc::from([]));
-        // User received HELLO at t0, took 60s (> STALE_AFTER) typing password,
-        // then AUTH_REQ took `pending` and spawned the blocking check at t0 + 60s.
-        peer.last_seen = t0;
-        peer.pending = None;
-        peer.auth_in_flight = true;
-        peer.pending_since = Some(t0 + Duration::from_secs(60));
-        peer.login_generation = 1;
-
-        let check_now = t0 + Duration::from_secs(61);
-        assert_eq!(sweep_action(&peer, check_now), SweepAction::Keep);
-
-        let mut peers = HashMap::from([(mac, peer)]);
-        let mut pending_tx_bytes = 0;
-        let actions = sweep_peers(&mut peers, &mut pending_tx_bytes, check_now, |_, _| {});
-        assert!(actions.is_empty());
-        assert!(peers.contains_key(&mac));
-
-        // Once verification fails with AUTH_NACK, login_reply is cached and
-        // last_seen is refreshed so retransmissions survive for STALE_AFTER.
-        let p = peers.get_mut(&mac).unwrap();
-        p.auth_in_flight = false;
-        p.pending_since = None;
-        p.login_reply = Some(LoginReply::default());
-        p.last_seen = check_now;
-        assert_eq!(
-            sweep_action(p, check_now + Duration::from_secs(10)),
-            SweepAction::Keep
-        );
-        assert_eq!(
-            sweep_action(p, check_now + STALE_AFTER + Duration::from_secs(1)),
-            SweepAction::RemovePeer
-        );
-
-        // An abandoned in-flight check past PENDING_TIMEOUT is eventually swept.
-        p.login_reply = None;
-        p.auth_in_flight = true;
-        p.pending_since = Some(check_now);
-        assert_eq!(
-            sweep_action(p, check_now + PENDING_TIMEOUT + Duration::from_secs(1)),
-            SweepAction::RemovePeer
-        );
-    }
-
-    #[test]
-    fn sweep_stale_session_with_fresh_pending_tears_down_session_only() {
-        let (tx, _) = mpsc::channel(1);
-        let mac_pending = [0x22; 6];
-        let mac_inflight = [0x33; 6];
-        let mac_stale_only = [0x44; 6];
-        let t0 = Instant::now();
-        let now = t0 + STALE_AFTER + Duration::from_secs(1);
-
-        let mut peer_pending = new_peer(tx.clone(), Arc::from([]));
-        let mut stack = IpStack::new(SERVER_ADDR);
-        let h = stack.add_listener(INTERNAL_PORT);
-        peer_pending.sid = Some(10);
-        peer_pending.stack = Some(stack);
-        peer_pending.last_seen = t0;
-        peer_pending
-            .pending_tx
-            .insert(h, VecDeque::from([vec![1, 2, 3, 4]]));
-        peer_pending.pending = Some(make_pending(20));
-        peer_pending.login_sid = Some(20);
-        peer_pending.pending_since = Some(now - Duration::from_secs(2));
-
-        let mut peer_inflight = new_peer(tx.clone(), Arc::from([]));
-        peer_inflight.sid = Some(11);
-        peer_inflight.stack = Some(IpStack::new(SERVER_ADDR));
-        peer_inflight.last_seen = t0;
-        peer_inflight.auth_in_flight = true;
-        peer_inflight.login_generation = 42;
-        peer_inflight.pending_since = Some(now - Duration::from_secs(1));
-
-        let mut peer_stale = new_peer(tx, Arc::from([]));
-        peer_stale.sid = Some(12);
-        peer_stale.stack = Some(IpStack::new(SERVER_ADDR));
-        peer_stale.last_seen = t0;
-
-        assert_eq!(
-            sweep_action(&peer_pending, now),
-            SweepAction::TeardownSession
-        );
-        assert_eq!(
-            sweep_action(&peer_inflight, now),
-            SweepAction::TeardownSession
-        );
-        assert_eq!(sweep_action(&peer_stale, now), SweepAction::RemovePeer);
-
-        let mut peers = HashMap::from([
-            (mac_pending, peer_pending),
-            (mac_inflight, peer_inflight),
-            (mac_stale_only, peer_stale),
-        ]);
-        let mut pending_tx_bytes = 4usize;
-        let mut torn_down_sids = Vec::new();
-        sweep_peers(&mut peers, &mut pending_tx_bytes, now, |mac, peer| {
-            torn_down_sids.push((mac, peer.sid));
-        });
-
-        assert_eq!(pending_tx_bytes, 0);
-        assert!(torn_down_sids.contains(&(mac_pending, Some(10))));
-        assert!(torn_down_sids.contains(&(mac_inflight, Some(11))));
-        assert!(torn_down_sids.contains(&(mac_stale_only, Some(12))));
-
-        // Stale session with fresh pending keeps the peer & handshake, tears down old session.
-        let kept_pending = peers
-            .get(&mac_pending)
-            .expect("peer with fresh pending must be kept");
-        assert!(kept_pending.sid.is_none());
-        assert!(kept_pending.stack.is_none());
-        assert!(kept_pending.pending.is_some());
-        assert_eq!(kept_pending.login_sid, Some(20));
-
-        // Stale session with in-flight auth keeps the peer & in-flight state.
-        let kept_inflight = peers
-            .get(&mac_inflight)
-            .expect("peer with in-flight auth must be kept");
-        assert!(kept_inflight.sid.is_none());
-        assert!(kept_inflight.stack.is_none());
-        assert!(kept_inflight.auth_in_flight);
-        assert_eq!(kept_inflight.login_generation, 42);
-
-        // Stale session with no pending handshake is removed completely.
-        assert!(!peers.contains_key(&mac_stale_only));
-    }
-
-    #[test]
-    fn auth_failure_against_active_session_does_not_record_guard_failure() {
-        let mac = [0xaa; 6];
+        let mut peer = new_peer(tx, Arc::from([22]));
         let now = Instant::now();
-        let mut guards: HashMap<[u8; 6], AuthGuard> = HashMap::new();
-
-        for _ in 0..(MAX_AUTH_FAILS + 3) {
-            record_auth_result(&mut guards, mac, true, false, now);
-        }
-        assert!(
-            !guards.get_mut(&mac).is_some_and(|g| g.blocked_at(now)),
-            "failed auth against a MAC with an active session must not lock out the client"
+        peer.sid = Some(1);
+        peer.last_seen = now - STALE_AFTER - Duration::from_secs(1);
+        peer.pending = Some(make_pending(2));
+        peer.pending_since = Some(now);
+        let mac = [1; 6];
+        let mut peers = HashMap::from([(mac, peer)]);
+        let mut bytes = 0;
+        sweep_peers(&mut peers, &mut bytes, now, |_, _| {});
+        assert!(peers[&mac].sid.is_none());
+        assert_eq!(peers[&mac].pending.as_ref().unwrap().sid, 2);
+        sweep_peers(
+            &mut peers,
+            &mut bytes,
+            now + PENDING_TIMEOUT + Duration::from_secs(1),
+            |_, _| {},
         );
-        assert!(!guards.contains_key(&mac));
-
-        // Without an active session, failures accumulate and lock out as expected.
-        for _ in 0..MAX_AUTH_FAILS {
-            record_auth_result(&mut guards, mac, false, false, now);
-        }
-        assert!(guards.get_mut(&mac).unwrap().blocked_at(now));
-
-        // A successful login clears the guard.
-        record_auth_result(&mut guards, mac, false, true, now);
-        assert!(!guards.get_mut(&mac).unwrap().blocked_at(now));
-    }
-
-    #[test]
-    fn landscape_auth_discovers_root_from_unfinished_transaction() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base = std::env::temp_dir().join(format!(
-            "flare-server-unfinished-tx-{}",
-            uuid::Uuid::now_v7()
-        ));
-        let territory = base.join("territory");
-        let root_dir = base.join("landscape");
-        let data_dir = root_dir.join("data");
-        let tx_dir = territory.join("transactions");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::create_dir_all(&tx_dir).unwrap();
-        for dir in [&base, &territory, &root_dir, &data_dir, &tx_dir] {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let _territory_guard = crate::deployment::layout::test_territory(&territory);
-
-        let root = crate::deployment::root::normalize_install_root(&root_dir).unwrap();
-        let mut tx = crate::deployment::transaction::TransactionFile::new_install(
-            &root,
-            &semver::Version::new(0, 19, 2),
-        )
-        .unwrap();
-        tx.phase = crate::deployment::transaction::Phase::AwaitingNetworkConfirmation;
-        std::fs::write(
-            tx_dir.join(format!("{}.json", tx.transaction_id)),
-            serde_json::to_vec_pretty(&tx).unwrap(),
-        )
-        .unwrap();
-        let config_path = data_dir.join("landscape.toml");
-        std::fs::write(
-            &config_path,
-            "[auth]\nadmin_user = 'operator'\nadmin_pass = 'rescue-pass'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        let uid = unsafe { libc::geteuid() };
-        let discovered = crate::flare::auth::discover_landscape_root()
-            .expect("unfinished transaction root must be discovered when install state is absent");
-        assert_eq!(discovered.canonical, root.canonical);
-        assert_eq!(
-            crate::flare::auth::landscape_with_owner("operator", b"rescue-pass", uid),
-            Some(true)
-        );
-        assert_eq!(
-            crate::flare::auth::landscape_with_owner("operator", b"wrong", uid),
-            Some(false)
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
+        assert!(peers.is_empty());
     }
 
     #[tokio::test]
@@ -1899,86 +1411,6 @@ mod tests {
             to_rx.try_recv().is_err(),
             "PeerEof after server EOF must not send a duplicate StackMsg::Close"
         );
-    }
-
-    #[test]
-    fn expired_in_flight_auth_alongside_live_session_is_invalidated() {
-        let (tx, _) = mpsc::channel(1);
-        let mac = [0x55; 6];
-        let t0 = Instant::now();
-        let now = t0 + PENDING_TIMEOUT + Duration::from_secs(1);
-
-        let mut peer = new_peer(tx, Arc::from([]));
-        peer.sid = Some(77);
-        peer.stack = Some(IpStack::new(SERVER_ADDR));
-        peer.last_seen = now - Duration::from_secs(5);
-        peer.auth_in_flight = true;
-        peer.pending_since = Some(t0);
-        peer.login_generation = 9;
-        peer.login_sid = Some(88);
-
-        let mut peers = HashMap::from([(mac, peer)]);
-        let mut pending_tx_bytes = 0;
-
-        // Even before sweep runs, a completion past PENDING_TIMEOUT is rejected.
-        assert!(accept_in_flight_auth(&mut peers, mac, 9, now).is_none());
-        let p = peers.get_mut(&mac).unwrap();
-        assert!(!p.auth_in_flight);
-        assert!(p.pending_since.is_none());
-        assert_eq!(p.sid, Some(77));
-
-        // Reset to expired in-flight state and verify sweep invalidates it while
-        // preserving the live session.
-        p.auth_in_flight = true;
-        p.pending_since = Some(t0);
-        p.login_generation = 10;
-        p.login_sid = Some(89);
-
-        let actions = sweep_peers(&mut peers, &mut pending_tx_bytes, now, |_, _| {});
-        assert!(actions.is_empty());
-        let p = peers.get(&mac).expect("live session must stay in table");
-        assert_eq!(p.sid, Some(77));
-        assert!(!p.auth_in_flight);
-        assert!(p.pending_since.is_none());
-        assert!(p.login_sid.is_none());
-        assert_eq!(p.login_generation, 0);
-
-        // Late completion for the invalidated attempt must be rejected.
-        assert!(accept_in_flight_auth(&mut peers, mac, 10, now).is_none());
-    }
-
-    #[tokio::test]
-    async fn failed_or_cancelled_auth_task_clears_in_flight_flag() {
-        let (tx, _) = mpsc::channel(1);
-        let mac = [0x66; 6];
-        let now = Instant::now();
-
-        let mut peer = new_peer(tx, Arc::from([]));
-        peer.auth_in_flight = true;
-        peer.pending_since = Some(now);
-        peer.login_generation = 15;
-        peer.login_sid = Some(150);
-
-        let mut peers = HashMap::from([(mac, peer)]);
-        let mut checks = tokio::task::JoinSet::<()>::new();
-        let mut in_flight_tasks = HashMap::new();
-        let handle = checks.spawn(std::future::pending());
-        in_flight_tasks.insert(handle.id(), (mac, 15));
-        handle.abort();
-
-        let join_err = checks
-            .join_next_with_id()
-            .await
-            .expect("aborted task result")
-            .unwrap_err();
-        clear_failed_auth_task(&mut peers, &mut in_flight_tasks, join_err.id());
-
-        assert!(in_flight_tasks.is_empty());
-        let p = peers.get(&mac).unwrap();
-        assert!(!p.auth_in_flight);
-        assert!(p.pending_since.is_none());
-        assert!(p.login_sid.is_none());
-        assert_eq!(p.login_generation, 0);
     }
 
     #[test]

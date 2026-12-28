@@ -42,7 +42,7 @@ impl ConsoleApp {
         self.flare.picker = None;
         #[cfg(target_os = "linux")]
         {
-            self.flare.fingerprint = crate::flare::auth::fingerprint().ok();
+            self.flare.fingerprint = crate::flare::identity::fingerprint().ok();
         }
         self.flare.psk = section.psk.clone().unwrap_or_default();
         self.flare.original = section;

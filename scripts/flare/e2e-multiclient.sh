@@ -50,14 +50,14 @@ docker run -d --name "$SRV" --network "$NET_A" \
 docker network connect "$NET_B" "$SRV"
 sleep 1
 
-fingerprint=$(fixture_login "$SRV")
+fingerprint=$(fixture_fingerprint "$SRV")
 start_client() {
   local name=$1 net=$2 port=$3
   docker run -d --name "$name" --network "$net" \
     --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
     --cap-add NET_RAW \
     -v "$PWD/target/debug:/opt/bin:ro" \
-    "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --auth root --password-file /opt/fixture-password --psk "$PSK" --dev eth0 --forward "$port":6443
+    "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --psk "$PSK" --dev eth0 --forward "$port":6443
 }
 
 echo "== start client A (network A) and client B (network B) =="
@@ -76,12 +76,12 @@ if ! wait_sessions "$CLI_B"; then
   docker logs "$SRV" 2>&1 | tail -20
   exit 1
 fi
-if [ "$(docker logs "$SRV" 2>&1 | grep -c "authenticated, session")" -lt 2 ]; then
-  echo "FAIL: server did not authenticate two clients"
+if [ "$(docker logs "$SRV" 2>&1 | grep -c "connected, session")" -lt 2 ]; then
+  echo "FAIL: server did not connect two clients"
   docker logs "$SRV" 2>&1 | tail -20
   exit 1
 fi
-echo "both clients authenticated"
+echo "both clients connected"
 
 transfer() {
   local name=$1 port=$2 tag=$3

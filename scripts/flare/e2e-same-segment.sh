@@ -49,14 +49,14 @@ docker run -d --name "$SRV" --network "$NET" \
   -v "$PWD/target/debug:/opt/bin:ro" \
   "$IMAGE" bash -c 'python3 /opt/fake_service.py & exec /opt/bin/lkit flare serve --psk '"$PSK"' --dev any --token '"$TOKEN"
 
-fingerprint=$(fixture_login "$SRV")
+fingerprint=$(fixture_fingerprint "$SRV")
 start_client() {
   local name=$1 port=$2
   docker run -d --name "$name" --network "$NET" \
     --env LANDSCAPE_TERRAIN_SCRYPT_LOG_N=10 \
     --cap-add NET_RAW \
     -v "$PWD/target/debug:/opt/bin:ro" \
-    "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --auth root --password-file /opt/fixture-password --psk "$PSK" --dev eth0 --token "$TOKEN" --forward "$port":6443
+    "$IMAGE" /opt/bin/lflare cli --target "$fingerprint" --psk "$PSK" --dev eth0 --token "$TOKEN" --forward "$port":6443
 }
 
 transfer() {
@@ -88,12 +88,12 @@ if ! wait_sessions "$CLI_B" 1 60; then
   docker logs "$SRV" 2>&1 | tail -20
   exit 1
 fi
-if [ "$(docker logs "$SRV" 2>&1 | grep -c "authenticated, session" || true)" -lt 2 ]; then
-  echo "FAIL: server did not authenticate two clients"
+if [ "$(docker logs "$SRV" 2>&1 | grep -c "connected, session" || true)" -lt 2 ]; then
+  echo "FAIL: server did not connect two clients"
   docker logs "$SRV" 2>&1 | tail -20
   exit 1
 fi
-echo "both clients authenticated on the same segment"
+echo "both clients connected on the same segment"
 
 echo "== concurrent transfers =="
 transfer "$CLI_A" 2222 2 "client A transfer" &

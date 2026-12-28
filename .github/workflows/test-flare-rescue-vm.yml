@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [rollback, password]
+        scenario: [rollback, offline]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:

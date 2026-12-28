@@ -43,7 +43,7 @@ Ubuntu x86_64 的虚拟机与 musl 任务通过 [宿主依赖安装脚本](../..
 | docker-software | `test-docker-software.yml` | `test-docker-software.sh` | `docker/software/` | 多发行版常用软件安装 E2E |
 | docker-mirrors | `test-docker-mirrors.yml` | `test-docker-mirrors.sh` | `docker/mirrors/` | 多发行版换源 E2E |
 | flare | `test-flare.yml` | `flare/e2e-*.sh` | `flare/` | L2 bridge 双容器 Terrain 隧道 E2E |
-| flare-rescue-vm | `test-flare-rescue-vm.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | 真实 Landscape 的救援回滚与口令恢复 |
+| flare-rescue-vm | `test-flare-rescue-vm.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | 真实 Landscape 的救援回滚与 Web 停机期间的 SSH 映射 |
 | musl | `test-musl.yml` | `test-musl.sh` | （无） | 四个目标的架构敏感测试 |
 | hostnet-ifupdown | `test-hostnet-ifupdown.yml` | （无，直接 cargo） | （无） | 编辑与回滚流程、真实 ifupdown 兼容性 |
 | qemu-alpine | `test-qemu-alpine.yml` | `test-qemu-alpine.sh`、`docker/alpine/run-tests.sh` | `qemu/alpine/` | Alpine apk 容器、真实 bpffs/OpenRC/Docker VM |

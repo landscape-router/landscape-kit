@@ -6,7 +6,6 @@ mod tui;
 use clap::{Args, Parser, Subcommand};
 use client::{ClientConfig, Forward, LogSink};
 use landscape_terrain_proto::cli::{parse_devs, parse_ethertype, parse_forward, parse_mac};
-use landscape_terrain_proto::protocol::v6;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -17,7 +16,7 @@ rust_i18n::i18n!("locales", fallback = "en");
     long_about = concat!(
         "Landscape L2 client.\n\n",
         "With no subcommand lflare lists available devices. Select a router,\n",
-        "confirm its fingerprint, sign in, then manage port mappings.\n",
+        "confirm its fingerprint, then manage port mappings.\n",
         "Scripts and automation should use the `cli` subcommand with flags."
     )
 )]
@@ -62,20 +61,18 @@ struct CliArgs {
     /// Use the old recovery-code protocol to connect to a v5 daemon
     #[arg(long)]
     legacy: bool,
-    /// Password authority for this Flare session
-    #[arg(long, requires="target",value_parser=["root","landscape"])]
-    auth: Option<String>,
-    /// Read the login password from a private file (otherwise prompt at terminal)
-    #[arg(long)]
-    password_file: Option<std::path::PathBuf>,
-
     /// Private discovery PSK, or the old recovery code with --legacy; when
     /// omitted, the LANDSCAPE_FLARE_PSK environment variable is used
     #[arg(long, value_name = "SECRET")]
     psk: Option<String>,
 
-    /// Username sent in AUTH_REQ
-    #[arg(long, value_name = "NAME", default_value = "admin")]
+    /// Username for the legacy v5 recovery-code exchange
+    #[arg(
+        long,
+        requires = "legacy",
+        value_name = "NAME",
+        default_value = "admin"
+    )]
     user: String,
 
     /// Client name in legacy v5 discovery
@@ -185,11 +182,7 @@ async fn run_cli(cli: &CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         devs: &devs,
         ethertype: cli.ethertype,
         mac: cli.mac,
-        user: if cli.auth.as_deref() == Some("root") {
-            "root"
-        } else {
-            &cli.user
-        },
+        user: &cli.user,
         psk: psk.as_deref().unwrap_or(""),
         client_name: &cli.client_name,
         forwards: &cli.forward,
@@ -207,22 +200,9 @@ async fn run_cli(cli: &CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             .find(|d| d.fingerprint.eq_ignore_ascii_case(target))
             .ok_or("selected fingerprint not found")?;
         let conn = client::rescue::connect(&devs, cli.ethertype, cli.mac, &gate, device).await?;
-        let password = match &cli.password_file {
-            Some(path) => read_login_password(path)?,
-            None => zeroize::Zeroizing::new(rpassword::prompt_password("Flare login password: ")?),
-        };
-        conn.run(
-            cfg,
-            if cli.auth.as_deref() == Some("root") {
-                v6::AUTH_ROOT
-            } else {
-                v6::AUTH_LANDSCAPE
-            },
-            password,
-        )
-        .await
+        conn.run(cfg).await
     } else {
-        if cli.password_file.is_some() || (!cli.legacy && cli.psk.is_none() && psk.is_none()) {
+        if !cli.legacy && psk.is_none() {
             return Err(
                 "select a device with --target, or use --legacy with an old recovery code".into(),
             );
@@ -234,44 +214,29 @@ async fn run_cli(cli: &CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn read_login_password(path: &std::path::Path) -> std::io::Result<zeroize::Zeroizing<String>> {
-    use std::io::{Error, Read};
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(Error::other("password file must be a regular file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-            return Err(Error::other(
-                "password file must be private and owned by the current user",
-            ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_mapping_takes_no_account_credentials() {
+        let args = [
+            "lflare",
+            "cli",
+            "--target",
+            "device",
+            "--forward",
+            "2222:22",
+        ];
+        assert!(Cli::try_parse_from(args).is_ok());
+        for flag in ["--auth", "--password-file", "--user"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([flag, "unused"])).is_err());
         }
+        assert!(
+            Cli::try_parse_from([
+                "lflare", "cli", "--legacy", "--user", "admin", "--psk", "key"
+            ])
+            .is_ok()
+        );
     }
-    let limit = v6::MAX_CREDENTIAL_BYTES + 2;
-    let mut password = zeroize::Zeroizing::new(String::new());
-    file.take((limit + 1) as u64)
-        .read_to_string(&mut password)?;
-    if password.len() > limit {
-        return Err(Error::other("password file too large"));
-    }
-    if password.ends_with('\n') {
-        password.pop();
-        if password.ends_with('\r') {
-            password.pop();
-        }
-    }
-    if password.is_empty() || password.contains(['\r', '\n', '\0']) {
-        return Err(Error::other("password file must contain one nonempty line"));
-    }
-    Ok(password)
 }

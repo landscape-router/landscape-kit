@@ -33,8 +33,7 @@ sudo lkit --non-interactive install --password-file /root/lkit-password
 ```
 
 安装 Landscape 前必须先部署 daemon。控制台提供部署入口；CLI 用户先执行
-`self install`。指定 `--non-interactive` 时，尚未配置的急救恢复码自动生成，可用
-`lkit flare setup` 查看。管理员密码文件必须归 root 所有，权限为 `0400` 或 `0600`。
+`self install`。Flare 默认公开。使用 `self install --flare-psk-file PATH` 可从首次启动起要求共享密钥。管理员密码文件必须归 root 所有，权限为 `0400` 或 `0600`。
 
 部署 daemon 后，指定 Landscape 仓库安装：
 
@@ -64,11 +63,11 @@ sudo lkit install --repository https://l1s3.whileaway.dev/landscape/
 
 Terrain 是主机与 Landscape 路由器之间的加密二层应急通道。`lkit` daemon 可以托管服务端，使用 `lkit flare setup` 查看设备指纹与发现设置。
 
-`lflare` 会列出当前网卡发现的设备。选择目标，核对本次连接的指纹，再用 Landscape 管理员密码或本机 Linux root 密码登录。脚本可逐次指定已确认的指纹。
+`lflare` 会列出当前网卡发现的设备。选择目标并核对设备指纹后即可映射端口。公开模式允许监听网卡所在二层网络的设备访问白名单端口。在共享网络中请指定可信网卡或配置 PSK。SSH 和 Web 各自负责登录。
 
 ```sh
 lflare discover --dev eth0 --json
-lflare cli --target "$FINGERPRINT" --auth root --dev eth0 --forward 2222:22
+lflare cli --target "$FINGERPRINT" --dev eth0 --forward 2222:22
 ```
 
 Linux 客户端使用上述四种架构的 musl 全静态产物；Windows 客户端需要安装 Npcap。协议细节、配置方式和端到端场景见 [Terrain 文档](docs/flare/README.md)。

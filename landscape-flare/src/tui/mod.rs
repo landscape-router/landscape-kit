@@ -350,8 +350,11 @@ fn client_outcome_phase(dash: &mut DashState, outcome: Outcome) -> Phase {
     }
 }
 
-fn spawn_client(cfg: OwnedConfig, login: Option<rescue::Login>) -> DashState {
-    let modern = login.is_some();
+fn spawn_client(
+    cfg: OwnedConfig,
+    connection: Option<crate::client::rescue::Connection>,
+) -> DashState {
+    let modern = connection.is_some();
     let (log_tx, log_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (forward_tx, forward_rx) = mpsc::unbounded_channel();
@@ -374,11 +377,8 @@ fn spawn_client(cfg: OwnedConfig, login: Option<rescue::Login>) -> DashState {
                 forward_control: Some(forward_rx),
                 events: Some(event_tx),
             };
-            if let Some((connection, method, password)) = login {
-                connection
-                    .run(client_cfg, method, password)
-                    .await
-                    .map_err(|e| e.to_string())
+            if let Some(connection) = connection {
+                connection.run(client_cfg).await.map_err(|e| e.to_string())
             } else {
                 crate::client::run(client_cfg)
                     .await

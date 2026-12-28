@@ -155,7 +155,9 @@ fn flare_ports<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u16>, D::Er
         }
         Ports::List(ports) => ports,
     };
-    if !(1..=650).contains(&ports.len()) || ports.contains(&0) {
+    if !(1..=landscape_terrain_proto::protocol::v6::MAX_FORWARD_PORTS).contains(&ports.len())
+        || ports.contains(&0)
+    {
         return Err(serde::de::Error::custom(
             "expected 1 to 650 non-zero Flare ports",
         ));

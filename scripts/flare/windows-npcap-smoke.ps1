@@ -4,8 +4,6 @@ param(
     [Parameter(Mandatory)][string]$Interface,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{64}$')][string]$FingerprintA,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{64}$')][string]$FingerprintB,
-    [Parameter(Mandatory)][string]$PasswordFileA,
-    [Parameter(Mandatory)][string]$PasswordFileB,
     [string]$Executable = '.\lflare.exe',
     [ValidateRange(1,65535)][int]$RemotePort = 6443
 )
@@ -21,8 +19,7 @@ foreach ($id in @($FingerprintA, $FingerprintB)) {
     }
 }
 
-function Test-FlareMapping([string]$Fingerprint, [string]$PasswordFile, [string]$Expected) {
-    $passwordPath = (Resolve-Path -LiteralPath $PasswordFile).Path
+function Test-FlareMapping([string]$Fingerprint, [string]$Expected) {
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $listener.Start()
     try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
@@ -30,8 +27,7 @@ function Test-FlareMapping([string]$Fingerprint, [string]$PasswordFile, [string]
     $start.UseShellExecute = $false
     $start.RedirectStandardError = $true
     $start.RedirectStandardOutput = $true
-    foreach ($arg in @('cli', '--dev', $Interface, '--target', $Fingerprint, '--auth', 'root',
-                        '--password-file', $passwordPath, '--forward', "${port}:$RemotePort")) {
+    foreach ($arg in @('cli', '--dev', $Interface, '--target', $Fingerprint, '--forward', "${port}:$RemotePort")) {
         $start.ArgumentList.Add($arg)
     }
     $handler = [Net.Http.HttpClientHandler]::new()
@@ -67,5 +63,5 @@ function Test-FlareMapping([string]$Fingerprint, [string]$PasswordFile, [string]
     }
 }
 
-Test-FlareMapping $FingerprintA $PasswordFileA 'A'
-Test-FlareMapping $FingerprintB $PasswordFileB 'B'
+Test-FlareMapping $FingerprintA 'A'
+Test-FlareMapping $FingerprintB 'B'

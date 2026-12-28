@@ -36,7 +36,7 @@ daemon 进程写 pidfile 到
    受管定义校验。把对应服务定义渲染到全局目录
    `/usr/local/lib/lkit/lkit.service`。systemd unit 为 `0600`；init 脚本为可执行的 `0755`，
    各后端均运行 `/usr/local/bin/lkit daemon --supervise`，不绑定 Landscape 安装根；
-4. 可用 `--flare-psk-file` 从 root 所有的 0400 或 0600 文件设置私有发现密钥。省略时保留既有设置，新装默认公开发现。设备指纹和登录方式见 [Flare 协议](../flare/protocol.md)。
+4. 可用 `--flare-psk-file` 从 root 所有的 0400 或 0600 文件设置私有发现密钥。省略时保留既有设置，新装默认允许同网段设备发现并映射白名单端口。设备指纹和接入范围见 [Flare 协议](../flare/protocol.md)。
 
 5. 注册、启用并启动服务：systemd 注册链接为 `/etc/systemd/system/lkit.service`，
    OpenRC/SysVinit 为 `/etc/init.d/lkit.service`，均指向全局原件；检查监管进程存在，且实际 daemon 的新 PID 与恢复能力标识匹配。

@@ -19,10 +19,9 @@ try {
     if (@($adapter).Count -ne 1) { throw 'Missing the QEMU test adapter' }
     $null = Get-Service npcap
     $env:Path = "$env:SystemRoot\System32\Npcap;$env:Path"
-    $password = Join-Path $disc password.txt
     & (Join-Path $disc windows-npcap-smoke.ps1) -Executable (Join-Path $disc lflare.exe) `
         -Interface ("\Device\NPF_{" + $adapter.InterfaceGuid.ToString().Trim('{}') + "}") `
-        -FingerprintA $targets.a -FingerprintB $targets.b -PasswordFileA $password -PasswordFileB $password |
+        -FingerprintA $targets.a -FingerprintB $targets.b |
         ForEach-Object { $serial.WriteLine($_) }
     $serial.WriteLine("DONE $nonce")
 } catch {

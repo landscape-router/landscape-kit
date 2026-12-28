@@ -1,4 +1,4 @@
-//! Terrain v6 separates LAN discovery, Noise device authentication and operator login.
+//! Terrain v6 separates LAN discovery, Noise device authentication and session setup.
 use std::io;
 
 use chacha20poly1305::{
@@ -14,10 +14,12 @@ use super::{crypto::SessionCrypto, frame};
 pub const VERSION: u8 = 6;
 pub const HELLO: u8 = 10;
 pub const WELCOME: u8 = 11;
-pub const AUTH_LANDSCAPE: u8 = 1;
-pub const AUTH_ROOT: u8 = 2;
-pub const AUTH_CHUNK: usize = 900;
-pub const MAX_CREDENTIAL_BYTES: usize = 8192;
+/// The initiator confirms the handshake with an empty encrypted OPEN.
+/// READY carries the permitted TCP destination ports in network byte order.
+pub const OPEN: u8 = 12;
+pub const READY: u8 = 13;
+/// A single READY must fit in one Ethernet frame, including the Noise tag.
+pub const MAX_FORWARD_PORTS: usize = 650;
 pub const PATTERN: &str = "Noise_NX_25519_ChaChaPoly_SHA256";
 
 fn invalid() -> io::Error {
