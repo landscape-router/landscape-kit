@@ -67,13 +67,8 @@ struct CliArgs {
     psk: Option<String>,
 
     /// Username for the legacy v5 recovery-code exchange
-    #[arg(
-        long,
-        requires = "legacy",
-        value_name = "NAME",
-        default_value = "admin"
-    )]
-    user: String,
+    #[arg(long, conflicts_with = "target", value_name = "NAME")]
+    user: Option<String>,
 
     /// Client name in legacy v5 discovery
     #[arg(long, value_name = "NAME", default_value = "pc")]
@@ -182,7 +177,7 @@ async fn run_cli(cli: &CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         devs: &devs,
         ethertype: cli.ethertype,
         mac: cli.mac,
-        user: &cli.user,
+        user: cli.user.as_deref().unwrap_or("admin"),
         psk: psk.as_deref().unwrap_or(""),
         client_name: &cli.client_name,
         forwards: &cli.forward,
@@ -230,7 +225,10 @@ mod tests {
         ];
         assert!(Cli::try_parse_from(args).is_ok());
         for flag in ["--auth", "--password-file", "--user"] {
-            assert!(Cli::try_parse_from(args.into_iter().chain([flag, "unused"])).is_err());
+            assert!(
+                Cli::try_parse_from(args.into_iter().chain([flag, "unused"])).is_err(),
+                "unexpectedly accepted {flag} with --target"
+            );
         }
         assert!(
             Cli::try_parse_from([
