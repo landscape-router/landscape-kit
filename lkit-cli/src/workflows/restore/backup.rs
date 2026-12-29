@@ -6,7 +6,6 @@ use super::super::plan::InstallError;
 use super::super::root::InstallRoot;
 use super::super::state::{InstallState, StateArchitecture};
 use super::RestoreArgs;
-use crate::deployment::layout;
 use sha2::{Digest, Sha256};
 
 /// 解析目标备份:ID 只解析 lkit 地盘 `backups/`,外部文件必须 root 所有、
@@ -22,21 +21,12 @@ pub(super) fn resolve_target_backup(
                     "--backup {id} does not match the backup ID format YYYYMMDD-HHMMSS-<8 lowercase hex>"
                 )));
             }
-            let path = layout::territory_backups_dir().join(format!("{id}.lkb"));
-            if !path.is_file() {
-                return Err(InstallError::InvalidBackup(format!(
-                    "backup {id} not found under {}",
-                    layout::territory_backups_dir().display()
-                )));
-            }
-            validate_backup_file(&path)?;
-            let bytes = std::fs::read(&path).map_err(InstallError::Io)?;
+            let bytes = crate::backup::local::read_id(id)?;
             let sha256 = crate::release::artifacts::hex(&Sha256::digest(&bytes));
             Ok((bytes, sha256))
         }
         (None, Some(path)) => {
-            validate_backup_file(path)?;
-            let bytes = std::fs::read(path).map_err(InstallError::Io)?;
+            let bytes = read_backup_file(path)?;
             let sha256 = crate::release::artifacts::hex(&Sha256::digest(&bytes));
             Ok((bytes, sha256))
         }
@@ -44,6 +34,22 @@ pub(super) fn resolve_target_backup(
             "--backup and --file cannot be combined; one of them is required".into(),
         )),
     }
+}
+
+// The console and queued restore worker retain a path between selection and
+// execution. Reopen local backups by ID even when the caller only has a path.
+pub(crate) fn read_backup_file(path: &Path) -> Result<Vec<u8>, InstallError> {
+    if path.parent() == Some(crate::deployment::layout::territory_backups_dir().as_path())
+        && let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".lkb"))
+            .filter(|id| lkb::backup_id_format_ok(id))
+    {
+        return crate::backup::local::read_id(id);
+    }
+    validate_backup_file(path)?;
+    Ok(std::fs::read(path)?)
 }
 
 /// `.lkb` 文件:必须是 root 所有、权限不宽于 `0600` 的普通文件,
@@ -55,35 +61,7 @@ pub(crate) fn validate_backup_file(path: &Path) -> Result<(), InstallError> {
             path.display()
         ))
     })?;
-    validate_backup_metadata(path, &metadata)
-}
-
-pub(crate) fn validate_backup_metadata(
-    path: &Path,
-    metadata: &std::fs::Metadata,
-) -> Result<(), InstallError> {
-    use std::os::unix::fs::MetadataExt;
-    if !metadata.file_type().is_file() {
-        return Err(InstallError::InvalidBackup(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
-    let uid = unsafe { libc::geteuid() };
-    if metadata.uid() != uid {
-        return Err(InstallError::InvalidBackup(format!(
-            "{} must be owned by uid {uid}",
-            path.display()
-        )));
-    }
-    let mode = metadata.mode() & 0o777;
-    if mode & !0o600 != 0 {
-        return Err(InstallError::InvalidBackup(format!(
-            "{} must not be broader than 0600",
-            path.display()
-        )));
-    }
-    Ok(())
+    crate::backup::local::validate_metadata(path, &metadata)
 }
 
 pub(crate) fn check_architecture(

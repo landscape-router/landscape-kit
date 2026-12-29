@@ -2546,6 +2546,7 @@ dependencies = [
  "ratatui",
  "reqwest",
  "rust-i18n",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

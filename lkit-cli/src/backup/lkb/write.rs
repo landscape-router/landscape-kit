@@ -125,7 +125,15 @@ pub(crate) fn create_backup_with_backend(
 ) -> Result<BackupRef, InstallError> {
     validate_remark(remark)?;
     let tmp_dir = backups_dir.join(".tmp");
-    std::fs::create_dir_all(&tmp_dir).map_err(InstallError::Io)?;
+    for dir in [backups_dir, tmp_dir.as_path()] {
+        super::create_secure_dir(dir, 0o700)?;
+        if !std::fs::symlink_metadata(dir)?.is_dir() {
+            return Err(invalid_backup(format!(
+                "{} is not a directory",
+                dir.display()
+            )));
+        }
+    }
     // 从 current/static/ 现场打包 static.zip（含自校验），与归档内 static/ 树
     // 同源同刻；目录含符号链接等非法条目时打包失败并指明条目。
     let static_zip = tmp_dir.join(format!("static-{}.zip", Uuid::now_v7()));
@@ -606,6 +614,34 @@ mod tests {
         std::fs::create_dir_all(geo_tmp.join("ip")).unwrap();
         std::fs::write(geo_tmp.join("ip/geo.dat"), b"geo").unwrap();
         (webserver, static_dir, geo_tmp)
+    }
+
+    #[test]
+    fn refuses_linked_backup_and_staging_directories_before_writing() {
+        let work = crate::package::Work::new().unwrap();
+        let (binary, static_dir, geo) = backup_source(&work.0);
+        let backups = work.0.join("backups");
+        let outside = work.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        for link in [backups.clone(), backups.join(".tmp")] {
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let result = create_backup(
+                &backups,
+                &semver::Version::new(1, 2, 3),
+                "x86_64",
+                &binary,
+                "version = '1.2.3'",
+                &static_dir,
+                &geo,
+                "",
+                false,
+                None,
+            );
+            assert!(matches!(result, Err(InstallError::InvalidBackup(_))));
+            assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+            std::fs::remove_file(link).unwrap();
+        }
     }
 
     #[test]

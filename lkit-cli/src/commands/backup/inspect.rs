@@ -5,7 +5,7 @@ use crate::backup::lkb::{
     LKB_METADATA_CAPACITY, backup_id_format_ok, verify_lkb, verify_lkb_contents,
 };
 use crate::deployment::plan;
-use crate::workflows::restore::validate_backup_file;
+use crate::workflows::restore::read_backup_file;
 
 use super::architecture_key;
 use super::discover_root;
@@ -106,26 +106,12 @@ fn resolve_backup_bytes(
                     crate::keys::BACKUP_REQUIRES_EXISTING_INSTALLATION
                 ))
             })?;
-            let path = crate::deployment::layout::territory_backups_dir().join(format!("{id}.lkb"));
-            if !path.is_file() {
-                return Err(plan::InstallError::InvalidBackup(format!(
-                    "backup {id} not found under {}",
-                    crate::deployment::layout::territory_backups_dir().display()
-                )));
-            }
-            validate_backup_file(&path)?;
             Ok((
-                std::fs::read(&path).map_err(plan::InstallError::Io)?,
+                crate::backup::local::read_id(id)?,
                 format!("backups/{id}.lkb"),
             ))
         }
-        (None, Some(path)) => {
-            validate_backup_file(path)?;
-            Ok((
-                std::fs::read(path).map_err(plan::InstallError::Io)?,
-                path.display().to_string(),
-            ))
-        }
+        (None, Some(path)) => Ok((read_backup_file(path)?, path.display().to_string())),
         _ => Err(plan::InstallError::ParameterUsage(
             "--backup and --file cannot be combined; one of them is required".into(),
         )),

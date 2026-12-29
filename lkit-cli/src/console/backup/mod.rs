@@ -140,8 +140,7 @@ impl BackupOps for RealBackupOps {
 
 pub(super) fn verify_backup(path: PathBuf) -> Result<VerifiedBackup, String> {
     use sha2::{Digest, Sha256};
-    crate::workflows::restore::validate_backup_file(&path).map_err(|e| e.to_string())?;
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let bytes = crate::workflows::restore::read_backup_file(&path).map_err(|e| e.to_string())?;
     let metadata = crate::backup::lkb::verify_lkb_contents(&bytes).map_err(|e| e.to_string())?;
     let message = crate::tr!(
         crate::keys::CONSOLE_BACKUP_VERIFIED,

@@ -2,6 +2,7 @@
 
 pub(crate) mod export;
 pub(crate) mod lkb;
+pub(crate) mod local;
 pub(crate) mod rollback;
 pub(crate) mod snapshot;
 

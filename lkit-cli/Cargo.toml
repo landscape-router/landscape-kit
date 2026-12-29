@@ -42,6 +42,7 @@ tar = { workspace = true }
 lkit-repository = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "http2", "rustls-tls", "stream", "socks"] }
 rust-i18n = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }

@@ -40,6 +40,7 @@ ratatui = { version = "0.30.2", default-features = false }
 rcgen = "0.14"
 reqwest = { version = "0.12", default-features = false }
 rust-i18n = "4.2.1"
+rustix = "1"
 rustls = "0.23"
 scrypt = "0.11"
 semver = "1"

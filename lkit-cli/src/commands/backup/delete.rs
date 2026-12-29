@@ -2,10 +2,8 @@ use std::process::ExitCode;
 
 use crate::backup::lkb::backup_id_format_ok;
 use crate::deployment::lock;
-use crate::deployment::plan;
 use crate::deployment::plan::InstallError;
 use crate::deployment::root::InstallRoot;
-use crate::workflows::restore::validate_backup_file;
 
 use super::BackupDelete;
 use super::discover_root;
@@ -85,16 +83,8 @@ pub(crate) fn delete_backup(_root: &InstallRoot, backup_id: &str) -> Result<(), 
     if !backup_id_format_ok(backup_id) {
         return Err(InstallError::ParameterUsage("invalid backup ID".into()));
     }
-    let path = crate::deployment::layout::territory_backups_dir().join(format!("{backup_id}.lkb"));
-    if !path.is_file() {
-        return Err(plan::InstallError::InvalidBackup(format!(
-            "backup {backup_id} not found under {}",
-            crate::deployment::layout::territory_backups_dir().display()
-        )));
-    }
-    validate_backup_file(&path)?;
     ensure_unreferenced(backup_id)?;
-    std::fs::remove_file(&path).map_err(plan::InstallError::Io)
+    crate::backup::local::BackupDir::open()?.remove_id(backup_id)
 }
 
 fn ensure_unreferenced(backup_id: &str) -> Result<(), InstallError> {

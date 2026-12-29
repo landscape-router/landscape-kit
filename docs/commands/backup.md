@@ -14,8 +14,12 @@ lkit backup delete --backup <ID> [--yes]
 
 `--non-interactive` 和 `--lang` 仍是全局参数，可放在子命令前后。
 
-备份存放在 lkit 地盘(`/root/.lkit/backups/`),与 landscape 安装根无关;landscape 根
-从 `install-state.json` 发现,命令不接收 `--install-dir`。
+备份存放在 `/root/.lkit/backups/`，与 Landscape 安装根无关。安装根从
+`install-state.json` 发现，命令不接收 `--install-dir`。
+
+本地列表和按 ID 操作要求 `backups/` 为真实目录。目录缺失时列表为空，目录是符号链接时
+列表报错。创建备份时也会检查暂存目录 `backups/.tmp/`，拒绝向符号链接目录写入。
+恢复任务执行时会重新打开并检查本地备份。外部备份仍可通过 `--file <PATH>` 指定。
 
 控制台（裸 `lkit`）在 Backup 面板提供同样的能力：列表做快速读取（只读 32 字节 header 与
 metadata JSON，不做归档校验和与解包校验），Enter 查看 metadata 详情，R 进入恢复确认，

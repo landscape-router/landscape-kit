@@ -1,13 +1,13 @@
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::backup::lkb::{BackupMetadata, read_backup_metadata_streamed, verify_lkb};
+use crate::backup::local::BackupDir;
 use crate::deployment::layout;
 use crate::deployment::plan;
 use crate::deployment::root::InstallRoot;
-use crate::workflows::restore::validate_backup_metadata;
 
 use super::BackupList;
 use super::architecture_key;
@@ -108,50 +108,36 @@ pub(crate) fn list_backups_with(
     check: BackupListCheck,
 ) -> Result<Vec<(Option<BackupMetadata>, PathBuf)>, plan::InstallError> {
     let backups_dir = layout::territory_backups_dir();
-    let entries = match std::fs::read_dir(&backups_dir) {
-        Ok(entries) => entries,
+    let dir = match BackupDir::open() {
+        Ok(dir) => dir,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(plan::InstallError::Io(error)),
     };
     let mut rows: Vec<(Option<BackupMetadata>, PathBuf)> = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
+    for entry in dir.entries()? {
+        let entry = entry.map_err(std::io::Error::from)?;
+        let path = backups_dir.join(std::ffi::OsStr::from_bytes(entry.file_name().to_bytes()));
         if path.extension().and_then(|ext| ext.to_str()) != Some("lkb") {
             continue;
         }
-        // Never open special files. Recheck ownership and permissions on the
-        // opened descriptor so the length and the bytes refer to one inode.
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) if validate_backup_metadata(&path, &m).is_err() => {
+        let id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let (mut file, len) = match dir.open_id(id) {
+            Ok(opened) => opened,
+            Err(plan::InstallError::InvalidBackup(_)) => {
                 rows.push((None, path));
                 continue;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-            _ => {}
+            Err(plan::InstallError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let parsed = match check {
+            BackupListCheck::Metadata => read_backup_metadata_streamed(&mut file, len).ok(),
+            BackupListCheck::Full => read_verified(file)?,
         }
-        let mut file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let meta = file.metadata()?;
-        let parsed = if validate_backup_metadata(&path, &meta).is_err() {
-            None
-        } else {
-            match check {
-                BackupListCheck::Metadata => {
-                    read_backup_metadata_streamed(&mut file, meta.len()).ok()
-                }
-                BackupListCheck::Full => read_verified(file)?,
-            }
-        };
-        let parsed = parsed.filter(|m| path.file_stem().is_some_and(|s| s == m.backup_id.as_str()));
+        .filter(|m| m.backup_id == id);
         rows.push((parsed, path));
     }
     rows.sort_by(|a, b| {
