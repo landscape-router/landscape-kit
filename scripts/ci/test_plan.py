@@ -27,7 +27,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_only_affected_crates_and_scenarios_run(self):
         for path, suites, shards, packages in [
-            ('docs/service/daemon-socket-v1.jsonl', {'rust'}, set(), {'lkit-cli'}),
+            ('docs/service/socks/README.md', set(), set(), set()),
             ('docs/testing/README.md', set(), set(), set()),
             ('.gitignore', set(), set(), set()),
             ('.github/ISSUE_TEMPLATE/bug-report.en.yml', set(), set(), set()),

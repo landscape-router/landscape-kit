@@ -233,7 +233,7 @@
 
 - 测试层：Rust 单元测试（内存双工流、临时地盘、回环导出服务）
 - 状态：`已覆盖`
-- 证据：[协议规格](../../../service/daemon-socket.md)、[请求与备份测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[升级计划测试](../../../../lkit-cli/src/daemon_operations/socket/protocol.rs)
+- 证据：[协议规格](../../../service/socks/README.md)、[请求与备份测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[升级计划测试](../../../../lkit-cli/src/daemon_operations/socket/protocol.rs)
 - 说明：检查单行限制、超时、参数拒绝、回执脱敏和中断不重放。模拟服务管理器验证重启保护，回环仓库覆盖升级检查、资源变化、繁忙及停机取消。校验备份分页、漂移确认、恢复入队及网络确认窗口。
 
 ## DAE-22
@@ -244,3 +244,13 @@
 - 状态：`已覆盖`
 - 证据：[容器入口](../../../../scripts/flare/e2e-daemon.sh)、[真实 socket 测试](../../../../scripts/flare/daemon_socket.py)
 - 说明：使用固定路径验证属主权限、真实查询、未安装时拒绝重启、崩溃残留清理、正常退出清理、对端 UID 校验、活跃 socket 和异常目录保护、退出时保留被替换的路径。
+
+## DAE-23
+
+**本机备份流式下载、并发隔离与中断**
+
+- 测试层：Rust 单元测试（临时地盘与内存双工流）、Docker daemon E2E（CI，隔离网络）
+- 状态：`已覆盖`
+- 证据：[备份下载协议](../../../service/socks/README.md#备份下载)、[下载测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[真实 socket 测试](../../../../scripts/flare/daemon_socket.py)
+- 说明：验证能力发现、请求拆分、权限和元数据检查、逐字节传输、删除与替换、增长与截断、停机和断线。下载配额耗尽时通过 socket 查询状态并提交恢复确认，核对入队的事务 ID。虚拟时钟验证有进展时重置计时，停读 29 秒仍连接、31 秒内超时。
+- 说明：列出后删除备份或将目录换成符号链接时重新检查旧 ID。归档正文损坏时可以下载原始字节，完整校验和恢复预检拒绝该备份。

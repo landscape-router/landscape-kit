@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+import struct
 import subprocess
 import time
 
@@ -34,8 +35,52 @@ def start():
             continue
         assert info["result"]["protocol_version"] == 1
         assert "backup.restore" in info["result"]["methods"]
+        assert info["result"]["file_transfer"]["version"] == 2
+        assert "backup.download" in info["result"]["file_transfer"]["methods"]
         return daemon
     raise AssertionError("control socket not ready")
+
+
+def check_download_and_shutdown(daemon):
+    # Only the header and metadata are verified on download. Use a synthetic
+    # binary payload larger than the socket buffers to exercise backpressure.
+    backup_id = "20261228-120000-1234abcd"
+    path = Path("/root/.lkit/backups") / f"{backup_id}.lkb"
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    metadata = json.dumps({
+        "schema_version": 1, "backup_id": backup_id,
+        "created_at": "2026-12-28T12:00:00Z", "landscape_version": "1.2.3",
+        "lkit_version": "0.8.0", "architecture": "x86_64", "hostname": "fixture",
+        "remark": "", "auto": False, "scope": "minimal",
+        "contents": dict.fromkeys(["binary", "static", "static_archive", "init_config", "geo_cache"], True),
+        "checksum": "sha256:" + "a" * 64,
+    }).encode()
+    header = struct.pack("<4sHI22x", b"LKB1", 1, len(metadata)) + metadata
+    content = header.ljust(1 << 20, b"\0") + bytes(range(256)) * 8192
+    with path.open("xb") as out:
+        path.chmod(0o600)
+        out.write(content)
+    line = json.dumps({"version": 2, "method": "backup.download", "params": {"backup_id": backup_id}}).encode() + b"\n"
+
+    def begin(client):
+        client.settimeout(5)
+        client.connect(str(endpoint))
+        client.sendall(line)
+        client.shutdown(socket.SHUT_WR)
+        stream = client.makefile("rb")
+        assert json.loads(stream.readline()) == {
+            "success": True, "result": {"filename": path.name, "size": len(content)}
+        }
+        return stream
+
+    with socket.socket(socket.AF_UNIX) as slow, begin(slow) as stalled:
+        with socket.socket(socket.AF_UNIX) as client, begin(client) as reader:
+            assert request("operation.list")["result"]["operations"] == []
+            path.unlink()
+            assert reader.read() == content
+        daemon.terminate()
+        assert daemon.wait(timeout=10) == 0
+        assert len(stalled.read()) < len(content)
 
 
 daemon = start()
@@ -74,8 +119,7 @@ daemon.wait(timeout=10)
 assert endpoint.exists()
 daemon = start()
 assert request("operation.list")["result"]["operations"] == []
-daemon.terminate()
-assert daemon.wait(timeout=10) == 0
+check_download_and_shutdown(daemon)
 assert not endpoint.exists()
 
 # Replacing the pathname while the daemon runs must not unlink the replacement.

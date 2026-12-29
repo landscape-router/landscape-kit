@@ -19,12 +19,18 @@ async fn exchange(line: &[u8]) -> Value {
 #[tokio::test]
 async fn single_bounded_line_and_capability_discovery() {
     let info = exchange(b"{\"version\":1,\"method\":\"info\",\"params\":{}}\n{}\n").await;
-    assert_eq!(info["result"]["protocol_version"], 1);
-    assert!(
-        info["result"]["methods"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("backup.confirm"))
+    assert_eq!(
+        info,
+        json!({"success": true, "result": {
+            "protocol_version": 1,
+            "lkit_version": env!("CARGO_PKG_VERSION"),
+            "methods": [
+                "info", "operation.status", "operation.list", "service.restart",
+                "upgrade.check", "upgrade.apply", "backup.list", "backup.create",
+                "backup.delete", "backup.restore", "backup.confirm", "backup.rollback"
+            ],
+            "file_transfer": {"version": 2, "methods": ["backup.download"]}
+        }})
     );
     assert_eq!(exchange(b"{}").await["error"]["code"], "invalid_request");
     assert_eq!(
@@ -75,10 +81,20 @@ fn rejects_unknown_fields_unsafe_inputs_and_wrong_versions() {
             "invalid_params",
         ),
     ] {
-        assert_eq!(protocol::dispatch(line.as_bytes()), protocol::failure(code));
+        assert_eq!(
+            protocol::dispatch(line.as_bytes()),
+            json!({"success":false, "error":{"code":code}}),
+            "{line}"
+        );
     }
     for (method, params) in [
         ("service.restart", json!({"name":"other"})),
+        ("service.restart", json!({"service":"other"})),
+        ("service.restart", json!({"confirm_drift":"bad"})),
+        (
+            "backup.restore",
+            json!({"backup_id":"20261228-120000-1234abcd","confirm_drift":true}),
+        ),
         ("service.restart", json!([])),
         ("service.restart", json!({"confirm_drift":null})),
         (
@@ -97,7 +113,11 @@ fn rejects_unknown_fields_unsafe_inputs_and_wrong_versions() {
         ),
         ("operation.status", json!({"operation_id":"../private"})),
     ] {
-        assert_eq!(call(method, params), protocol::failure("invalid_params"));
+        assert_eq!(
+            call(method, params),
+            json!({"success":false, "error":{"code":"invalid_params"}}),
+            "{method}"
+        );
     }
 }
 
@@ -204,17 +224,36 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
 }
 
 #[test]
-fn documented_v1_exchanges_match_an_empty_installation() {
+fn management_responses_without_an_installation_or_operations() {
     let work = crate::package::Work::new().unwrap();
     let _guard = layout::test_territory(&work.0.join("territory"));
-    let examples = include_str!("../../../../docs/service/daemon-socket-v1.jsonl");
-    for line in examples.lines() {
-        let mut example: Value = serde_json::from_str(line).unwrap();
-        let actual = protocol::dispatch(&serde_json::to_vec(&example["request"]).unwrap());
-        if example["response"]["result"]["lkit_version"].is_string() {
-            example["response"]["result"]["lkit_version"] = json!(env!("CARGO_PKG_VERSION"));
-        }
-        assert_eq!(actual, example["response"], "{line}");
+    assert_eq!(
+        call("operation.list", json!({})),
+        json!({"success":true, "result":{"operations":[]}})
+    );
+    for method in ["operation.status", "backup.confirm", "backup.rollback"] {
+        let params = json!({"operation_id":"019b0192-7320-7e46-a6b5-ca6516f88c15"});
+        assert_eq!(
+            call(method, params),
+            json!({"success":false, "error":{"code":"operation_not_found"}}),
+            "{method}"
+        );
+    }
+    let id = "20261228-120000-1234abcd";
+    for (method, params) in [
+        ("service.restart", json!({})),
+        ("backup.list", json!({"offset":0})),
+        ("backup.create", json!({"remark":"维护前"})),
+        ("backup.delete", json!({"backup_id":id})),
+        ("backup.restore", json!({"backup_id":id})),
+        ("upgrade.check", json!({})),
+        ("upgrade.apply", json!({"plan_id":"a".repeat(64)})),
+    ] {
+        assert_eq!(
+            call(method, params),
+            json!({"success":false, "error":{"code":"not_installed"}}),
+            "{method}"
+        );
     }
 }
 
@@ -571,4 +610,296 @@ fn metadata_is_validated_before_pagination_and_large_responses_are_not_truncated
         next["result"]["backups"][1],
         json!({"metadata_available":false,"backup_id":null})
     );
+}
+
+fn local_backup(base: &Path) -> (String, PathBuf) {
+    fs::create_dir(base.join("static")).unwrap();
+    fs::write(base.join("static/index.html"), "hello").unwrap();
+    fs::create_dir(base.join("geo_tmp")).unwrap();
+    fs::write(base.join("binary"), b"binary\0\xff\n").unwrap();
+    let backup = crate::backup::lkb::create_backup(
+        &layout::territory_backups_dir(),
+        &semver::Version::new(1, 2, 3),
+        "x86_64",
+        &base.join("binary"),
+        "version = \"1.2.3\"\n",
+        &base.join("static"),
+        &base.join("geo_tmp"),
+        "download",
+        false,
+        None,
+    )
+    .unwrap();
+    (backup.backup_id, layout::territory_relative(&backup.path))
+}
+
+fn download_request(id: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"version":2,"method":"backup.download","params":{"backup_id":id}})
+    )
+}
+
+async fn begin_download(
+    id: &str,
+    size: u64,
+    stopped: watch::Receiver<()>,
+) -> (
+    BufReader<tokio::io::DuplexStream>,
+    JoinHandle<io::Result<()>>,
+) {
+    let (mut client, server) = tokio::io::duplex(4096);
+    let task = tokio::spawn(serve(server, stopped));
+    let line = download_request(id);
+    let (start, end) = line.as_bytes().split_at(10);
+    client.write_all(start).await.unwrap();
+    tokio::task::yield_now().await;
+    client.write_all(end).await.unwrap();
+    let mut reader = BufReader::new(client);
+    let mut header = String::new();
+    reader.read_line(&mut header).await.unwrap();
+    assert!(header.ends_with('\n'));
+    assert_eq!(
+        serde_json::from_str::<Value>(&header).unwrap(),
+        json!({"success":true,"result":{"filename":format!("{id}.lkb"),"size":size}})
+    );
+    (reader, task)
+}
+
+#[tokio::test]
+async fn download_streams_the_original_file_even_after_growth_and_replacement() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let (id, path) = local_backup(&work.0);
+    let original = fs::read(&path).unwrap();
+    let (_stop, stopped) = watch::channel(());
+    let (mut reader, task) = begin_download(&id, original.len() as u64, stopped).await;
+    let mut file = fs::File::options().append(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut file, b"not part of the download").unwrap();
+    drop(file);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"replacement").unwrap();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(bytes.len(), original.len());
+    assert!(bytes == original);
+}
+
+#[tokio::test]
+async fn truncated_download_never_appends_an_error_frame() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let (id, path) = local_backup(&work.0);
+    let original = fs::read(&path).unwrap();
+    let (_stop, stopped) = watch::channel(());
+    let (mut reader, task) = begin_download(&id, original.len() as u64, stopped).await;
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(
+        task.await.unwrap().unwrap_err().kind(),
+        ErrorKind::UnexpectedEof
+    );
+    assert!(bytes.len() < original.len() && original.starts_with(&bytes));
+}
+
+#[tokio::test]
+async fn download_rejects_invalid_or_unsafe_backups_before_sending_the_header() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let (id, path) = local_backup(&work.0);
+    let request = download_request(&id);
+    let unavailable = protocol::failure("backup_unavailable");
+    assert_eq!(
+        call("backup.download", json!({"backup_id":id})),
+        protocol::failure("unknown_method")
+    );
+    for params in [
+        json!({"backup_id":"../file"}),
+        json!({"backup_id":id,"path":"file"}),
+        json!({"backup_id":null}),
+    ] {
+        let invalid = format!(
+            "{}\n",
+            json!({"version":2,"method":"backup.download","params":params})
+        );
+        assert_eq!(
+            exchange(invalid.as_bytes()).await,
+            protocol::failure("invalid_params")
+        );
+    }
+    let dir = layout::territory_backups_dir();
+    let other = "20000101-000000-00000000";
+    fs::hard_link(&path, dir.join(format!("{other}.lkb"))).unwrap();
+    assert_eq!(
+        exchange(download_request(other).as_bytes()).await,
+        unavailable
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(exchange(request.as_bytes()).await, unavailable);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let moved = work.0.join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dir).unwrap();
+    assert_eq!(exchange(request.as_bytes()).await, unavailable);
+    fs::remove_file(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(moved.join(path.file_name().unwrap()), &path).unwrap();
+    assert_eq!(exchange(request.as_bytes()).await, unavailable);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(exchange(request.as_bytes()).await, unavailable);
+    fs::create_dir(&path).unwrap();
+    assert_eq!(exchange(request.as_bytes()).await, unavailable);
+    fs::remove_dir(&path).unwrap();
+    let file = crate::backup::lkb::create_file_mode(&path, 0o600).unwrap();
+    file.set_len(2 << 20).unwrap();
+    assert_eq!(exchange(request.as_bytes()).await, unavailable);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn listed_backup_is_rechecked_after_directory_replacement_or_deletion() {
+    use crate::deployment::{root::normalize_install_root, state};
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let root = normalize_install_root(&work.0.join("install")).unwrap();
+    let installed = crate::commands::backup::tests::fake_install(&root.canonical);
+    state::write_state(&root, &installed).unwrap();
+    let list = || call("backup.list", json!({}));
+    assert_eq!(list()["result"]["total"], 0);
+    let (id, path) = local_backup(&work.0);
+    assert_eq!(list()["result"]["backups"][0]["backup_id"], id);
+    let dir = layout::territory_backups_dir();
+    let moved = work.0.join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dir).unwrap();
+    let unavailable = protocol::failure("backup_unavailable");
+    assert_eq!(list(), unavailable);
+    assert_eq!(
+        exchange(download_request(&id).as_bytes()).await,
+        unavailable
+    );
+    assert_eq!(call("backup.restore", json!({"backup_id":id})), unavailable);
+    assert!(crate::workflows::restore::read_backup_file(&path).is_err());
+    assert!(crate::commands::backup::delete_backup(&root, &id).is_err());
+    let external = moved.join(path.file_name().unwrap());
+    assert!(crate::workflows::restore::read_backup_file(&external).is_ok());
+
+    fs::remove_file(&dir).unwrap();
+    fs::rename(moved, dir).unwrap();
+    assert_eq!(list()["result"]["backups"][0]["backup_id"], id);
+    crate::commands::backup::delete_backup(&root, &id).unwrap();
+    assert_eq!(
+        exchange(download_request(&id).as_bytes()).await,
+        unavailable
+    );
+    assert_eq!(list()["result"]["total"], 0);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn download_preserves_damaged_body_but_restore_rejects_it() {
+    use crate::deployment::{root::normalize_install_root, state};
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let root = normalize_install_root(&work.0.join("install")).unwrap();
+    let installed = crate::commands::backup::tests::fake_install(&root.canonical);
+    state::write_state(&root, &installed).unwrap();
+    let (id, path) = local_backup(&work.0);
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let (_stop, stopped) = watch::channel(());
+    let (mut reader, task) = begin_download(&id, bytes.len() as u64, stopped).await;
+    let mut received = Vec::new();
+    reader.read_to_end(&mut received).await.unwrap();
+    task.await.unwrap().unwrap();
+    assert!(received == bytes);
+    assert!(crate::backup::lkb::verify_lkb_contents(&received).is_err());
+    assert_eq!(
+        call("backup.restore", json!({"backup_id":id})),
+        protocol::failure("backup_unavailable")
+    );
+}
+
+#[tokio::test]
+async fn slow_downloads_leave_control_available_and_release_slots_on_disconnect_or_stop() {
+    let (_fixture, restore) = ops::tests::pending_socket_restore();
+    let (id, path) = local_backup(layout::lkit_territory());
+    let size = path.metadata().unwrap().len();
+    let (stop, stopped) = watch::channel(());
+    let (first, first_task) = begin_download(&id, size, stopped.clone()).await;
+    let (_second, second_task) = begin_download(&id, size, stopped.clone()).await;
+    assert_eq!(
+        exchange(download_request(&id).as_bytes()).await,
+        protocol::failure("busy")
+    );
+    let request = |method: &str| {
+        format!(
+            "{}\n",
+            json!({"version":1,"method":method,"params":{"operation_id":restore.id}})
+        )
+    };
+    assert_eq!(
+        exchange(request("operation.status").as_bytes()).await["result"]["status"],
+        "awaiting_confirmation"
+    );
+    let reply = exchange(request("backup.confirm").as_bytes()).await;
+    assert_eq!(reply["success"], true, "{reply}");
+    let queued = ops::read(reply["operation_id"].as_str().unwrap()).unwrap();
+    assert_eq!(queued.kind, ops::Kind::NetworkConfirm);
+    assert_eq!(queued.network_transaction, restore.transaction_id);
+    assert_eq!(queued.status, Status::Queued);
+    assert_eq!(
+        call("backup.list", json!({}))["error"]["code"],
+        "not_installed"
+    );
+    drop(first);
+    assert!(
+        timeout(Duration::from_secs(2), first_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    let (_third, third_task) = begin_download(&id, size, stopped).await;
+    drop(stop);
+    for task in [second_task, third_task] {
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn download_times_out_only_after_thirty_seconds_without_progress() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let (id, path) = local_backup(&work.0);
+    let (_stop, stopped) = watch::channel(());
+    tokio::time::pause();
+    let (mut reader, mut task) = begin_download(&id, path.metadata().unwrap().len(), stopped).await;
+    // Wait for body bytes before advancing virtual time.
+    reader.read_u8().await.unwrap();
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_secs(20)).await;
+        reader.read_exact(&mut [0; 4096]).await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+    }
+    // A bare await would let the paused clock auto-advance to any deadline.
+    assert!(timeout(Duration::from_secs(29), &mut task).await.is_err());
+    let result = timeout(Duration::from_secs(2), task)
+        .await
+        .expect("download still running after 31 idle seconds")
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
 }

@@ -2,9 +2,11 @@
 
 ## 责任边界
 
-Linux 上的本机管理客户端通过 [Unix socket 协议 v1](daemon-socket.md) 查询能力、提交请求和读取结果。
-重启受管 Landscape、创建和删除备份使用 `maintenance` 操作。daemon 在安装锁内核对安装身份，
-中断后保留回执，不自动重复执行。升级和恢复分别进入 `switch` 和 `restore` 工作流。
+Linux 上的本机管理客户端通过 [本机管理协议](socks/README.md) 查询能力、提交请求和读取结果。
+[备份下载](socks/README.md#备份下载)使用独立连接直接传输，不进入操作队列。
+重启受管 Landscape、创建备份和删除备份在队列中统一记录为 `maintenance`。
+通过 socket 查询时，`kind` 分别为 `service_restart`、`backup_create` 和 `backup_delete`。
+daemon 在安装锁内核对安装身份，中断后保留回执，不自动重复执行。升级和恢复分别进入 `switch` 和 `restore` 工作流。
 
 CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负责记录操作、调度工作流、
 保存结果和恢复未完成操作。监管进程仅负责 daemon 的退避拉起，不解释业务事务。

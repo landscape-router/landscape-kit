@@ -1,4 +1,5 @@
-//! Linux local control endpoint. See docs/service/daemon-socket.md.
+//! Linux local control endpoint. See docs/service/socks/README.md.
+mod download;
 mod protocol;
 
 use super::layout;
@@ -157,26 +158,34 @@ async fn serve(
         read = timeout(IO_TIMEOUT, reader.read_until(b'\n', &mut line)) => read,
     };
     let response = match read {
-        Err(_) => protocol::failure("timeout"),
+        Err(_) => Err("timeout"),
         Ok(Err(e)) => return Err(e),
         Ok(Ok(0)) => return Ok(()),
-        Ok(Ok(_)) if line.len() as u64 > MAX_REQUEST => protocol::failure("request_too_large"),
-        Ok(Ok(_)) if line.last() != Some(&b'\n') => protocol::failure("invalid_request"),
+        Ok(Ok(_)) if line.len() as u64 > MAX_REQUEST => Err("request_too_large"),
+        Ok(Ok(_)) if line.last() != Some(&b'\n') => Err("invalid_request"),
         Ok(Ok(_)) => {
             // Queue locks, archive validation and metadata scans are blocking.
             // Never detach a submission that may already hold the queue lock.
             let cancel = stopped.clone();
             tokio::task::spawn_blocking(move || protocol::dispatch_until_stop(&line, cancel))
                 .await
-                .unwrap_or_else(|_| protocol::failure("internal_error"))
+                .unwrap_or(Err("internal_error"))
         }
     };
-    let mut bytes = serde_json::to_vec(&response)?;
+    let (header, download) = response.unwrap_or_else(|code| (protocol::failure(code), None));
+    let mut bytes = serde_json::to_vec(&header)?;
     bytes.push(b'\n');
     tokio::select! {
         biased;
         _ = stopped.changed() => Ok(()),
-        write = timeout(IO_TIMEOUT, stream.write_all(&bytes)) => write?,
+        result = async {
+            timeout(IO_TIMEOUT, stream.write_all(&bytes)).await??;
+            // After the success header, errors are signalled only by a short body.
+            if let Some(download) = download {
+                download.send(&mut stream).await?;
+            }
+            Ok(())
+        } => result,
     }
 }
 

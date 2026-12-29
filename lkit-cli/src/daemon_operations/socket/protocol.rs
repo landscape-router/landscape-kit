@@ -1,8 +1,13 @@
-//! v1 wire types are independent of the persisted operation schema.
+//! Socket wire types are independent of the persisted operation schema.
+#[cfg(test)]
+use super::super::tests::fixture_boot_id as current_boot_id;
 use super::super::*;
+use super::download::Download;
 use crate::backup::lkb::{backup_id_format_ok, validate_remark};
 use crate::commands::{backup, update};
 use crate::deployment::{config, legality, plan::TargetVersion, root::InstallRoot};
+#[cfg(not(test))]
+use crate::network::takeover::current_boot_id;
 use crate::workflows::restore::{RestoreArgs, prepare_restore};
 use maintenance::Action;
 use serde_json::{Value, json, value::RawValue};
@@ -113,26 +118,38 @@ fn submitted(record: Result<Record, InstallError>) -> Reply {
 pub(in crate::daemon_operations) fn dispatch(line: &[u8]) -> Value {
     let (_stop, stopped) = tokio::sync::watch::channel(());
     dispatch_until_stop(line, stopped)
+        .map(|(header, _)| header)
+        .unwrap_or_else(failure)
 }
 
-pub(super) fn dispatch_until_stop(line: &[u8], stopped: tokio::sync::watch::Receiver<()>) -> Value {
-    handle(line, stopped).unwrap_or_else(failure)
-}
-
-fn handle(line: &[u8], mut stopped: tokio::sync::watch::Receiver<()>) -> Reply {
+pub(super) fn dispatch_until_stop(
+    line: &[u8],
+    stopped: tokio::sync::watch::Receiver<()>,
+) -> Result<(Value, Option<Download>), &'static str> {
     if line.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err("invalid_request");
     }
     let req: Request = serde_json::from_slice(line).map_err(|_| "invalid_request")?;
-    if req.version != 1 {
-        return Err("unsupported_version");
+    match (req.version, req.method.as_str()) {
+        (1, _) => handle(req, stopped).map(|header| (header, None)),
+        (2, "backup.download") => {
+            let id = backup_id(&req)?;
+            let download = Download::open(&id)?;
+            let header = result(json!({"filename":format!("{id}.lkb"),"size":download.size}))?;
+            Ok((header, Some(download)))
+        }
+        _ => Err("unsupported_version"),
     }
+}
+
+fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Reply {
     match req.method.as_str() {
         "info" => {
             req.parse::<Empty>()?;
-            result(
-                json!({"protocol_version":1,"lkit_version":env!("CARGO_PKG_VERSION"),"methods":METHODS}),
-            )
+            result(json!({
+                "protocol_version":1, "lkit_version":env!("CARGO_PKG_VERSION"), "methods":METHODS,
+                "file_transfer":{"version":2,"methods":["backup.download"]}
+            }))
         }
         "operation.status" => {
             let op = operation(&req)?;
@@ -152,7 +169,7 @@ fn handle(line: &[u8], mut stopped: tokio::sync::watch::Receiver<()>) -> Reply {
         "backup.confirm" | "backup.rollback" => restore_decision(
             operation(&req)?,
             req.method == "backup.confirm",
-            crate::network::takeover::current_boot_id,
+            current_boot_id,
         ),
         "backup.list" => {
             let page = req.parse::<Page>()?;

@@ -1,7 +1,7 @@
 use super::*;
 use crate::deployment::root::normalize_install_root;
 
-struct Fixture {
+pub(super) struct Fixture {
     _guard: layout::TerritoryOverride,
     _reader: std::fs::File,
     dir: PathBuf,
@@ -603,6 +603,13 @@ fn restore_payload_rejects_unbound_inputs_and_queued_cancel_needs_no_backup_io()
     let _ = std::fs::remove_dir_all(temp);
 }
 
+const RESTORE_BOOT_ID: &str = "11111111-1111-4111-8111-111111111111";
+
+#[cfg(target_os = "linux")]
+pub(super) fn fixture_boot_id() -> Result<String, InstallError> {
+    Ok(RESTORE_BOOT_ID.into())
+}
+
 fn claimed_restore(f: &Fixture, schema: u64) -> (Record, transaction::TransactionFile) {
     let root = normalize_install_root(&f.dir.join("landscape")).unwrap();
     let request = RestoreRequest {
@@ -633,7 +640,7 @@ fn claimed_restore(f: &Fixture, schema: u64) -> (Record, transaction::Transactio
     });
     if schema == 14 {
         tx.restore_confirmation = Some(transaction::RestoreConfirmation {
-            boot_id: "11111111-1111-4111-8111-111111111111".into(),
+            boot_id: RESTORE_BOOT_ID.into(),
             confirmation_deadline: chrono::Utc::now() + chrono::Duration::minutes(10),
             pending_state: format!(
                 "transactions/{}/pending-restore-state.json",
@@ -1719,19 +1726,25 @@ fn socket_rollback_is_bound_to_the_pending_restore_and_expired_confirmation_is_r
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn socket_confirm_only_accepts_the_current_boot_and_restore_transaction() {
+pub(super) fn pending_socket_restore() -> (Fixture, Record) {
     let fixture = Fixture::new();
     let (mut restore, mut tx) = claimed_restore(&fixture, 14);
     associate(&mut restore, &tx).unwrap();
     tx.phase = transaction::Phase::AwaitingNetworkConfirmation;
     fixture.write_tx(&tx);
     reconcile(&mut restore, Some(Ok(()))).unwrap();
-    let boot = tx.restore_confirmation.as_ref().unwrap().boot_id.clone();
+    (fixture, restore)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn socket_confirm_only_accepts_the_current_boot_and_restore_transaction() {
+    let (_fixture, restore) = pending_socket_restore();
+    let tx_id = restore.transaction_id.clone();
     let mut other = restore.clone();
     other.kind = Kind::Reinit;
     assert_eq!(
-        socket::restore_decision(other, true, || Ok(boot.clone())),
+        socket::restore_decision(other, true, fixture_boot_id),
         Err("not_awaiting_confirmation")
     );
     assert_eq!(
@@ -1741,9 +1754,9 @@ fn socket_confirm_only_accepts_the_current_boot_and_restore_transaction() {
         Err("not_awaiting_confirmation")
     );
     assert!(claim_kind(true).unwrap().is_none());
-    let reply = socket::restore_decision(restore, true, || Ok(boot)).unwrap();
+    let reply = socket::restore_decision(restore, true, fixture_boot_id).unwrap();
     let queued = claim_kind(true).unwrap().unwrap();
     assert_eq!(reply["operation_id"], queued.id);
     assert_eq!(queued.kind, Kind::NetworkConfirm);
-    assert_eq!(queued.network_transaction, Some(tx.transaction_id));
+    assert_eq!(queued.network_transaction, tx_id);
 }
