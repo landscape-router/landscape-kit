@@ -21,33 +21,8 @@ pub(crate) async fn run_operation(
             "installation state changed since restore confirmation".into(),
         ));
     }
+    validate_managed_router(runtime, &root, &installed)?;
     let manager = runtime.service_manager.as_ref();
-    if installed.service.manager != manager.kind()
-        || !matches!(
-            manager.probe(),
-            super::super::manager::Availability::Available { .. }
-        )
-    {
-        return Err(InstallError::Preflight(
-            "matching service backend is unavailable".into(),
-        ));
-    }
-    let origin = root.canonical.join("service/landscape-router.service");
-    if !matches!(manager.query_registration(ManagedService::LandscapeRouter)?, super::super::manager::SystemRegistration::Symlink { target } if target == origin)
-    {
-        return Err(InstallError::Preflight(
-            "service registration is not owned by this installation".into(),
-        ));
-    }
-    validate_service_definition(
-        manager,
-        &root.canonical,
-        &std::fs::read_to_string(&origin).map_err(InstallError::Io)?,
-        runtime.test_runtime_path.is_some(),
-    )?;
-    if runtime.test_runtime_path.is_none() && !manager.router_startup_protected(&origin)? {
-        return Err(InstallError::Preflight("registered service lacks the recovery startup check; run `lkit repair service` before restore".into()));
-    }
     let args = request.workflow_args();
     let prepared = prepare_restore(&root, &installed, &args)?;
     if prepared.sha256 != request.backup_sha256
@@ -115,6 +90,41 @@ pub(crate) async fn run_operation(
     }
 }
 
+pub(crate) fn validate_managed_router(
+    runtime: &InstallRuntime,
+    root: &InstallRoot,
+    installed: &InstallState,
+) -> Result<(), InstallError> {
+    let manager = runtime.service_manager.as_ref();
+    if installed.service.manager != manager.kind()
+        || !matches!(
+            manager.probe(),
+            super::super::manager::Availability::Available { .. }
+        )
+    {
+        return Err(InstallError::Preflight(
+            "matching service backend is unavailable".into(),
+        ));
+    }
+    let origin = root.canonical.join("service/landscape-router.service");
+    if !matches!(manager.query_registration(ManagedService::LandscapeRouter)?, super::super::manager::SystemRegistration::Symlink { target } if target == origin)
+    {
+        return Err(InstallError::Preflight(
+            "service registration is not owned by this installation".into(),
+        ));
+    }
+    validate_service_definition(
+        manager,
+        &root.canonical,
+        &std::fs::read_to_string(&origin).map_err(InstallError::Io)?,
+        runtime.test_runtime_path.is_some(),
+    )?;
+    if runtime.test_runtime_path.is_none() && !manager.router_startup_protected(&origin)? {
+        return Err(InstallError::Preflight("registered service lacks the recovery startup check; run `lkit repair service` before restore or restart".into()));
+    }
+    Ok(())
+}
+
 fn validate_service_definition(
     manager: &dyn ServiceManager,
     root: &std::path::Path,
@@ -123,7 +133,7 @@ fn validate_service_definition(
 ) -> Result<(), InstallError> {
     manager.validate_definition(ManagedService::LandscapeRouter, definition, root)?;
     if !test_runtime && !crate::service::manager::has_startup_check(manager.kind(), definition) {
-        return Err(InstallError::Preflight("Landscape service definition lacks the recovery startup check; run `lkit repair service` before restore".into()));
+        return Err(InstallError::Preflight("Landscape service definition lacks the recovery startup check; run `lkit repair service` before restore or restart".into()));
     }
     Ok(())
 }

@@ -2,6 +2,10 @@
 
 ## 责任边界
 
+Linux 上的本机管理客户端通过 [Unix socket 协议 v1](daemon-socket.md) 查询能力、提交请求和读取结果。
+重启受管 Landscape、创建和删除备份使用 `maintenance` 操作。daemon 在安装锁内核对安装身份，
+中断后保留回执，不自动重复执行。升级和恢复分别进入 `switch` 和 `restore` 工作流。
+
 CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负责记录操作、调度工作流、
 保存结果和恢复未完成操作。监管进程仅负责 daemon 的退避拉起，不解释业务事务。
 业务操作的记录与业务事务分别管理：操作记录回答“用户的请求执行到哪里”，事务记录
@@ -36,8 +40,8 @@ CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负
 
 操作记录位于 lkit 地盘 `run/operations/`，目录权限 `0700`、记录权限 `0600`，原子
 写入并同步到磁盘，可以跨主机启动保留。记录只包含受支持的操作类型、安装根、状态、事务关联和结果说明，
-repair 操作记录写入 schema v2，switch 写入 v3，restore 写入 v4，uninstall 写入 v5，网络确认／手工回滚写入 v6，reinit 写入 v7，install 写入 v8，migrate 写入 v9；不保存密码、环境变量或任意命令行。操作类型分别为 `repair_service`、
-`repair_static`、`repair_binary`、`switch`、`restore`、`uninstall`、`network_confirm`、`network_rollback`、`reinit`、`install`、`migrate`，请求载荷按类型校验；未知类型、字段或不支持的
+repair 操作记录写入 schema v2，switch 写入 v3，restore 写入 v4，uninstall 写入 v5，网络确认／手工回滚写入 v6，reinit 写入 v7，install 写入 v8，migrate 写入 v9，frontend 写入 v10，custom 写入 v11，bootstrap 写入 v12，maintenance 写入 v13。不保存密码、环境变量或任意命令行。操作类型分别为 `repair_service`、
+`repair_static`、`repair_binary`、`switch`、`restore`、`uninstall`、`network_confirm`、`network_rollback`、`reinit`、`install`、`migrate`、`frontend`、`custom`、`bootstrap`、`maintenance`，请求载荷按类型校验；未知类型、字段或不支持的
 协议版本在入队前拒绝。切换按请求检查 `switch-v2.pid` 或 `switch-v3.pid`，迁移和资产修复分别要求 `migrate-v2.pid`
 和 `asset-repair-v3.pid`（静态修复）或 `asset-repair-v4.pid`（后端修复）与运行中的 daemon PID 匹配。正常退出时删除全部能力标记。
 切换请求中的 `accept_custom_backend`、`no_probe`、`official_frontend` 和迁移请求中的

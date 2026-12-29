@@ -6,6 +6,7 @@ commands::package::tests::fetch_repackages_a_verified_cross_arch_release_for_off
 package::tests
 frontend::tests
 frontend::archive::tests
+commands::backup::list::tests
 commands::backup::inspect::tests
 backup::export::tests
 backup::lkb::backend_metadata_tests
@@ -108,6 +109,8 @@ console::tests::app::trial_screen_shows_both_builds_and_requires_an_explicit_une
 daemon_operations::tests
 daemon_operations::custom::tests
 daemon_operations::bootstrap::tests
+daemon_operations::socket::tests
+daemon_operations::socket::protocol::tests
 daemon_operations::timeline::tests
 daemon_supervisor::tests
 daemon::tests

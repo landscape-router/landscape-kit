@@ -1,6 +1,6 @@
 //! lkit 常驻服务。
 //!
-//! 常驻服务承担三件事:
+//! 常驻服务承担四件事:
 //! 1. **操作执行**:领取持久化结构化请求并直接调用业务工作流。安装锁保证串行，
 //!    前端断开不影响执行；操作记录保存结果并供 CLI/TUI 观察。
 //! 2. **周期中断恢复**:CLI 进程因 SSH 断开、崩溃等原因消失后,遗留的未完成
@@ -12,6 +12,8 @@
 //!    IP 路径不可用时,操作员仍可经 L2 通道连接(见 [`reload_flare`])。
 //!    网卡 DOWN 时 L2 通道无法收发帧,故 daemon 启动、托管 flare 之前会尽力
 //!    拉起所有物理以太网卡(见 [`crate::network::ifup`]),失败只记录不阻断。
+//!
+//! 4. **本机管理接口**:Linux 下使用 /run/lkit/daemon.sock 接收受限的管理请求。
 //!
 //! daemon 全局唯一,固定读取 lkit 地盘(`/root/.lkit/`):pidfile 写入
 //! [`layout::territory_pidfile`](crate::deployment::layout::territory_pidfile),
@@ -140,6 +142,13 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
     #[cfg(target_os = "linux")]
     crate::network::ifup::bring_up_physical_interfaces(&runtime.sys_class_net, &runtime.ip_command);
 
+    #[cfg(target_os = "linux")]
+    let control = crate::daemon_operations::socket::start()
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("lkit daemon: local control socket unavailable: {error}");
+            None
+        });
     // daemon 恒常托管 Landscape Terrain 服务端(L2 防失联通道)。daemon 退出时
     // drop shutdown 发送端,task 收到关闭通知后优雅退出。
     let mut flare = initial_flare();
@@ -184,6 +193,10 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
         if shutdown {
             break;
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(control) = control {
+        control.shutdown().await;
     }
     if let Some(task) = operation_task {
         let _ = task.await;

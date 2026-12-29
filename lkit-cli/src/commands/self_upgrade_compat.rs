@@ -411,7 +411,7 @@ mod tests {
                 .to_string()
                 .contains("pending operations")
         );
-        for schema in 10..=12 {
+        for schema in 10..=13 {
             let mut record = original.clone();
             record["schema_version"] = schema.into();
             assert!(

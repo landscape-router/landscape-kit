@@ -49,13 +49,20 @@ pub(super) fn resolve_target_backup(
 /// `.lkb` 文件:必须是 root 所有、权限不宽于 `0600` 的普通文件,
 /// 不跟随符号链接。用于外部文件与安装根目录内的备份。
 pub(crate) fn validate_backup_file(path: &Path) -> Result<(), InstallError> {
-    use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::symlink_metadata(path).map_err(|error| {
         InstallError::InvalidBackup(format!(
             "{} is not a readable regular file: {error}",
             path.display()
         ))
     })?;
+    validate_backup_metadata(path, &metadata)
+}
+
+pub(crate) fn validate_backup_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> Result<(), InstallError> {
+    use std::os::unix::fs::MetadataExt;
     if !metadata.file_type().is_file() {
         return Err(InstallError::InvalidBackup(format!(
             "{} is not a regular file",

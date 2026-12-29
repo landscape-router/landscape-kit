@@ -89,6 +89,25 @@ pub(crate) fn inspect_backend(
     root: &InstallRoot,
     state: &InstallState,
 ) -> Result<BackendInspection, InstallError> {
+    inspect_binary(root, state, false)
+}
+
+/// Restart needs an executable. Inspection and forensic backups still accept
+/// a damaged installation so that it can be diagnosed or repaired.
+pub(crate) fn inspect_restart_backend(
+    root: &InstallRoot,
+    state: &InstallState,
+) -> Result<BackendInspection, InstallError> {
+    inspect_binary(root, state, true)
+}
+
+fn inspect_binary(
+    root: &InstallRoot,
+    state: &InstallState,
+    require_executable: bool,
+) -> Result<BackendInspection, InstallError> {
+    use std::os::unix::fs::PermissionsExt;
+
     let binary = root
         .canonical
         .join("releases")
@@ -110,6 +129,11 @@ pub(crate) fn inspect_backend(
             "active backend binary {} is not a regular file",
             binary.display()
         )));
+    }
+    if require_executable && (meta.len() == 0 || meta.permissions().mode() & 0o111 == 0) {
+        return Err(InstallError::CorruptedState(
+            "active backend is empty or not executable".into(),
+        ));
     }
     let (disk_sha256, disk_size) = hash_reader(file)?;
     let verification = state.assets.webserver.effective_official_verification();

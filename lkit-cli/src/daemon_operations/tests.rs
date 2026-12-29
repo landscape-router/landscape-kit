@@ -1679,3 +1679,71 @@ fn metadata_promotion_and_already_verified_noop_report_success() {
     assert!(validate_request(Kind::Static, Some(&bad)).is_err());
     assert!(validate_request(Kind::Binary, Some(&bad)).is_ok());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn socket_rollback_is_bound_to_the_pending_restore_and_expired_confirmation_is_refused() {
+    let fixture = Fixture::new();
+    let (mut restore, mut tx) = claimed_restore(&fixture, 14);
+    associate(&mut restore, &tx).unwrap();
+    tx.phase = transaction::Phase::AwaitingNetworkConfirmation;
+    let deadline = chrono::Utc::now() - chrono::Duration::seconds(1);
+    tx.restore_confirmation
+        .as_mut()
+        .unwrap()
+        .confirmation_deadline = deadline;
+    fixture.write_tx(&tx);
+    reconcile(&mut restore, Some(Ok(()))).unwrap();
+    let call = |method: &str| {
+        socket::test_dispatch(
+            &serde_json::to_vec(&serde_json::json!({
+                "version":1,"method":method,"params":{"operation_id":restore.id}
+            }))
+            .unwrap(),
+        )
+    };
+    assert_eq!(
+        call("operation.status")["result"]["confirmation_deadline"],
+        serde_json::json!(deadline)
+    );
+    assert_eq!(
+        call("backup.confirm")["error"]["code"],
+        "not_awaiting_confirmation"
+    );
+    assert!(claim_kind(true).unwrap().is_none());
+    let reply = call("backup.rollback");
+    let queued = claim_kind(true).unwrap().unwrap();
+    assert_eq!(reply["operation_id"], queued.id);
+    assert_eq!(queued.kind, Kind::NetworkRollback);
+    assert_eq!(queued.network_transaction, Some(tx.transaction_id));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn socket_confirm_only_accepts_the_current_boot_and_restore_transaction() {
+    let fixture = Fixture::new();
+    let (mut restore, mut tx) = claimed_restore(&fixture, 14);
+    associate(&mut restore, &tx).unwrap();
+    tx.phase = transaction::Phase::AwaitingNetworkConfirmation;
+    fixture.write_tx(&tx);
+    reconcile(&mut restore, Some(Ok(()))).unwrap();
+    let boot = tx.restore_confirmation.as_ref().unwrap().boot_id.clone();
+    let mut other = restore.clone();
+    other.kind = Kind::Reinit;
+    assert_eq!(
+        socket::restore_decision(other, true, || Ok(boot.clone())),
+        Err("not_awaiting_confirmation")
+    );
+    assert_eq!(
+        socket::restore_decision(restore.clone(), true, || Ok(
+            uuid::Uuid::now_v7().to_string()
+        )),
+        Err("not_awaiting_confirmation")
+    );
+    assert!(claim_kind(true).unwrap().is_none());
+    let reply = socket::restore_decision(restore, true, || Ok(boot)).unwrap();
+    let queued = claim_kind(true).unwrap().unwrap();
+    assert_eq!(reply["operation_id"], queued.id);
+    assert_eq!(queued.kind, Kind::NetworkConfirm);
+    assert_eq!(queued.network_transaction, Some(tx.transaction_id));
+}

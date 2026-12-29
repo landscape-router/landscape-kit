@@ -32,9 +32,14 @@ pub(super) fn deadline(runtime: &InstallRuntime) -> Result<chrono::DateTime<Utc>
 }
 
 pub(crate) fn check_window(guard: &RestoreConfirmation) -> Result<(), InstallError> {
-    if Utc::now() >= guard.confirmation_deadline
-        || crate::network::takeover::current_boot_id()? != guard.boot_id
-    {
+    check_window_in_boot(guard, crate::network::takeover::current_boot_id)
+}
+
+pub(crate) fn check_window_in_boot(
+    guard: &RestoreConfirmation,
+    boot: impl FnOnce() -> Result<String, InstallError>,
+) -> Result<(), InstallError> {
+    if Utc::now() >= guard.confirmation_deadline || boot()? != guard.boot_id {
         return Err(InstallError::ParameterUsage("restore confirmation expired or host restarted; wait for automatic rollback or run `lkit network rollback`".into()));
     }
     Ok(())

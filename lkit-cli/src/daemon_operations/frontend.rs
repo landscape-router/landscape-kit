@@ -374,6 +374,7 @@ fn build_record(root: String, args: FrontendOperationRequest) -> Record {
         reinit: None,
         install: None,
         migrate: None,
+        maintenance: None,
         bootstrap: None,
         custom: None,
         frontend: Some(args),

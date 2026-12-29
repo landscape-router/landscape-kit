@@ -18,13 +18,13 @@ use crate::deployment::transaction::Protocol;
 mod backup;
 pub(crate) mod confirmation;
 mod native;
-pub(crate) use native::run_operation;
+pub(crate) use native::{run_operation, validate_managed_router};
 mod rollback;
 mod state;
 
 pub(crate) use self::backup::check_architecture;
 use self::backup::resolve_target_backup;
-pub(crate) use self::backup::validate_backup_file;
+pub(crate) use self::backup::{validate_backup_file, validate_backup_metadata};
 pub(crate) use self::rollback::{restore_previous_data, rollback_restore, write_file_atomic};
 use self::state::build_restore_state;
 use crate::backup::snapshot::{self, Purpose};

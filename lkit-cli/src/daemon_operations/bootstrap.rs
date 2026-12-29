@@ -41,6 +41,7 @@ pub(super) fn submit(root: String, request: Request) -> Result<Record, InstallEr
         message: None,
         language: request_language(),
         resolved_version: Some(request.version.clone()),
+        maintenance: None,
         bootstrap: Some(request),
         assets: None,
         switch: None,

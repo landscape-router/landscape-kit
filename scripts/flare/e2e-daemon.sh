@@ -40,6 +40,11 @@ if [[ "${FLARE_E2E_SKIP_BUILD:-0}" != 1 ]]; then
   cargo build --workspace >/dev/null
 fi
 docker build -q -t "$IMAGE" -f scripts/flare/Dockerfile . >/dev/null
+echo "== local daemon control socket =="
+docker run --rm -i --network none \
+  -v "$PWD/target/debug:/opt/bin:ro" \
+  "$IMAGE" timeout 45 python3 - < scripts/flare/daemon_socket.py
+
 docker network create "$NET" >/dev/null
 
 echo "== start daemon-hosted flare server =="

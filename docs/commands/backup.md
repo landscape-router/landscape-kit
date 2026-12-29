@@ -79,8 +79,8 @@ Esc 取消，删除后自动刷新列表）；“创建备份”动作输入备�
 
 ## `backup list`
 
-只枚举 lkit 地盘(`/root/.lkit/backups/`)下的普通 `.lkb` 文件，按 `created_at` 从新到旧
-排列。输出至少包含备份
+枚举 lkit 地盘（`/root/.lkit/backups/`）下的 `.lkb` 文件。按创建时间降序排列，时间相同时按文件名升序排列。
+文件名必须与内部备份 ID 一致。异常条目排在末尾，打开时已被删除的文件会跳过。输出至少包含备份
 ID、创建时间、Landscape 版本、后端状态（`official` / `custom` / `drifted` / `legacy`）、
 架构、`auto`、scope、remark 和 metadata 状态。除内容校验
 外，每个条目还执行与 `show`/`verify` 相同的安全校验：必须为 root 所有、权限不宽于

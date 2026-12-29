@@ -3,7 +3,10 @@ pub(crate) mod bootstrap;
 pub(crate) mod custom;
 pub(crate) mod frontend;
 mod install;
+mod maintenance;
 mod migrate;
+#[cfg(target_os = "linux")]
+pub(crate) mod socket;
 pub(crate) mod timeline;
 pub(crate) use frontend::{
     FrontendOperationMode, FrontendOperationRequest, submit_frontend_and_wait,
@@ -74,6 +77,7 @@ pub(crate) enum Kind {
     Frontend,
     Custom,
     Bootstrap,
+    Maintenance,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +183,8 @@ pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom: Option<custom::CustomRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<maintenance::Request>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<crate::workflows::bootstrap::Request>,
     #[serde(default)]
     pub resolved_version: Option<String>,
@@ -278,7 +284,7 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
 
 pub(crate) fn validate_record(id: &str, record: Record) -> Result<Record, InstallError> {
     validate_id(id)?;
-    if !(1..=12).contains(&record.schema_version) || record.id != id {
+    if !(1..=13).contains(&record.schema_version) || record.id != id {
         return Err(error("operation identity or schema mismatch"));
     }
     if let Some(id) = &record.transaction_id {
@@ -286,6 +292,13 @@ pub(crate) fn validate_record(id: &str, record: Record) -> Result<Record, Instal
     }
     if matches!(record.kind, Kind::Static | Kind::Binary) && record.schema_version != 2 {
         return Err(error("asset repair requires operation schema v2"));
+    }
+    if record.kind == Kind::Maintenance {
+        maintenance::validate(&record)?;
+        return Ok(record);
+    }
+    if record.maintenance.is_some() || record.schema_version == 13 {
+        return Err(error("unexpected maintenance payload"));
     }
     if record.kind == Kind::Bootstrap {
         bootstrap::validate(&record)?;
@@ -578,6 +591,7 @@ fn submit_operation(
         reinit: None,
         install: None,
         migrate: None,
+        maintenance: None,
         bootstrap: None,
         custom: None,
         frontend: None,
@@ -725,6 +739,7 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                             && tx.target_version.as_deref() == Some(&args.target_version)
                     })
             }
+            Kind::Maintenance => false,
             Kind::Service => tx.uses(Protocol::ServiceRepair),
             Kind::Static | Kind::Frontend => {
                 tx.uses(Protocol::AssetRepair) && tx.target_version.is_none()
@@ -929,7 +944,10 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
         Ok(None) => match result.as_ref() {
             Some(Ok(()))
                 if record.transaction_id.is_none()
-                    && matches!(record.kind, Kind::Service | Kind::Switch | Kind::Binary) =>
+                    && matches!(
+                        record.kind,
+                        Kind::Service | Kind::Switch | Kind::Binary | Kind::Maintenance
+                    ) =>
             {
                 Status::Succeeded
             }
@@ -1079,6 +1097,9 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
             .enable_all()
             .build()
             .map_err(InstallError::Io)?;
+        if record.kind == Kind::Maintenance {
+            return executor.block_on(maintenance::run_locked(runtime, record));
+        }
         let code = if record.kind == Kind::Custom {
             if record.switch.is_some() {
                 executor.block_on(crate::workflows::switch::run_operation(runtime, record))?
@@ -1251,6 +1272,7 @@ fn submit_uninstall(root: String, args: UninstallRequest) -> Result<Record, Inst
         reinit: None,
         install: None,
         migrate: None,
+        maintenance: None,
         bootstrap: None,
         custom: None,
         frontend: None,
@@ -1317,6 +1339,7 @@ fn submit_restore(root: String, args: RestoreRequest) -> Result<Record, InstallE
         reinit: None,
         install: None,
         migrate: None,
+        maintenance: None,
         bootstrap: None,
         custom: None,
         frontend: None,
@@ -1601,6 +1624,7 @@ fn submit_network(
         reinit: None,
         install: None,
         migrate: None,
+        maintenance: None,
         bootstrap: None,
         custom: None,
         frontend: None,

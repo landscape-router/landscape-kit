@@ -125,9 +125,20 @@ pub(crate) async fn create_manual_backup(
     runtime: &InstallRuntime,
     remark: &str,
     output: Option<&Path>,
-    mut progress: impl FnMut(BackupProgress),
+    progress: impl FnMut(BackupProgress),
 ) -> Result<BackupMetadata, InstallError> {
     let _lock = lock::acquire_install_lock()?;
+    create_manual_backup_locked(root, runtime, remark, output, progress).await
+}
+
+/// Called by the daemon while holding the installation lock.
+pub(crate) async fn create_manual_backup_locked(
+    root: &InstallRoot,
+    runtime: &InstallRuntime,
+    remark: &str,
+    output: Option<&Path>,
+    mut progress: impl FnMut(BackupProgress),
+) -> Result<BackupMetadata, InstallError> {
     if let Some(transaction) = transaction::find_unfinished(root)? {
         return Err(InstallError::BlockedByTransaction(format!(
             "{} is {}; backup does not recover transactions. Wait for the lkit daemon to finish recovery or network confirmation; if the daemon is unavailable, restore its service first",

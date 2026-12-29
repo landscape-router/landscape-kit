@@ -16,7 +16,7 @@ use self::delete::run_delete;
 use self::inspect::{run_show, run_verify};
 use self::list::run_list;
 
-pub(crate) use create::create_manual_backup;
+pub(crate) use create::{create_manual_backup, create_manual_backup_locked};
 pub(crate) use delete::delete_backup;
 pub(crate) use list::{BackupListCheck, list_backups_with};
 
@@ -139,7 +139,7 @@ fn exit_code(error: &plan::InstallError) -> ExitCode {
 }
 
 #[cfg(all(test, feature = "test-support"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -189,7 +189,7 @@ mod tests {
 
     /// 构造一个初始化完成、`none` service manager 的假安装现场,
     /// 与 `backup create` 读取的路径保持一致。
-    pub(super) fn fake_install(dir: &std::path::Path) -> InstallState {
+    pub(crate) fn fake_install(dir: &std::path::Path) -> InstallState {
         use std::os::unix::fs::symlink;
         let version = "1.2.3";
         let release = dir.join("releases").join(version);
@@ -249,7 +249,7 @@ mod tests {
         }
     }
 
-    pub(super) fn runtime_file(dir: &std::path::Path, export_base: &str) -> std::path::PathBuf {
+    pub(crate) fn runtime_file(dir: &std::path::Path, export_base: &str) -> std::path::PathBuf {
         use std::os::unix::fs::MetadataExt;
         let runtime = dir.join("runtime.json");
         let host = dir.join("host");
@@ -282,7 +282,7 @@ mod tests {
         runtime
     }
 
-    pub(super) fn export_ok_server(
+    pub(crate) fn export_ok_server(
         version: &str,
     ) -> crate::release::repository::test_server::TestServer {
         use crate::release::repository::test_server::{TestResponse, TestServer};

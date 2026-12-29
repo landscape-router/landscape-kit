@@ -43,6 +43,7 @@
 - [并发任务与线程命名](deployment/concurrency.md)
 - [网络接管](network/takeover.md)
 - [daemon 操作管理](service/daemon.md)
+- [daemon 本机管理协议 v1](service/daemon-socket.md)
 - [daemon 网络接管恢复](network/daemon-recovery.md)
 - [宿主网络适配（hostnet）](network/hostnet.md)
 - [网络重配置(reinit)](network/reinit.md)

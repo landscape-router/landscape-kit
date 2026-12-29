@@ -133,6 +133,7 @@ RULES = [
     ('.github/workflows/test-publish-http-repository.yml', 'publish', '', 'lkit-publish'),
     ('.github/workflows/test-musl.yml', 'musl', '', ''),
     ('.github/workflows/test-rust.yml', '', '', 'workspace'),
+    ('docs/service/daemon-socket-v1.jsonl', '', '', 'lkit-cli'),
     ('docs/* README*.md CONTRIBUTING*.md AGENTS.md LICENSE .github/*.md '
      '.github/ISSUE_TEMPLATE/*.yml .gitignore', '', '', ''),
 ]
