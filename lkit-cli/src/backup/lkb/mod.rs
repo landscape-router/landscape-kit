@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use super::plan::InstallError;
 
+#[cfg(target_os = "linux")]
+pub(crate) use self::read::verify_staged;
 pub(crate) use self::read::{
     backup_id_format_ok, create_file_mode, create_secure_dir, extract_lkb, read_backup_metadata,
     read_backup_metadata_streamed, verify_lkb, verify_lkb_contents,

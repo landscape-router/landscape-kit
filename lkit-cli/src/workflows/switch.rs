@@ -813,6 +813,15 @@ pub(crate) async fn run_operation(
     }
     check_initialization(&root, &installed)?;
     let inspection = crate::deployment::legality::inspect_backend(&root, &installed)?;
+    if record
+        .upload
+        .as_ref()
+        .is_some_and(|a| a.current_backend_sha256 != inspection.disk_sha256)
+    {
+        return Err(InstallError::Preflight(
+            "backend changed since package preview".into(),
+        ));
+    }
     if let Some(approval) = &args.approval {
         approval.check_current(&inspection.disk_sha256)?;
     }

@@ -32,6 +32,7 @@ pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
 pub(super) fn submit(root: String, request: Request) -> Result<Record, InstallError> {
     let _guard = submission_lock(CAPABILITY)?;
     let record = Record {
+        upload: None,
         schema_version: 12,
         id: uuid::Uuid::now_v7().to_string(),
         kind: Kind::Bootstrap,

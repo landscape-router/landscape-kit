@@ -68,6 +68,7 @@ pub(super) fn submit(
 ) -> Result<Record, InstallError> {
     let _guard = submission_lock("operations-v3.pid")?;
     let record = Record {
+        upload: None,
         schema_version: 13,
         id: uuid::Uuid::now_v7().to_string(),
         kind: Kind::Maintenance,

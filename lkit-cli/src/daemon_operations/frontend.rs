@@ -143,7 +143,7 @@ pub(super) fn pkg_path(id: &str) -> Result<PathBuf, InstallError> {
 }
 
 pub(super) fn remove_pkg(record: &Record) -> Result<(), InstallError> {
-    if !matches!(record.kind, Kind::Frontend | Kind::Custom) {
+    if !matches!(record.kind, Kind::Frontend | Kind::Custom) && record.upload.is_none() {
         return Ok(());
     }
     match std::fs::remove_file(pkg_path(&record.id)?) {
@@ -187,6 +187,7 @@ pub(super) fn stage_archive_unlocked(
 
     let tmp = dir.join(format!(".staging-{}.pkg.tmp", uuid::Uuid::now_v7()));
     let guard = queue_lock()?;
+    check_queue_pkg_quota(meta.len())?;
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -194,7 +195,12 @@ pub(super) fn stage_archive_unlocked(
         .open(&tmp)
         .map_err(InstallError::Io)?;
 
-    output.lock()?;
+    output
+        .lock()
+        .and_then(|_| output.set_len(meta.len()))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
     drop(guard);
     let result = (|| -> Result<(String, u64), InstallError> {
         let mut hasher = Sha256::new();
@@ -206,13 +212,18 @@ pub(super) fn stage_archive_unlocked(
                 break;
             }
             total = total.saturating_add(n as u64);
-            if total > limit {
-                return Err(InstallError::ParameterUsage(format!(
-                    "archive exceeds maximum staged size {limit}"
-                )));
+            if total > meta.len() {
+                return Err(InstallError::ParameterUsage(
+                    "archive grew during staging".into(),
+                ));
             }
             hasher.update(&buf[..n]);
             std::io::Write::write_all(&mut output, &buf[..n]).map_err(InstallError::Io)?;
+        }
+        if total != meta.len() {
+            return Err(InstallError::ParameterUsage(
+                "archive shrank during staging".into(),
+            ));
         }
         output.sync_all().map_err(InstallError::Io)?;
         Ok((crate::release::artifacts::hex(&hasher.finalize()), total))
@@ -231,11 +242,17 @@ pub(super) fn check_queue_pkg_quota(additional_bytes: u64) -> Result<(), Install
     let mut used: u64 = 0;
     for entry in std::fs::read_dir(directory()).map_err(InstallError::Io)? {
         let path = entry.map_err(InstallError::Io)?.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("pkg")
-            && let Ok(meta) = std::fs::symlink_metadata(&path)
-            && meta.file_type().is_file()
-        {
-            used = used.saturating_add(meta.len());
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.ends_with(".pkg")
+                || n.ends_with(".pkg.tmp")
+                || (n.starts_with(".upload-") && n.ends_with(".part"))
+        }) {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => used = used.saturating_add(meta.len()),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(InstallError::Io(e)),
+            }
         }
     }
     if used.saturating_add(additional_bytes) > MAX_STAGED_QUEUE_BYTES {
@@ -339,10 +356,6 @@ pub(crate) fn submit_local_archive(
     let _guard = submission_lock(FRONTEND_CAPABILITY).inspect_err(|_| {
         let _ = std::fs::remove_file(&staged_tmp);
     })?;
-    if let Err(err) = check_queue_pkg_quota(archive_size) {
-        let _ = std::fs::remove_file(&staged_tmp);
-        return Err(err);
-    }
     let record = build_record(root, args);
     let final_pkg = pkg_path(&record.id)?;
     if let Err(err) = std::fs::rename(&staged_tmp, &final_pkg) {
@@ -358,6 +371,7 @@ pub(crate) fn submit_local_archive(
 
 fn build_record(root: String, args: FrontendOperationRequest) -> Record {
     Record {
+        upload: None,
         schema_version: 10,
         id: uuid::Uuid::now_v7().to_string(),
         kind: Kind::Frontend,

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 async fn exchange(line: &[u8]) -> Value {
     let (mut client, server) = tokio::io::duplex(32768);
     let (_stop, stopped) = watch::channel(());
-    let task = tokio::spawn(serve(server, stopped));
+    let task = tokio::spawn(serve(server, stopped, upload::Uploads::default()));
     client.write_all(line).await.unwrap();
     client.shutdown().await.unwrap();
     let mut response = String::new();
@@ -27,9 +27,10 @@ async fn single_bounded_line_and_capability_discovery() {
             "methods": [
                 "info", "operation.status", "operation.list", "service.restart",
                 "upgrade.check", "upgrade.apply", "backup.list", "backup.create",
-                "backup.delete", "backup.restore", "backup.confirm", "backup.rollback"
+                "backup.delete", "backup.restore", "backup.confirm", "backup.rollback",
+                "upload.preview", "upload.delete", "package.apply", "backup.apply"
             ],
-            "file_transfer": {"version": 2, "methods": ["backup.download"]}
+            "file_transfer": {"version": 2, "methods": ["backup.download","package.upload","backup.upload"],"max_upload_bytes":536870912,"upload_ttl_seconds":1800}
         }})
     );
     assert_eq!(exchange(b"{}").await["error"]["code"], "invalid_request");
@@ -43,7 +44,7 @@ async fn single_bounded_line_and_capability_discovery() {
 async fn idle_client_is_disconnected() {
     let (mut client, server) = tokio::io::duplex(1024);
     let (_stop, stopped) = watch::channel(());
-    let task = tokio::spawn(serve(server, stopped));
+    let task = tokio::spawn(serve(server, stopped, upload::Uploads::default()));
     let mut reply = String::new();
     client.read_to_string(&mut reply).await.unwrap();
     task.await.unwrap().unwrap();
@@ -261,7 +262,7 @@ fn management_responses_without_an_installation_or_operations() {
 async fn shutdown_does_not_wait_for_idle_clients() {
     let (mut client, server) = tokio::io::duplex(1024);
     let (stop, stopped) = watch::channel(());
-    let task = tokio::spawn(serve(server, stopped));
+    let task = tokio::spawn(serve(server, stopped, upload::Uploads::default()));
     client.write_all(b"{").await.unwrap();
     tokio::task::yield_now().await;
     drop(stop);
@@ -444,7 +445,7 @@ async fn upgrade_resolves_the_configured_repository_through_the_wire_and_stops_p
     let mut upstream = Vec::new();
     for _ in 0..2 {
         let (mut client, server) = tokio::io::duplex(4096);
-        let task = tokio::spawn(serve(server, stopped.clone()));
+        let task = tokio::spawn(serve(server, stopped.clone(), upload::Uploads::default()));
         client.write_all(check).await.unwrap();
         clients.push((client, task));
         upstream.push(
@@ -620,7 +621,7 @@ fn local_backup(base: &Path) -> (String, PathBuf) {
     let backup = crate::backup::lkb::create_backup(
         &layout::territory_backups_dir(),
         &semver::Version::new(1, 2, 3),
-        "x86_64",
+        std::env::consts::ARCH,
         &base.join("binary"),
         "version = \"1.2.3\"\n",
         &base.join("static"),
@@ -649,7 +650,7 @@ async fn begin_download(
     JoinHandle<io::Result<()>>,
 ) {
     let (mut client, server) = tokio::io::duplex(4096);
-    let task = tokio::spawn(serve(server, stopped));
+    let task = tokio::spawn(serve(server, stopped, upload::Uploads::default()));
     let line = download_request(id);
     let (start, end) = line.as_bytes().split_at(10);
     client.write_all(start).await.unwrap();
@@ -903,3 +904,6 @@ async fn download_times_out_only_after_thirty_seconds_without_progress() {
         .unwrap();
     assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
 }
+
+#[cfg(feature = "test-support")]
+mod uploads;

@@ -209,6 +209,23 @@ pub fn verify(path: &Path, expected: Option<&str>) -> Result<VerifiedPackage> {
         work,
     })
 }
+/// Verify a daemon-owned upload in a private, disposable extraction directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_staged(mut file: File, workspace: &Path) -> Result<Manifest> {
+    file.rewind()?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != b"LKP1" {
+        return Err(invalid("expected LKP1"));
+    }
+    file.rewind()?;
+    fs::DirBuilder::new().mode(0o700).create(workspace)?;
+    let work = Work(workspace.to_owned());
+    let manifest = parse(file, Some(&work.0))?;
+    manifest.check_host()?;
+    Ok(manifest)
+}
+
 pub fn inspect(path: &Path) -> Result<Manifest> {
     parse(open(path, MAX_INPUT)?, None).map_err(invalid)
 }

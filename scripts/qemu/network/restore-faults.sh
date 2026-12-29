@@ -65,7 +65,7 @@ wait_for_rollback() {
 }
 
 run_restore_fault_journey() {
-  local scenario remaining
+  local scenario remaining restore_mode
   # Each rollback returns to this same edited state; do not reapply deletes.
   journey_api mutate
   journey_api assert-mutated
@@ -75,8 +75,10 @@ run_restore_fault_journey() {
       continue
     fi
     [[ $scenario != explicit ]] || journey_guest runtime-enable
-    journey_guest "fault-start $scenario"
-    wait_for_restore_cli restore-file
+    restore_mode="file"
+    [[ $scenario != timeout ]] || restore_mode="socket"
+    journey_guest "fault-start $scenario $restore_mode"
+    wait_for_restore_cli "restore-$restore_mode"
     journey_guest "fault-pending $scenario"
     journey_guest offline
     # Prove the backup was actually applied before rejecting it.
@@ -101,6 +103,7 @@ run_restore_fault_journey() {
         ;;
     esac
     wait_for_rollback "$scenario" "$remaining"
+    [[ $scenario != timeout ]] || journey_guest socket-timeout
     [[ $scenario != explicit ]] || journey_guest runtime-restored
     journey_guest offline
     journey_api assert-mutated

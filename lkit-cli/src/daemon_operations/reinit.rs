@@ -88,6 +88,7 @@ pub(super) fn submit(
     }
     let _guard = submission_lock("reinit-v1.pid")?;
     let record = Record {
+        upload: None,
         schema_version: 7,
         id: uuid::Uuid::now_v7().to_string(),
         kind: Kind::Reinit,

@@ -411,7 +411,7 @@ find /srv/landscape -maxdepth 4 -type f -printf "%p\n" | sort
 echo "== landscape logs =="
 find /srv/landscape/data/logs -maxdepth 1 -type f -exec sh -c '\''for file do echo "--- $file"; tail -n 300 "$file"; done'\'' sh {} +
 echo "== restore command results =="
-for file in /var/lib/lkit-qemu/journey/restore-*.log; do test -f "$file" && { echo "--- $file"; tail -n 100 "$file"; }; done
+for file in /var/lib/lkit-qemu/journey/{restore-*,socket-packages}.log; do test -f "$file" && { echo "--- $file"; tail -n 100 "$file"; }; done
 echo "== transactions =="
 for file in /root/.lkit/transactions/*.json; do test -f "$file" && { echo "--- $file"; cat "$file"; }; done
 echo "== operation records and timeline =="
@@ -828,8 +828,12 @@ restore_real_backup() {
   journey_guest offline
   # These are independent LAN-client assertions while the new state is uncommitted.
   journey_api assert
-  lan_ssh '/usr/local/bin/lkit network confirm' \
-    | tee -a "$artifact_dir/journey-assertions.log"
+  if [[ $mode == socket ]]; then
+    journey_guest socket-confirm
+  else
+    lan_ssh '/usr/local/bin/lkit network confirm' \
+      | tee -a "$artifact_dir/journey-assertions.log"
+  fi
   journey_guest committed
 }
 
@@ -915,6 +919,17 @@ run_real_backup_journey() {
   journey_guest offline
   restore_real_backup id
   journey_guest remove-local-backup
+
+  # Verify the uploaded package against a live installation with edited data.
+  # Only the external backup can now restore the original build and settings.
+  journey_api mutate
+  journey_guest socket-packages
+  wait_for_restore_cli socket-packages
+  lan_ssh 'cat /var/lib/lkit-qemu/journey/socket-packages.log' | tee -a "$artifact_dir/journey-assertions.log"
+  journey_api assert-mutated
+  restore_real_backup socket
+  journey_api assert
+
   # The fault journey ends with a confirmed external-file restore. Use that
   # same commit to prove persistence across both subsequent reboots.
   run_restore_fault_journey "${1:-}"

@@ -254,3 +254,28 @@
 - 证据：[备份下载协议](../../../service/socks/README.md#备份下载)、[下载测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[真实 socket 测试](../../../../scripts/flare/daemon_socket.py)
 - 说明：验证能力发现、请求拆分、权限和元数据检查、逐字节传输、删除与替换、增长与截断、停机和断线。下载配额耗尽时通过 socket 查询状态并提交恢复确认，核对入队的事务 ID。虚拟时钟验证有进展时重置计时，停读 29 秒仍连接、31 秒内超时。
 - 说明：列出后删除备份或将目录换成符号链接时重新检查旧 ID。归档正文损坏时可以下载原始字节，完整校验和恢复预检拒绝该备份。
+
+## DAE-24
+
+**本机程序包和外部备份上传、预览及确认入队**
+
+- 测试层：Rust 单元测试（临时地盘、Unix socket 对与内存双工流）、Docker daemon E2E（CI，隔离网络）
+- 状态：`已覆盖`
+- 证据：[上传协议](../../../service/socks/upload.md)、[上传与确认测试](../../../../lkit-cli/src/daemon_operations/socket/tests/uploads.rs)、[容器握手测试](../../../../scripts/flare/daemon_socket.py)
+- 说明：验证分段传输、半关闭、长度与配额、归档校验、同名备份隔离、显式授权、同版本替换、拒绝降级和漂移确认。检查预览失效、并发重试、重启后回执、取消及过期清理。容器验证能力发现、无安装时拒绝上传及重启清理。
+
+## DAE-25
+
+**通过本机 socket 部署程序包与恢复外部备份**
+
+- 测试层：Debian/systemd QEMU、正式 lkit daemon、Landscape 与外部 LAN 客户端
+- 状态：`已覆盖`
+- 证据：[socket 客户端与断言](../../../../scripts/qemu/network/socket_guest.py)、[虚拟机编排](../../../../scripts/test-qemu-network-takeover.sh)、[恢复回滚](../../../../scripts/qemu/network/restore-faults.sh)
+- 说明：通过 `/run/lkit/daemon.sock` 上传两种归档，核对预览和 SHA-256，缺少授权时不得产生任务。
+  部署无法启动的同版本程序包，核对验证与回滚顺序、旧进程对应的程序摘要、原页面和安装记录。
+  正常程序包确认后暂时持有安装锁，在另一份备份上传途中强制终止 daemon 子进程。
+  监管进程拉起新 daemon 后，半份备份被清理，原任务和输入保留，重试确认得到同一任务 ID。
+  释放锁后核对事务、运行程序摘要、API 版本、HTTPS 页面和业务配置。
+- 说明：删除原本地备份后上传外部文件，用独立 LAN 客户端验证恢复结果，调用 `backup.confirm` 提交。
+  完整回归还会让另一份恢复任务等待真实的 600 秒确认期限，核对原任务、事务、退出码及回滚后的业务数据。
+  PR 快速回归跳过生产超时等待。详见 [JNY-02](real-install-recovery.md#jny-02) 和 [JNY-04](real-install-recovery.md#jny-04)。

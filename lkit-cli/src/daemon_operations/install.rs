@@ -62,6 +62,7 @@ pub(super) fn submit(
     }
     let _guard = submission_lock("install-v1.pid")?;
     let record = Record {
+        upload: None,
         schema_version: 8,
         id: uuid::Uuid::now_v7().to_string(),
         kind: Kind::Install,

@@ -24,7 +24,22 @@ pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
         .as_ref()
         .ok_or_else(|| error("missing package request"))?;
     let target = lkit_repository::parse_deploy_version(&a.version).map_err(invalid)?;
-    if record.schema_version != 11
+    if let Some(approval) = &record.upload
+        && (a.accept_drift != approval.accept_drift
+            || a.keep_frontend
+            || !a.no_probe
+            || a.trial.is_some()
+            || !record.switch.as_ref().is_some_and(|s| {
+                !s.accept_service_change
+                    && !s.allow_no_backup
+                    && s.no_probe
+                    && s.repository.is_none()
+                    && !s.official_frontend
+            }))
+    {
+        return Err(invalid("invalid uploaded package policy"));
+    }
+    if record.schema_version != if record.upload.is_some() { 14 } else { 11 }
         || record.assets.is_some()
         || record.install.is_some()
         || record.migrate.is_some()
@@ -75,14 +90,13 @@ pub fn take(record: &Record) -> Result<VerifiedPackage, InstallError> {
     frontend::remove_pkg(record)?;
     Ok(package)
 }
-fn submit(
+pub(super) fn package_record(
     root: String,
     request: CustomRequest,
     switch: Option<SwitchRequest>,
-    path: &Path,
-    password: Option<&str>,
-) -> Result<Record, InstallError> {
-    let record = Record {
+) -> Record {
+    Record {
+        upload: None,
         schema_version: 11,
         id: uuid::Uuid::now_v7().to_string(),
         kind: Kind::Custom,
@@ -112,7 +126,16 @@ fn submit(
         downloaded_bytes: 0,
         total_bytes: None,
         exit_code: None,
-    };
+    }
+}
+fn submit(
+    root: String,
+    request: CustomRequest,
+    switch: Option<SwitchRequest>,
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Record, InstallError> {
+    let record = package_record(root, request, switch);
     validate(&record)?;
     if record.switch.is_none() != password.is_some() {
         return Err(invalid("unexpected installation credentials"));
@@ -123,13 +146,12 @@ fn submit(
             return Err(invalid("invalid password"));
         }
     }
-    let (temp, sha, size, _lease) = frontend::stage_archive_unlocked(path, MAX_INPUT)?;
+    let (temp, sha, _, _lease) = frontend::stage_archive_unlocked(path, MAX_INPUT)?;
     let result = (|| {
         if sha != record.custom.as_ref().unwrap().sha256 {
             return Err(invalid("package changed since approval"));
         }
         let _guard = submission_lock(CAPABILITY)?;
-        frontend::check_queue_pkg_quota(size)?;
         std::fs::rename(&temp, frontend::pkg_path(&record.id)?)?;
         if let Some(p) = password {
             crate::workflows::repair_service::atomic_write(

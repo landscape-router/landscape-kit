@@ -152,7 +152,18 @@ pub(crate) struct UninstallRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct UploadApproval {
+    pub id: String,
+    pub current_backend_sha256: String,
+    pub authorize_root_execution: bool,
+    pub accept_drift: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<UploadApproval>,
     pub schema_version: u32,
     pub id: String,
     pub kind: Kind,
@@ -284,8 +295,27 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
 
 pub(crate) fn validate_record(id: &str, record: Record) -> Result<Record, InstallError> {
     validate_id(id)?;
-    if !(1..=13).contains(&record.schema_version) || record.id != id {
+    if !(1..=14).contains(&record.schema_version) || record.id != id {
         return Err(error("operation identity or schema mismatch"));
+    }
+    if (record.schema_version == 14) != record.upload.is_some() {
+        return Err(error("upload approval requires operation schema v14"));
+    }
+    if let Some(approval) = &record.upload {
+        validate_id(&approval.id)?;
+        if !approval.authorize_root_execution
+            || !lkit_repository::is_valid_sha256(&approval.current_backend_sha256)
+            || !matches!(record.kind, Kind::Custom | Kind::Restore)
+        {
+            return Err(error("invalid upload approval"));
+        }
+        if record.kind == Kind::Restore
+            && !record.restore.as_ref().is_some_and(|r| {
+                !r.allow_no_backup && r.source == directory().join(format!("{}.pkg", record.id))
+            })
+        {
+            return Err(error("invalid uploaded restore source"));
+        }
     }
     if let Some(id) = &record.transaction_id {
         validate_id(id)?;
@@ -387,7 +417,7 @@ pub(crate) fn validate_record(id: &str, record: Record) -> Result<Record, Instal
         return Err(error("unexpected uninstall payload"));
     }
     if record.kind == Kind::Restore {
-        if record.schema_version != 4
+        if !matches!(record.schema_version, 4 | 14)
             || record.assets.is_some()
             || record.switch.is_some()
             || record.resolved_version.is_some()
@@ -575,6 +605,7 @@ fn submit_operation(
             .unwrap_or_else(|| repair_capability(kind)),
     )?;
     let record = Record {
+        upload: None,
         schema_version: if kind == Kind::Switch { 3 } else { 2 },
         id: uuid::Uuid::now_v7().to_string(),
         kind,
@@ -1256,6 +1287,7 @@ fn submit_uninstall(root: String, args: UninstallRequest) -> Result<Record, Inst
     validate_uninstall(&args)?;
     let _guard = submission_lock("uninstall-v1.pid")?;
     let record = Record {
+        upload: None,
         schema_version: 5,
         id: uuid::Uuid::now_v7().to_string(),
         kind: Kind::Uninstall,
@@ -1322,9 +1354,15 @@ fn validate_restore(args: &RestoreRequest) -> Result<(), InstallError> {
 fn submit_restore(root: String, args: RestoreRequest) -> Result<Record, InstallError> {
     validate_restore(&args)?;
     let _guard = submission_lock("restore-v2.pid")?;
-    let record = Record {
+    let record = restore_record(root, args, uuid::Uuid::now_v7().to_string());
+    save(&record)?;
+    Ok(record)
+}
+fn restore_record(root: String, args: RestoreRequest, id: String) -> Record {
+    Record {
+        upload: None,
         schema_version: 4,
-        id: uuid::Uuid::now_v7().to_string(),
+        id,
         kind: Kind::Restore,
         install_root: root,
         status: Status::Queued,
@@ -1352,9 +1390,7 @@ fn submit_restore(root: String, args: RestoreRequest) -> Result<Record, InstallE
         downloaded_bytes: 0,
         total_bytes: None,
         exit_code: None,
-    };
-    save(&record)?;
-    Ok(record)
+    }
 }
 pub(crate) async fn submit_restore_and_wait(
     root: String,
@@ -1608,6 +1644,7 @@ fn submit_network(
     validate_id(&transaction_id)?;
     let _guard = submission_lock("network-operations-v1.pid")?;
     let record = Record {
+        upload: None,
         schema_version: 6,
         id: uuid::Uuid::now_v7().to_string(),
         kind,

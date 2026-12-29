@@ -1,6 +1,12 @@
 //! Linux local control endpoint. See docs/service/socks/README.md.
 mod download;
 mod protocol;
+mod upload;
+
+enum Transfer {
+    Download(download::Download),
+    Upload(upload::Upload),
+}
 
 use super::layout;
 use std::fs;
@@ -118,17 +124,21 @@ pub(crate) async fn start() -> io::Result<Option<Server>> {
         return Ok(None);
     }
     let (listener, bound) = bind(&directory()).await?;
+    upload::cleanup()?;
+    let uploads = upload::Uploads::default();
     let (stop, mut stopped) = watch::channel(());
     let task = tokio::spawn(async move {
         let mut clients = JoinSet::new();
+        let mut sweep = tokio::time::interval(Duration::from_secs(60));
         loop {
             tokio::select! {
                 biased;
                 _ = stopped.changed() => break,
+                _ = sweep.tick() => uploads.expire(),
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 stream = listener.accept(), if clients.len() < MAX_CONNECTIONS => match stream {
                     Ok((stream, _)) if stream.peer_cred().is_ok_and(|cred| cred.uid() == 0) => {
-                        clients.spawn(serve(stream, stopped.clone()));
+                        clients.spawn(serve(stream, stopped.clone(), uploads.clone()));
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -147,15 +157,18 @@ pub(crate) async fn start() -> io::Result<Option<Server>> {
 }
 
 async fn serve(
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     mut stopped: watch::Receiver<()>,
+    uploads: upload::Uploads,
 ) -> io::Result<()> {
     let mut line = Vec::new();
-    let mut reader = BufReader::new((&mut stream).take(MAX_REQUEST + 1));
+    // The buffered reader must retain body bytes prefetched alongside the header.
+    let mut reader = BufReader::new(stream);
+    let mut header_reader = (&mut reader).take(MAX_REQUEST + 1);
     let read = tokio::select! {
         biased;
         _ = stopped.changed() => return Ok(()),
-        read = timeout(IO_TIMEOUT, reader.read_until(b'\n', &mut line)) => read,
+        read = timeout(IO_TIMEOUT, header_reader.read_until(b'\n', &mut line)) => read,
     };
     let response = match read {
         Err(_) => Err("timeout"),
@@ -167,26 +180,57 @@ async fn serve(
             // Queue locks, archive validation and metadata scans are blocking.
             // Never detach a submission that may already hold the queue lock.
             let cancel = stopped.clone();
-            tokio::task::spawn_blocking(move || protocol::dispatch_until_stop(&line, cancel))
-                .await
-                .unwrap_or(Err("internal_error"))
+            tokio::task::spawn_blocking(move || {
+                protocol::dispatch_until_stop(&line, cancel, &uploads)
+            })
+            .await
+            .unwrap_or(Err("internal_error"))
         }
     };
-    let (header, download) = response.unwrap_or_else(|code| (protocol::failure(code), None));
-    let mut bytes = serde_json::to_vec(&header)?;
-    bytes.push(b'\n');
+    let (header, transfer) = response.unwrap_or_else(|code| (protocol::failure(code), None));
     tokio::select! {
         biased;
-        _ = stopped.changed() => Ok(()),
-        result = async {
-            timeout(IO_TIMEOUT, stream.write_all(&bytes)).await??;
-            // After the success header, errors are signalled only by a short body.
-            if let Some(download) = download {
-                download.send(&mut stream).await?;
-            }
-            Ok(())
-        } => result,
+        _ = stopped.changed() => return Ok(()),
+        sent=write_header(reader.get_mut(),&header)=>sent?,
     }
+    match transfer {
+        Some(Transfer::Download(download)) => tokio::select! {
+            biased;
+            _=stopped.changed()=>Ok(()),
+            result=download.send(reader.get_mut())=>result,
+        },
+        Some(Transfer::Upload(upload)) => {
+            let received = tokio::select! {
+                biased;
+                _=stopped.changed()=>return Ok(()),
+                result=upload.receive(&mut reader)=>result,
+            };
+            let verified = match received {
+                Ok(sha) => tokio::task::spawn_blocking(move || upload.verify(sha))
+                    .await
+                    .unwrap_or(Err("internal_error")),
+                Err(code) => Err(code),
+            };
+            let reply = verified
+                .map(|value| serde_json::json!({"success":true,"result":value}))
+                .unwrap_or_else(protocol::failure);
+            tokio::select! {
+                biased;
+                _=stopped.changed()=>Ok(()),
+                sent=write_header(reader.get_mut(),&reply)=>sent,
+            }
+        }
+        None => Ok(()),
+    }
+}
+
+async fn write_header(
+    stream: &mut (impl AsyncWrite + Unpin),
+    header: &serde_json::Value,
+) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(header)?;
+    bytes.push(b'\n');
+    timeout(IO_TIMEOUT, stream.write_all(&bytes)).await?
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 use super::super::tests::fixture_boot_id as current_boot_id;
 use super::super::*;
 use super::download::Download;
+use super::{Transfer, upload};
 use crate::backup::lkb::{backup_id_format_ok, validate_remark};
 use crate::commands::{backup, update};
 use crate::deployment::{config, legality, plan::TargetVersion, root::InstallRoot};
@@ -26,6 +27,10 @@ const METHODS: &[&str] = &[
     "backup.restore",
     "backup.confirm",
     "backup.rollback",
+    "upload.preview",
+    "upload.delete",
+    "package.apply",
+    "backup.apply",
 ];
 
 // Keep capacity for status/confirmation even during slow repository or archive reads.
@@ -117,7 +122,7 @@ fn submitted(record: Result<Record, InstallError>) -> Reply {
 #[cfg(test)]
 pub(in crate::daemon_operations) fn dispatch(line: &[u8]) -> Value {
     let (_stop, stopped) = tokio::sync::watch::channel(());
-    dispatch_until_stop(line, stopped)
+    dispatch_until_stop(line, stopped, &upload::Uploads::default())
         .map(|(header, _)| header)
         .unwrap_or_else(failure)
 }
@@ -125,18 +130,42 @@ pub(in crate::daemon_operations) fn dispatch(line: &[u8]) -> Value {
 pub(super) fn dispatch_until_stop(
     line: &[u8],
     stopped: tokio::sync::watch::Receiver<()>,
-) -> Result<(Value, Option<Download>), &'static str> {
+    uploads: &upload::Uploads,
+) -> Result<(Value, Option<Transfer>), &'static str> {
     if line.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err("invalid_request");
     }
     let req: Request = serde_json::from_slice(line).map_err(|_| "invalid_request")?;
     match (req.version, req.method.as_str()) {
+        (2, "package.upload" | "backup.upload") => {
+            let kind = if req.method == "package.upload" {
+                upload::Kind::Package
+            } else {
+                upload::Kind::Backup
+            };
+            let input = uploads.begin(kind, req.parse()?)?;
+            Ok((result(input.ready())?, Some(Transfer::Upload(input))))
+        }
+        (1, "upload.preview" | "upload.delete") => Ok((
+            result(uploads.lookup(req.parse()?, req.method == "upload.delete")?)?,
+            None,
+        )),
+        (1, "package.apply" | "backup.apply") => {
+            let _permit = HEAVY.try_acquire().map_err(|_| "busy")?;
+            let kind = if req.method == "package.apply" {
+                upload::Kind::Package
+            } else {
+                upload::Kind::Backup
+            };
+            let id = uploads.apply(kind, req.parse()?)?;
+            Ok((json!({"success":true,"operation_id":id}), None))
+        }
         (1, _) => handle(req, stopped).map(|header| (header, None)),
         (2, "backup.download") => {
             let id = backup_id(&req)?;
             let download = Download::open(&id)?;
             let header = result(json!({"filename":format!("{id}.lkb"),"size":download.size}))?;
-            Ok((header, Some(download)))
+            Ok((header, Some(Transfer::Download(download))))
         }
         _ => Err("unsupported_version"),
     }
@@ -148,7 +177,7 @@ fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Re
             req.parse::<Empty>()?;
             result(json!({
                 "protocol_version":1, "lkit_version":env!("CARGO_PKG_VERSION"), "methods":METHODS,
-                "file_transfer":{"version":2,"methods":["backup.download"]}
+                "file_transfer":{"version":2,"methods":["backup.download","package.upload","backup.upload"],"max_upload_bytes":upload::MAX_SIZE,"upload_ttl_seconds":upload::TTL.as_secs()}
             }))
         }
         "operation.status" => {
@@ -395,14 +424,14 @@ fn installed_root() -> Result<InstallRoot, &'static str> {
         .map_err(|_| "installation_unavailable")?
         .ok_or("not_installed")
 }
-fn installation() -> Result<(InstallRoot, state::InstallState), &'static str> {
+pub(super) fn installation() -> Result<(InstallRoot, state::InstallState), &'static str> {
     let root = installed_root()?;
     let installed = state::load_state(&root)
         .map_err(|_| "installation_unavailable")?
         .ok_or("not_installed")?;
     Ok((root, installed))
 }
-fn identity(installed: &state::InstallState) -> Result<String, &'static str> {
+pub(super) fn identity(installed: &state::InstallState) -> Result<String, &'static str> {
     installation_identity(installed).map_err(|_| "internal_error")
 }
 

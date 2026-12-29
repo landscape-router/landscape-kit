@@ -92,7 +92,7 @@ PY
     ;;
   fault-start)
     python3 "$base/journey.py" fault-state --directory "$journey" --scenario "${2:?scenario required}" --stage prepare
-    bash "$0" restore-file
+    bash "$0" "restore-${3:?restore source required}"
     ;;
   fault-pending|fault-deadline|fault-rolled-back)
     python3 "$base/journey.py" fault-state --directory "$journey" --scenario "${2:?scenario required}" --stage "${1#fault-}"
@@ -175,7 +175,17 @@ PY
     esac
     echo 'PASS: WAN carrier is down and the official repository is unreachable'
     ;;
-  restore-id|restore-file)
+  socket-packages)
+    rm -f "$journey/socket-packages.exit"
+    nohup bash "$0" _socket-packages </dev/null >"$journey/socket-packages.log" 2>&1 &
+    ;;
+  _socket-packages)
+    run_and_record socket-packages python3 "$base/socket_guest.py" packages
+    ;;
+  socket-confirm|socket-timeout)
+    python3 "$base/socket_guest.py" "${1#socket-}"
+    ;;
+  restore-id|restore-file|restore-socket)
     mode=${1#restore-}
     cp /root/.lkit/state/install-state.json "$journey/state-before-$mode.json"
     chmod 0600 "$journey/state-before-$mode.json"
@@ -189,7 +199,10 @@ PY
   _restore-file)
     run_and_record restore-file lkit --non-interactive restore --file "$journey/original.lkb" --yes
     ;;
-  pending-id|pending-file|committed)
+  _restore-socket)
+    run_and_record restore-socket python3 "$base/socket_guest.py" restore
+    ;;
+  pending-id|pending-file|pending-socket|committed)
     if [[ $1 == committed ]]; then
       systemctl is-enabled --quiet lkit.service
       systemctl is-enabled --quiet landscape-router.service

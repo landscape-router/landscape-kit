@@ -12,11 +12,11 @@ import time
 endpoint = Path("/run/lkit/daemon.sock")
 
 
-def request(method):
+def request(method, version=1, **params):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
         client.connect(str(endpoint))
-        payload = {"version": 1, "method": method, "params": {}}
+        payload = {"version": version, "method": method, "params": params}
         client.sendall(json.dumps(payload).encode() + b"\n")
         with client.makefile("rb") as stream:
             line = stream.readline()
@@ -36,7 +36,12 @@ def start():
         assert info["result"]["protocol_version"] == 1
         assert "backup.restore" in info["result"]["methods"]
         assert info["result"]["file_transfer"]["version"] == 2
-        assert "backup.download" in info["result"]["file_transfer"]["methods"]
+        assert {"backup.download", "backup.upload", "package.upload"} <= set(
+            info["result"]["file_transfer"]["methods"]
+        )
+        assert {"upload.preview", "upload.delete", "package.apply", "backup.apply"} <= set(
+            info["result"]["methods"]
+        )
         return daemon
     raise AssertionError("control socket not ready")
 
@@ -90,6 +95,9 @@ for path, permissions in [(endpoint.parent, 0o700), (endpoint, 0o600)]:
     assert stat.S_IMODE(metadata.st_mode) == permissions
 assert stat.S_ISSOCK(endpoint.lstat().st_mode)
 assert request("service.restart")["error"]["code"] == "not_installed"
+for method in ("package.upload", "backup.upload"):
+    assert request(method, 2, size=1)["error"]["code"] == "not_installed"
+    assert request(method, 2, size=1 << 30)["error"]["code"] == "file_too_large"
 
 # Exercise the peer credential check independently of filesystem permissions.
 # This container has no network or other clients.
@@ -117,7 +125,14 @@ endpoint.parent.chmod(0o700)
 daemon.kill()
 daemon.wait(timeout=10)
 assert endpoint.exists()
+operations = Path("/root/.lkit/run/operations")
+operations.mkdir(mode=0o700, exist_ok=True)
+stale = operations / ".upload-01940000-0000-7000-8000-000000000001.part"
+workspace = stale.with_suffix(".work")
+stale.touch()
+workspace.mkdir(mode=0o700)
 daemon = start()
+assert not stale.exists() and not workspace.exists()
 assert request("operation.list")["result"]["operations"] == []
 check_download_and_shutdown(daemon)
 assert not endpoint.exists()

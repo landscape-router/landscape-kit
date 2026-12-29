@@ -70,6 +70,7 @@ pub(super) fn submit(root: String, args: MigrateRequest) -> Result<Record, Insta
     validate(&args)?;
     let _guard = submission_lock(MIGRATE_CAPABILITY)?;
     let record = Record {
+        upload: None,
         schema_version: 9,
         id: uuid::Uuid::now_v7().to_string(),
         kind: Kind::Migrate,

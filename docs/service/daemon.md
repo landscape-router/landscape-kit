@@ -4,6 +4,7 @@
 
 Linux 上的本机管理客户端通过 [本机管理协议](socks/README.md) 查询能力、提交请求和读取结果。
 [备份下载](socks/README.md#备份下载)使用独立连接直接传输，不进入操作队列。
+[上传程序包和外部备份](socks/upload.md)只返回预览，确认后分别进入 `custom` 和 `restore` 队列。
 重启受管 Landscape、创建备份和删除备份在队列中统一记录为 `maintenance`。
 通过 socket 查询时，`kind` 分别为 `service_restart`、`backup_create` 和 `backup_delete`。
 daemon 在安装锁内核对安装身份，中断后保留回执，不自动重复执行。升级和恢复分别进入 `switch` 和 `restore` 工作流。
@@ -42,7 +43,7 @@ CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负
 
 操作记录位于 lkit 地盘 `run/operations/`，目录权限 `0700`、记录权限 `0600`，原子
 写入并同步到磁盘，可以跨主机启动保留。记录只包含受支持的操作类型、安装根、状态、事务关联和结果说明，
-repair 操作记录写入 schema v2，switch 写入 v3，restore 写入 v4，uninstall 写入 v5，网络确认／手工回滚写入 v6，reinit 写入 v7，install 写入 v8，migrate 写入 v9，frontend 写入 v10，custom 写入 v11，bootstrap 写入 v12，maintenance 写入 v13。不保存密码、环境变量或任意命令行。操作类型分别为 `repair_service`、
+repair 操作记录写入 schema v2，switch 写入 v3，restore 写入 v4，uninstall 写入 v5，网络确认／手工回滚写入 v6，reinit 写入 v7，install 写入 v8，migrate 写入 v9，frontend 写入 v10，custom 写入 v11，bootstrap 写入 v12，maintenance 写入 v13。通过 [socket 上传](socks/upload.md)确认的 `custom` 和 `restore` 使用 v14，记录上传 ID、当前后端摘要和管理员授权。不保存密码、环境变量或任意命令行。操作类型分别为 `repair_service`、
 `repair_static`、`repair_binary`、`switch`、`restore`、`uninstall`、`network_confirm`、`network_rollback`、`reinit`、`install`、`migrate`、`frontend`、`custom`、`bootstrap`、`maintenance`，请求载荷按类型校验；未知类型、字段或不支持的
 协议版本在入队前拒绝。切换按请求检查 `switch-v2.pid` 或 `switch-v3.pid`，迁移和资产修复分别要求 `migrate-v2.pid`
 和 `asset-repair-v3.pid`（静态修复）或 `asset-repair-v4.pid`（后端修复）与运行中的 daemon PID 匹配。正常退出时删除全部能力标记。
@@ -54,6 +55,13 @@ static／binary 对应 `repair` 事务，并分别校验 `static_backup`／`.lkb
 全屏观察页在网络待确认期间持续读取原操作记录。其他会话确认或 daemon 自动回滚后，
 页面更新结果并关闭失效的确认层；进入恢复中时不再提供网络确认。结果页关闭返回最新
 回执的退出码，仍在执行时关闭返回 `130`。确认请求仍由 daemon 在安装锁下重新校验。
+
+### 上传暂存与任务文件
+
+上传文件暂存于 `run/operations/`，与 CLI 程序包和前端压缩包共用 512 MiB 输入配额。
+确认前的上传仅在当前 daemon 有效。确认后文件交给对应任务，以 `<operation_id>.pkg` 保存，
+重启时按任务恢复。取消或终结时清理任务文件。外部备份不进入本地备份列表。
+队列回执中的上传 ID 用于确认重试，执行时在安装锁下重新校验安装、后端和输入文件。
 
 ## 串行执行与恢复
 
@@ -197,7 +205,7 @@ daemon 在安装锁内重新读取精确版本元数据，并核对现场与实�
 
 ## 备份恢复操作
 
-`restore` 使用操作 schema v4 和 `restore-v2.pid` 能力标记。前端先验证目标备份并确认，
+`restore` 使用 `restore-v2.pid` 能力标记，普通请求用操作 schema v4，上传确认用 v14。前端先验证目标备份并确认，
 请求绑定安装根、当前版本和完整状态摘要，以及备份绝对路径、ID、目标版本和文件 SHA-256。
 daemon 持锁后复核，变化时不创建事务。执行使用同一次读取并校验的字节，目标备份
 复制到事务目录后独立于原文件。操作记录不包含备份中的配置、API token 或凭据。

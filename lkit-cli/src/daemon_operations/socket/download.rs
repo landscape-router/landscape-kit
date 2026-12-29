@@ -8,8 +8,8 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::timeout;
 
-static TRANSFERS: Semaphore = Semaphore::const_new(2);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) static TRANSFERS: Semaphore = Semaphore::const_new(2);
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct Download {
     file: File,

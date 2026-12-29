@@ -3,7 +3,7 @@
 Landscape 后端负责管理员授权、操作确认和参数映射。浏览器只访问 Landscape 管理 API。
 后端按允许的方法构造请求，禁止透传浏览器提交的任意 JSON。两端可独立定义协议类型。
 
-[能力发现](#能力发现) · [管理方法](#管理方法) · [任务查询与断线](#任务查询与断线) · [备份下载](#备份下载) · [错误码](#错误码)
+[能力发现](#能力发现) · [管理方法](#管理方法) · [任务查询与断线](#任务查询与断线) · [备份下载](#备份下载) · [程序包与外部备份上传](upload.md) · [错误码](#错误码)
 
 ## 连接与权限
 
@@ -14,27 +14,28 @@ Landscape 后端负责管理员授权、操作确认和参数映射。浏览器�
 
 ## 请求与响应
 
-每条连接处理一次请求。请求和响应头各为一行以 LF 结尾的 UTF-8 JSON 对象。客户端无需先关闭写端。
-仅 `backup.download` 成功时附带二进制正文。服务端发送完毕后关闭连接。
+每条连接处理一次请求。请求和响应头各为一行以 LF 结尾的 UTF-8 JSON 对象。管理请求无需先关闭写端。
+`backup.download` 成功时响应头后附带二进制正文。上传先接收就绪响应，再发送文件并关闭写方向，
+最后读取预览或错误响应，详见[上传握手](upload.md#上传握手)。服务端发送完毕后关闭连接。
 
 请求必须包含整数 `version`、字符串 `method` 和对象 `params`。无参数时传空对象。
 名称区分大小写。拒绝未知字段、重复字段和类型错误。可选参数不用时省略，传 `null` 返回 `invalid_params`。
 
 | 请求结果 | 布尔值 `success` | 其他顶层字段 |
 | --- | --- | --- |
-| 查询成功或下载就绪 | true | `result` 对象 |
+| 查询成功、传输就绪或上传校验成功 | true | `result` 对象 |
 | 任务已持久化入队 | true | 字符串 `operation_id`，无 `result` |
-| 请求失败 | false | `error` 对象，含字符串 `code`，无 `message`。仅 `confirmation_required` 附带 `confirmation_id` 和 `sha256` |
+| 请求失败 | false | `error` 对象，含字符串 `code`，无 `message`。仅重启和本地备份恢复的 `confirmation_required` 附带 `confirmation_id` 和 `sha256` |
 
 ### 并发与超时
 
 | 范围 | 限制与行为 |
 | --- | --- |
-| 连接 | 同时处理 16 条，含下载。满额时暂停接收新连接，客户端可能等待或超时，不保证收到 `busy` |
+| 连接 | 同时处理 16 条，含上传和下载。满额时暂停接收新连接，客户端可能等待或超时，不保证收到 `busy` |
 | 请求与响应头 | 读取请求、写回响应头各限 5 秒。请求含 LF 最多 16 KiB，响应头可能更大，应读到 LF |
-| 耗时操作 | `service.restart`、`upgrade.check`、`upgrade.apply`、`backup.list`、`backup.restore` 共用 2 个名额，已满返回 `busy` |
+| 耗时操作 | `service.restart`、`upgrade.check`、`upgrade.apply`、`backup.list`、`backup.restore`、`package.apply`、`backup.apply` 共用 2 个名额，已满返回 `busy` |
 | 升级解析 | `upgrade.check` 和 `upgrade.apply` 的仓库解析各限 60 秒 |
-| 备份下载 | 独立的 2 个名额，已满返回 `busy`。正文单次读或写连续 30 秒无进展时断开，无总时限 |
+| 文件传输 | 上传和下载共用 2 个名额，已满返回 `busy`。正文单次读或写连续 30 秒无进展时断开，无总时限 |
 
 5 秒的读写限制不含方法执行时间。恢复预检会读取整个归档，等待时间应考虑备份大小。
 
@@ -47,8 +48,9 @@ Landscape 后端负责管理员授权、操作确认和参数映射。浏览器�
 | --- | --- | --- |
 | 管理 | `result.protocol_version` 为 1，且 `result.methods` 包含目标方法 | 1 |
 | 下载 | `result.file_transfer.version` 为 2，且 `result.file_transfer.methods` 包含 `backup.download` | 2 |
+| [上传](upload.md) | `result.file_transfer.version` 为 2，传输方法包含 `package.upload` 或 `backup.upload`，管理方法包含 `upload.preview`、`upload.delete` 和对应的确认方法 | 上传用 2，预览、删除和确认用 1 |
 
-缺少 `file_transfer` 时隐藏下载入口，管理功能仍可用。协议版本独立于软件版本和内部操作记录的 schema。
+缺少 `file_transfer` 时隐藏上传和下载入口，管理功能仍可用。协议版本独立于软件版本和内部操作记录的 schema。
 同一协议版本可增加方法和响应字段。忽略未知响应字段，遇到未知状态时继续查询，不推定成功。
 
 ## 管理方法
@@ -66,13 +68,17 @@ Landscape 后端负责管理员授权、操作确认和参数映射。浏览器�
 | `backup.list` | 可选 `offset` | `result` [备份分页](#备份列表) | — |
 | `backup.create` | 可选 `remark` | `operation_id` | `backup_create` |
 | `backup.delete` | `backup_id` | `operation_id` | `backup_delete` |
-| `backup.restore` | `backup_id`，可选 `confirm_drift` | `operation_id` | `restore` |
+| `upload.preview` | `upload_id` | `result` [文件预览](upload.md#读取预览与取消) | — |
+| `upload.delete` | `upload_id` | `result` 空对象 | — |
+| `package.apply` | [部署确认](upload.md#管理员确认) | `operation_id` | `custom` |
+| `backup.apply` | [外部备份恢复确认](upload.md#管理员确认) | `operation_id` | `restore` |
+| `backup.restore` | 本地 `backup_id`，可选 `confirm_drift` | `operation_id` | `restore` |
 | `backup.confirm` | 原恢复任务的 `operation_id` | 新的 `operation_id` | `network_confirm` |
 | `backup.rollback` | 原恢复任务的 `operation_id` | 新的 `operation_id` | `network_rollback` |
 
 `info`、任务查询、`backup.confirm` 和 `backup.rollback` 不要求已有安装。确认和回滚以原恢复任务及其事务为准。
-其余管理方法要求已有安装。重启、升级、创建、删除和恢复会绑定提交时的安装身份，执行时安装已变化可导致任务失败。
-接口不接受服务名、命令行、路径、下载地址、外部备份或跳过保护备份的参数。
+上传预览和删除仅按上传 ID 查询。其余方法要求已有安装。重启、升级、部署、创建、删除和恢复会绑定提交时的安装身份，执行时安装已变化可导致任务失败。
+外部文件只能通过上传 ID 引用。接口不接受服务名、命令行、路径、下载地址或跳过保护备份的参数。
 
 ## 任务查询与断线
 
@@ -88,8 +94,8 @@ Landscape 后端负责管理员授权、操作确认和参数映射。浏览器�
 | `downloaded_bytes` | 非负整数 | 已下载字节数，初始为 0 |
 | `total_bytes` | 非负整数或 null | 总字节数，未知时为 null |
 | `exit_code` | 0 至 255 的整数或 null | 非终态也可能有退出码 |
-| `backup_id` | 字符串或 null | 删除和恢复入队时即有目标 ID，创建任务生成备份后返回新 ID，其余为 null |
-| `target_version` | 字符串或 null | `switch` 或 `restore` 的目标版本。共享队列中的切换目标可能为 `latest` |
+| `backup_id` | 字符串或 null | 删除和恢复入队时即有目标 ID（外部备份的 ID 不代表本地存在该备份），创建任务生成备份后返回新 ID，其余为 null |
+| `target_version` | 字符串或 null | `switch`、`custom` 或 `restore` 的目标版本。共享队列中的切换目标可能为 `latest` |
 | `confirmation_deadline` | 字符串或 null | 恢复任务等待网络确认时的 RFC 3339 UTC 截止时间，不适用或不可读时为 null |
 
 - 非终态为 `queued`、`running`、`recovering`、`awaiting_confirmation`。终态为 `succeeded`、`failed`、`interrupted`、`cancelled`。
@@ -97,7 +103,7 @@ Landscape 后端负责管理员授权、操作确认和参数映射。浏览器�
 - 任务对象不含 `message`、本机路径或原始请求。可在主机用 `lkit operation status <id> --debug` 排查。
 
 断开连接不会取消已提交任务。daemon 停机时会关闭空闲连接、取消等待中的仓库查询，已进入落盘阶段的提交可能完成但未返回回执。
-**未收到回执时先查 `operation.list`，不要自动重发写请求。** 协议没有请求去重键。结果不明或状态为 `interrupted` 时请管理员核实现场，详见[串行执行与恢复](../daemon.md#串行执行与恢复)。
+**未收到回执时先查 `operation.list`。** `package.apply` 和 `backup.apply` 可用原上传 ID 和相同参数重试，任务记录存在时返回原任务 ID。其他写请求不要自动重发。结果不明或状态为 `interrupted` 时请管理员核实现场，详见[串行执行与恢复](../daemon.md#串行执行与恢复)。
 
 ## 重启与恢复时的漂移确认
 
@@ -189,13 +195,15 @@ daemon 按[本地备份规则](../../commands/backup.md)检查目录、文件类
 | `request_too_large` | 请求含 LF 超出 16 KiB |
 | `timeout`、`busy` | 请求读取或仓库解析超时，或操作名额已满，见[并发与超时](#并发与超时) |
 | `not_installed`、`installation_unavailable` | 未安装或无法验证安装状态 |
-| `backend_unavailable` | 重启预检无法使用受管后端，检查文件和权限 |
-| `confirmation_required` | 当前后端或备份创建时的后端发生漂移，需管理员确认 |
+| `backend_unavailable` | 重启或上传预检无法使用受管后端，检查文件和权限 |
+| `confirmation_required` | 需确认后端漂移或核对[上传确认参数](upload.md#管理员确认) |
 | `operation_not_found` | 任务 ID 格式合法但无对应记录 |
 | `not_awaiting_confirmation` | 任务或事务不符合确认或回滚条件，重新查询原任务 |
 | `upgrade_unavailable` | 无法获取稳定版本或解析升级信息 |
-| `plan_changed` | 升级计划或漂移确认已失效，重新检查并确认 |
+| `plan_changed` | 升级计划、上传预览或漂移确认已失效，重新检查并确认 |
 | `backup_unavailable` | 列表读取、恢复预检或下载打开文件失败 |
 | `submission_failed`、`internal_error` | 提交或内部处理失败，核对任务列表及 daemon 日志 |
+
+文件上传专用错误见[上传错误](upload.md#上传错误)。
 
 空连接关闭、对端无权限、响应写入超时或传输中断时，客户端可能收不到 JSON 响应。

@@ -21,10 +21,29 @@ pub(crate) async fn run_operation(
             "installation state changed since restore confirmation".into(),
         ));
     }
+    if let Some(approval) = &record.upload
+        && crate::deployment::legality::inspect_backend(&root, &installed)?.disk_sha256
+            != approval.current_backend_sha256
+    {
+        return Err(InstallError::Preflight(
+            "backend changed since backup preview".into(),
+        ));
+    }
     validate_managed_router(runtime, &root, &installed)?;
     let manager = runtime.service_manager.as_ref();
     let args = request.workflow_args();
     let prepared = prepare_restore(&root, &installed, &args)?;
+    if record.upload.as_ref().is_some_and(|a| !a.accept_drift)
+        && prepared
+            .metadata
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.drifted_at_backup)
+    {
+        return Err(InstallError::UserRefused(
+            "backup drift requires confirmation".into(),
+        ));
+    }
     if prepared.sha256 != request.backup_sha256
         || prepared.metadata.landscape_version != request.target_version
         || prepared.metadata.backup_id != request.backup_id
