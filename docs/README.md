@@ -44,6 +44,7 @@
 - [网络接管](network/takeover.md)
 - [daemon 操作管理](service/daemon.md)
 - [daemon 本机管理协议 v1](service/daemon-socket.md)
+- [daemon 文件传输设计草案（未实现）](service/daemon-file-transfer.md)
 - [daemon 网络接管恢复](network/daemon-recovery.md)
 - [宿主网络适配（hostnet）](network/hostnet.md)
 - [网络重配置(reinit)](network/reinit.md)
