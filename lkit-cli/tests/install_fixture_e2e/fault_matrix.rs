@@ -15,8 +15,9 @@ fn install_and_switch_boundary_errors_restore_the_original_state() {
         "switch-before-start",
         "switch-before-state",
     ] {
-        let h = InstallHarness::new(point, "healthy", 10_000);
         let switch = point.starts_with("switch-");
+        let target = switch.then(|| RepositoryServer::start(repository_files_for("2.0.0")));
+        let h = InstallHarness::new(point, "healthy", 10_000);
         if switch {
             assert_success(&h.run());
         } else {
@@ -26,11 +27,10 @@ fn install_and_switch_boundary_errors_restore_the_original_state() {
         std::fs::write(&marker, b"original").unwrap();
         let state = std::fs::read(h.state_path()).ok();
         let current = std::fs::read_link(h.install_root.join("current")).ok();
-        let repository = RepositoryServer::start(repository_files_for("2.0.0"));
         let runtime = h.daemon_runtime();
         let mut daemon = h.spawn_daemon_with_fault(&runtime, point);
         let mut command = h.command();
-        if switch {
+        if let Some(repository) = &target {
             command.args([
                 "switch",
                 "--accept-custom-backend",
@@ -60,13 +60,19 @@ fn install_and_switch_boundary_errors_restore_the_original_state() {
             .arg(&runtime)
             .output()
             .unwrap();
+        if !h
+            .run_dir()
+            .join(format!("test-repair-{point}.failed"))
+            .is_file()
+        {
+            print_operation_diagnostics(&h);
+            panic!(
+                "fault was not reached: {point}, command={}, fixture_pid={}",
+                output.status,
+                std::process::id()
+            );
+        }
         assert!(!output.status.success(), "{point} must fail");
-        assert!(
-            h.run_dir()
-                .join(format!("test-repair-{point}.failed"))
-                .is_file(),
-            "fault was not reached: {point}"
-        );
         // Install surfaces the error through its operation record; switch may report rollback.
         let operation_output = h.command().args(["operation", "list"]).output().unwrap();
         assert_success(&operation_output);

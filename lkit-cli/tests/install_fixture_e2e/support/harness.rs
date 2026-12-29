@@ -30,6 +30,8 @@ impl InstallHarness {
         (self, guard)
     }
 
+    /// Bind extra repositories before constructing the harness. Its health ports
+    /// are released on return so the service can bind them during installation.
     pub(crate) fn new(name: &str, scenario: &str, startup_timeout_ms: u64) -> Self {
         let world = TestWorld::new(name);
         let territory = world.path("territory");

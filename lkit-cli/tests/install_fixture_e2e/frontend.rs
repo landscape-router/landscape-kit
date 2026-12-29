@@ -27,8 +27,8 @@ fn install_applies_the_configured_custom_frontend() {
         return;
     }
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let harness = InstallHarness::new("frontend-install", "healthy", 10_000);
     let frontend = RepositoryServer::start(frontend_files_for("1.0.0", "<h1>Custom frontend</h1>"));
+    let harness = InstallHarness::new("frontend-install", "healthy", 10_000);
     let preset = frontend_preset_config(&harness.repository.base_url, &frontend.base_url);
     std::fs::write(harness.config_path(), &preset).unwrap();
 
@@ -116,8 +116,8 @@ fn repair_static_restores_custom_frontend_then_official_flag() {
         return;
     }
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let harness = InstallHarness::new("frontend-repair", "healthy", 10_000);
     let frontend = RepositoryServer::start(frontend_files_for("1.0.0", "<h1>Custom frontend</h1>"));
+    let harness = InstallHarness::new("frontend-repair", "healthy", 10_000);
     std::fs::write(
         harness.config_path(),
         frontend_preset_config(&harness.repository.base_url, &frontend.base_url),
@@ -236,8 +236,8 @@ fn backup_packs_live_static_and_restore_returns_snapshot() {
         return;
     }
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let harness = InstallHarness::new("frontend-backup", "healthy", 10_000);
     let frontend = RepositoryServer::start(frontend_files_for("1.0.0", "<h1>Custom frontend</h1>"));
+    let harness = InstallHarness::new("frontend-backup", "healthy", 10_000);
     std::fs::write(
         harness.config_path(),
         frontend_preset_config(&harness.repository.base_url, &frontend.base_url),

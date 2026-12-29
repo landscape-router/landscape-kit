@@ -868,6 +868,11 @@ fn check_ports_conflicts_with(
         ))
     })?;
     if occupancy.unresolved_sockets > 0 {
+        #[cfg(feature = "test-support")]
+        eprintln!(
+            "port check failed: checked={ports:?} unresolved_sockets={}",
+            occupancy.unresolved_sockets
+        );
         return Err(plan::InstallError::ProcessConflict(format!(
             "ports {:?} have {} listener(s) with unreadable owner information",
             ports, occupancy.unresolved_sockets
@@ -932,6 +937,8 @@ fn check_ports_conflicts_with(
     }
 
     if !conflicts.is_empty() {
+        #[cfg(feature = "test-support")]
+        eprintln!("port conflict: checked={ports:?} conflicting_pids={conflicts:?}");
         return Err(plan::InstallError::ProcessConflict(if is_installed {
             format!("ports {ports:?} are occupied by unidentified processes {conflicts:?}")
         } else {

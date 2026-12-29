@@ -336,9 +336,9 @@ fn explicit_repository_bypasses_preset_config_without_modifying_it() {
         return;
     }
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let other = RepositoryServer::start(repository_files_for(VERSION));
     let harness = InstallHarness::new("config-bypass", "healthy", 10_000);
     let config_path = harness.config_path();
-    let other = RepositoryServer::start(repository_files_for(VERSION));
     let preset = format!(
         "schema_version = 1\n\n[repository]\nkind = \"http\"\nlocation = \"{}\"\n",
         other.base_url
@@ -692,12 +692,12 @@ fn native_install_download_can_be_cancelled_or_observed_after_cli_disconnect() {
     }
     let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for cancel in [true, false] {
-        let h = InstallHarness::new("install-native-download", "healthy", 10_000);
         let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let repository = RepositoryServer::start_gated(
             repository_files_for(VERSION),
             Some((".zst".into(), gate.clone())),
         );
+        let h = InstallHarness::new("install-native-download", "healthy", 10_000);
         let runtime = h.daemon_runtime();
         let _daemon = h.spawn_daemon(&runtime);
         struct Observer(std::process::Child);
