@@ -167,6 +167,7 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
         };
         (root, Some(switch))
     } else {
+        crate::network::config_cli::require_install_version(&m.version()?)?;
         if a.trial.is_some()
             || a.allow_same_version
             || a.keep_frontend

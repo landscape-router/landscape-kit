@@ -110,6 +110,7 @@ async fn first_install_impl<P: DocsProbe>(
             .ok_or(InstallError::NoStableVersion)?,
         TargetVersion::Version(version) => provider.release(version, architecture).await?,
     };
+    crate::network::config_cli::require_install_version(&release.version)?;
     require_manager(manager)?;
     if network.is_some() {
         ensure_network_takeover_data_empty(root)?;
@@ -141,7 +142,7 @@ async fn first_install_impl<P: DocsProbe>(
             )?);
         }
 
-        let init_config = build_init_config(root, &release.version, credentials, network)?;
+        let init_config = build_init_config(root, &release.version, credentials, network).await?;
         write_init_config(root, &init_config)?;
         let before = capture_before(manager, ManagedService::LandscapeRouter)?;
         let backup_dir = layout::territory_backups_dir()

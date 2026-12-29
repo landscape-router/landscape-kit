@@ -12,7 +12,13 @@ lkit [--non-interactive] install [--version <VERSION>]
              [--force] [--takeover-network]
 ```
 
-- 未指定版本时安装最新 stable 版本；`--version latest` 与其等价。
+- 首次安装要求 Landscape **0.25.1 或更高版本**，不设版本上限。指定版本在提交前校验。
+  省略版本或传入 `--version latest` 时，daemon 在解析出最新稳定版后、创建安装事务前校验。
+  [本地程序包首次安装](custom.md)使用相同下限。已有部署的升级、修复、回滚和从
+  [备份恢复](restore.md)不受此下限影响。
+- 无论是否接管网络，lkit 都调用目标版本的 `landscape-webserver config --stdout`
+  [生成初始化配置](../interaction/initialization-and-credentials.md)。仅需修改密码时使用
+  [`lkit auth reset-password`](auth.md)。
 - `--non-interactive` 是全局参数，可放在子命令前或后；它显式禁止打开终端、输入提示和
   动态终端进度。缺少必须的密码文件或确认参数时直接失败。
 - `--repository` 使用默认 HTTP 镜像；`--repository github` 使用官方 GitHub 仓库；带值时

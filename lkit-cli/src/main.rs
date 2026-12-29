@@ -133,6 +133,7 @@ async fn run_command(command: Commands, from_console: bool) -> ExitCode {
     };
 
     match command {
+        Commands::Auth(args) => commands::auth::run(args).await,
         Commands::Check(args) => commands::check::run(&args),
         Commands::Install(args) => commands::install::run(&args).await,
         Commands::Migrate(args) => commands::migrate::run(&args, &interrupt).await,

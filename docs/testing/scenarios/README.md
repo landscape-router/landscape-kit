@@ -24,7 +24,8 @@ fake systemctl 隔离外部 service manager，但资产发布与下载、文件�
 | Release 发布与仓库 | `PUB-01` 至 `PUB-09` | [publish.md](functional/publish.md) |
 | Ratatui 管理控制台 | `UI-01` 至 `UI-23` | [console.md](functional/console.md) |
 | 命令行本地化 | `I18N-01` 至 `I18N-08` | [i18n.md](functional/i18n.md) |
-| 首次安装 | `INS-01` 至 `INS-05`、`INS-07` 至 `INS-21` | [install.md](functional/install.md) |
+| 账号管理 | `AUTH-01` | [auth.md](functional/auth.md) |
+| 首次安装 | `INS-01` 至 `INS-05`、`INS-07` 至 `INS-22` | [install.md](functional/install.md) |
 | 手工部署迁移 | `MIG-01` 至 `MIG-13` | [migrate.md](functional/migrate.md) |
 | 版本更新 | `UP-01` 至 `UP-12` | [update.md](functional/update.md) |
 | 版本升级与切换 | `SW-01` 至 `SW-15` | [switch.md](functional/switch.md) |

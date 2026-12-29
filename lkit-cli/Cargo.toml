@@ -59,6 +59,7 @@ lkit-test-fixture = { workspace = true, optional = true }
 termlens = { workspace = true, optional = true }
 
 [dev-dependencies]
+lkit-test-fixture = { workspace = true }
 insta = { workspace = true, features = ["filters"] }
 tokio = { workspace = true, features = ["test-util"] }
 

@@ -2,34 +2,24 @@
 
 ## 初始化配置与凭据
 
-### 最小初始化接口
+### 初始化配置生成
 
-首次安装由 `lkit` 创建（位于 landscape 安装根）：
+首次安装要求 Landscape ≥ `0.25.1`。lkit 在激活前调用目标 release 目录中的
+`landscape-webserver config --stdout`，将输出以 `0600` 权限写入
+`<landscape-root>/data/landscape_init.toml`。
 
-```text
-<landscape-root>/data/landscape_init.toml
-```
+- 不接管网络时只传入管理员凭据和 `--stdout`，省略 WAN、LAN 和服务开关。
+- [接管网络](../network/takeover.md)时通过同一命令传入接口、地址和服务参数。
+- 账号格式由目标程序决定，支持 `[config.auth]` 和包含密码哈希的 `[[users]]`。
+  lkit 不转换账号字段；在本地基线校验后，由目标程序完成最终凭据校验。
+- 子命令执行限时 30 秒，标准输出上限为 4 MiB。退出失败、无效 TOML、缺少
+  `version` 或版本不匹配都会中止安装，不回退到手写配置。
+- 已有旧版部署的[重新初始化](../network/reinit.md)保留旧格式生成逻辑。
+  [从备份恢复](../commands/restore.md)使用备份携带的配置。
 
-最小内容固定为：
-
-```toml
-version = "0.19.2"
-
-[config.auth]
-admin_user = "admin"
-admin_pass = "<password>"
-```
-
-其中 `version` 必须等于目标 Landscape 版本。该最小格式是 Landscape 与 `lkit` 的稳定安装接口。
-
-`landscape_init.toml` 是一次性初始化输入；`landscape.toml` 是 Landscape 生成和维护的持久运行配置。两者不是同一文件，也不是重命名关系。
-
-首次启动成功后应存在：
-
-- `data/landscape_init.lock`；
-- `data/landscape.toml`。
-
-目标版本不接受最小格式时，启动验证失败并进入回滚。
+`landscape_init.toml` 是一次性初始化输入。Landscape 首次启动成功后生成
+`data/landscape_init.lock` 和持久运行配置 `data/landscape.toml`。
+启动验证失败时按安装事务回滚。
 
 ### 管理员凭据
 
@@ -38,13 +28,17 @@ admin_pass = "<password>"
 - Ratatui Install 面板直接收集并掩码显示密码和确认密码，不要求用户创建密码文件；
 - 交互模式通过 `/dev/tty` 隐藏输入密码并要求二次确认；
 - 无法打开 `/dev/tty` 时必须使用 `--password-file`；
-- 不提供明文密码命令行参数；
+- lkit 不接受明文密码命令行参数；
 - 不把密码写入日志、状态或事务文件。
 
 安装与 reinit 的前端在确认后，将密码写入 lkit 地盘内
 `run/operations/<id>.password`，目录权限为 `0700`、文件权限为 `0600`。
-密码不进入操作 JSON、命令行或会话环境；daemon 按操作 ID 读取一次并删除输入文件。
+daemon 按操作 ID 读取一次并删除输入文件，密码不进入操作 JSON 或会话环境。
 排队取消、提交失败和遗留输入清理同样删除该文件；恢复依赖事务与现场，不重放密码输入。
+
+生成配置时 Landscape 的 `config` 接口通过子进程参数 `--admin-pass` 接收密码，
+有权读取该进程参数的本机用户可能看到密码。lkit 不记录参数或命令输出。
+[重置密码](../commands/auth.md)使用独立的 `auth reset-password --stdin` 接口。
 
 ### 交互规则
 
@@ -76,7 +70,7 @@ daemon 执行期间禁止打开终端。隐藏输入完成后
 绕过状态损坏、初始化锁缺失、未知冲突进程、systemd unit 所有权冲突、同版本资产身份
 不一致、下载校验失败或未解决事务。
 
-密码复杂度按当前 Landscape 稳定接口固定为：
+lkit 在调用目标程序（安装、reinit 与 `auth reset-password`）前执行以下密码基线校验：
 
 - UTF-8 字节长度至少 `8`；
 - 至少包含一个 ASCII 小写字母 `a-z`；
@@ -85,7 +79,7 @@ daemon 执行期间禁止打开终端。隐藏输入完成后
 - 不额外要求特殊字符；
 - 非 ASCII 字符可以出现，但不能替代上述三类 ASCII 字符。
 
-`lkit` 必须在写初始化文件前执行同样校验。Landscape 未来改变该稳定规则时，必须同步升级安装协议或提供版本化验证能力。
+目标程序在生成配置或重置密码时执行最终校验。
 
 密码文件必须：
 

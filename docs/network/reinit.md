@@ -20,25 +20,20 @@
 - CLI 通过 `discover` + 交互提示选择 WAN,再从剩余接口选择零个或多个 LAN;未选择 LAN
   时按 WAN-only 处理;
 - 静态信息完整时使用所选 WAN 发现顺序中的首个 IPv4/prefix 与首个默认网关生成静态
-  WAN,任一缺失时生成 DHCP WAN;多网口默认管理地址 `192.168.10.1/24`,默认 DHCP 范围
-  为子网内 `.100` 到最后一个可用地址,均可交互修改;
+  WAN,任一缺失时生成 DHCP WAN;多网口默认管理地址 `192.168.10.1/24`，默认 DHCP 范围
+  按管理子网推导为左闭右开区间（默认网段为 `[192.168.10.100, 192.168.10.255)`，结束地址不参与分配），均可交互修改，规则见[网络接管](takeover.md#多网口)。
 - 向导结束前显示完整计划摘要并要求确认;控制台复用相同的 NetworkWizard。
 
 ## 新配置生成
 
-新 `landscape_init.toml` 的生成方式按活动版本分两条路径:
+生成 `landscape_init.toml` 时，`version` 必须等于当前活动版本。
 
-- **活动版本 ≥ 0.25.1**:调用活动 release 目录下 `landscape-webserver` 二进制的
-  `config` 子命令(`--stdout`)生成。这是 Landscape 侧文档化的稳定部署接口:lkit 只依赖
-  其 flag 面,不再镜像 `landscape_init.toml` 的内部格式;生成的文件内嵌目标二进制版本,
-  只能被同版本导入,因此必须由目标 binary 自己生成。lkit 传入的参数:admin 凭据
-  (`--admin-user`/`--admin-pass`)、WAN/LAN 拓扑与地址、DHCP 范围与租期(43200 秒,与旧
-  路径一致)、WAN 管理静态映射(`--static-nat 22:22 --static-nat 6443:6443`),以及
-  `--enable firewall --disable nat`(lkit 的服务集一直是 WAN 上 firewall 而非 nat);
-- **活动版本 < 0.25.1 或无网络计划的安装**:维持 lkit 进程内的 `LandscapeInit`
-  手拼路径(旧版本不具备完整 flag 面,该路径冻结保留,仅服务旧版本)。
+- 活动版本 ≥ `0.25.1` 时，lkit 与首次安装共用[配置生成接口](../interaction/initialization-and-credentials.md)。
+  活动版本的 `landscape-webserver config --stdout` 接收管理员凭据、网络拓扑、
+  地址、DHCP 范围与租期（43200 秒）、适用的静态映射和 `--enable firewall --disable nat`。
+- 已有部署的活动版本低于 `0.25.1` 时，由 lkit 使用 `LandscapeInit` 生成旧格式配置。
 
-两条路径产出的语义一致,`version` 固定为当前活动版本:
+两条路径都按以下规则重建配置。
 
 - 凭据:用户重新输入的 admin 用户与密码;
 - 网络实体:WAN 物理接口与静态 IPv4/prefix/网关或 DHCP client、WAN route、Landscape

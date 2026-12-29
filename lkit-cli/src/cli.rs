@@ -90,6 +90,20 @@ fn localize_help(mut command: clap::Command) -> clap::Command {
 
 fn localize_subcommands(command: clap::Command) -> clap::Command {
     command
+        .mut_subcommand("auth", |command| {
+            command
+                .about(crate::tr_static!("main.auth_about"))
+                .mut_subcommand("reset-password", |command| {
+                    command
+                        .about(crate::tr_static!("main.auth_reset_about"))
+                        .mut_arg("user", |arg| {
+                            arg.help(crate::tr_static!("main.auth_user_help"))
+                        })
+                        .mut_arg("password_file", |arg| {
+                            arg.help(crate::tr_static!("main.auth_file_help"))
+                        })
+                })
+        })
         .mut_subcommand("check", |command| {
             command
                 .about(crate::tr_static!(keys::MAIN_CHECK_ABOUT))

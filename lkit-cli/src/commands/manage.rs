@@ -634,6 +634,9 @@ async fn execute(
         crate::network::takeover::preflight(runtime)?;
     }
     let target = match &args.version {
+        Some(value) if args.mode == RequestMode::Install => {
+            plan::TargetVersion::parse_install(value)?
+        }
         Some(value) => plan::TargetVersion::parse(value)?,
         None => plan::TargetVersion::Latest,
     };

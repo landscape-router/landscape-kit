@@ -1,5 +1,6 @@
 use std::path::Path;
-use std::process::{Command, Stdio};
+#[cfg(not(test))]
+use std::process::Stdio;
 
 use crate::deployment::plan::InstallError;
 use crate::interaction::credentials::Credentials;
@@ -8,7 +9,7 @@ use crate::network::config::{
 };
 
 /// `landscape config` 子命令自该版本起提供 lkit 依赖的完整 flag 面
-/// (admin 凭据、可选 LAN、静态 NAT);更早的 release 不具备,继续走 lkit 手拼路径。
+/// (admin 凭据、可选 LAN、静态 NAT);更早的 release 仅为已有安装保留 reinit。
 /// 按完整 semver 语义比较:0.25.1 的预发布版本(如 0.25.1-rc.1)不算达标。
 const MIN_CONFIG_CLI_VERSION: semver::Version = semver::Version::new(0, 25, 1);
 
@@ -24,25 +25,39 @@ pub(crate) fn config_cli_available(version: &semver::Version) -> bool {
     *version >= MIN_CONFIG_CLI_VERSION
 }
 
+pub(crate) fn require_install_version(version: &semver::Version) -> Result<(), InstallError> {
+    if !config_cli_available(version) {
+        return Err(InstallError::ParameterUsage(format!(
+            "new installations require Landscape >= {MIN_CONFIG_CLI_VERSION} (requested {version})"
+        )));
+    }
+    Ok(())
+}
+
 /// 把网络计划与凭据翻译为 `landscape-webserver config` 的参数。
 ///
 /// 生成的文件内嵌目标二进制的版本,只能被同版本导入,因此调用方必须传入目标
 /// release 目录下的 webserver 二进制路径,而不是 lkit 进程内拼装。
 pub(crate) fn config_subcommand_args(
     credentials: &Credentials,
-    network: &NetworkPlan,
-) -> Result<Vec<String>, InstallError> {
+    network: Option<&NetworkPlan>,
+) -> Vec<String> {
     let mut args = vec![
-        "--admin-user".to_string(),
-        credentials.admin_user.clone(),
-        "--admin-pass".to_string(),
-        credentials.password.clone(),
+        // Keep leading dashes in credential values from being parsed as options.
+        format!("--admin-user={}", credentials.admin_user),
+        format!("--admin-pass={}", credentials.password),
+    ];
+    let Some(network) = network else {
+        args.push("--stdout".to_string());
+        return args;
+    };
+    args.extend([
         // lkit 的服务集与子命令默认值不同:WAN 上启用 firewall,不启用 nat。
         "--enable".to_string(),
         "firewall".to_string(),
         "--disable".to_string(),
         "nat".to_string(),
-    ];
+    ]);
     match &network.mode {
         NetworkMode::WanOnly {
             wan,
@@ -97,7 +112,7 @@ pub(crate) fn config_subcommand_args(
         }
     }
     args.push("--stdout".to_string());
-    Ok(args)
+    args
 }
 
 fn push_wan_iface(args: &mut Vec<String>, wan: &str) {
@@ -119,36 +134,36 @@ fn push_static_wan(
     args.push(gateway.to_string());
 }
 
-/// 运行目标 release 的 `landscape-webserver config --stdout` 并返回生成的 TOML。
-pub(crate) fn generate_init_config_via_cli(
-    binary: &Path,
-    args: &[String],
-) -> Result<String, InstallError> {
-    let output = Command::new(binary)
-        .arg("config")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
-            InstallError::ParameterUsage(format!("cannot run {} config: {error}", binary.display()))
-        })?;
-    if !output.status.success() {
-        return Err(InstallError::ParameterUsage(format!(
-            "`landscape config` failed with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+// Workflow unit tests stage inert ELF fixtures. Parse the very same arguments
+// in process, leaving child process execution to the CLI integration suite.
+#[cfg(test)]
+pub(crate) async fn bounded_config(binary: &Path, args: &[String]) -> Result<String, InstallError> {
+    use clap::Parser;
+    use lkit_test_fixture::config_cli::{ConfigCliArgs, build_init_toml};
+
+    #[derive(Parser)]
+    struct Fixture {
+        #[command(flatten)]
+        config: ConfigCliArgs,
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.trim().is_empty() {
-        return Err(InstallError::ParameterUsage(
-            "`landscape config` produced no output".to_string(),
-        ));
+
+    let fixture =
+        Fixture::try_parse_from(std::iter::once("config").chain(args.iter().map(String::as_str)))
+            .map_err(|_| package_config_error())?;
+    if !binary.is_file() || !fixture.config.stdout {
+        return Err(package_config_error());
     }
-    Ok(stdout.into_owned())
+    let version = binary
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|v| v.to_str())
+        .ok_or_else(package_config_error)?;
+    let output = build_init_toml(&fixture.config, version).map_err(|_| package_config_error())?;
+    read_package_config_output(output.as_bytes()).await
 }
 
 /// Package output may contain credentials. Neither stream belongs in operation records.
+#[cfg(not(test))]
 pub(crate) async fn bounded_config(binary: &Path, args: &[String]) -> Result<String, InstallError> {
     let mut child = tokio::process::Command::new(binary)
         .arg("config")
@@ -211,7 +226,6 @@ fn package_config_error() -> InstallError {
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
-    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
     use crate::network::config::{Ipv4Cidr, SelectedInterface};
@@ -285,12 +299,10 @@ mod tests {
             selected_macs: selected(&["ens3"]),
         };
         assert_eq!(
-            config_subcommand_args(&credentials(), &plan).unwrap(),
+            config_subcommand_args(&credentials(), Some(&plan)),
             vec![
-                "--admin-user",
-                "admin",
-                "--admin-pass",
-                "Secret123",
+                "--admin-user=admin",
+                "--admin-pass=Secret123",
                 "--enable",
                 "firewall",
                 "--disable",
@@ -319,12 +331,10 @@ mod tests {
             selected_macs: selected(&["ens3"]),
         };
         assert_eq!(
-            config_subcommand_args(&credentials(), &plan).unwrap(),
+            config_subcommand_args(&credentials(), Some(&plan)),
             vec![
-                "--admin-user",
-                "admin",
-                "--admin-pass",
-                "Secret123",
+                "--admin-user=admin",
+                "--admin-pass=Secret123",
                 "--enable",
                 "firewall",
                 "--disable",
@@ -355,12 +365,10 @@ mod tests {
             selected_macs: selected(&["ens3", "ens4", "ens5"]),
         };
         assert_eq!(
-            config_subcommand_args(&credentials(), &plan).unwrap(),
+            config_subcommand_args(&credentials(), Some(&plan)),
             vec![
-                "--admin-user",
-                "admin",
-                "--admin-pass",
-                "Secret123",
+                "--admin-user=admin",
+                "--admin-pass=Secret123",
                 "--enable",
                 "firewall",
                 "--disable",
@@ -403,7 +411,7 @@ mod tests {
             },
             selected_macs: selected(&["ens3", "ens4"]),
         };
-        let args = config_subcommand_args(&credentials(), &plan).unwrap();
+        let args = config_subcommand_args(&credentials(), Some(&plan));
         assert!(args.contains(&"--wan-mode".to_string()));
         assert!(args.contains(&"dhcp".to_string()));
         assert!(!args.contains(&"--wan-ip".to_string()));
@@ -424,12 +432,10 @@ mod tests {
             selected_macs: selected(&["ens3", "ens4"]),
         };
         assert_eq!(
-            config_subcommand_args(&credentials(), &plan).unwrap(),
+            config_subcommand_args(&credentials(), Some(&plan)),
             vec![
-                "--admin-user",
-                "admin",
-                "--admin-pass",
-                "Secret123",
+                "--admin-user=admin",
+                "--admin-pass=Secret123",
                 "--enable",
                 "firewall",
                 "--disable",
@@ -453,59 +459,22 @@ mod tests {
         );
     }
 
-    fn write_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "lkit-config-cli-{name}-{}-{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
-    fn generates_config_via_fake_binary() {
-        let dir = temp_dir("fake-binary");
-        let script = write_script(
-            &dir,
-            "landscape-webserver",
-            "#!/bin/sh\nprintf 'version = \"1.2.3\"\\n'\n",
+    fn credentials_only_omit_every_network_argument() {
+        assert_eq!(
+            config_subcommand_args(&credentials(), None),
+            ["--admin-user=admin", "--admin-pass=Secret123", "--stdout"]
         );
-        let output = generate_init_config_via_cli(&script, &["--stdout".to_string()]).unwrap();
-        assert_eq!(output, "version = \"1.2.3\"\n");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn failing_binary_maps_to_parameter_usage_error() {
-        let dir = temp_dir("failing-binary");
-        let script = write_script(
-            &dir,
-            "landscape-webserver",
-            "#!/bin/sh\necho 'boom' >&2\nexit 3\n",
-        );
-        let error = generate_init_config_via_cli(&script, &[]).unwrap_err();
-        assert!(error.to_string().contains("boom"), "{error}");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn missing_binary_maps_to_error() {
-        let error = generate_init_config_via_cli(
-            std::path::Path::new("/nonexistent/lkit-test/landscape-webserver"),
-            &[],
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("cannot run"), "{error}");
+    fn first_install_requires_the_config_cli_including_for_custom_builds() {
+        for raw in ["0.24.9", "0.25.0", "0.25.1-rc.1"] {
+            let error = require_install_version(&semver::Version::parse(raw).unwrap()).unwrap_err();
+            assert!(error.to_string().contains(">= 0.25.1"));
+        }
+        for raw in ["0.25.1", "0.29.2", "0.30.0-dev.42", "1.0.0"] {
+            require_install_version(&semver::Version::parse(raw).unwrap()).unwrap();
+        }
     }
 }

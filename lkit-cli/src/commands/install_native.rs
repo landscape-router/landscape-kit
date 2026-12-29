@@ -40,7 +40,7 @@ async fn submit(args: &Install) -> Result<u8, plan::InstallError> {
                 .into(),
         ));
     }
-    let target = plan::TargetVersion::parse(args.version.as_deref().unwrap_or("latest"))?;
+    let target = plan::TargetVersion::parse_install(args.version.as_deref().unwrap_or("latest"))?;
     let repository = super::super::manage::repository_override(&args.repository)
         .map(Ok)
         .unwrap_or_else(crate::deployment::config::resolve_default_choice)?;

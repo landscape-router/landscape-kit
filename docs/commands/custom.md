@@ -67,7 +67,7 @@ lkit custom rollback
 
 ### Root 执行授权与预校验
 
-受管 Landscape 进程以 `root` 运行，且带网络接管的首次安装会在激活前调用目标程序的 `config` 子命令并传入管理员凭据。因此在**任何包内程序执行之前**：
+受管 Landscape 进程以 `root` 运行，且首次安装会在激活前调用目标程序的 `config` 子命令并传入管理员凭据。因此在**任何包内程序执行之前**：
 
 1. CLI 单次读取输入包并同步计算摘要、写入私有临时副本。预览与入队均使用该副本，CLI 在本地完成整包严格校验（格式、资源上限、SHA-256、ELF 本机架构匹配、内层 `static.zip` 校验）；
 2. 向用户完整展示即将执行的程序身份：版本、`build_id`/`commit`、架构、整包 SHA-256、后端 SHA-256 与前端来源，并明确告知以 root 身份执行的风险边界（自定义程序可能修改系统状态，自动回滚仅保障受管文件、服务与网络快照）；
@@ -84,6 +84,9 @@ CLI 提交携带整包 SHA-256 的结构化请求；daemon 领取后在同一已
 
 机器上无已提交安装状态时，`custom` 以 `ReleaseInput::VerifiedPackage` 进入完整首次安装流水线（对齐 [`lkit install`](install.md)）：
 
+- 首次安装要求程序包声明的 Landscape 版本至少为 `0.25.1`，包括预发布版本在内按
+  SemVer 比较。例如 `0.25.1-rc.1` 低于下限。包内 `config --stdout` 输出的版本必须与
+  程序包版本一致。此下限不用于打包、检查程序包或切换已有安装。
 - 支持 `--install-dir`（或 `LKIT_INSTALL_DIR` / 默认 `/root/.lkit/landscape`）、`--admin-user`、`--password-file` 与网络接管选项，覆盖 systemd、OpenRC、SysVinit；
 - **完全支持离线部署**：离线或未配置仓库时绕开仓库解析，不被损坏或不可达的 `[repository]` 阻断；
 - **静态页规则**：包内含 `static.zip` 时使用包内前端；不含 `static.zip` 时要求主机已显式配置且可获取的 `[frontend]` 源，否则参数错误拒绝。

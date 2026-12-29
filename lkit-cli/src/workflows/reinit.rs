@@ -3,7 +3,9 @@ use crate::deployment::transaction::Protocol;
 use chrono::Utc;
 pub(crate) use native::run_operation;
 
-use super::artifacts::{WEBSERVER_BINARY, hash_str};
+#[cfg(test)]
+use super::artifacts::WEBSERVER_BINARY;
+use super::artifacts::hash_str;
 use super::health::{DocsProbe, HealthOptions, StartupOptions};
 use super::manager::{ManagedService, ServiceManager};
 use super::pipeline;
@@ -360,24 +362,21 @@ async fn build_reinit_config(
     credentials: &Credentials,
     network: &NetworkPlan,
 ) -> Result<String, InstallError> {
-    use crate::network::config_cli;
-    if !config_cli::config_cli_available(version) {
-        return pipeline::build_init_config(root, version, credentials, Some(network));
+    if crate::network::config_cli::config_cli_available(version) {
+        return pipeline::build_init_config(root, version, credentials, Some(network)).await;
     }
-    let version = version.to_string();
-    let binary = root
-        .canonical
-        .join("releases")
-        .join(&version)
-        .join(WEBSERVER_BINARY);
-    let args = config_cli::config_subcommand_args(credentials, network)?;
-    let config = config_cli::bounded_config(&binary, &args).await?;
-    if !crate::backup::export::valid_config_toml(&config, &version) {
-        return Err(InstallError::Preflight(
-            "package config did not produce non-empty TOML for the active version".into(),
-        ));
-    }
-    Ok(config)
+    // Only existing installations before 0.25.1 need the legacy format.
+    let config = crate::network::config::LandscapeInit::new(
+        version,
+        &credentials.admin_user,
+        &credentials.password,
+        network,
+    )?;
+    toml::to_string(&config).map_err(|error| {
+        InstallError::ParameterUsage(format!(
+            "failed to serialize Landscape network init config: {error}"
+        ))
+    })
 }
 
 /// reinit 提交的 state:版本与资产身份保持不变,初始化与服务按 systemd 运行态重建。
@@ -807,6 +806,37 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn existing_pre_cli_installations_can_regenerate_network_config() {
+        let temp = TempDir::new("legacy-config");
+        let root = InstallRoot {
+            install_root: temp.0.clone(),
+            canonical: temp.0.clone(),
+        };
+        let plan = NetworkPlan {
+            mode: NetworkMode::WanDhcp { wan: "ens3".into() },
+            selected_macs: vec![SelectedInterface {
+                name: "ens3".into(),
+                mac: "52:54:00:00:00:01".into(),
+            }],
+        };
+        let credentials = Credentials {
+            admin_user: "admin".into(),
+            password: "Secret123".into(),
+        };
+        let config =
+            build_reinit_config(&root, &semver::Version::new(0, 25, 0), &credentials, &plan)
+                .await
+                .unwrap();
+        let value: toml::Value = toml::from_str(&config).unwrap();
+        assert_eq!(value["version"].as_str(), Some("0.25.0"));
+        assert_eq!(
+            value["config"]["auth"]["admin_user"].as_str(),
+            Some("admin")
+        );
+        assert!(value.get("firewalls").is_some());
+    }
 
     struct TempDir(PathBuf);
 

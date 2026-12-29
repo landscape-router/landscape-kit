@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod backup;
 pub mod check;
 pub mod custom;
@@ -44,6 +45,7 @@ pub use update::Update;
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    Auth(auth::Auth),
     Operation(operation::OperationCommand),
     Check(Check),
     Install(Install),

@@ -67,7 +67,7 @@ fn network_takeover_confirms_from_any_ssh_session() {
     );
     assert_eq!(
         init["dhcpv4_services"][0]["config"]["ip_range_end"].as_str(),
-        Some("192.168.10.254")
+        Some("192.168.10.255")
     );
     assert_host_services_masked(
         &harness,

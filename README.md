@@ -54,6 +54,7 @@ Use the command-specific documentation for all options, confirmation rules, and 
 | Area | Commands |
 | --- | --- |
 | Inspect and install | [`check`](docs/check.md), [`install`](docs/commands/install.md), [`migrate`](docs/commands/migrate.md) |
+| Accounts | [`auth reset-password`](docs/commands/auth.md) |
 | Versions and repair | [`update`](docs/commands/update.md), [`switch`](docs/commands/switch.md), [`repair`](docs/commands/repair.md), [`reinit`](docs/commands/reinit.md) |
 | Backups and state | [`backup`](docs/commands/backup.md), [`restore`](docs/commands/restore.md), [`reconcile`](docs/commands/reconcile.md) |
 | Network and host setup | [`network`](docs/commands/network.md), [`set-mirror`](docs/commands/mirror.md), [`software`](docs/commands/software.md) |

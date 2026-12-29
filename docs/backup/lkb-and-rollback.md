@@ -107,7 +107,7 @@ API token 固定存放在当前 Landscape home path：
 
 API 返回中的 `content` 才是备份归档内的 `landscape_init.toml`。不得复制安装时保留的原始初始化文件作为运行态备份。
 
-当前 Landscape 导出配置包含 `config.auth.admin_user` 和 `config.auth.admin_pass`，因此 `.lkb` 包含可用于恢复的管理员凭据，属于高敏感备份。导出配置不包含每次启动生成的 `landscape_api_token`；该 token 只能临时用于调用导出 API，不得进入 `.lkb`。`.lkb`、生成过程中的临时文件和解包目录必须始终为 `root:root` 且文件权限不宽于 `0600`、目录权限不宽于 `0700`，日志不得输出导出 TOML 内容。
+Landscape 导出配置包含管理员账号凭据（如 `[config.auth]` 或含密码哈希的 `[[users]]`），因此 `.lkb` 包含可用于恢复的敏感凭据，属于高敏感备份。导出配置不包含每次启动生成的 `landscape_api_token`；该 token 只能临时用于调用导出 API，不得进入 `.lkb`。`.lkb`、生成过程中的临时文件和解包目录必须始终为 `root:root` 且文件权限不宽于 `0600`、目录权限不宽于 `0700`，日志不得输出导出 TOML 内容。
 
 在需要备份的版本切换或后端 repair 中，以下任一情况必须中止操作：
 

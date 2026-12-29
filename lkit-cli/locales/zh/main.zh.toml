@@ -81,3 +81,9 @@ main.frontend_select_id_help = "要激活的源 id，或 official 表示官方�
 main.frontend_remove_id_help = "要移除的源 id"
 
 main.debug_help = "在 stderr 显示 lkit 常驻服务的操作步骤和诊断状态"
+main.auth_about = "管理本机 Landscape 账号"
+main.auth_reset_about = "重置 Landscape 用户密码"
+main.auth_user_help = "目标用户名，省略时由 Landscape 选择管理员"
+main.auth_file_help = "从仅 root 可读的文件读取新密码"
+main.auth_unsupported = "当前 Landscape 不支持 auth reset-password --stdin"
+main.auth_enter_password = "输入新密码"

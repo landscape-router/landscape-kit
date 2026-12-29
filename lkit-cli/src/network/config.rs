@@ -54,23 +54,23 @@ impl Ipv4Cidr {
     pub(crate) fn default_pool(self) -> Result<(Ipv4Addr, Ipv4Addr), InstallError> {
         self.validate()?;
         let first = self.network() + 1;
-        let last = self.broadcast().saturating_sub(1);
+        let end = self.broadcast();
         let preferred = self.network().saturating_add(100);
-        let start = if preferred <= last {
+        let start = if preferred < end {
             preferred.max(first)
         } else {
             first
         };
         let server = u32::from(self.address);
-        if !(start..=last).contains(&server) {
-            return Ok((Ipv4Addr::from(start), Ipv4Addr::from(last)));
+        if !(start..end).contains(&server) {
+            return Ok((Ipv4Addr::from(start), Ipv4Addr::from(end)));
         }
         let left_size = server.saturating_sub(start);
-        let right_size = last.saturating_sub(server);
+        let right_size = end - server - 1;
         if right_size >= left_size && right_size > 0 {
-            Ok((Ipv4Addr::from(server + 1), Ipv4Addr::from(last)))
+            Ok((Ipv4Addr::from(server + 1), Ipv4Addr::from(end)))
         } else if left_size > 0 {
-            Ok((Ipv4Addr::from(start), Ipv4Addr::from(server - 1)))
+            Ok((Ipv4Addr::from(start), Ipv4Addr::from(server)))
         } else {
             Err(network_error(
                 "management subnet has no DHCP client address",
@@ -189,9 +189,17 @@ impl NetworkPlan {
                 wan_ipv4,
                 lan,
                 management,
+                dhcp_start,
+                dhcp_end,
                 ..
             } => {
                 management.validate()?;
+                // Older records may have equal endpoints. Keep them readable for recovery.
+                if dhcp_start == dhcp_end {
+                    return Err(network_error(
+                        "DHCP range end is exclusive and must exceed its start",
+                    ));
+                }
                 if let Some(WanIpv4Config::Static { address, gateway }) = wan_ipv4 {
                     validate_static_wan(*address, *gateway)?;
                     if address.overlaps(*management) {
@@ -248,17 +256,17 @@ impl NetworkPlan {
                     expected_interfaces.push(iface.as_bytes());
                 }
                 if !management.contains_usable(*dhcp_start)
-                    || !management.contains_usable(*dhcp_end)
+                    || u32::from(*dhcp_end) > management.broadcast()
                 {
                     return Err(network_error(
-                        "DHCP range must contain usable addresses in the management subnet",
+                        "DHCP range must start at a usable address and end at or before broadcast",
                     ));
                 }
                 if u32::from(*dhcp_start) > u32::from(*dhcp_end) {
                     return Err(network_error("DHCP range start must not exceed its end"));
                 }
                 let server = u32::from(management.address);
-                if (u32::from(*dhcp_start)..=u32::from(*dhcp_end)).contains(&server) {
+                if (u32::from(*dhcp_start)..u32::from(*dhcp_end)).contains(&server) {
                     return Err(network_error(
                         "DHCP range must not contain the management address",
                     ));
@@ -674,7 +682,7 @@ mod tests {
             cidr.default_pool().unwrap(),
             (
                 Ipv4Addr::new(192, 168, 10, 100),
-                Ipv4Addr::new(192, 168, 10, 254)
+                Ipv4Addr::new(192, 168, 10, 255)
             )
         );
         assert!("192.168.10.0/24".parse::<Ipv4Cidr>().is_err());
@@ -684,7 +692,7 @@ mod tests {
             middle.default_pool().unwrap(),
             (
                 Ipv4Addr::new(192, 168, 10, 151),
-                Ipv4Addr::new(192, 168, 10, 254)
+                Ipv4Addr::new(192, 168, 10, 255)
             )
         );
         let last: Ipv4Cidr = "192.168.10.254/24".parse().unwrap();
@@ -692,14 +700,44 @@ mod tests {
             last.default_pool().unwrap(),
             (
                 Ipv4Addr::new(192, 168, 10, 100),
-                Ipv4Addr::new(192, 168, 10, 253)
+                Ipv4Addr::new(192, 168, 10, 254)
             )
         );
         let small: Ipv4Cidr = "10.0.0.2/30".parse().unwrap();
         assert_eq!(
             small.default_pool().unwrap(),
-            (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 1))
+            (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2))
         );
+    }
+
+    #[test]
+    fn dhcp_end_excludes_the_gateway_or_broadcast_and_empty_pools_are_not_submitted() {
+        let plan = |start, end| NetworkPlan {
+            mode: NetworkMode::RoutedLan {
+                wan: "ens3".into(),
+                wan_ipv4: None,
+                lan: vec!["ens4".into()],
+                management: "192.168.10.100/24".parse().unwrap(),
+                dhcp_start: Ipv4Addr::new(192, 168, 10, start),
+                dhcp_end: Ipv4Addr::new(192, 168, 10, end),
+            },
+            selected_macs: vec![
+                SelectedInterface {
+                    name: "ens3".into(),
+                    mac: "02:00:00:00:00:03".into(),
+                },
+                SelectedInterface {
+                    name: "ens4".into(),
+                    mac: "02:00:00:00:00:04".into(),
+                },
+            ],
+        };
+        plan(99, 100).validate().unwrap();
+        plan(254, 255).validate().unwrap();
+        plan(101, 101).validate_persisted().unwrap();
+        for (start, end) in [(101, 101), (101, 99), (100, 101), (99, 101), (0, 99)] {
+            assert!(plan(start, end).validate().is_err());
+        }
     }
 
     #[test]

@@ -52,6 +52,7 @@ sudo lkit install --repository https://l1s3.whileaway.dev/landscape/
 | 领域 | 命令 |
 | --- | --- |
 | 检查与安装 | [`check`](docs/check.md)、[`install`](docs/commands/install.md)、[`migrate`](docs/commands/migrate.md) |
+| 账号管理 | [`auth reset-password`](docs/commands/auth.md) |
 | 版本与修复 | [`update`](docs/commands/update.md)、[`switch`](docs/commands/switch.md)、[`repair`](docs/commands/repair.md)、[`reinit`](docs/commands/reinit.md) |
 | 备份与状态 | [`backup`](docs/commands/backup.md)、[`restore`](docs/commands/restore.md)、[`reconcile`](docs/commands/reconcile.md) |
 | 网络与主机设置 | [`network`](docs/commands/network.md)、[`set-mirror`](docs/commands/mirror.md)、[`software`](docs/commands/software.md) |

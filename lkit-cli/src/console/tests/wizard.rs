@@ -218,7 +218,7 @@ fn network_wizard_lan_dhcp_edits_all_fields_on_one_page() {
     assert!(wizard.editing);
     assert_eq!(wizard.focus, 0);
     assert_eq!(wizard.dhcp_start, "192.168.10.100");
-    assert_eq!(wizard.dhcp_end, "192.168.10.254");
+    assert_eq!(wizard.dhcp_end, "192.168.10.255");
 
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.network_wizard.as_mut().unwrap().dhcp_start = "192.168.10.150".into();

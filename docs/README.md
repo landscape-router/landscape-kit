@@ -12,6 +12,7 @@
 
 ## 命令
 
+- [`auth reset-password`](commands/auth.md)：通过本机 Landscape 重置用户密码。
 - [`install`](commands/install.md)：首次安装（单实例；landscape 根经 `--install-dir` 指定）。
 - [`migrate`](commands/migrate.md)：把手工部署（非 lkit 安装格式）迁移为受管安装。
 - [`update`](commands/update.md)：交互式更新到最新或指定 stable 版本。

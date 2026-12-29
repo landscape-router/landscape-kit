@@ -467,6 +467,9 @@ pub(crate) async fn run_operation(
         )
     };
     let version = input.version()?;
+    if !matches!(input, ReleaseInput::Backup(_)) {
+        crate::network::config_cli::require_install_version(&version)?;
+    }
     let mut tx = TransactionFile::new_install(&root, &version)?;
     tx.select_protocol(Protocol::Install);
     control::associate(&tx)?;
@@ -506,19 +509,7 @@ pub(crate) async fn run_operation(
             let credentials = credentials
                 .as_ref()
                 .ok_or_else(|| failure("missing install credentials"))?;
-            if record.custom.is_some()
-                && let Some(plan) = network
-                && crate::network::config_cli::config_cli_available(&version)
-            {
-                let binary = staged_root
-                    .canonical
-                    .join(tx.target_release.as_ref().unwrap())
-                    .join(WEBSERVER_BINARY);
-                let args = crate::network::config_cli::config_subcommand_args(credentials, plan)?;
-                crate::network::config_cli::bounded_config(&binary, &args).await?
-            } else {
-                build_init_config(&staged_root, &version, credentials, network)?
-            }
+            build_init_config(&staged_root, &version, credentials, network).await?
         };
         let source = staged_root
             .canonical

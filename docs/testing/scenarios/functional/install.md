@@ -199,3 +199,13 @@
 - 证据：[时间线单元测试](../../../../lkit-cli/src/daemon_operations/timeline.rs)、[安装 fixture](../../../../lkit-cli/tests/install_fixture_e2e/install.rs)、[TUI fixture](../../../../lkit-cli/tests/install_fixture_e2e/console.rs)、[输出约定](../../../commands/output-and-exit-codes.md)
 - 说明：时间线保留最近 128 条类型化步骤，文件权限为 0600；日志损坏不改变操作结果。安装前端退出后，`operation status --debug` 仍显示下载、健康检查和提交步骤，标准输出保持 JSON，诊断不包含密码。TUI 更新场景验证共用观察器实时显示后端下载详情。
 - 缺口：首次安装向导的完整 TUI 场景尚未单独覆盖。
+
+## INS-22
+
+**首次安装的版本下限与无网络配置生成**
+
+- 测试层：Rust 单元、CLI fixture E2E
+- 状态：`部分覆盖`
+- 证据：[版本选择](../../../../lkit-cli/src/deployment/plan.rs)、[参数与边界](../../../../lkit-cli/src/network/config_cli.rs)、[输出校验](../../../../lkit-cli/src/workflows/install/init_config.rs)、[旧版重建](../../../../lkit-cli/src/workflows/reinit.rs)、[首次安装](../../../../lkit-cli/tests/install_fixture_e2e/install.rs)
+- 说明：首次安装最低版本为 `0.25.1`。只传入凭据时不设置网络参数。生成结果必须包含目标版本，账号结构由目标程序决定。
+- 缺口：真实版本生成的 `[[users]]` 配置与首次登录尚需联调。

@@ -25,6 +25,14 @@ pub(crate) enum TargetVersion {
 }
 
 impl TargetVersion {
+    pub(crate) fn parse_install(value: &str) -> Result<Self, InstallError> {
+        let target = Self::parse(value)?;
+        if let Self::Version(version) = &target {
+            crate::network::config_cli::require_install_version(version)?;
+        }
+        Ok(target)
+    }
+
     pub(crate) fn parse(value: &str) -> Result<Self, InstallError> {
         if value == "latest" {
             return Ok(Self::Latest);
@@ -432,6 +440,17 @@ impl From<std::io::Error> for InstallError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimum_only_applies_to_new_installations() {
+        assert!(TargetVersion::parse_install("v0.25.0").is_err());
+        assert!(TargetVersion::parse("v0.25.0").is_ok());
+        assert!(TargetVersion::parse_install("0.25.1").is_ok());
+        assert_eq!(
+            TargetVersion::parse_install("latest").unwrap(),
+            TargetVersion::Latest
+        );
+    }
 
     #[test]
     fn parses_target_versions() {

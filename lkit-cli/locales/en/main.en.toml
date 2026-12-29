@@ -81,3 +81,9 @@ main.frontend_select_id_help = "Source id to activate, or official for the offic
 main.frontend_remove_id_help = "Source id to remove"
 
 main.debug_help = "Show daemon operation steps and diagnostic state on stderr"
+main.auth_about = "Manage local Landscape accounts"
+main.auth_reset_about = "Reset a Landscape user password"
+main.auth_user_help = "Target username (defaults to the administrator selected by Landscape)"
+main.auth_file_help = "Read the new password from a root-only file"
+main.auth_unsupported = "This Landscape release does not support auth reset-password --stdin"
+main.auth_enter_password = "Enter the new password"
