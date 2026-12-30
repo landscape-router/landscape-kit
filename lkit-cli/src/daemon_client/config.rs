@@ -1,0 +1,82 @@
+//! Short, bounded HTTP requests for session preferences. Never display response bodies.
+use super::{client, decode};
+use crate::deployment::config::preferences::{ProxyPatch, ProxyView, Ui};
+use reqwest::{Method, StatusCode};
+use serde::de::DeserializeOwned;
+use std::time::Duration;
+
+const UNAVAILABLE: &str = "daemon_unavailable";
+
+async fn request<T: DeserializeOwned>(
+    method: Method,
+    section: &str,
+    body: Option<Vec<u8>>,
+) -> Result<T, &'static str> {
+    let mut req = client()
+        .map_err(|_| UNAVAILABLE)?
+        .request(method, format!("http://localhost/v1/config/{section}"))
+        .timeout(Duration::from_secs(2));
+    if let Some(data) = body {
+        req = req
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(data);
+    }
+    let response = req.send().await.map_err(|_| UNAVAILABLE)?;
+    match response.status() {
+        StatusCode::OK => decode(response).await.map_err(|_| UNAVAILABLE),
+        StatusCode::CONFLICT => Err("config_changed"),
+        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE => Err("invalid_proxy"),
+        StatusCode::INTERNAL_SERVER_ERROR => Err("config_unavailable"),
+        _ => Err(UNAVAILABLE),
+    }
+}
+
+pub(crate) async fn language() -> Result<Ui, &'static str> {
+    tokio::time::timeout(Duration::from_millis(250), request(Method::GET, "ui", None))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+}
+
+// Console input is synchronous, including progress screens outside the runtime.
+fn run<T: DeserializeOwned + Send>(
+    method: Method,
+    section: &str,
+    body: Option<Vec<u8>>,
+) -> Result<T, &'static str> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| UNAVAILABLE)?
+                    .block_on(request(method, section, body))
+            })
+            .map_err(|_| UNAVAILABLE)?
+            .join()
+            .map_err(|_| UNAVAILABLE)?
+    })
+}
+
+#[cfg(not(test))]
+pub(crate) fn write_language(language: crate::i18n::Language) -> Result<(), &'static str> {
+    let body = crate::deployment::config::preferences::SetUi { language };
+    run::<Ui>(
+        Method::PUT,
+        "ui",
+        Some(serde_json::to_vec(&body).map_err(|_| UNAVAILABLE)?),
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn read_proxy() -> Result<ProxyView, &'static str> {
+    run(Method::GET, "proxy", None)
+}
+
+pub(crate) fn patch_proxy(patch: ProxyPatch) -> Result<ProxyView, &'static str> {
+    run(
+        Method::PATCH,
+        "proxy",
+        Some(serde_json::to_vec(&patch).map_err(|_| UNAVAILABLE)?),
+    )
+}

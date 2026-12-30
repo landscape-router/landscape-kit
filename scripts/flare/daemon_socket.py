@@ -21,9 +21,9 @@ class Daemon(HTTPConnection):
         self.sock.connect(str(endpoint))
 
 
-def request(route, params=None, expected=200):
+def request(route, params=None, expected=200, *, method=None):
     with closing(Daemon('localhost', timeout=5)) as client:
-        client.request('GET' if params is None else 'POST', '/v1/' + route,
+        client.request(method or ('GET' if params is None else 'POST'), '/v1/' + route,
                        json.dumps(params) if params is not None else None,
                        {'Content-Type': 'application/json'})
         with client.getresponse() as response:
@@ -41,10 +41,30 @@ def start():
             time.sleep(0.1)
             continue
         assert info["protocol_version"] == 1
-        assert {"backups", "uploads", "events", "network"} <= set(info["capabilities"])
+        assert {"backups", "uploads", "events", "network", "config"} <= set(info["capabilities"])
         assert not endpoint.with_name("events.sock").exists()
         return daemon
     raise AssertionError("control socket not ready")
+
+
+def check_preferences():
+    proxy = request("config")["proxy"]
+    assert request("config/ui", {"language": "zh"}, method="PUT") == {"language": "zh"}
+    assert request("config/proxy") == proxy
+    env = dict(os.environ, LC_ALL="C")
+    env.pop("LKIT_LANG", None)
+    for args, language, label in [([], "", "常驻服务已连接"), ([], "en", "Daemon connected"),
+                                  (["--lang", "en"], "zh", "Daemon connected")]:
+        result = subprocess.run(["/opt/bin/lkit", *args, "status"], check=True, timeout=5,
+                                stdout=subprocess.PIPE, env=dict(env, LKIT_LANG=language))
+        assert label in result.stdout.decode()
+    update = dict(mode="manual", all="http://alice:secret@localhost:8080", revision=proxy["revision"])
+    saved = request("config/proxy", update, method="PATCH")
+    assert saved["all"] == {"url": "http://localhost:8080", "authenticated": True}
+    assert request("config/proxy", update, 409, method="PATCH")["error"]["code"] == "config_changed"
+    assert request("config") == {"ui": {"language": "zh"}, "proxy": saved}
+    assert "secret" not in json.dumps(saved)
+    return saved
 
 
 def check_download_and_shutdown(daemon):
@@ -103,6 +123,7 @@ for path, permissions in [(endpoint.parent, 0o700), (endpoint, 0o600)]:
     assert (metadata.st_uid, metadata.st_gid) == (0, 0)
     assert stat.S_IMODE(metadata.st_mode) == permissions
 assert stat.S_ISSOCK(endpoint.lstat().st_mode)
+saved_proxy = check_preferences()
 assert request("service/restart", {}, 404)["error"]["code"] == "not_installed"
 for kind in ("package", "backup"):
     assert request("uploads", dict(kind=kind, size=1), 404)["error"]["code"] == "not_installed"
@@ -142,6 +163,10 @@ stale.touch()
 workspace.mkdir(mode=0o700)
 daemon = start()
 assert not stale.exists() and not workspace.exists()
+assert request("config/ui") == {"language": "zh"}
+assert request("config/proxy")["all"] == saved_proxy["all"]
+assert request("config/proxy", dict(revision=saved_proxy["revision"], mode="direct"),
+               409, method="PATCH")["error"]["code"] == "config_changed"
 assert request("operations")["operations"] == []
 check_download_and_shutdown(daemon)
 assert not endpoint.exists()

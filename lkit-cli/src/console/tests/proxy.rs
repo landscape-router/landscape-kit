@@ -84,3 +84,41 @@ fn cannot_overwrite_broken_config_or_edit_without_root() {
     press(&mut app, &[KeyCode::Right, KeyCode::Char('s')]);
     assert!(!path.exists());
 }
+
+#[test]
+fn concurrent_edit_keeps_the_draft_and_preserves_saved_credentials() {
+    use KeyCode::*;
+    let _territory = DaemonTerritory::new("proxy-conflict", false);
+    let _language = LanguageGuard::set(crate::i18n::Language::En);
+    let mut first = open();
+    let mut second = open();
+    press(&mut first, &[Right, Down, Enter]);
+    first.handle_paste("http://user:secret@localhost:7890");
+    press(&mut first, &[Enter, Char('s'), Enter]);
+    assert_eq!(first.proxy.edit.as_deref(), Some("http://localhost:7890"));
+    press(&mut first, &[Enter, Down, Enter]);
+    first.handle_paste("http://localhost:8888");
+    press(&mut first, &[Enter, Char('s')]);
+    assert!(matches!(first.notice, Notice::Success(_)));
+    press(&mut second, &[Right, Down, Enter]);
+    second.handle_paste("http://localhost:9999");
+    press(&mut second, &[Enter, Char('s')]);
+    assert!(matches!(&second.notice, Notice::Error(text) if text.contains("changed")));
+    press(&mut second, &[Enter]);
+    assert_eq!(second.proxy.edit.as_deref(), Some("http://localhost:9999"));
+    let saved = config::load_proxy().unwrap();
+    assert_eq!(
+        saved.all.as_deref(),
+        Some("http://user:secret@localhost:7890")
+    );
+    assert_eq!(saved.https.as_deref(), Some("http://localhost:8888"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unavailable_managed_socket_does_not_fall_back_to_file_writes() {
+    let territory = DaemonTerritory::new("proxy-offline", true);
+    let mut app = open();
+    press(&mut app, &[KeyCode::Right, KeyCode::Char('s')]);
+    assert!(!territory.path().join("config.toml").exists());
+}

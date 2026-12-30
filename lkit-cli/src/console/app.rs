@@ -278,7 +278,7 @@ impl ConsoleApp {
         self.exit_state = ExitState::Idle;
         self.notice = Notice::Ready;
         #[cfg(not(test))]
-        if let Err(error) = crate::deployment::config::write_language(language) {
+        if let Err(error) = crate::preferences::write_language(language) {
             self.notice = Notice::Error(crate::tr!(
                 crate::keys::CONSOLE_LANGUAGE_SAVE_FAILED,
                 error = error

@@ -333,6 +333,11 @@ console.base_packages_cancel_note = "包管理器会被中断，已安装的包�
 console.base_packages_cancel_title = "取消基础包安装"
 
 console.flare_public = "允许公开发现和端口映射"
+console.config_changed = "代理配置已变更，草稿已保留。按 Esc 放弃草稿后重新打开。"
+console.config_daemon_unavailable = "无法访问 lkit 配置服务，请检查 daemon 后重新打开。"
+console.config_unavailable = "无法读写 config.toml，请检查文件内容和权限。"
+console.proxy_invalid_settings = "请检查代理地址和绕过列表后重试。"
+console.proxy_auth_help = "已保存认证信息。修改地址时请重新输入含凭据的完整地址，清空可删除代理。"
 console.proxy_menu = "下载代理"
 console.proxy_mode = "模式"
 console.proxy_environment = "跟随环境"

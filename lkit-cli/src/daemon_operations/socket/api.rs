@@ -23,14 +23,17 @@ pub(super) fn error(code: &'static str) -> Error {
         "timeout" => StatusCode::REQUEST_TIMEOUT,
         "confirmation_required"
         | "not_awaiting_confirmation"
+        | "config_changed"
         | "plan_changed"
         | "not_cancellable"
         | "upload_committed"
         | "upload_conflict"
         | "quota_exceeded" => StatusCode::CONFLICT,
-        "invalid_backup" | "incompatible_backup" | "invalid_package" | "downgrade_not_allowed" => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
+        "invalid_proxy"
+        | "invalid_backup"
+        | "incompatible_backup"
+        | "invalid_package"
+        | "downgrade_not_allowed" => StatusCode::UNPROCESSABLE_ENTITY,
         "upload_unavailable" | "backup_unavailable" | "operation_not_found" | "not_installed" => {
             StatusCode::NOT_FOUND
         }
@@ -143,6 +146,11 @@ impl Api {
         let status = match command {
             Command::Reserve(_) => StatusCode::CREATED,
             Command::Info
+            | Command::Config
+            | Command::Ui
+            | Command::SetUi(_)
+            | Command::Proxy
+            | Command::PatchProxy(_)
             | Command::List
             | Command::Status(_)
             | Command::Backups(_)
@@ -279,6 +287,26 @@ fn routes() -> Router<Api> {
         .route(
             "/info",
             get(|State(api): State<Api>| api.run(Command::Info)),
+        )
+        .route(
+            "/config",
+            get(|State(api): State<Api>| api.run(Command::Config)),
+        )
+        .route(
+            "/config/ui",
+            get(|State(api): State<Api>| api.run(Command::Ui)).put(
+                |State(api): State<Api>, request| async move {
+                    api.run(Command::SetUi(parse(request).await?)).await
+                },
+            ),
+        )
+        .route(
+            "/config/proxy",
+            get(|State(api): State<Api>| api.run(Command::Proxy)).patch(
+                |State(api): State<Api>, request| async move {
+                    api.run(Command::PatchProxy(parse(request).await?)).await
+                },
+            ),
         )
         .route(
             "/operations",

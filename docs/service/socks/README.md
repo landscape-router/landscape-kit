@@ -3,24 +3,24 @@
 Landscape 后端负责管理员授权、操作确认和参数映射。浏览器只访问 Landscape 管理 API。
 后端按允许的方法构造请求，禁止透传浏览器提交的任意 JSON。两端可独立定义协议类型。
 
-[能力发现](#能力发现) · [管理方法](#管理方法) · [任务查询与断线](#任务查询与断线) · [备份下载](#备份下载) · [程序包与外部备份上传](upload.md) · [错误码](#错误码)
+[能力发现](#能力发现) · [管理方法](#管理方法) · [配置管理](config.md) · [任务查询与断线](#任务查询与断线) · [备份下载](#备份下载) · [程序包与外部备份上传](upload.md) · [错误码](#错误码)
 
 ## 连接与权限
 
 - Linux 本机流式 socket（`AF_UNIX`、`SOCK_STREAM`）路径为 `/run/lkit/daemon.sock`，与安装路径、Flare、HTTP 代理和 TCP 端口无关。
-- daemon 持有实例锁后创建目录（`root:root 0700`）和 socket（`root:root 0600`）。服务端通过 `SO_PEERCRED` 检查对端 UID，仅接受 UID 0，其他连接直接关闭。协议不传递密码、会话或 API token。
+- daemon 持有实例锁后创建目录（`root:root 0700`）和 socket（`root:root 0600`）。服务端通过 `SO_PEERCRED` 检查对端 UID，仅接受 UID 0，其他连接直接关闭。连接认证依赖本机进程身份。代理配置写入可能包含代理凭据。
 - 正常退出时清理自己创建的 socket。异常退出后只清理同路径、root 所有且连接被拒绝的旧 socket。目录权限异常、符号链接、普通文件或活跃 socket 会保留并记录错误，daemon 继续恢复和调度。
 - 连接失败时可暂时禁用管理入口，保持 Landscape 正常运行。启动或重连后先查询 `GET /v1/info`。
 
 ## 请求与响应
 
 通过 Unix socket 发送 HTTP/1.1 请求，每条连接处理一次请求。所有接口都使用 `/v1` 前缀。
-POST 正文是 `application/json` 对象，无参数时传 `{}`。未知字段、重复字段、类型错误和显式
-`null` 会被拒绝。GET 和 DELETE 不需要正文。文件内容使用 `application/octet-stream`。
+POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}`。未知字段、重复字段和类型错误会被拒绝。
+只有代理地址允许显式 `null`，表示删除。GET 和 DELETE 不需要正文。文件内容使用 `application/octet-stream`。
 
 | HTTP 状态 | 响应 |
 | --- | --- |
-| 200 | 查询结果、删除暂存后的空对象、文件正文或 SSE 流 |
+| 200 | 查询结果、已保存的配置视图、删除暂存后的空对象、文件正文或 SSE 流 |
 | 201 | 上传申请已受理，返回 `upload_id` |
 | 202 | 操作已受理，返回 `operation_id`。任务最终结果按 ID 查询 |
 | 4xx、5xx | 应用错误返回 `error.code`，部分错误带确认信息或冲突任务 ID |
@@ -40,7 +40,7 @@ POST 正文是 `application/json` 对象，无参数时传 `{}`。未知字段�
 ## 能力发现
 
 `GET /v1/info` 返回协议版本 `protocol_version=1`、daemon 构建版本 `lkit_version`、功能列表
-`capabilities`（`state`、`events`、`operations`、`network`、`service`、`upgrade`、`backups`、`uploads`）
+`capabilities`（`state`、`events`、`operations`、`network`、`config`、`service`、`upgrade`、`backups`、`uploads`）
 以及上传限制 `max_upload_bytes`、`reservation_ttl_seconds`、`upload_ttl_seconds`。
 
 ## 管理方法
@@ -50,6 +50,9 @@ POST 正文是 `application/json` 对象，无参数时传 `{}`。未知字段�
 
 | HTTP 方法及路径 | 输入 | 响应或任务类型 |
 | --- | --- | --- |
+| `GET /config` | 无 | [语言与下载代理](config.md) |
+| `GET /config/ui`、`PUT /config/ui` | 写入时传 `language` | 语言预设 |
+| `GET /config/proxy`、`PATCH /config/proxy` | 写入时传 `revision` 和修改字段 | 脱敏代理视图 |
 | `GET /state`、`GET /events` | 无 | 全局快照、全局 SSE |
 | `GET /operations` | 无 | `operations` 数组，最近 20 条任务，按 ID 降序 |
 | `GET /operations/{id}`、`GET /operations/{id}/events` | 任务 ID | 单条任务、单任务 SSE |

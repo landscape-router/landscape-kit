@@ -333,6 +333,11 @@ console.base_packages_cancel_note = "The package manager is interrupted; install
 console.base_packages_cancel_title = "Cancel base package installation"
 
 console.flare_public = "Allow public discovery and mapping"
+console.config_changed = "Proxy settings changed. Your edits are still here. Press Esc to discard and reopen."
+console.config_daemon_unavailable = "Cannot reach the lkit configuration service. Check the daemon and reopen."
+console.config_unavailable = "Cannot read or save config.toml. Check the file and permissions."
+console.proxy_invalid_settings = "Check the proxy URLs and bypass list, then retry."
+console.proxy_auth_help = "Credentials saved. To change the URL, enter the full URL with credentials. Clear to remove the proxy."
 console.proxy_menu = "Download proxy"
 console.proxy_mode = "Mode"
 console.proxy_environment = "Environment"

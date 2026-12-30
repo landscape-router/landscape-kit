@@ -312,3 +312,12 @@
 - 说明：安装锁暂时阻止领取。A 终端提交确认后断开，B 终端的旧回滚提示失效。相反请求收到已有操作 ID。
   释放安装锁后验证提交结果和重试回执。另一路径在 socket 不可达时检查 CLI 不会直接修改队列，
   再由 B 终端取消排队的确认、提交回滚并核对最终事务与安装状态。
+
+## DAE-29
+
+**多终端语言预设与下载代理编辑**
+
+- 测试层：Rust 单元测试、Linux 双 PTY fixture E2E、隔离容器内真实 socket
+- 状态：`已覆盖`
+- 证据：[配置协议](../../../service/socks/config.md)、[HTTP 测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[代理面板](../../../../lkit-cli/src/console/tests/proxy.rs)、[双终端](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、[真实 socket](../../../../scripts/flare/daemon_socket.py)
+- 说明：一个终端切换语言后，新命令使用预设，已有终端保留原语言和代理草稿。两个终端使用相同版本保存代理时只有一个成功，另一方保留草稿。验证代理凭据脱敏、未修改字段保留、显式清空、重启后旧版本失效及托管服务不可达时禁止本地覆盖。

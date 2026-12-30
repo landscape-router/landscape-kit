@@ -21,6 +21,7 @@ mod keys;
 mod mirror;
 mod network;
 mod package;
+mod preferences;
 mod proxy;
 mod release;
 mod report;
@@ -72,7 +73,7 @@ async fn async_main() -> ExitCode {
     };
     i18n::configure(i18n::resolve_with(
         cli.lang.as_deref(),
-        configured_language(&matches),
+        configured_language(&cli).await,
     ));
     interaction::interactive::configure(cli.non_interactive);
     cli::configure_debug(cli.debug);

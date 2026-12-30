@@ -1,4 +1,5 @@
 //! Local HTTP client shared by the CLI and TUI.
+pub(crate) mod config;
 mod display;
 use crate::daemon_protocol::{Snapshot, socket_path};
 use crate::deployment::plan::InstallError;

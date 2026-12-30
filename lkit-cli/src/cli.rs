@@ -1,4 +1,4 @@
-use clap::{ArgMatches, CommandFactory, Parser};
+use clap::{CommandFactory, Parser};
 
 use crate::commands::Commands;
 use crate::deployment;
@@ -31,7 +31,17 @@ pub(crate) fn debug_enabled() -> bool {
 
 /// 读取配置预设的语言。宽容读取:`config.toml` 缺失或损坏时一律返回 `None`,
 /// 语言解析回落到系统 locale。
-pub(crate) fn configured_language(_matches: &ArgMatches) -> Option<Language> {
+pub(crate) async fn configured_language(cli: &Cli) -> Option<Language> {
+    if cli.lang.is_some() || std::env::var(crate::i18n::LANGUAGE_ENV).is_ok_and(|v| !v.is_empty()) {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    if !matches!(cli.command, Some(Commands::Daemon(_)))
+        && crate::daemon_protocol::socket_path().exists()
+        && let Ok(ui) = crate::daemon_client::config::language().await
+    {
+        return ui.language;
+    }
     deployment::config::load_language()
 }
 

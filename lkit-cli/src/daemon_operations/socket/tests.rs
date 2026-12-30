@@ -917,3 +917,175 @@ async fn download_times_out_only_after_thirty_seconds_without_progress() {
 
 #[cfg(feature = "test-support")]
 mod uploads;
+
+#[test]
+fn config_views_hide_secrets_and_language_does_not_invalidate_proxy_edits() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let empty = call("GET", "/config", Value::Null);
+    assert_eq!(empty["ui"], json!({"language":null}));
+    assert_eq!(empty["proxy"]["mode"], "environment");
+    assert!(!layout::territory_config_file().exists());
+    std::fs::create_dir_all(layout::lkit_territory()).unwrap();
+    let path = layout::territory_config_file();
+    std::fs::write(
+        &path,
+        r#"ui = { language = "en", other = 1 }
+[flare]
+psk = "unrelated-secret"
+[proxy]
+all = "http://proxy-user:password@[::1]:7890/" # keep endpoint note
+custom = "keep"
+"#,
+    )
+    .unwrap();
+    let overview = call("GET", "/config", Value::Null);
+    let proxy = &overview["proxy"];
+    assert_eq!(
+        proxy["all"],
+        json!({"url":"http://[::1]:7890","authenticated":true})
+    );
+    assert_eq!(proxy, &call("GET", "/config/proxy", Value::Null));
+    for secret in ["proxy-user", "password", "unrelated-secret", "custom"] {
+        assert!(!overview.to_string().contains(secret));
+    }
+    for lang in ["zh", "en", "zh"] {
+        let ui = json!({"language":lang});
+        assert_eq!(call("PUT", "/config/ui", ui.clone()), ui);
+        assert_eq!(call("GET", "/config/ui", Value::Null), ui);
+    }
+    let view: crate::deployment::config::preferences::ProxyView =
+        serde_json::from_value(proxy.clone()).unwrap();
+    let mut draft = view.draft();
+    draft.no_proxy.push("example.org".into());
+    let body = serde_json::to_value(view.changes(&draft)).unwrap();
+    assert_eq!(
+        body,
+        json!({"revision":proxy["revision"],"no_proxy":["example.org"]})
+    );
+    let updated = call("PATCH", "/config/proxy", body);
+    assert_eq!(updated["all"], proxy["all"]);
+    assert_eq!(updated["no_proxy"], json!(["example.org"]));
+    let text = std::fs::read_to_string(&path).unwrap();
+    for retained in [
+        "other = 1",
+        "proxy-user:password",
+        "# keep endpoint note",
+        "unrelated-secret",
+        "custom = \"keep\"",
+    ] {
+        assert!(text.contains(retained));
+    }
+    let changed = call(
+        "PATCH",
+        "/config/proxy",
+        json!({"revision":updated["revision"],"all":"http://new:secret@[::1]:7890"}),
+    );
+    assert_eq!(changed["all"], updated["all"]);
+    assert_ne!(changed["revision"], updated["revision"]);
+    assert!(!changed.to_string().contains("secret"));
+    let removed = call(
+        "PATCH",
+        "/config/proxy",
+        json!({"revision":changed["revision"],"mode":"direct","all":null}),
+    );
+    assert_eq!(removed["mode"], "direct");
+    assert!(removed["all"].is_null());
+    assert!(
+        !std::fs::read_to_string(path)
+            .unwrap()
+            .contains("new:secret")
+    );
+}
+
+#[tokio::test]
+async fn config_concurrent_proxy_edits_have_one_winner() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let view = exchange(http("GET", "/config/proxy", "").as_bytes()).await;
+    let save = async |port: u16| {
+        let body = json!({"revision":view["revision"],"mode":"manual","https":format!("http://localhost:{port}")});
+        send_request(
+            Default::default(),
+            http("PATCH", "/config/proxy", &body.to_string()).as_bytes(),
+        )
+        .await
+    };
+    let (a, b) = tokio::join!(save(3001), save(3002));
+    let (winner, stale) = if a.0 == 200 { (a, b) } else { (b, a) };
+    assert_eq!(winner.0, 200);
+    assert_eq!(stale, (409, protocol::failure("config_changed")));
+    assert_eq!(
+        winner.1,
+        exchange(http("GET", "/config/proxy", "").as_bytes()).await
+    );
+}
+
+#[tokio::test]
+async fn config_rejects_bad_input_without_echoing_or_writing_it() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let view = exchange(http("GET", "/config/proxy", "").as_bytes()).await;
+    let rev = &view["revision"];
+    for (method, path, body, status) in [
+        ("PUT", "/config/ui", json!({"language":"de"}), 400),
+        (
+            "PUT",
+            "/config/ui",
+            json!({"language":"en","psk":"secret"}),
+            400,
+        ),
+        ("PATCH", "/config/proxy", json!({"mode":"direct"}), 400),
+        (
+            "PATCH",
+            "/config/proxy",
+            json!({"revision":rev,"mode":null}),
+            400,
+        ),
+        (
+            "PATCH",
+            "/config/proxy",
+            json!({"revision":rev,"no_proxy":null}),
+            400,
+        ),
+        (
+            "PATCH",
+            "/config/proxy",
+            json!({"revision":rev,"mode":"manual"}),
+            422,
+        ),
+        (
+            "PATCH",
+            "/config/proxy",
+            json!({"revision":rev,"all":"ftp://user:secret@host"}),
+            422,
+        ),
+        (
+            "PATCH",
+            "/config/proxy",
+            json!({"revision":rev,"no_proxy":["user:secret@host"]}),
+            422,
+        ),
+    ] {
+        let result = send_request(
+            Default::default(),
+            http(method, path, &body.to_string()).as_bytes(),
+        )
+        .await;
+        assert_eq!(result.0, status);
+        assert!(!result.1.to_string().contains("secret"));
+    }
+    let path = layout::territory_config_file();
+    assert!(!path.exists());
+    std::fs::write(&path, "[proxy]\nall = 'secret").unwrap();
+    for route in ["/config", "/config/proxy"] {
+        assert_eq!(
+            exchange(http("GET", route, "").as_bytes()).await,
+            protocol::failure("config_unavailable")
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "[proxy]\nall = 'secret"
+    );
+}

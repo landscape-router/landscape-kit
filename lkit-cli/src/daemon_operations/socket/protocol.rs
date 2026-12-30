@@ -5,6 +5,7 @@ use super::super::*;
 use super::upload;
 use crate::backup::lkb::{backup_id_format_ok, validate_remark};
 use crate::commands::{backup, update};
+use crate::deployment::config::preferences;
 use crate::deployment::{config, legality, plan::TargetVersion, root::InstallRoot};
 #[cfg(not(test))]
 use crate::network::takeover::current_boot_id;
@@ -15,6 +16,11 @@ use std::time::Duration;
 
 pub(super) enum Command {
     Info,
+    Config,
+    Ui,
+    SetUi(preferences::SetUi),
+    Proxy,
+    PatchProxy(preferences::ProxyPatch),
     Status(String),
     List,
     RestoreDecision(String, bool),
@@ -76,10 +82,20 @@ pub(super) fn handle(
     match command {
         Command::Info => Ok(json!({
             "protocol_version":1, "lkit_version":env!("CARGO_PKG_VERSION"),
-            "capabilities":["state","events","operations","network","service","upgrade","backups","uploads"],
+            "capabilities":["state","events","operations","network","config","service","upgrade","backups","uploads"],
             "max_upload_bytes":upload::MAX_SIZE,"upload_ttl_seconds":upload::TTL.as_secs(),
             "reservation_ttl_seconds":super::download::IDLE_TIMEOUT.as_secs()
         })),
+        Command::Config => Ok(json!(preferences::overview()?)),
+        Command::Ui => Ok(json!(preferences::Ui {
+            language: config::load_language()
+        })),
+        Command::SetUi(input) => {
+            config::write_language(input.language).map_err(|_| "config_write_failed")?;
+            Ok(json!(input))
+        }
+        Command::Proxy => Ok(json!(preferences::read_proxy()?)),
+        Command::PatchProxy(patch) => Ok(json!(preferences::patch_proxy(patch)?)),
         Command::Reserve(input) => uploads.reserve(input),
         Command::Lookup(id, delete) => uploads.lookup(id, delete),
         Command::ApplyUpload(id, mut input) => {

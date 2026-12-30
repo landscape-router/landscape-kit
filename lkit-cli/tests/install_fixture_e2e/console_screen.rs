@@ -228,3 +228,81 @@ fn walks_all_panels_and_dumps_real_screens() {
     terminal.send(Key::Enter).unwrap();
     assert!(terminal.wait_exit().unwrap().success());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_preferences() {
+    if !e2e_enabled() || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("dual-preferences", "healthy", 10_000);
+    let _daemon = h.spawn_daemon(&h.daemon_runtime());
+    let open = || {
+        let mut term = termlens::Terminal::builder()
+            .size(120, 32)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LC_ALL", "C")
+            .timeout(Duration::from_secs(20))
+            .spawn(LKIT)
+            .unwrap();
+        term.wait_until(|s| s.contains("Switch to 中文")).unwrap();
+        // Uninstalled: Overview, Install, Backup, Mirror, Software, Proxy.
+        for key in [
+            Key::Down,
+            Key::Down,
+            Key::Down,
+            Key::Down,
+            Key::Down,
+            Key::Enter,
+        ] {
+            term.send(key).unwrap();
+        }
+        term.wait_until(|s| s.contains("Save settings") && s.contains("Environment"))
+            .unwrap();
+        term
+    };
+    let mut a = open();
+    let mut b = open();
+    a.send(Key::Char('l')).unwrap();
+    a.wait_until(|s| s.contains("切换到 English")).unwrap();
+    let status = h
+        .command()
+        .env_remove("LKIT_LANG")
+        .env("LC_ALL", "C")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_success(&status);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("常驻服务已连接"));
+    b.send(Key::Left).unwrap();
+    b.send(Key::Char('s')).unwrap();
+    b.wait_until(|s| s.contains("Proxy saved") && s.contains("Direct"))
+        .unwrap();
+    for key in [Key::Right, Key::Down, Key::Enter] {
+        a.send(key).unwrap();
+    }
+    for c in "http://localhost:7890".chars() {
+        a.send(Key::Char(c)).unwrap();
+    }
+    a.send(Key::Enter).unwrap();
+    a.send(Key::Char('s')).unwrap();
+    a.wait_until(|s| s.contains("代理配置已变更") && s.contains("localhost:7890"))
+        .unwrap();
+
+    // Losing the socket must not allow a local save in a managed deployment.
+    let socket = h.run_dir().join("control/daemon.sock");
+    std::fs::rename(&socket, socket.with_extension("away")).unwrap();
+    b.send(Key::Right).unwrap();
+    b.send(Key::Char('s')).unwrap();
+    b.wait_until(|s| s.contains("Cannot reach the lkit configuration service"))
+        .unwrap();
+    let text = std::fs::read_to_string(h.territory.join("config.toml")).unwrap();
+    assert!(text.contains("language = \"zh\"") && text.contains("mode = \"direct\""));
+    for mut term in [a, b] {
+        term.send(Key::Ctrl('c')).unwrap();
+        assert!(term.wait_exit().unwrap().success());
+    }
+}

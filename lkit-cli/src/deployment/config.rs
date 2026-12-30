@@ -7,6 +7,7 @@ use super::plan::{InstallError, RepositoryChoice};
 use crate::i18n::Language;
 
 mod flare_devices;
+pub(crate) mod preferences;
 pub(crate) use flare_devices::FlareDevices;
 
 pub(crate) const CONFIG_SCHEMA_VERSION: u64 = 1;
@@ -576,7 +577,15 @@ pub(crate) fn resolve_active_frontend_lenient() -> Option<FrontendSource> {
 pub(crate) fn load_language() -> Option<Language> {
     let path = layout::territory_config_file();
     let text = std::fs::read_to_string(&path).ok()?;
-    let config: ConfigFile = toml::from_str(&text).ok()?;
+    language_from_text(&text)
+}
+
+fn language_from_text(text: &str) -> Option<Language> {
+    #[derive(Deserialize)]
+    struct Settings {
+        ui: Option<UiSection>,
+    }
+    let config: Settings = toml::from_str(text).ok()?;
     config
         .ui
         .as_ref()
@@ -746,25 +755,37 @@ fn save_frontend_locked(section: &FrontendSection) -> Result<(), InstallError> {
 
 /// Read proxy settings independently of repository selection (including --repository).
 pub(crate) fn load_proxy() -> Result<crate::proxy::ProxySection, String> {
-    #[derive(Deserialize)]
-    struct Settings {
-        proxy: Option<crate::proxy::ProxySection>,
-    }
     let text = match std::fs::read_to_string(layout::territory_config_file()) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e.to_string()),
     };
+    proxy_from_text(&text)
+}
+
+fn proxy_from_text(text: &str) -> Result<crate::proxy::ProxySection, String> {
+    #[derive(Deserialize)]
+    struct Settings {
+        proxy: Option<crate::proxy::ProxySection>,
+    }
     // TOML diagnostics may include credentials from the offending line.
     let settings: Settings =
-        toml::from_str(&text).map_err(|_| crate::tr!(crate::keys::CONSOLE_PROXY_INVALID_CONFIG))?;
+        toml::from_str(text).map_err(|_| crate::tr!(crate::keys::CONSOLE_PROXY_INVALID_CONFIG))?;
     Ok(settings.proxy.unwrap_or_default())
 }
 
+#[cfg(test)]
 pub(crate) fn save_proxy(section: &crate::proxy::ProxySection) -> Result<(), String> {
     section.rules()?;
     let _lock = config_lock().map_err(|e| e.to_string())?;
-    let mut document = editable_config().map_err(|e| e.to_string())?;
+    let document = editable_config().map_err(|e| e.to_string())?;
+    write_proxy_document(document, section)
+}
+
+fn write_proxy_document(
+    mut document: toml_edit::DocumentMut,
+    section: &crate::proxy::ProxySection,
+) -> Result<(), String> {
     let item = document
         .entry("proxy")
         .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
@@ -778,7 +799,10 @@ pub(crate) fn save_proxy(section: &crate::proxy::ProxySection) -> Result<(), Str
         ("http", &section.http),
     ] {
         if let Some(value) = value {
-            table.insert(key, toml_edit::value(value));
+            // Keep comments and quoting on endpoints outside this edit.
+            if table.get(key).and_then(toml_edit::Item::as_str) != Some(value.as_str()) {
+                table.insert(key, toml_edit::value(value));
+            }
         } else {
             table.remove(key);
         }
@@ -881,43 +905,14 @@ fn set_optional_string(table: &mut toml_edit::Table, key: &str, value: Option<&s
 pub(crate) fn write_language(language: Language) -> Result<(), InstallError> {
     let _lock = config_lock()?;
     let path = layout::territory_config_file();
-    let mut document = match std::fs::read_to_string(&path) {
-        Ok(text) => text.parse::<toml_edit::DocumentMut>().map_err(|error| {
-            InstallError::CorruptedState(format!(
-                "{} is not a valid config file: {error}; fix or delete it to switch the language",
-                path.display()
-            ))
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut document = toml_edit::DocumentMut::new();
-            document["schema_version"] = toml_edit::value(1i64);
-            let mut repository = toml_edit::Table::new();
-            repository["kind"] = toml_edit::value("github");
-            repository["location"] =
-                toml_edit::value(crate::release::repository::github::DEFAULT_REPOSITORY);
-            document["repository"] = toml_edit::Item::Table(repository);
-            let mut ui = toml_edit::Table::new();
-            ui["language"] = toml_edit::value(language.code());
-            document["ui"] = toml_edit::Item::Table(ui);
-            return atomic_write(&path, &document.to_string());
-        }
-        Err(error) => {
-            return Err(InstallError::Io(std::io::Error::new(
-                error.kind(),
-                format!("failed to read {}: {error}", path.display()),
-            )));
-        }
-    };
-    match document.get_mut("ui") {
-        Some(item) if !item.is_table() => {
-            *item = toml_edit::Item::Table(toml_edit::Table::new());
-        }
-        None => {
-            document["ui"] = toml_edit::Item::Table(toml_edit::Table::new());
-        }
-        _ => {}
+    let mut document = editable_config()?;
+    let ui = document
+        .entry("ui")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    if !ui.is_table_like() {
+        *ui = toml_edit::Item::Table(toml_edit::Table::new());
     }
-    document["ui"]["language"] = toml_edit::value(language.code());
+    ui["language"] = toml_edit::value(language.code());
     atomic_write(&path, &document.to_string())
 }
 

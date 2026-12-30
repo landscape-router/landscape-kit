@@ -293,7 +293,7 @@ impl OperationPresentation {
         let language = crate::i18n::current().toggled();
         crate::i18n::configure(language);
         #[cfg(not(test))]
-        if let Err(error) = crate::deployment::config::write_language(language) {
+        if let Err(error) = crate::preferences::write_language(language) {
             self.notice = crate::tr!(crate::keys::CONSOLE_LANGUAGE_SAVE_FAILED, error = error);
         }
     }

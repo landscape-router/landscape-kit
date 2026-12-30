@@ -12,7 +12,7 @@ use reqwest::{NoProxy, Proxy};
 use serde::Deserialize;
 use url::Url;
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ProxyMode {
     Environment,
@@ -83,18 +83,7 @@ impl ProxySection {
         ] {
             let Some(value) = value else { continue };
             let invalid = || crate::tr!(crate::keys::CONSOLE_PROXY_INVALID_URL, field = field);
-            let url = Url::parse(value).map_err(|_| invalid())?;
-            if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
-                || !value.contains("://")
-                || value.contains(char::is_whitespace)
-                || url.host_str().is_none_or(str::is_empty)
-                || url.port() == Some(0)
-                || !matches!(url.path(), "" | "/")
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(invalid());
-            }
+            let url = endpoint(value).ok_or_else(invalid)?;
             let proxy = match field {
                 "https" => Proxy::https(url),
                 "http" => Proxy::http(url),
@@ -113,7 +102,23 @@ impl ProxySection {
     }
 }
 
-fn valid_bypass(entry: &str) -> bool {
+pub(crate) fn endpoint(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+        || !value.contains("://")
+        || value.contains(char::is_whitespace)
+        || url.host_str().is_none_or(str::is_empty)
+        || url.port() == Some(0)
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url)
+}
+
+pub(crate) fn valid_bypass(entry: &str) -> bool {
     use std::net::IpAddr;
     let entry = entry.trim();
     if entry == "*" || entry.parse::<IpAddr>().is_ok() {

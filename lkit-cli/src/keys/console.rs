@@ -370,6 +370,11 @@ pub(crate) const CONSOLE_TAKEOVER_PENDING_ROLLING_BACK: &str =
 pub(crate) const CONSOLE_TAKEOVER_PENDING_KEY_HINT: &str = "console.takeover_pending_key_hint";
 
 pub(crate) const CONSOLE_FLARE_PUBLIC: &str = "console.flare_public";
+pub(crate) const CONSOLE_CONFIG_CHANGED: &str = "console.config_changed";
+pub(crate) const CONSOLE_CONFIG_DAEMON_UNAVAILABLE: &str = "console.config_daemon_unavailable";
+pub(crate) const CONSOLE_CONFIG_UNAVAILABLE: &str = "console.config_unavailable";
+pub(crate) const CONSOLE_PROXY_INVALID_SETTINGS: &str = "console.proxy_invalid_settings";
+pub(crate) const CONSOLE_PROXY_AUTH_HELP: &str = "console.proxy_auth_help";
 pub(crate) const CONSOLE_PROXY_MENU: &str = "console.proxy_menu";
 pub(crate) const CONSOLE_PROXY_MODE: &str = "console.proxy_mode";
 pub(crate) const CONSOLE_PROXY_ENVIRONMENT: &str = "console.proxy_environment";

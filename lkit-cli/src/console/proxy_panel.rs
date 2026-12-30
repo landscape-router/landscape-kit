@@ -10,7 +10,8 @@ use super::network_wizard::Snapshot;
 use super::render::{display_pad, panel_block};
 use super::widgets::{Focus, wrap_to_width};
 use super::{ConsoleApp, Notice};
-use crate::deployment::config;
+use crate::deployment::config::preferences::ProxyView;
+use crate::preferences;
 use crate::proxy::{ProxyMode, ProxySection};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -28,6 +29,7 @@ enum Field {
 pub(super) struct ProxyPanel {
     loaded: bool,
     error: Option<String>,
+    base: Option<ProxyView>,
     draft: ProxySection,
     selected: Field,
     pub(super) edit: Option<String>,
@@ -37,11 +39,39 @@ impl ProxyPanel {
     pub(super) fn load(&mut self) {
         if !self.loaded {
             self.loaded = true;
-            match config::load_proxy() {
-                Ok(section) => self.draft = section,
+            match preferences::read_proxy() {
+                Ok(view) => self.reset(view),
                 Err(error) => self.error = Some(error),
             }
         }
+    }
+
+    fn reset(&mut self, view: ProxyView) {
+        self.draft = view.draft();
+        self.base = Some(view);
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        self.draft.rules()?;
+        let base = self
+            .base
+            .as_ref()
+            .ok_or_else(|| crate::tr!(crate::keys::CONSOLE_CONFIG_UNAVAILABLE))?;
+        self.reset(preferences::patch_proxy(base.changes(&self.draft))?);
+        Ok(())
+    }
+
+    fn has_saved_auth(&self, field: Field, value: &str) -> bool {
+        let Some(view) = &self.base else { return false };
+        let endpoint = match field {
+            Field::All => &view.all,
+            Field::Https => &view.https,
+            Field::Http => &view.http,
+            _ => return false,
+        };
+        endpoint
+            .as_ref()
+            .is_some_and(|e| e.authenticated && e.url == value)
     }
 
     fn rows(&self) -> &'static [Field] {
@@ -168,17 +198,15 @@ impl ConsoleApp {
             KeyCode::Enter | KeyCode::Char(' ') if panel.selected != Field::Save => {
                 panel.edit = Some(panel.value(panel.selected));
             }
-            KeyCode::Enter | KeyCode::Char(' ' | 's' | 'S') => {
-                match config::save_proxy(&panel.draft) {
-                    Ok(()) => {
-                        self.notice = Notice::Success(crate::tr!(crate::keys::CONSOLE_PROXY_SAVED));
-                        if self.mirror.detected {
-                            self.mirror.restart_probe();
-                        }
+            KeyCode::Enter | KeyCode::Char(' ' | 's' | 'S') => match panel.save() {
+                Ok(()) => {
+                    self.notice = Notice::Success(crate::tr!(crate::keys::CONSOLE_PROXY_SAVED));
+                    if self.mirror.detected {
+                        self.mirror.restart_probe();
                     }
-                    Err(error) => self.notice = Notice::Error(error),
                 }
-            }
+                Err(error) => self.notice = Notice::Error(error),
+            },
             _ => {}
         }
     }
@@ -247,6 +275,9 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
                 if editing {
                     value = panel.edit.clone().unwrap();
                 }
+                if !editing && panel.has_saved_auth(field, &value) {
+                    value = format!("•••• {value}");
+                }
                 if field == Field::Mode {
                     value = format!("‹ {value} ›");
                 }
@@ -279,6 +310,11 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
                 Field::Mode | Field::Save => crate::tr!(crate::keys::CONSOLE_PROXY_MANUAL_HELP),
                 _ => crate::tr!(crate::keys::CONSOLE_PROXY_URL_HELP),
             },
+        };
+        let help = if panel.has_saved_auth(panel.selected, &panel.value(panel.selected)) {
+            crate::tr!(crate::keys::CONSOLE_PROXY_AUTH_HELP)
+        } else {
+            help
         };
         lines.push(Line::raw(""));
         lines.extend(

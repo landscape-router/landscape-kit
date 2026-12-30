@@ -59,6 +59,10 @@ location = "https://repo.example.com/landscape/"
   忽略，语言解析回落到系统 locale（见[语言预设](#语言预设)）；
 - 未知字段和未知 section 允许并忽略，供未来配置扩展。
 
+Linux 上控制台通过 [daemon 配置接口](../service/socks/config.md)保存语言和下载代理。
+尚未部署 daemon 时可以直接在本机配置。已部署的 daemon 不可达时，保存会提示失败，
+避免绕过服务修改文件。两条路径都在 `config.lock` 保护下读写。
+
 ## 下载代理（`[proxy]`）
 
 ```toml
@@ -183,7 +187,10 @@ auto_probe = true      # 缺省为 true；设为 false 完全关闭自动官方�
 配置预设覆盖 CLI 输出、Ratatui 控制台、交互提示、进度与命令结果；clap 帮助与参数
 错误在命令行解析阶段渲染，无法使用配置预设的语言，`--lang` 与 `LKIT_LANG` 可以。
 
-交互控制台按 `L` 切换语言会原子写回 `[ui] language`，下次会话沿用；写回经
+CLI 和控制台在启动时读取语言预设。Linux 上优先查询 daemon，连接失败或等待超过 250 毫秒时
+读取本机配置。daemon 自身直接读取文件。已有会话不随其他终端的修改切换语言。
+
+交互控制台和任务进度页按 `L` 会原子写回 `[ui] language`，以最后一次成功保存为准。写回经
 tmp + rename 完成，保留注释、未知 section/字段与原有顺序，并发读写安全，不会撕裂。
 `config.toml` 缺失时切换会创建带默认仓库来源与语言的最小配置；TOML 损坏时切换
 仍生效（只影响本次会话）但显示提示，且不改动原文件。CLI 命令只读配置预设，
