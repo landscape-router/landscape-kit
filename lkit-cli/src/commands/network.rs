@@ -1,5 +1,4 @@
 #[cfg(feature = "test-support")]
-#[cfg(feature = "test-support")]
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -22,12 +21,45 @@ pub enum NetworkAction {
     /// Show pending network changes or the committed network takeover
     Status,
     /// Confirm connectivity after installation, reinitialization or restore
-    Confirm,
+    Confirm {
+        /// Only confirm this transaction
+        #[arg(long, value_name = "ID")]
+        transaction: Option<String>,
+    },
     /// Roll back unconfirmed installation, reinitialization or restore
     Rollback {
         #[arg(long, hide = true)]
         automatic: bool,
+        /// Only roll back this transaction
+        #[arg(long, value_name = "ID", conflicts_with = "automatic")]
+        transaction: Option<String>,
     },
+}
+
+impl Network {
+    pub(crate) fn decision(id: &str, confirm: bool) -> Self {
+        let transaction = Some(id.to_owned());
+        Self {
+            action: if confirm {
+                NetworkAction::Confirm { transaction }
+            } else {
+                NetworkAction::Rollback {
+                    automatic: false,
+                    transaction,
+                }
+            },
+            #[cfg(feature = "test-support")]
+            test_runtime: None,
+        }
+    }
+
+    pub(crate) fn expected_transaction(&self) -> Option<&str> {
+        match &self.action {
+            NetworkAction::Confirm { transaction }
+            | NetworkAction::Rollback { transaction, .. } => transaction.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 pub async fn run(args: &Network) -> ExitCode {
@@ -49,8 +81,29 @@ mod tests {
     #[test]
     fn parses_confirmation_and_rejects_removed_install_dir() {
         let network = parse(&["network", "confirm"]).unwrap();
-        assert!(matches!(network.action, NetworkAction::Confirm));
+        assert!(matches!(
+            network.action,
+            NetworkAction::Confirm { transaction: None }
+        ));
         assert!(parse(&["network", "confirm", "--install-dir", "/opt/landscape"]).is_err());
+    }
+
+    #[test]
+    fn decisions_can_pin_the_displayed_transaction() {
+        for name in ["confirm", "rollback"] {
+            let command = parse(&["network", name, "--transaction", "test-id"]).unwrap();
+            assert_eq!(command.expected_transaction(), Some("test-id"));
+        }
+        assert!(
+            parse(&[
+                "network",
+                "rollback",
+                "--automatic",
+                "--transaction",
+                "test-id"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -58,7 +111,10 @@ mod tests {
         let network = parse(&["network", "rollback", "--automatic"]).unwrap();
         assert!(matches!(
             network.action,
-            NetworkAction::Rollback { automatic: true }
+            NetworkAction::Rollback {
+                automatic: true,
+                ..
+            }
         ));
     }
 }

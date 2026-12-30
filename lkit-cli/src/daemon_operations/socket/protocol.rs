@@ -447,15 +447,27 @@ pub(super) fn read_operation(id: &str) -> Result<Record, &'static str> {
         _ => "internal_error",
     })
 }
+impl Record {
+    pub(crate) fn public_kind(&self) -> String {
+        match self.maintenance.as_ref().map(|m| &m.action) {
+            Some(Action::Restart { .. }) => "service_restart".into(),
+            Some(Action::Create { .. }) => "backup_create".into(),
+            Some(Action::Delete { .. }) => "backup_delete".into(),
+            None => json!(self.kind).as_str().expect("unit variant").into(),
+        }
+    }
+}
+
 pub(super) fn status(op: &Record) -> Value {
     // Never send raw errors, paths, repository URLs or persisted request payloads.
-    let (kind, backup_id) = match &op.maintenance {
+    let kind = op.public_kind();
+    let backup_id = match &op.maintenance {
         Some(r) => match &r.action {
-            Action::Restart { .. } => (json!("service_restart"), None),
-            Action::Create { .. } => (json!("backup_create"), r.created_backup_id.as_ref()),
-            Action::Delete { backup_id } => (json!("backup_delete"), Some(backup_id)),
+            Action::Restart { .. } => None,
+            Action::Create { .. } => r.created_backup_id.as_ref(),
+            Action::Delete { backup_id } => Some(backup_id),
         },
-        None => (json!(op.kind), op.restore.as_ref().map(|r| &r.backup_id)),
+        None => op.restore.as_ref().map(|r| &r.backup_id),
     };
     let deadline = if op.kind == Kind::Restore && op.status == Status::AwaitingConfirmation {
         read_transaction(op)

@@ -38,7 +38,7 @@ impl Server {
     }
 }
 
-fn directory() -> PathBuf {
+pub(crate) fn directory() -> PathBuf {
     if layout::lkit_territory() == Path::new(layout::LKIT_TERRITORY) {
         PathBuf::from("/run/lkit")
     } else {

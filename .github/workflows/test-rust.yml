@@ -77,12 +77,23 @@ jobs:
           python3 ../scripts/ci/run-test-selection.py \
             --manifest ../scripts/ci/lkit-unit-tests.txt \
             --report ../ci-artifacts/cli-unit-inventory.json -- "$binary"
+      - name: Test Linux task subscriptions and multi-terminal decisions
+        if: contains(fromJSON(env.PACKAGES), 'workspace') || contains(fromJSON(env.PACKAGES), 'lkit-cli')
+        env:
+          INSTA_UPDATE: 'no'
+          LKIT_TERRITORY: ${{ runner.temp }}/lkit-events-territory
+        run: |
+          python3 scripts/ci/run-test-selection.py \
+            --filter daemon_operations::socket::events::tests \
+            --filter task_status::client::tests --filter console::tests::tasks \
+            --report ci-artifacts/cli-events-inventory.json -- \
+            cargo test --locked --profile ci -p lkit-cli --features test-support,experimental-sse --bin lkit
       - name: Upload CLI test inventory
         if: always() && hashFiles('ci-artifacts/cli-unit-inventory.json') != ''
         uses: actions/upload-artifact@v7
         with:
           name: cli-unit-inventory
-          path: ci-artifacts/cli-unit-inventory.json
+          path: ci-artifacts/cli-*-inventory.json
           retention-days: 7
           overwrite: true
       - name: Run CLI i18n tests

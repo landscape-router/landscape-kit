@@ -89,7 +89,9 @@ Actions 摘要记录比较范围和回退原因。验证记录保留两天。主
 在仓库根目录运行 `python3 scripts/ci/plan.py --base <旧提交> --head <新提交>` 可以离线查看
 两棵 Git 树之间的主分支选测计划。加 `--pull-request` 查看 PR 模式，首轮可以用合并基点作为旧提交。选择证据写入 Actions 摘要。
 fixture 构建会校验所有已编译的用例，只执行选中的分组。
-发布与手动完整验收不使用增量跳过。CLI 单测仍受[隔离清单](reliability.md)约束。
+发布与手动完整验收不使用增量跳过。默认构建的 CLI 单测受[隔离清单](reliability.md)约束。
+Rust 工作流选中 CLI 时，单独启用 `experimental-sse`，对 Linux 的 HTTP/SSE 接口、
+状态客户端与多终端交互运行[定向单元测试](scenarios/functional/daemon.md#dae-27)。
 
 选中的任务按触发时机分配长场景。PR 即使选中整个矩阵也采用下表的 PR 范围。
 合到 `main` 或 `dev` 后仍按影响范围选测。每日和手动完整 CI 覆盖所有长场景。

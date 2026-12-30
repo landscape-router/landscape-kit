@@ -381,7 +381,7 @@ pub(crate) fn render_pending_takeover(frame: &mut Frame<'_>, app: &mut ConsoleAp
     let confirm_allowed = app.takeover_confirm_allowed();
     let screen = frame.area();
     let width = 76.min(screen.width.saturating_sub(2));
-    let height = 19.min(screen.height.saturating_sub(2));
+    let height = 19.min(screen.height);
     let area = Rect::new(
         screen.x + screen.width.saturating_sub(width) / 2,
         screen.y + screen.height.saturating_sub(height) / 2,
@@ -433,9 +433,16 @@ pub(crate) fn render_pending_takeover(frame: &mut Frame<'_>, app: &mut ConsoleAp
             },
         ),
         Line::raw(""),
-        Line::raw(crate::tr!(crate::keys::CONSOLE_TAKEOVER_PENDING_HINT)),
-        Line::raw(""),
     ];
+    if confirm_allowed {
+        lines.push(Line::raw(crate::tr!(
+            crate::keys::CONSOLE_TAKEOVER_PENDING_HINT
+        )));
+        lines.push(Line::raw(""));
+    }
+    if height < 19 || width < 76 {
+        lines.retain(|line| line.width() > 0);
+    }
     let later = crate::tr!(crate::keys::CONSOLE_TAKEOVER_PENDING_LATER);
     lines.push(Line::from(Span::styled(
         if app.takeover_choice == 0 {
@@ -458,12 +465,10 @@ pub(crate) fn render_pending_takeover(frame: &mut Frame<'_>, app: &mut ConsoleAp
         } else {
             format!("  {confirm}")
         }
+    } else if *phase == "rolling_back" {
+        crate::tr!(crate::keys::CONSOLE_TAKEOVER_PENDING_ROLLING_BACK)
     } else {
-        format!(
-            "  {} ({})",
-            confirm,
-            crate::tr!(crate::keys::CONSOLE_TAKEOVER_PENDING_ROLLING_BACK)
-        )
+        crate::tr!("tasks.unavailable")
     };
     lines.push(Line::from(Span::styled(
         confirm_line,
@@ -475,7 +480,23 @@ pub(crate) fn render_pending_takeover(frame: &mut Frame<'_>, app: &mut ConsoleAp
             Style::default().fg(Color::DarkGray)
         },
     )));
-    lines.push(Line::raw(""));
+    if confirm_allowed {
+        let selected = app.takeover_choice == 2;
+        lines.push(Line::styled(
+            format!(
+                "{} {}",
+                if selected { ">" } else { " " },
+                crate::tr!("tasks.rollback")
+            ),
+            if selected {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            },
+        ));
+    }
     lines.push(Line::styled(
         crate::tr!(crate::keys::CONSOLE_TAKEOVER_PENDING_KEY_HINT),
         Style::default().fg(Color::DarkGray),

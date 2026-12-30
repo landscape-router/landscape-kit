@@ -47,6 +47,8 @@ pub use update::Update;
 pub enum Commands {
     Auth(auth::Auth),
     Operation(operation::OperationCommand),
+    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    Status(crate::task_status::Options),
     Check(Check),
     Install(Install),
     Migrate(Migrate),

@@ -38,7 +38,7 @@ pub(crate) enum Event {
     Status(Status),
 }
 impl Event {
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Step(Step::CheckingInstallation) => keys::STEP_CHECKING_INSTALLATION,
             Self::Step(Step::ResolvingVersion) => keys::STEP_RESOLVING_VERSION,

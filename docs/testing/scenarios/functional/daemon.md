@@ -290,4 +290,14 @@
 - 状态：`部分覆盖`
 - 证据：[HTTP 与 SSE 接口](../../../service/socks/events.md)、[订阅测试](../../../../lkit-cli/src/daemon_operations/socket/events/tests.rs)
 - 说明：检查无效请求、正文超时、取消推送、多个客户端观察同一任务、断线后的最新进度、敏感字段过滤、终态关闭与中断恢复。启用 `test-support` 时使用回环导出服务验证 HTTP 创建的备份与管理 socket 返回相同的备份 ID。
-- 缺口：默认 CI 不启用该 feature，进程重启和内存开销需在隔离环境单独验证。
+- 缺口：真实进程重启和内存开销需在隔离环境单独验证。
+
+## DAE-27
+
+**多终端观察任务、满载降级与绑定事务的确认**
+
+- 测试层：Rust 单元测试（Linux、`experimental-sse`，临时地盘、Unix socket 对、回环 HTTP 和内存终端）
+- 状态：`部分覆盖`
+- 证据：[全局状态](../../../service/socks/events.md#全局状态)、[订阅与限流](../../../../lkit-cli/src/daemon_operations/socket/events/tests.rs)、[客户端重连](../../../../lkit-cli/src/task_status/client.rs)、[终端操作](../../../../lkit-cli/src/console/tests/tasks.rs)、[事务核对](../../../../lkit-cli/src/network/takeover.rs)
+- 说明：验证订阅配额与短请求隔离、慢连接写超时、进度合并、重启后接收首帧、原任务与决定的独立回执、保留编辑草稿、断线和过期提示禁止确认。
+- 缺口：真实多终端跨 SSH 断线、daemon 重启与网络接管的组合场景需要隔离环境验证。

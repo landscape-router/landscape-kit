@@ -28,7 +28,7 @@ CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负
 |---|---|
 | `queued` | 请求已持久化，尚未开始修改现场 |
 | `running` | daemon 已领取并开始处理 |
-| `awaiting_confirmation` | 配置已激活，等待显式网络确认，尚未提交 |
+| `awaiting_confirmation` | 等待[网络确认或自定义版本试跑决定](../commands/operation.md#判断需要确认的内容)，尚未提交 |
 | `recovering` | 关联事务未终结，继续按事务规则恢复 |
 | `succeeded` | 工作流成功；修改事务已提交，网络回滚事务已回滚 |
 | `failed` | 执行失败；关联事务已经回滚或失败 |

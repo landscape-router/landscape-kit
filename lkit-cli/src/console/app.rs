@@ -22,6 +22,8 @@ pub(super) enum ExitState {
 }
 
 pub(super) struct ConsoleApp {
+    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    pub(super) tasks: super::tasks::Panel,
     pub(super) menu_index: usize,
     pub(super) frontend: super::frontend::Panel,
     pub(super) identity: Vec<String>,
@@ -66,6 +68,8 @@ impl ConsoleApp {
         Self {
             menu_index: 0,
             frontend: Default::default(),
+            #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+            tasks: Default::default(),
             overview_active: true,
             identity: if matches!(snapshot, Snapshot::Installed { .. }) {
                 super::frontend::identity()
@@ -122,26 +126,47 @@ impl ConsoleApp {
         matches!(self.snapshot, Snapshot::AwaitingNetworkConfirmation { .. })
     }
 
-    /// 回滚进行中（rolling_back）时确认不可用，只提供"稍后"。
     pub(super) fn takeover_confirm_allowed(&self) -> bool {
-        matches!(
-            self.snapshot,
-            Snapshot::AwaitingNetworkConfirmation { phase, .. } if phase != "rolling_back"
-        )
+        let Snapshot::AwaitingNetworkConfirmation {
+            phase,
+            deadline,
+            transaction_id: id,
+            ..
+        } = &self.snapshot
+        else {
+            return false;
+        };
+        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        if !self.tasks.permits_network(id) {
+            return false;
+        }
+        !id.is_empty()
+            && *phase == "awaiting_network_confirmation"
+            && *deadline > chrono::Utc::now()
     }
 
-    /// 确认执行：退出 TUI 后按现状 CLI 语义内联运行 `lkit network confirm`。
-    pub(super) fn takeover_confirm_action(&self) -> ConsoleAction {
-        ConsoleAction::Command {
-            command: Commands::Network(crate::commands::network::Network {
-                action: crate::commands::network::NetworkAction::Confirm,
-                #[cfg(feature = "test-support")]
-                test_runtime: None,
-            }),
-        }
+    pub(super) fn takeover_action(&self, confirm: bool) -> Option<ConsoleAction> {
+        let Snapshot::AwaitingNetworkConfirmation { transaction_id, .. } = &self.snapshot else {
+            return None;
+        };
+        Some(ConsoleAction::Command {
+            command: Commands::Network(crate::commands::network::Network::decision(
+                transaction_id,
+                confirm,
+            )),
+        })
     }
 
     pub(super) fn menu_available(&self, menu: Menu) -> bool {
+        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        if self.tasks.blocked()
+            && matches!(
+                menu,
+                Menu::Install | Menu::Update | Menu::Reinit | Menu::Uninstall | Menu::Frontend
+            )
+        {
+            return false;
+        }
         match menu {
             Menu::Install => self.install_available(),
             Menu::Update | Menu::Uninstall => matches!(self.snapshot, Snapshot::Installed { .. }),
@@ -257,6 +282,7 @@ impl ConsoleApp {
                 error = error
             ));
         }
+        self.takeover_choice = 0;
         self.snapshot = Snapshot::load();
         if !self.menu_available(self.menu()) {
             self.menu_index = 0;
@@ -271,6 +297,10 @@ impl ConsoleApp {
     }
 
     pub(super) fn handle_paste(&mut self, value: &str) {
+        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        if self.tasks.open {
+            return;
+        }
         if self.menu() == Menu::Frontend && self.frontend.editing {
             self.frontend.paste(value);
             return;

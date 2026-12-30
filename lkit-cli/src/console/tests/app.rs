@@ -607,9 +607,38 @@ fn pending_takeover_enter_confirm_executes_network_confirm() {
     assert!(matches!(
         command,
         Commands::Network(crate::commands::network::Network {
-            action: crate::commands::network::NetworkAction::Confirm,
+            action: crate::commands::network::NetworkAction::Confirm { transaction: Some(ref id) },
             ..
-        })
+        }) if id == "tx-1"
+    ));
+}
+
+#[test]
+fn pending_takeover_rollback_targets_the_displayed_transaction_on_small_screens() {
+    let _territory = DaemonTerritory::new("takeover-rollback", false);
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = ConsoleApp::new();
+    app.snapshot = pending_takeover_snapshot();
+    for _ in 0..2 {
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("> Roll back"), "{content}");
+    let Some(ConsoleAction::Command {
+        command: Commands::Network(network),
+    }) = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("expected network rollback")
+    };
+    assert_eq!(network.expected_transaction(), Some("tx-1"));
+    assert!(matches!(
+        network.action,
+        crate::commands::network::NetworkAction::Rollback {
+            automatic: false,
+            ..
+        }
     ));
 }
 
@@ -646,6 +675,7 @@ fn rolling_back_pending_disables_confirm() {
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let content = terminal_content(&terminal);
     assert!(content.contains("rollback in progress"));
+    assert!(!content.contains("Verify management access"));
     assert!(content.contains("DHCP lease"));
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(app.takeover_choice, 0);

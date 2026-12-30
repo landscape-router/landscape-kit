@@ -273,7 +273,11 @@ pub(crate) fn write_pending_state(
 pub(crate) async fn run_command(args: &Network) -> ExitCode {
     let native = matches!(
         args.action,
-        NetworkAction::Confirm | NetworkAction::Rollback { automatic: false }
+        NetworkAction::Confirm { .. }
+            | NetworkAction::Rollback {
+                automatic: false,
+                ..
+            }
     );
     #[cfg(feature = "test-support")]
     let native = native
@@ -327,11 +331,16 @@ async fn run_command_inner(args: &Network) -> Result<(), InstallError> {
     };
     let root = normalized;
     let _lock = lock::acquire_install_lock()?;
+    if args.expected_transaction().is_some() {
+        let tx = transaction::find_unfinished(&root)?
+            .ok_or_else(|| InstallError::ParameterUsage("no pending network transaction".into()))?;
+        check_target(args, &tx.transaction_id, tx.phase)?;
+    }
     match &args.action {
         NetworkAction::StartupCheck => unreachable!(),
         NetworkAction::Status => status(&root),
-        NetworkAction::Confirm => confirm(&root, &runtime).await,
-        NetworkAction::Rollback { automatic } => rollback(&root, &runtime, *automatic).await,
+        NetworkAction::Confirm { .. } => confirm(&root, &runtime).await,
+        NetworkAction::Rollback { automatic, .. } => rollback(&root, &runtime, *automatic).await,
     }
 }
 
@@ -796,6 +805,17 @@ fn resolve_runtime(_args: &Network) -> Result<InstallRuntime, InstallError> {
     Ok(InstallRuntime::production())
 }
 
+fn check_target(args: &Network, id: &str, phase: transaction::Phase) -> Result<(), InstallError> {
+    if let Some(expected) = args.expected_transaction()
+        && (expected != id || phase != transaction::Phase::AwaitingNetworkConfirmation)
+    {
+        return Err(InstallError::ParameterUsage(crate::tr!(
+            "tasks.stale_target"
+        )));
+    }
+    Ok(())
+}
+
 async fn submit_native(args: &Network) -> Result<u8, InstallError> {
     let runtime = resolve_runtime(args)?;
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
@@ -810,7 +830,8 @@ async fn submit_native(args: &Network) -> Result<u8, InstallError> {
     };
     let tx = transaction::find_unfinished(&root)?
         .ok_or_else(|| InstallError::ParameterUsage("no pending network transaction".into()))?;
-    let confirm = matches!(args.action, NetworkAction::Confirm);
+    check_target(args, &tx.transaction_id, tx.phase)?;
+    let confirm = matches!(args.action, NetworkAction::Confirm { .. });
     validate_action(&tx, confirm)?;
     let kind = if confirm {
         crate::daemon_operations::Kind::NetworkConfirm
@@ -882,6 +903,17 @@ pub(crate) fn validate_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_decision_rejects_replacement_and_closed_transaction() {
+        use transaction::Phase;
+        for confirm in [false, true] {
+            let command = Network::decision("shown", confirm);
+            assert!(check_target(&command, "shown", Phase::AwaitingNetworkConfirmation).is_ok());
+            assert!(check_target(&command, "other", Phase::AwaitingNetworkConfirmation).is_err());
+            assert!(check_target(&command, "shown", Phase::Finalizing).is_err());
+        }
+    }
 
     #[test]
     fn accepted_confirmation_cannot_be_changed_to_rollback() {

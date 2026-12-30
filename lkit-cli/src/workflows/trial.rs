@@ -82,6 +82,11 @@ pub fn begin(
     ))?;
     transaction::mark_phase(root, tx, Phase::AwaitingTrialConfirmation)
 }
+#[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+pub(crate) fn deadline(tx: &TransactionFile) -> Result<DateTime<Utc>, InstallError> {
+    Ok(read(tx)?.deadline)
+}
+
 fn read(tx: &TransactionFile) -> Result<Trial, InstallError> {
     let trial: Trial = serde_json::from_slice(&std::fs::read(dir(tx).join("trial.json"))?)?;
     state::validate_state(&trial.pending)?;

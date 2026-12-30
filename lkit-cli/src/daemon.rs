@@ -150,7 +150,7 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
             None
         });
     #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
-    let events = crate::daemon_operations::socket::events::start()
+    let events = crate::daemon_operations::socket::events::start(runtime.clone())
         .await
         .unwrap_or_else(|error| {
             eprintln!("lkit daemon: experimental events socket unavailable: {error}");

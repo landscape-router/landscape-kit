@@ -1,0 +1,331 @@
+use super::Snapshot;
+use crate::daemon_operations::socket;
+use reqwest::{Client, Response, StatusCode};
+use std::{process::ExitCode, sync::Arc, time::Duration};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, timeout};
+
+const REQUEST: Duration = Duration::from_secs(4);
+const LIMIT: usize = 256 * 1024;
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct Options {
+    #[arg(long, conflicts_with = "json")]
+    watch: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Feed {
+    Connecting,
+    Unsupported,
+    Offline,
+    Live(Arc<Snapshot>),
+    Polling(Arc<Snapshot>),
+}
+
+impl Feed {
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        match self {
+            Self::Live(s) | Self::Polling(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn label(&self) -> String {
+        match self {
+            Self::Live(_) => crate::tr!("tasks.live"),
+            Self::Polling(_) => crate::tr!("tasks.polling"),
+            Self::Offline => crate::tr!("tasks.offline"),
+            Self::Connecting => crate::tr!("tasks.connecting"),
+            Self::Unsupported => crate::tr!("tasks.unsupported"),
+        }
+    }
+}
+
+fn client() -> Result<Client, Feed> {
+    let path = socket::directory().join("events.sock");
+    if !path.exists() {
+        return Err(Feed::Unsupported);
+    }
+    Client::builder()
+        .unix_socket(path)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(REQUEST)
+        .read_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| Feed::Offline)
+}
+
+async fn get(client: &Client, route: &str) -> Result<Response, Feed> {
+    let reply = timeout(
+        REQUEST,
+        client.get(format!("http://localhost/{route}")).send(),
+    )
+    .await
+    .map_err(|_| Feed::Offline)?
+    .map_err(|_| Feed::Offline)?;
+    match reply.status() {
+        StatusCode::OK => Ok(reply),
+        StatusCode::NOT_FOUND => Err(Feed::Unsupported),
+        _ => Err(Feed::Offline),
+    }
+}
+
+async fn once(client: &Client) -> Result<Snapshot, Feed> {
+    let mut response = get(client, "state").await?;
+    timeout(REQUEST, async {
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Feed::Offline)? {
+            if data.len() + chunk.len() > LIMIT {
+                return Err(Feed::Offline);
+            }
+            data.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&data).map_err(|_| Feed::Offline)
+    })
+    .await
+    .map_err(|_| Feed::Offline)?
+}
+
+// Axum emits a single JSON data line per state event. Chunk boundaries are
+// independent of lines, including for multibyte UTF-8. Ignore heartbeat comments.
+#[derive(Default)]
+struct Decoder(Vec<u8>);
+impl Decoder {
+    fn push(&mut self, chunk: &[u8]) -> Result<Option<Snapshot>, Feed> {
+        let mut latest = None;
+        for part in chunk.split_inclusive(|c| *c == b'\n') {
+            if self.0.len() + part.len() > LIMIT {
+                return Err(Feed::Offline);
+            }
+            self.0.extend_from_slice(part);
+            if self.0.ends_with(b"\n") {
+                if let Some(data) = self.0.strip_prefix(b"data:") {
+                    latest = Some(serde_json::from_slice(data).map_err(|_| Feed::Offline)?);
+                }
+                self.0.clear();
+            }
+        }
+        Ok(latest)
+    }
+}
+
+async fn stream(client: &Client, tx: &watch::Sender<Feed>) -> Result<(), Feed> {
+    let mut response = get(client, "events").await?;
+    let mut decoder = Decoder::default();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Feed::Offline)? {
+        if let Some(state) = decoder.push(&chunk)? {
+            tx.send_replace(Feed::Live(Arc::new(state)));
+        }
+    }
+    Err(Feed::Offline)
+}
+
+fn publish(tx: &watch::Sender<Feed>, value: Feed) {
+    tx.send_if_modified(|old| {
+        if *old == value {
+            false
+        } else {
+            *old = value;
+            true
+        }
+    });
+}
+
+async fn follow(tx: &watch::Sender<Feed>) {
+    let client = match client() {
+        Ok(c) => c,
+        Err(mode) => {
+            publish(tx, mode);
+            return;
+        }
+    };
+    watch_endpoint(tx, &client).await;
+}
+
+async fn watch_endpoint(tx: &watch::Sender<Feed>, client: &Client) {
+    let mut backoff = 5u64;
+    loop {
+        if let Err(Feed::Unsupported) = stream(client, tx).await {
+            publish(tx, Feed::Unsupported);
+            return;
+        }
+        if matches!(&*tx.borrow(), Feed::Live(_)) {
+            publish(tx, Feed::Offline);
+            backoff = 5;
+        }
+        let retry = Instant::now()
+            + Duration::from_millis(rand::random_range(5000..=backoff * 1000 + 500).min(30000));
+        backoff = (backoff * 2).min(30);
+        loop {
+            let mut seconds = 3;
+            match once(client).await {
+                Ok(state) => {
+                    if state.busy() {
+                        seconds = 1;
+                    }
+                    publish(tx, Feed::Polling(Arc::new(state)));
+                }
+                Err(Feed::Unsupported) => {
+                    publish(tx, Feed::Unsupported);
+                    return;
+                }
+                Err(_) => publish(tx, Feed::Offline),
+            }
+            if Instant::now() >= retry {
+                break;
+            }
+            sleep(
+                Duration::from_secs(seconds).min(retry.saturating_duration_since(Instant::now())),
+            )
+            .await;
+            if Instant::now() >= retry {
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) fn subscribe() -> watch::Receiver<Feed> {
+    let (tx, rx) = watch::channel(Feed::Connecting);
+    tokio::spawn(async move {
+        tokio::select! {
+            _=tx.closed()=>{},
+            _=follow(&tx)=>{},
+        }
+    });
+    rx
+}
+
+pub(crate) async fn run(args: Options) -> ExitCode {
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!(
+            "{}",
+            crate::tr!(crate::keys::CONSOLE_ROOT_PRIVILEGES_REQUIRED)
+        );
+        return ExitCode::FAILURE;
+    }
+    if args.watch {
+        let mut feed = subscribe();
+        while feed.changed().await.is_ok() {
+            let view = feed.borrow_and_update().clone();
+            if let Some(state) = view.snapshot() {
+                println!("{}\n{}", view.label(), state.report());
+            } else {
+                eprintln!("{}", view.label());
+            }
+        }
+        return ExitCode::FAILURE;
+    }
+    let result = match client() {
+        Ok(c) => once(&c).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(state) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&state).expect("serializable snapshot")
+                );
+            } else {
+                println!("{}\n{}", crate::tr!("tasks.connected"), state.report());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(mode) => {
+            eprintln!("{}", mode.label());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn sample(daemon: &str, seq: u64) -> Snapshot {
+        Snapshot {
+            daemon_id: daemon.into(),
+            seq,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn split_utf8_heartbeats_and_coalesced_snapshots() {
+        let body = serde_json::to_string(&sample("实例", 1)).unwrap();
+        let mut decoder = Decoder::default();
+        let mut state = None;
+        for byte in format!(": heartbeat\n\nevent: state\ndata: {body}\n\n").bytes() {
+            if let Some(frame) = decoder.push(&[byte]).unwrap() {
+                state = Some(frame);
+            }
+        }
+        assert_eq!(state.unwrap(), sample("实例", 1));
+        let next = serde_json::to_string(&sample("实例", 2)).unwrap();
+        assert_eq!(
+            decoder
+                .push(format!("data: {body}\n\ndata: {next}\n\n").as_bytes())
+                .unwrap()
+                .unwrap(),
+            sample("实例", 2)
+        );
+        assert!(decoder.push(&vec![b'x'; LIMIT + 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn subscription_full_polls_then_accepts_new_instance_first_frame() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .resolve("localhost", listener.local_addr().unwrap())
+            .build()
+            .unwrap();
+        let (tx, mut rx) = watch::channel(Feed::Connecting);
+        let follow = tokio::spawn(async move { watch_endpoint(&tx, &client).await });
+        let exercise = async {
+            let mut count = 0;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = [0u8; 2048];
+                let n = socket.read(&mut bytes).await.unwrap();
+                let request = std::str::from_utf8(&bytes[..n]).unwrap();
+                if request.starts_with("GET /events ") {
+                    if count == 0 {
+                        socket.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        continue;
+                    }
+                    let body = serde_json::to_string(&sample("new", 1)).unwrap();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {body}\n\n").as_bytes()).await.unwrap();
+                    rx.changed().await.unwrap();
+                    assert_eq!(
+                        *rx.borrow_and_update(),
+                        Feed::Live(Arc::new(sample("new", 1)))
+                    );
+                    drop(socket);
+                    // Do not offer the old actions while the first poll is outstanding.
+                    rx.changed().await.unwrap();
+                    assert_eq!(*rx.borrow_and_update(), Feed::Offline);
+                    break;
+                }
+                assert!(request.starts_with("GET /state "));
+                let body = serde_json::to_string(&sample("old", 9)).unwrap();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                if count == 0 {
+                    rx.changed().await.unwrap();
+                    assert_eq!(
+                        *rx.borrow_and_update(),
+                        Feed::Polling(Arc::new(sample("old", 9)))
+                    );
+                }
+                count += 1;
+            }
+        };
+        timeout(Duration::from_secs(10), exercise).await.unwrap();
+        follow.abort();
+    }
+}

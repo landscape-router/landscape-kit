@@ -47,6 +47,12 @@ pub(crate) fn localized_command() -> clap::Command {
             arg.help(crate::tr_static!(keys::MAIN_LANG_HELP))
         });
     let command = localize_subcommands(command);
+    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    let command = command.mut_subcommand("status", |cmd| {
+        cmd.about(crate::tr_static!("tasks.about"))
+            .mut_arg("watch", |a| a.help(crate::tr_static!("tasks.watch")))
+            .mut_arg("json", |a| a.help(crate::tr_static!("tasks.json")))
+    });
     if crate::i18n::current() == Language::Zh {
         localize_help(command)
     } else {
@@ -164,10 +170,18 @@ fn localize_subcommands(command: clap::Command) -> clap::Command {
                     command.about(crate::tr_static!(keys::MAIN_NETWORK_STATUS_ABOUT))
                 })
                 .mut_subcommand("confirm", |command| {
-                    command.about(crate::tr_static!(keys::MAIN_NETWORK_CONFIRM_ABOUT))
+                    command
+                        .about(crate::tr_static!(keys::MAIN_NETWORK_CONFIRM_ABOUT))
+                        .mut_arg("transaction", |a| {
+                            a.help(crate::tr_static!("tasks.transaction"))
+                        })
                 })
                 .mut_subcommand("rollback", |command| {
-                    command.about(crate::tr_static!(keys::MAIN_NETWORK_ROLLBACK_ABOUT))
+                    command
+                        .about(crate::tr_static!(keys::MAIN_NETWORK_ROLLBACK_ABOUT))
+                        .mut_arg("transaction", |a| {
+                            a.help(crate::tr_static!("tasks.transaction"))
+                        })
                 })
         })
         .mut_subcommand("switch", |command| {

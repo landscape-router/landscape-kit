@@ -1,7 +1,10 @@
-//! Opt-in backup experiment. The durable queue remains authoritative.
+//! Opt-in status and backup API. The durable queue remains authoritative.
+mod state;
 use super::{IO_TIMEOUT, MAX_CONNECTIONS, MAX_REQUEST, Server, bind, directory, protocol};
 use crate::backup::lkb::BackupProgress;
 use crate::daemon_operations::{self as ops, Record, Status};
+use crate::deployment::runtime::InstallRuntime;
+use axum::Extension;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -13,14 +16,21 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustix::fs::inotify;
 use serde_json::{Value, json};
+use state::Hub;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
+
+const MAX_STREAMS: usize = 16;
+const HTTP_CONNECTIONS: usize = MAX_STREAMS + MAX_CONNECTIONS;
 
 type Error = (StatusCode, Json<Value>);
 type Gate = Arc<Mutex<()>>;
@@ -169,9 +179,53 @@ async fn load(id: String) -> Result<Record, &'static str> {
         .map_err(|_| "internal_error")?
 }
 
-async fn events(Path(id): Path<String>) -> Result<impl axum::response::IntoResponse, Error> {
+fn reserve(slots: Arc<Semaphore>) -> Result<OwnedSemaphorePermit, Error> {
+    slots.try_acquire_owned().map_err(|_| error("busy"))
+}
+
+async fn snapshot(
+    Extension(hub): Extension<Arc<Hub>>,
+) -> Result<Json<crate::task_status::Snapshot>, Error> {
+    let state = hub
+        .refresh()
+        .await
+        .ok_or_else(|| error("state_unavailable"))?;
+    Ok(Json((*state).clone()))
+}
+
+async fn global(
+    Extension(hub): Extension<Arc<Hub>>,
+    Extension(slots): Extension<Arc<Semaphore>>,
+) -> Result<impl axum::response::IntoResponse, Error> {
+    let permit = reserve(slots)?;
+    let rx = hub.frames.subscribe();
+    hub.refresh()
+        .await
+        .ok_or_else(|| error("state_unavailable"))?;
+    let updates = stream::try_unfold((rx, permit, true), |(mut rx, permit, first)| async move {
+        if !first && rx.changed().await.is_err() {
+            return Ok::<_, io::Error>(None);
+        }
+        let snapshot = rx
+            .borrow_and_update()
+            .clone()
+            .ok_or_else(|| io::Error::other("state unavailable"))?;
+        let event = Event::default()
+            .event("state")
+            .json_data(&*snapshot)
+            .map_err(io::Error::other)?;
+        Ok(Some((event, (rx, permit, false))))
+    });
+    Ok(Sse::new(updates).keep_alive(KeepAlive::default().interval(Duration::from_secs(5))))
+}
+
+async fn events(
+    Extension(slots): Extension<Arc<Semaphore>>,
+    Path(id): Path<String>,
+) -> Result<impl axum::response::IntoResponse, Error> {
+    let permit = reserve(slots)?;
     let sub = Subscription::open(id).await?;
-    let updates = stream::try_unfold((sub, true), |(mut sub, first)| async move {
+    let updates = stream::try_unfold((sub, permit, true), |(mut sub, permit, first)| async move {
         if !first {
             if sub.record.status.terminal() {
                 return Ok::<_, io::Error>(None);
@@ -182,31 +236,85 @@ async fn events(Path(id): Path<String>) -> Result<impl axum::response::IntoRespo
             .event("operation")
             .json_data(sub.snapshot())
             .map_err(io::Error::other)?;
-        Ok(Some((event, (sub, false))))
+        Ok(Some((event, (sub, permit, false))))
     });
     Ok(Sse::new(updates).keep_alive(KeepAlive::default()))
 }
 
-fn router(gate: Gate) -> Router {
+fn router(gate: Gate, hub: Arc<Hub>) -> Router {
     Router::new()
+        .route("/state", get(snapshot))
+        .route("/events", get(global))
         .route("/backups", post(create))
         .route("/operations/{id}/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_REQUEST as usize))
+        .layer(Extension(hub))
+        .layer(Extension(Arc::new(Semaphore::new(MAX_STREAMS))))
         .with_state(gate)
 }
 
-// Use the same peer and connection limits as daemon.sock. Own the HTTP
+// Limit only time blocked on writes. An idle SSE reader may stay connected
+// indefinitely, but an abandoned socket must eventually release its permit.
+struct TimedIo<T> {
+    inner: T,
+    blocked: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for TimedIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for TimedIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if result.is_ready() {
+            self.blocked = None;
+        } else {
+            let timer = self
+                .blocked
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(IO_TIMEOUT)));
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+        }
+        result
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+// Reserve capacity for short requests independently of the SSE limit. Own the HTTP
 // connection tasks so shutdown also drops stalled clients and open streams.
 async fn serve(stream: UnixStream, app: Router) {
     let _ = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(IO_TIMEOUT)
         .keep_alive(false)
-        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
+        .serve_connection(
+            TokioIo::new(TimedIo {
+                inner: stream,
+                blocked: None,
+            }),
+            TowerToHyperService::new(app),
+        )
         .await;
 }
 
-pub(crate) async fn start() -> io::Result<Option<Server>> {
+pub(crate) async fn start(runtime: Arc<InstallRuntime>) -> io::Result<Option<Server>> {
     if unsafe { libc::geteuid() } != 0 {
         return Ok(None);
     }
@@ -214,14 +322,18 @@ pub(crate) async fn start() -> io::Result<Option<Server>> {
     let (stop, mut stopped) = watch::channel(());
     let task = tokio::spawn(async move {
         let gate = Gate::default();
-        let app = router(gate.clone());
+        let hub = Arc::new(Hub::new(Some(runtime)));
+        let app = router(gate.clone(), hub.clone());
+        let publisher = hub.publish();
+        tokio::pin!(publisher);
         let mut clients = JoinSet::new();
         loop {
             tokio::select! {
                 biased;
                 _ = stopped.changed() => break,
+                _ = &mut publisher => break,
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
-                stream = listener.accept(), if clients.len() < MAX_CONNECTIONS => match stream {
+                stream = listener.accept(), if clients.len() < HTTP_CONNECTIONS => match stream {
                     Ok((stream, _)) if stream.peer_cred().is_ok_and(|cred| cred.uid() == 0) => {
                         clients.spawn(serve(stream, app.clone()));
                     }

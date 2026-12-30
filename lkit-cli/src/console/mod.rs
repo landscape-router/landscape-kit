@@ -14,6 +14,8 @@ mod proxy_panel;
 mod reinit;
 mod render;
 mod software;
+#[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+mod tasks;
 mod terminal;
 mod update;
 mod widgets;
@@ -63,7 +65,19 @@ pub(crate) fn run() -> Result<ConsoleAction, String> {
     if unsafe { libc::geteuid() } == 0 && !crate::daemon::is_running() {
         app.notice = Notice::Info(crate::tr!(crate::keys::CONSOLE_DAEMON_NOT_RUNNING_NOTICE));
     }
+    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    let mut feed = (unsafe { libc::geteuid() } == 0).then(crate::task_status::subscribe);
     loop {
+        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        if let Some(rx) = &mut feed
+            && rx.has_changed().unwrap_or(true)
+        {
+            let value = rx.borrow_and_update().clone();
+            if matches!(value, crate::task_status::Feed::Unsupported) {
+                feed = None;
+            }
+            app.apply_feed(value);
+        }
         app.update();
         terminal
             .terminal
@@ -77,6 +91,10 @@ pub(crate) fn run() -> Result<ConsoleAction, String> {
         match event::read().map_err(|error| format!("read terminal event: {error}"))? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 if let Some(action) = app.handle_key(key) {
+                    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+                    let Some(action) = app.task_guard(action) else {
+                        continue;
+                    };
                     return Ok(action);
                 }
             }

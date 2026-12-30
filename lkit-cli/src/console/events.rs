@@ -12,20 +12,20 @@ impl ConsoleApp {
     /// 阻塞屏键处理：↑/↓ 或 Tab 选择，Enter 执行，Esc/Ctrl+C 等同"稍后"退出。
     pub(super) fn handle_takeover_pending_key(&mut self, key: KeyEvent) -> Option<ConsoleAction> {
         match key.code {
-            KeyCode::Up => self.takeover_choice = 0,
+            KeyCode::Up => self.takeover_choice = self.takeover_choice.saturating_sub(1),
             KeyCode::Down => {
                 if self.takeover_confirm_allowed() {
-                    self.takeover_choice = 1;
+                    self.takeover_choice = (self.takeover_choice + 1).min(2);
                 }
             }
             KeyCode::Tab | KeyCode::BackTab => {
                 if self.takeover_confirm_allowed() {
-                    self.takeover_choice = 1 - self.takeover_choice;
+                    self.takeover_choice = (self.takeover_choice + 1) % 3;
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
-                if self.takeover_choice == 1 && self.takeover_confirm_allowed() {
-                    return Some(self.takeover_confirm_action());
+                if self.takeover_choice != 0 && self.takeover_confirm_allowed() {
+                    return self.takeover_action(self.takeover_choice == 1);
                 }
                 return Some(ConsoleAction::Quit);
             }
@@ -39,6 +39,10 @@ impl ConsoleApp {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(ConsoleAction::Quit);
         }
+        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        if self.tasks.open || (key.code == KeyCode::F(4) && self.tasks.enabled()) {
+            return self.tasks.key(key.code);
+        }
         if self.language_switch_available() && language_toggle_key(&key) {
             self.toggle_language();
             return None;
@@ -49,7 +53,10 @@ impl ConsoleApp {
         ) {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => return Some(ConsoleAction::Quit),
-                KeyCode::F(5) => *self = Self::new(),
+                KeyCode::F(5) => {
+                    self.snapshot = Snapshot::load();
+                    self.takeover_choice = 0;
+                }
                 KeyCode::Up | KeyCode::BackTab => {
                     self.takeover_choice = self.takeover_choice.saturating_sub(1)
                 }

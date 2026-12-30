@@ -24,6 +24,8 @@ mod service;
 mod software;
 mod strict_tar;
 mod task_names;
+#[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+mod task_status;
 mod workflows;
 
 use std::process::ExitCode;
@@ -154,6 +156,8 @@ async fn run_command(command: Commands, from_console: bool) -> ExitCode {
         Commands::Package(args) => commands::package::run(args).await,
         Commands::Custom(args) => commands::custom::run(args).await,
         Commands::Operation(args) => commands::operation::run(&args),
+        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        Commands::Status(args) => task_status::run(args).await,
         Commands::Daemon(args) => daemon::run(&args).await,
     }
 }
