@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││                                                                          │"
 "│  Download proxy      ││                                                                          │"
 "│  Frontend            ││                                                                          │"
-"│                      ││                                                                          │"
+"│  Release source      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"

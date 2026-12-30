@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit         ┌Install Docker────────────────────────────────────────────────┐                 │"
 "│  Download proxy ┌Cancel installation───────────────────────────────────────────┐                 │"
 "│  Frontend       │The running package manager command is terminated; partially  │                 │"
-"│                 │written source files stay and are replaced on the next        │                 │"
+"│  Release source │written source files stay and are replaced on the next        │                 │"
 "│                 │attempt.                                                      │                 │"
 "│                 │                                                              │                 │"
 "│                 │Ctrl+C Exit  Enter Cancel install  Esc Keep installing        │                 │"

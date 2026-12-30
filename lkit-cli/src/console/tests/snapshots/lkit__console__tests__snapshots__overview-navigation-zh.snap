@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  重新初始化          ││                                    │  [ 部署 lkit 常驻服务 ]             │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " "), (12, " "), (67, " "), (69, " "), (77, " "), (79, " "), (81, " "), (83, " ")]
 "│  下载代理            ││                                    │                                     │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " ")]
 "│  前端                ││                                    │                                     │" Hidden by multi-width symbols: [(4, " "), (6, " ")]
-"│                      ││                                    │                                     │"
+"│  版本来源            ││                                    │                                     │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " ")]
 "│                      ││                                    │                                     │"
 "│                      ││                                    │                                     │"
 "│                      ││                                    │                                     │"

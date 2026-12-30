@@ -330,3 +330,12 @@
 - 状态：`已覆盖`
 - 证据：[配置协议](../../../service/socks/config.md#flare-恢复通道)、[HTTP 路由测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[监听状态](../../../../lkit-cli/src/flare/status.rs)、[双终端](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、[daemon socket](../../../../scripts/flare/daemon_socket.py)、[网卡热插拔](../../../../scripts/flare/e2e-daemon.sh)
 - 说明：两个终端并发编辑端口和启停时，拒绝过期保存并保留草稿。核对常规查询脱敏、显式查看和清除密钥、无效配置拒写、启停及失败重试。网卡缺失时报告部分监听，网卡上线后重新绑定。
+
+## DAE-31
+
+**默认仓库与自动核验策略的多终端编辑和单次覆盖**
+
+- 测试层：Rust 单元测试、Linux 双 PTY fixture E2E、回环仓库
+- 状态：`已覆盖`
+- 证据：[配置协议](../../../service/socks/config.md#版本来源)、[HTTP 路由测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[版本来源面板](../../../../lkit-cli/src/console/tests/sources.rs)、[双终端与下载](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
+- 说明：验证不同段的编辑可以合并、同段冲突保留草稿、联合提交失败时不部分写入。首次安装从保存的仓库下载，更新使用另一仓库与 `--no-probe`，操作前后配置文件内容一致。

@@ -2,6 +2,7 @@
 use super::{client, decode};
 use crate::deployment::config::flare_settings::{Patch, Secret, View};
 use crate::deployment::config::preferences::{ProxyPatch, ProxyView, Ui};
+use crate::deployment::config::sources;
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
@@ -26,6 +27,11 @@ async fn request<T: DeserializeOwned>(
     match response.status() {
         StatusCode::OK => decode(response).await.map_err(|_| UNAVAILABLE),
         StatusCode::CONFLICT => Err("config_changed"),
+        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE
+            if section == "sources" =>
+        {
+            Err("invalid_repository")
+        }
         StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE if section == "flare" => {
             Err("invalid_flare")
         }
@@ -100,4 +106,16 @@ pub(crate) fn patch_flare(patch: Patch) -> Result<View, &'static str> {
 }
 pub(crate) fn reveal_psk() -> Result<Secret, &'static str> {
     run(Method::POST, "flare/psk", Some(b"{}".to_vec()))
+}
+
+pub(crate) fn read_sources() -> Result<sources::View, &'static str> {
+    run(Method::GET, "sources", None)
+}
+
+pub(crate) fn patch_sources(patch: sources::Patch) -> Result<sources::View, &'static str> {
+    run(
+        Method::PATCH,
+        "sources",
+        Some(serde_json::to_vec(&patch).map_err(|_| UNAVAILABLE)?),
+    )
 }

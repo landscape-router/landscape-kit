@@ -505,7 +505,7 @@ fn github_headers(token: Option<&str>) -> Result<HeaderMap, RepositoryError> {
     Ok(headers)
 }
 
-fn validate_repository_name(repository: &str) -> Result<(), RepositoryError> {
+pub(crate) fn validate_repository_name(repository: &str) -> Result<(), RepositoryError> {
     let mut parts = repository.split('/');
     let owner = parts.next().unwrap_or_default();
     let name = parts.next().unwrap_or_default();

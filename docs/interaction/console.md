@@ -39,6 +39,7 @@ Linux 上，root 用户可从概览或标题下方的
 - Software：常用软件安装面板（见[`lkit software`](../commands/software.md)）；
 - Reinit：重新初始化面板（仅已安装、后端为 systemd／OpenRC／SysVinit 且宿主网络服务已被接管时可用）；
 - Download proxy：下载代理设置，可在首次安装前配置。
+- Release source：Landscape 默认版本仓库与自动核验策略，可在首次安装前配置。
 
 检测到 Landscape 已安装时，Install 菜单（首次安装表单）在侧栏中置灰且不可选中，
 Up/Down 导航会跳过它；面板仍可显示“已安装”提示。反之，未安装、非 root 或安装
@@ -191,6 +192,15 @@ Software 与 Reinit，`Menu::ALL` 中 `Self::Uninstall` 以注释保留，面板
 （绑定已确认安装身份）交给共享命令分发并退出 alternate screen，由 daemon 原生执行，在无侧栏全屏卸载页显示准备、停止服务、注销与清理阶段及结果页，成功时展示
 保护备份 ID 与保留物清单；Esc 取消确认层并留在面板。卸载确认层与 restore 一样承担
 全部确认，命令不再请求 `/dev/tty` 二次确认。
+
+Release source 面板（版本来源）由 root 编辑。左右键切换官方 GitHub、默认 HTTP 镜像、
+自定义 HTTP 仓库或自定义 GitHub 仓库。选中自定义地址后按 Enter 输入或粘贴，Ctrl+U 清空，
+Enter 接受当前字段，Esc 撤销输入。选中「自动对照官方版本」后按空格切换
+[自动核验策略](../deployment/config.md#官方对照探测verification)。打开或保存设置不会下载文件或探测仓库。
+
+按 S 或选中「保存设置」按 Enter 会一起保存改动。两个终端分别修改仓库和核验策略时，
+各自的修改都会保留。同一项已被修改时，面板保留草稿并提示冲突。按 Esc 放弃草稿并重新读取。
+Install 和 Update 面板中的临时选项仅对本次操作生效。
 
 Download proxy 面板（下载代理）由 root 编辑。左右键切换「跟随环境」「手动配置」
 和「始终直连」。手动模式用上下键选择通用代理、HTTPS、HTTP 或直连列表，Enter

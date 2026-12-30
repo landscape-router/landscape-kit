@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Rei│Only devices with this key can discover the router when public discovery is off.      │     │"
 "│  Dow│                                                                                      │     │"
 "│  Fro│> Discovery PSK      recovery-psk-example                                             │     │"
-"│     │  Confirm discovery key                                                               │     │"
+"│  Rel│  Confirm discovery key                                                               │     │"
 "│     │  [ Save ]                                                                            │     │"
 "│     │  [ Cancel ]                                                                          │     │"
 "│     │                                                                                      │     │"

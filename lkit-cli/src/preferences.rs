@@ -3,6 +3,7 @@
 use crate::daemon_client::config as remote;
 use crate::deployment::config::flare_settings::{self, Patch, Secret, View};
 use crate::deployment::config::preferences::{self as local, ProxyPatch, ProxyView};
+use crate::deployment::config::sources;
 
 #[cfg(target_os = "linux")]
 fn managed() -> bool {
@@ -80,4 +81,28 @@ pub(crate) fn reveal_psk() -> Result<Secret, String> {
         return remote::reveal_psk().map_err(flare_message);
     }
     flare_settings::reveal().map_err(flare_message)
+}
+
+fn sources_message(code: &str) -> String {
+    match code {
+        "config_changed" => crate::tr!(crate::keys::CONSOLE_SOURCES_CHANGED),
+        "invalid_repository" => crate::tr!(crate::keys::CONSOLE_SOURCES_INVALID),
+        _ => message(code),
+    }
+}
+
+pub(crate) fn read_sources() -> Result<sources::View, String> {
+    #[cfg(target_os = "linux")]
+    if managed() {
+        return remote::read_sources().map_err(sources_message);
+    }
+    sources::read().map_err(sources_message)
+}
+
+pub(crate) fn patch_sources(patch: sources::Patch) -> Result<sources::View, String> {
+    #[cfg(target_os = "linux")]
+    if managed() {
+        return remote::patch_sources(patch).map_err(sources_message);
+    }
+    sources::patch(patch).map_err(sources_message)
 }

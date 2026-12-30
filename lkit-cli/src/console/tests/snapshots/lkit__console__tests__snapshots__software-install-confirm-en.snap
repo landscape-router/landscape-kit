@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││                                                                          │"
 "│  Download proxy ┌Install Docker────────────────────────────────────────────────┐                 │"
 "│  Frontend       │Choose the source, then confirm.                              │                 │"
-"│                 │                                                              │                 │"
+"│  Release source │                                                              │                 │"
 "│                 │  Source  ◀ Official repository ▶                             │                 │"
 "│                 │                                                              │                 │"
 "│                 │Ctrl+C Exit  Left/Right Source  Enter Install  Esc Cancel     │                 │"

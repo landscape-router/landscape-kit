@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││                                    │                                     │"
 "│  Download proxy      ││                                    │The lkit daemon is not running       │"
 "│  Frontend            ││                                    │> [ Deploy the lkit daemon ]         │"
-"│                      ││                                    │                                     │"
+"│  Release source      ││                                    │                                     │"
 "│                      ││                                    │                                     │"
 "│                      ││                                    │                                     │"
 "│                      ││                                    │                                     │"

@@ -41,6 +41,7 @@ pub(super) struct ConsoleApp {
     pub(super) update: UpdatePanel,
     pub(super) update_menu_active: bool,
     pub(super) mirror: MirrorPanel,
+    pub(super) sources: super::sources_panel::SourcesPanel,
     pub(super) proxy: super::proxy_panel::ProxyPanel,
     pub(super) software: SoftwarePanel,
     pub(super) reinit: ReinitPanel,
@@ -90,6 +91,7 @@ impl ConsoleApp {
             update: UpdatePanel::default(),
             update_menu_active: false,
             mirror: MirrorPanel::default(),
+            sources: Default::default(),
             proxy: Default::default(),
             software: SoftwarePanel::default(),
             reinit: ReinitPanel::default(),
@@ -258,6 +260,11 @@ impl ConsoleApp {
             self.update_menu_active = false;
         }
         self.update.poll(&mut self.notice);
+        if self.menu() == Menu::Sources && !matches!(self.snapshot, Snapshot::RootRequired) {
+            self.sources.load();
+        } else {
+            self.sources = Default::default();
+        }
         if self.menu() == Menu::Proxy && !matches!(self.snapshot, Snapshot::RootRequired) {
             self.proxy.load();
         } else {
@@ -374,6 +381,10 @@ impl ConsoleApp {
             self.exit_state = ExitState::Idle;
             self.notice = Notice::Ready;
         }
+        if self.menu() == Menu::Sources && self.focus == Focus::Panel {
+            self.sources.paste(value);
+            return;
+        }
         if self.menu() == Menu::Proxy && self.focus == Focus::Panel {
             self.proxy.paste(value);
             return;
@@ -459,6 +470,12 @@ impl ConsoleApp {
             }
         } else if self.menu() == Menu::Uninstall && self.focus == Focus::Panel {
             crate::tr!(crate::keys::CONSOLE_UNINSTALL_HINT_PANEL)
+        } else if self.menu() == Menu::Sources && self.focus == Focus::Panel {
+            if self.sources.edit.is_some() {
+                crate::tr!(crate::keys::CONSOLE_PROXY_EDIT_HINT)
+            } else {
+                crate::tr!(crate::keys::CONSOLE_SOURCES_HINT)
+            }
         } else if self.menu() == Menu::Proxy && self.focus == Focus::Panel {
             if self.proxy.edit.is_some() {
                 crate::tr!(crate::keys::CONSOLE_PROXY_EDIT_HINT)
@@ -548,6 +565,7 @@ impl ConsoleApp {
     pub(super) fn editing_any_field(&self) -> bool {
         self.frontend.editing
             || self.install.editing
+            || self.sources.edit.is_some()
             || self.proxy.edit.is_some()
             || self.backup.editing
             || self.update.editing

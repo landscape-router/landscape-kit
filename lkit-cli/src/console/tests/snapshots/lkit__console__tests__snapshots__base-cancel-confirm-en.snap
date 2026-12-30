@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││                                                                          │"
 "│  Download proxy ┌Base packages─────────────────────────────────────────────────┐                 │"
 "│  Frontend       ┌Cancel base package installation──────────────────────────────┐                 │"
-"│                 │The package manager is interrupted; installed packages are    │                 │"
+"│  Release source │The package manager is interrupted; installed packages are    │                 │"
 "│                 │kept.                                                         │                 │"
 "│                 │                                                              │                 │"
 "│                 │Ctrl+C Exit  Enter Cancel install  Esc Keep installing        │                 │"

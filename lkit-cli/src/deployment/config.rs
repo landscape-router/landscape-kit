@@ -9,6 +9,7 @@ use crate::i18n::Language;
 mod flare_devices;
 pub(crate) mod flare_settings;
 pub(crate) mod preferences;
+pub(crate) mod sources;
 pub(crate) use flare_devices::FlareDevices;
 
 pub(crate) const CONFIG_SCHEMA_VERSION: u64 = 1;
@@ -37,6 +38,18 @@ impl RepositorySourceKind {
 }
 
 impl RepositorySource {
+    // Validate without constructing a download client or reading proxy credentials.
+    fn normalized(mut self) -> Result<Self, crate::release::repository::RepositoryError> {
+        use crate::release::repository::{github, http};
+        match self.kind {
+            RepositorySourceKind::Github => github::validate_repository_name(&self.location)?,
+            RepositorySourceKind::Http => {
+                self.location = http::normalize_base_url(&self.location)?.into()
+            }
+        }
+        Ok(self)
+    }
+
     /// 转换为 CLI/计划层统一的仓库选择。规范化的来源可直接解析为 provider。
     pub(crate) fn to_choice(&self) -> RepositoryChoice {
         match self.kind {
@@ -264,23 +277,12 @@ pub(crate) fn load_repository() -> Result<Option<RepositorySource>, InstallError
             path.display()
         )));
     }
-    let provider = crate::release::repository::provider_for(
-        match config.repository.kind {
-            RepositorySourceKind::Github => crate::release::repository::ProviderKind::Github,
-            RepositorySourceKind::Http => crate::release::repository::ProviderKind::Http,
-        },
-        &config.repository.location,
-    )
-    .map_err(|error| {
+    config.repository.normalized().map(Some).map_err(|error| {
         InstallError::CorruptedState(format!(
             "{} contains an invalid repository source: {error}; fix or delete the file to fall back to the official GitHub default",
             path.display()
         ))
-    })?;
-    Ok(Some(RepositorySource {
-        kind: config.repository.kind,
-        location: provider.location().to_string(),
-    }))
+    })
 }
 
 /// 缺省来源解析策略:配置存在且有效时使用记录的来源,文件缺失时回落官方 GitHub。

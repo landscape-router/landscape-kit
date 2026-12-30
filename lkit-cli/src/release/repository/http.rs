@@ -202,7 +202,7 @@ impl HttpRepository {
     }
 }
 
-fn normalize_base_url(value: &str) -> Result<Url, RepositoryError> {
+pub(crate) fn normalize_base_url(value: &str) -> Result<Url, RepositoryError> {
     let mut url = Url::parse(value).map_err(RepositoryError::InvalidUrl)?;
     validate_network_url(&url)?;
 

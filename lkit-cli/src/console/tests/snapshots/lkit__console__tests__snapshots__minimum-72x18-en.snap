@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││you install, update, or reinitialize Landscape│"
 "│  Download proxy      ││from this console.                            │"
 "│  Frontend            ││lkit version  <VERSION>                       │"
-"│                      ││                                              │"
+"│  Release source      ││                                              │"
 "└──────────────────────┘└──────────────────────────────────────────────┘"
 "────────────────────────────────────────────────────────────────────────"
 "Ready                                            [L] Switch to 中文 (zh)" Hidden by multi-width symbols: [(64, " "), (66, " ")]

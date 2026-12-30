@@ -1164,3 +1164,147 @@ async fn config_flare_rejects_invalid_edits_without_writing() {
     }
     assert!(!layout::territory_config_file().exists());
 }
+
+#[test]
+fn config_sources_merge_independent_edits_and_reject_partial_conflicts() {
+    use crate::deployment::{config, legality};
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let path = layout::territory_config_file();
+    let get = || call("GET", "/config/sources", Value::Null);
+    let save = |body| call("PATCH", "/config/sources", body);
+    let initial = get();
+    assert_eq!(initial, call("GET", "/config", Value::Null)["sources"]);
+    assert_eq!(initial["repository"]["location"], "ThisSeanZhang/landscape");
+    assert_eq!(initial["verification"]["auto_probe"], true);
+    assert!(!path.exists());
+    assert!(legality::probe_enabled(false));
+    assert!(!legality::probe_enabled(true));
+    std::fs::create_dir_all(layout::lkit_territory()).unwrap();
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+repository = {kind="github", location="ThisSeanZhang/landscape", extra=17}
+[verification]
+extra = "keep"
+[proxy]
+mode = "direct" # preserve
+"#,
+    )
+    .unwrap();
+    let mut repo = initial["repository"].clone();
+    repo["kind"] = json!("http");
+    repo["location"] = json!("https://example.org/releases");
+    let first = save(json!({"repository":repo}));
+    assert_eq!(
+        first["repository"]["location"],
+        "https://example.org/releases/"
+    );
+    assert_eq!(first["verification"], initial["verification"]);
+    let mut verification = initial["verification"].clone();
+    verification["auto_probe"] = json!(false);
+    let second = save(json!({"verification":verification}));
+    assert_eq!(second["repository"], first["repository"]);
+    assert_eq!(second["verification"]["auto_probe"], false);
+    assert!(!legality::probe_enabled(false));
+    assert_eq!(get(), second);
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        before.contains("extra=17")
+            && before.contains("extra = \"keep\"")
+            && before.contains("# preserve")
+    );
+    let mut updated = second["repository"].clone();
+    updated["location"] = json!("https://another.example.org");
+    assert_eq!(
+        save(json!({"repository":updated,"verification":verification})),
+        protocol::failure("config_changed")
+    );
+    assert_eq!(
+        save(json!({"repository":repo})),
+        protocol::failure("config_changed")
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    let mut both = second;
+    both["repository"]["kind"] = json!("github");
+    both["repository"]["location"] = json!("example/project");
+    both["verification"]["auto_probe"] = json!(true);
+    let latest = save(both);
+    assert_eq!(latest["repository"]["location"], "example/project");
+    assert_eq!(
+        config::load_repository().unwrap().unwrap().location,
+        "example/project"
+    );
+    assert!(legality::probe_enabled(false));
+    assert!(!legality::probe_enabled(true));
+    assert_eq!(get(), latest);
+}
+
+#[tokio::test]
+async fn config_sources_reject_invalid_requests_without_writes_or_secrets() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let path = layout::territory_config_file();
+    let view = exchange(http("GET", "/config/sources", "").as_bytes()).await;
+    let r = &view["repository"]["revision"];
+    let v = &view["verification"]["revision"];
+    for (body, status) in [
+        (json!({}), 400),
+        (json!({"repository":null}), 400),
+        (json!({"repository":[r,"github","owner/repo"]}), 400),
+        (json!({"verification":[v,false]}), 400),
+        (json!({"verification":{"auto_probe":false}}), 400),
+        (
+            json!({"verification":{"revision":v,"auto_probe":null}}),
+            400,
+        ),
+        (
+            json!({"verification":{"revision":v,"auto_probe":true,"other":0}}),
+            400,
+        ),
+        (
+            json!({"repository":{"revision":"bad","kind":"http","location":"https://example.org"}}),
+            400,
+        ),
+        (
+            json!({"repository":{"revision":r,"kind":"github","location":"bad"}}),
+            422,
+        ),
+        (
+            json!({"repository":{"revision":r,"kind":"http","location":"http://example.org"}}),
+            422,
+        ),
+        (
+            json!({"repository":{"revision":r,"kind":"http","location":"https://example.org/?secret"}}),
+            422,
+        ),
+        (
+            json!({"repository":{"revision":r,"kind":"http","location":"https://a:secret@example.org"},"verification":{"revision":v,"auto_probe":false}}),
+            422,
+        ),
+    ] {
+        let (code, reply) = send_request(
+            Default::default(),
+            http("PATCH", "/config/sources", &body.to_string()).as_bytes(),
+        )
+        .await;
+        assert_eq!(code, status);
+        assert!(!reply.to_string().contains("secret"));
+        assert!(!path.exists());
+    }
+    std::fs::create_dir_all(layout::lkit_territory()).unwrap();
+    for text in [
+        "schema_version = 2\n[repository]\nkind='github'\nlocation='org/repo'",
+        "schema_version = 1\n[repository]\nkind='http'\nlocation='https://user:secret@example.org'",
+        "schema_version = 1\n[repository]\nkind='github'\nlocation='org/repo'\n[verification]\nauto_probe='secret'",
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let overview = exchange(http("GET", "/config", "").as_bytes()).await;
+        assert!(overview["sources"].is_null() && !overview.to_string().contains("secret"));
+        for (method, body) in [("GET", String::new()), ("PATCH", view.to_string())] {
+            let reply = exchange(http(method, "/config/sources", &body).as_bytes()).await;
+            assert_eq!(reply, protocol::failure("config_unavailable"));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+}

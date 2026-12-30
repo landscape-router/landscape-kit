@@ -13,6 +13,7 @@ mod proxy;
 mod reinit;
 mod snapshots;
 mod software;
+mod sources;
 mod support;
 #[cfg(target_os = "linux")]
 mod tasks;

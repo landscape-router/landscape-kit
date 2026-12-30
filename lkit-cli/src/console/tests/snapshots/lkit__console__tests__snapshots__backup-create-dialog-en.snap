@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit       ┌Create backup─────────────────────────────────────────────────────┐               │"
 "│  Download prox│A minimal configuration-level snapshot will be created, containing│               │"
 "│  Frontend     │the minimal set of files needed for restore; the remark is        │               │"
-"│               │optional.                                                         │               │"
+"│  Release sourc│optional.                                                         │               │"
 "│               │                                                                  │               │"
 "│               │Remark: _                                                         │               │"
 "│               │                                                                  │               │"

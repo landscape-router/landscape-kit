@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││                                    │                                     │"
 "│  Download proxy      ││                                    │lkit daemon: running                 │"
 "│  Frontend            ││                                    │Optional key for private discovery.  │"
-"│                      ││                                    │> [ Show discovery key ]             │"
+"│  Release source      ││                                    │> [ Show discovery key ]             │"
 "│                      ││                                    │                                     │"
 "│                      ││                                    │                                     │"
 "│                      ││                                    │                                     │"

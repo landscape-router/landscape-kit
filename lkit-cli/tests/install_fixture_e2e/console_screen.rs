@@ -391,3 +391,119 @@ fn daemon_flare_preferences() {
         assert!(term.wait_exit().unwrap().success());
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_source_preferences() {
+    use std::io::Write;
+    if !e2e_enabled() || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let other = RepositoryServer::start(repository_files_for("2.0.0"));
+    let h = InstallHarness::new("dual-sources", "healthy", 30_000);
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let open = || {
+        let mut t = termlens::Terminal::builder()
+            .size(120, 32)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_LANG", "en")
+            .timeout(Duration::from_secs(20))
+            .spawn(LKIT)
+            .unwrap();
+        t.wait_until(|s| s.contains("Navigation")).unwrap();
+        // On an uninstalled host Release source follows Frontend.
+        for _ in 0..7 {
+            t.send(Key::Down).unwrap();
+        }
+        t.send(Key::Enter).unwrap();
+        t.wait_until(|s| {
+            s.contains("ThisSeanZhang/landscape")
+                && s.contains("[x] Check against official releases")
+        })
+        .unwrap();
+        t
+    };
+    let mut a = open();
+    let mut b = open();
+    for key in [Key::Right, Key::Right, Key::Down, Key::Enter] {
+        a.send(key).unwrap();
+    }
+    for c in h.repository.base_url.trim_end_matches('/').chars() {
+        a.send(Key::Char(c)).unwrap();
+    }
+    a.send(Key::Enter).unwrap();
+    a.send(Key::Char('s')).unwrap();
+    a.wait_until(|s| s.contains("Source settings saved") && s.contains(&h.repository.base_url))
+        .unwrap();
+
+    // A change to the repository does not invalidate B's verification edit.
+    for key in [Key::Down, Key::Enter, Key::Char('s')] {
+        b.send(key).unwrap();
+    }
+    b.wait_until(|s| {
+        s.contains("Source settings saved")
+            && s.contains(&h.repository.base_url)
+            && s.contains("[ ] Check against")
+    })
+    .unwrap();
+    for key in [Key::Down, Key::Enter, Key::Char('s')] {
+        a.send(key).unwrap();
+    }
+    a.wait_until(|s| s.contains("Source settings changed") && s.contains("[ ] Check against"))
+        .unwrap();
+    b.send(Key::Enter).unwrap();
+    b.send(Key::Char('s')).unwrap();
+    b.wait_until(|s| s.contains("Source settings saved") && s.contains("[x] Check against"))
+        .unwrap();
+    for mut term in [a, b] {
+        term.send(Key::Ctrl('c')).unwrap();
+        assert!(term.wait_exit().unwrap().success());
+    }
+    assert!(h.repository.request_paths().is_empty() && other.request_paths().is_empty());
+    let saved = std::fs::read_to_string(h.config_path()).unwrap();
+    assert!(saved.contains("auto_probe = true") && saved.contains(&h.repository.base_url));
+    let install = h
+        .command()
+        .args([
+            "install",
+            "--non-interactive",
+            "--version",
+            VERSION,
+            "--install-dir",
+        ])
+        .arg(&h.install_root)
+        .args(["--admin-user", "admin", "--password-file"])
+        .arg(&h.password)
+        .arg("--test-runtime")
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    assert_success(&install);
+    let requests = h.repository.request_paths();
+    assert!(requests.iter().any(|p| p.ends_with(".zst")));
+    assert!(other.request_paths().is_empty());
+    assert_eq!(std::fs::read_to_string(h.config_path()).unwrap(), saved);
+
+    let mut pty = Pty::open();
+    pty.master.write_all(b"yes\n").unwrap();
+    let mut update = h.command();
+    update
+        .args([
+            "update",
+            "--accept-custom-backend",
+            "--no-probe",
+            "--repository",
+            &other.base_url,
+            "--test-runtime",
+        ])
+        .arg(&runtime);
+    attach_pty(&mut update, &pty);
+    assert!(update.status().unwrap().success(), "{}", h.service_log());
+    assert_eq!(h.repository.request_paths(), requests);
+    assert!(other.request_paths().iter().any(|p| p.ends_with(".zst")));
+    assert_eq!(std::fs::read_to_string(h.config_path()).unwrap(), saved);
+}

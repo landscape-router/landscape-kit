@@ -14,7 +14,7 @@ expression: terminal.backend()
 "│  Reinit  │Listen devices     All interfaces                                           │          │"
 "│  Download│Ethertype          0x88b6                                                   │ing       │"
 "│  Frontend│Forward ports      22,6443                                                  │]         │"
-"│          │Discovery token    <unset>                                                  │          │"
+"│  Release │Discovery token    <unset>                                                  │          │"
 "│          │Discovery PSK      ********************                                     │          │"
 "│          │                                                                            │          │"
 "│          │T Enable  D Devices  P Ports  Space Public  E Key  S Save  Esc Close        │          │"

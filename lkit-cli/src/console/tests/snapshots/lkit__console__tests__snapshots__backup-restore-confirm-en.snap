@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit   │(the database is re-initialized from the backup config on restore), API   │           │"
 "│  Download │token, logs, or metrics. Data created after the backup will be lost.      │           │"
 "│  Frontend │                                                                          │           │"
-"│           │[ ] B: Continue if the protection backup fails                            │           │"
+"│  Release s│[ ] B: Continue if the protection backup fails                            │           │"
 "│           │A backup is always attempted. This option allows recovery if it fails,    │           │"
 "│           │without a portable snapshot of the current configuration.                 │           │"
 "│           │After startup, reconnect and confirm network access or the daemon rolls   │           │"

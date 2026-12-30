@@ -1,4 +1,4 @@
-# 语言、下载代理与 Flare 配置
+# 语言、下载代理、版本来源与 Flare 配置
 
 [本机管理协议](README.md) 的 `config` 能力通过同一条 Unix socket 提供配置读写。
 写入成功返回 HTTP 200 和保存后的视图。写入受 `config.lock` 保护，原子替换配置文件，
@@ -6,19 +6,37 @@
 
 | 方法 | 输入 | 响应 |
 | --- | --- | --- |
-| `GET /v1/config` | 无 | 同一次读取的 `ui`、`proxy` 和 `flare` 视图 |
+| `GET /v1/config` | 无 | 同一次读取的 `ui`、`proxy`、`sources` 和 `flare` 视图 |
 | `GET /v1/config/ui` | 无 | `language` 为 `en`、`zh` 或 `null` |
 | `PUT /v1/config/ui` | 必填 `language`，只接受 `en` 或 `zh` | 保存后的 `ui` 视图 |
+| `GET /v1/config/sources` | 无 | 默认仓库与自动核验策略 |
+| `PATCH /v1/config/sources` | 至少一个完整的 `repository` 或 `verification` 对象 | 保存后的两个配置段和各自的版本号 |
 | `GET /v1/config/proxy` | 无 | 脱敏的 `proxy` 视图 |
 | `PATCH /v1/config/proxy` | 必填 `revision` 和要修改的字段 | 保存后的 `proxy` 视图，包含新 `revision` |
 
-Flare 接口由 `config.flare` 能力标识。代理和 Flare 分别检查本段版本，切换语言不影响任一版本。
+版本来源和 Flare 接口分别由 `config.sources` 和 `config.flare` 能力标识。切换语言不影响其他配置段的版本。
 
 ## 语言
 
 没有可用的语言预设时返回 `null`。客户端按[语言优先级](../../deployment/config.md#语言预设)
 选择本次会话的语言。多个终端修改默认语言时，以最后一次成功写入为准。
 切换语言立即影响当前终端，其他终端下次启动时才读取预设。
+
+## 版本来源
+
+`sources` 包含两个独立版本的对象。读取和保存只校验配置，不连接仓库。
+没有配置文件时使用官方 GitHub 仓库并开启自动核验，读取不会创建文件。
+已有配置无法解析时，总览中的 `sources` 为 `null`，单独请求返回 `config_unavailable`。
+
+| 对象 | 字段 | 规则 |
+| --- | --- | --- |
+| `repository` | `revision`、`kind`、`location` | `github` 使用 `owner/repo`。默认镜像和自定义 HTTP 仓库均用 `http`，返回补齐末尾 `/` 的基础 URL |
+| `verification` | `revision`、`auto_probe` | 布尔值控制联网操作是否按需向官方查询后端摘要。只影响额外核验，不改变下载来源 |
+
+PATCH 省略未改动的对象，提交的对象必须包含表中全部字段，不接受 `null` 或未知字段。
+原样传回对应的 `revision`，daemon 在同一个配置锁内只检查已提交段的版本。
+任一段校验失败或版本过期时整次请求都不写入。成功后使用返回的两个对象刷新本地视图。
+daemon 重启后须重新读取。单次命令参数遵循[来源解析优先级](../../deployment/config.md#来源解析优先级)。
 
 ## 下载代理
 
@@ -80,6 +98,7 @@ HTTP 200 表示配置已保存。daemon 在检查周期内应用变更，客户�
 | --- | --- | --- |
 | 400 | `invalid_params` | 检查字段、类型和版本号格式 |
 | 409 | `config_changed` | 保留草稿，提示用户重新读取，避免自动覆盖他人修改 |
+| 422 | `invalid_repository` | 检查 GitHub 仓库名或 HTTP 仓库地址 |
 | 422 | `invalid_proxy` | 检查地址、模式和直连规则 |
 | 422 | `invalid_flare` | 检查发现模式、密钥、网卡和端口列表 |
 | 500 | `config_unavailable`、`config_write_failed` | 检查配置文件格式和读写权限 |

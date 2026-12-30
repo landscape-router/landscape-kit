@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││  Admin user       admin                  ││ports, services, and DNS.     │"
 "│  Download proxy      ││  Password                                ││                              │"
 "│  Frontend            ││  Confirm password                        ││                              │"
-"│                      ││                   [ Start installation ] ││                              │"
+"│  Release source      ││                   [ Start installation ] ││                              │"
 "│                      ││                                          ││                              │"
 "│                      ││                                          ││                              │"
 "│                      ││                                          ││                              │"

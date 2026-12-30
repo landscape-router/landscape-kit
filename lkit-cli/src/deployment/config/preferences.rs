@@ -18,6 +18,7 @@ pub(crate) struct SetUi {
 #[derive(Serialize)]
 pub(crate) struct Overview {
     pub ui: Ui,
+    pub sources: Option<super::sources::View>,
     pub proxy: ProxyView,
     pub flare: super::flare_settings::View,
 }
@@ -144,11 +145,14 @@ impl ProxyView {
 
 pub(crate) fn overview() -> Result<Overview, &'static str> {
     let text = match std::fs::read_to_string(layout::territory_config_file()) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err("config_unavailable"),
     };
+    let sources = super::sources::from_text(text.as_deref()).ok();
+    let text = text.unwrap_or_default();
     Ok(Overview {
+        sources,
         ui: Ui {
             language: super::language_from_text(&text),
         },

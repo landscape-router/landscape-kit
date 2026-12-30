@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││                                                │"
 "│  Download proxy      ││lkit resident service                           │"
 "│  Frontend            ││Runs privileged tasks in the background when you│"
-"│                      ││install, update, or reinitialize Landscape from │"
+"│  Release source      ││install, update, or reinitialize Landscape from │"
 "│                      ││this console.                                   │"
 "└──────────────────────┘└────────────────────────────────────────────────┘"
 "──────────────────────────────────────────────────────────────────────────"

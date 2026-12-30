@@ -8,15 +8,15 @@
 
 以下操作会写入 `config.toml`。
 
-- 交互控制台按 `L` 切换语言会写回 `[ui] language`（见[语言预设](#语言预设)）；
-- 控制台「下载代理」面板保存 `[proxy]` 段；
+- 交互控制台按 `L` 切换语言会写回 `[ui] language`（见[语言预设](#语言预设)）。
+- 控制台「下载代理」面板保存 `[proxy]` 段。
+- 控制台「版本来源」面板保存默认仓库 `[repository]` 和自动核验策略 `[verification]`。
 - `lkit self install --flare-psk-file` 配置私有发现。Linux daemon 首次启动时会记录发现模式。
-
 - `lkit flare setup` 显式写回 `[flare]` 段。
 
-仓库来源选择不会被任何命令持久化，成功、失败、回滚或中断恢复都不会改变该文件；
-用户随时可以编辑或删除 `config.toml` 改变后续命令的缺省来源；文件不存在与
-"官方 GitHub 默认"等价，首次安装不传 `--repository` 时行为一致。
+在「版本来源」面板按 S 保存或编辑 `config.toml` 可改变后续操作的默认来源。
+安装、更新或修复时临时选择仓库只影响本次操作，成功、失败、回滚或中断恢复都不会改写默认来源。
+配置文件不存在时默认使用官方 GitHub 仓库。
 
 `config.toml` 允许存在于 lkit 地盘顶层（`lkit` 对顶层目录执行白名单检查，
 `releases/`、`state/` 等受管目录之外的未知文件都会阻断命令）。没有该文件时首次安装
@@ -54,14 +54,14 @@ location = "https://repo.example.com/landscape/"
 - `repository.kind` 只允许 `github` 或 `http`；
 - `repository.location` 是仓库位置：GitHub 为 `owner/repo`，HTTP 为 protocol v1 base URL
   （读取时按与 CLI 相同的规则校验并规范化，例如补全尾部 `/`）；
-- `repository.location` 不保存预签名 URL，不得包含凭据或敏感 query；
+- `repository.location` 使用 HTTP 仓库时须为 HTTPS 地址，回环地址允许 HTTP。禁止携带凭据、查询参数和片段。
 - `ui.language` 可选，只允许 `en` 或 `zh`；缺失、值不受支持（如 `fr`）或类型错误时
-  忽略，语言解析回落到系统 locale（见[语言预设](#语言预设)）；
+  忽略，语言解析回落到系统 locale（见[语言预设](#语言预设)）。
 - 未知字段和未知 section 允许并忽略，供未来配置扩展。
 
-Linux 上控制台通过 [daemon 配置接口](../service/socks/config.md)保存语言、下载代理和 Flare 设置。
+Linux 上控制台通过 [daemon 配置接口](../service/socks/config.md)保存语言、下载代理、版本来源、自动核验策略和 Flare 设置。
 尚未部署 daemon 时可以直接在本机配置。已部署的 daemon 不可达时，保存会提示失败，
-避免绕过服务修改文件。两条路径都在 `config.lock` 保护下读写。
+避免绕过服务修改文件。两条路径写入时都在 `config.lock` 保护下读取并修改配置。
 
 ## 下载代理（`[proxy]`）
 
@@ -163,7 +163,7 @@ auto_probe = true      # 缺省为 true；设为 false 完全关闭自动官方�
 - 探测策略独立于仓库和前端字段解析。配置文件无法读取或 TOML 语法、探测策略无效时禁用自动探测。
 - `auto_probe` 缺省为 `true`：在 `update`/`switch`/TUI 检查更新以及 `custom`/`migrate`
   提交前按需只读拉取官方信任根摘要清单（几百字节，不下载后端二进制，不自动替换文件）；
-- 设为 `false` 后，所有命令都不主动联系官方信任根，`unverified` 状态一律按非官方处理，
+- 设为 `false` 后，关闭额外的官方对照探测。按所选仓库下载仍可能访问 GitHub。`unverified` 状态一律按非官方处理，
   由用户显式通过 `lkit repair binary` 或 `--accept-custom-backend` 处理；
 - 单次命令可通过 `--no-probe` 临时关闭，不修改 `config.toml`；
 - 后台 daemon 周期循环与纯本地命令（`status`、`backup`、`restore`、`uninstall`、`reinit`）
@@ -197,7 +197,7 @@ tmp + rename 完成，保留注释、未知 section/字段与原有顺序，并�
 `--lang` 与 `LKIT_LANG` 覆盖不写回文件。
 
 所有 lkit 配置写入通过独立的 `run/config.lock` 串行化读取、修改与写回，不占用安装锁。
-语言、前端来源和恢复通道的修改保留其他配置段；同一配置段的局部修改在锁内读取最新值。
+各项设置保留其他配置段，同一配置段的局部修改在锁内读取最新值。
 写入使用唯一的 `0600` 临时文件，完整写入并同步后原子替换配置，随后同步配置目录。
 这保证并发的 lkit 写入不会互相截断文件或覆盖其他配置段；外部编辑器不参与此锁。
 

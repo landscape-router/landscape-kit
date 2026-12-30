@@ -14,6 +14,7 @@ mod proxy_panel;
 mod reinit;
 mod render;
 mod software;
+mod sources_panel;
 #[cfg(target_os = "linux")]
 mod tasks;
 mod terminal;

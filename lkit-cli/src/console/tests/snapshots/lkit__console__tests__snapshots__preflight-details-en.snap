@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││        Confirm that a compatible release asset exists                    │"
 "│  Download proxy      ││                                                                          │"
 "│  Frontend            ││                                                                          │"
-"│                      ││                                                                          │"
+"│  Release source      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"

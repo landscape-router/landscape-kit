@@ -14,7 +14,7 @@ expression: terminal.backend()
 "│  Reinit     ┌Deploy the lkit daemon────────────────────────────────────────────────┐             │"
 "│  Download pr│New installs allow LAN peers to map allowed ports without a login.    │unning       │"
 "│  Frontend   │Set a key to restrict access. Leave blank to keep settings.           │on ]         │"
-"│             │                                                                      │             │"
+"│  Release sou│                                                                      │             │"
 "│             │> Discovery key (optional) [                        ]                 │             │"
 "│             │  [ Start deployment ]                                                │             │"
 "│             │  [ Cancel ]                                                          │             │"

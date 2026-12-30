@@ -682,3 +682,16 @@ fn snapshot_proxy_manual_minimum_zh() {
         app.handle_key(key(KeyCode::Enter));
     });
 }
+
+#[test]
+fn snapshot_sources_minimum_zh() {
+    let _language = LanguageGuard::set(Language::Zh);
+    let _territory = DaemonTerritory::new("sources", false);
+    assert_screen_snapshot("sources-minimum-zh", 72, 18, |app| {
+        app.snapshot = Snapshot::NotInstalled;
+        app.menu_index = Menu::ALL.iter().position(|&m| m == Menu::Sources).unwrap();
+        app.update();
+        app.focus = Focus::Panel;
+        app.handle_key(key(KeyCode::Down));
+    });
+}

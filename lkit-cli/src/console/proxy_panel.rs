@@ -4,11 +4,10 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::network_wizard::Snapshot;
 use super::render::{display_pad, panel_block};
-use super::widgets::{Focus, wrap_to_width};
+use super::widgets::{Focus, display_value, wrap_to_width};
 use super::{ConsoleApp, Notice};
 use crate::deployment::config::preferences::ProxyView;
 use crate::preferences;
@@ -210,31 +209,6 @@ impl ConsoleApp {
             _ => {}
         }
     }
-}
-
-fn display_value(value: &str, width: usize, editing: bool) -> String {
-    let mut text = match value.rsplit_once('@') {
-        Some((_, host)) => format!("••••@{host}"),
-        None => value.to_owned(),
-    };
-    if editing {
-        text.push('▏');
-    } else if text.is_empty() {
-        text.push('—');
-    }
-    if text.width() > width {
-        let mut used = 1;
-        let mut offset = text.len();
-        for (i, ch) in text.char_indices().rev() {
-            used += ch.width().unwrap_or(0);
-            if used > width {
-                break;
-            }
-            offset = i;
-        }
-        text = format!("…{}", &text[offset..]);
-    }
-    text
 }
 
 pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {

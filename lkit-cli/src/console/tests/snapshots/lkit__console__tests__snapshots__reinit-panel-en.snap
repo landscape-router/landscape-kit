@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│> Reinit              ││Use `lkit install --takeover-network` for a first takeover, or run `lkit  │"
 "│  Download proxy      ││reinit` from a terminal.                                                  │"
 "│  Frontend            ││                                                                          │"
-"│                      ││                                                                          │"
+"│  Release source      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"
 "│                      ││                                                                          │"

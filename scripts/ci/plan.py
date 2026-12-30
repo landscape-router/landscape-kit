@@ -50,7 +50,7 @@ CLI_UNIT_FILES = {
     'workflows/restore/confirmation_tests.rs': 'workflows::restore::confirmation::tests',
     **{f'console/tests/{name}.rs': f'console::tests::{name}' for name in (
         'app', 'backup', 'cgroup', 'daemon', 'gates', 'install', 'invariants', 'mirror', 'ops',
-        'proxy', 'reinit', 'snapshots', 'software', 'update', 'wizard',
+        'proxy', 'reinit', 'snapshots', 'software', 'sources', 'update', 'wizard',
     )},
 }
 

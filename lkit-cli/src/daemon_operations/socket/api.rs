@@ -30,6 +30,7 @@ pub(super) fn error(code: &'static str) -> Error {
         | "upload_conflict"
         | "quota_exceeded" => StatusCode::CONFLICT,
         "invalid_flare"
+        | "invalid_repository"
         | "invalid_proxy"
         | "invalid_backup"
         | "incompatible_backup"
@@ -152,6 +153,8 @@ impl Api {
             | Command::SetUi(_)
             | Command::Flare
             | Command::PatchFlare(_)
+            | Command::Sources
+            | Command::PatchSources(_)
             | Command::Proxy
             | Command::PatchProxy(_)
             | Command::List
@@ -320,6 +323,14 @@ fn routes() -> Router<Api> {
                     .await?;
                 Ok::<_, Error>(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(key)))
             }),
+        )
+        .route(
+            "/config/sources",
+            get(|State(api): State<Api>| api.run(Command::Sources)).patch(
+                |State(api): State<Api>, request| async move {
+                    api.run(Command::PatchSources(parse(request).await?)).await
+                },
+            ),
         )
         .route(
             "/config/proxy",

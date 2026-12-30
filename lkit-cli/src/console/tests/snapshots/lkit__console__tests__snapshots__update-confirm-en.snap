@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit   │Current 1.2.3 -> target 1.3.0                                             │           │"
 "│  Download │https://example.com/releases/                                             │           │"
 "│  Frontend │Backend X86_64 SHA-256                                                    │           │"
-"│           │dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd          │           │"
+"│  Release s│dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd          │           │"
 "│           │Frontend · Release frontend                                               │           │"
 "│           │The update reuses the switch pipeline: transaction, .lkb configuration    │           │"
 "│           │snapshot, managed service control, health checks, and automatic rollback. │           │"

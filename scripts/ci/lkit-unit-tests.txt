@@ -49,6 +49,7 @@ console::tests::mirror
 console::tests::proxy
 console::tests::snapshots
 console::tests::software
+console::tests::sources
 console::tests::wizard
 i18n::tests
 network::config::tests

@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││                                                                          │"
 "│  Download proxy ┌Base packages─────────────────────────────────────────────────┐                 │"
 "│  Frontend       │Installing base packages...                                   │                 │"
-"│                 │                                                              │                 │"
+"│  Release source │                                                              │                 │"
 "│                 │Esc Cancel installation                                       │                 │"
 "│                 │                                                              │                 │"
 "│                 │                                                              │                 │"

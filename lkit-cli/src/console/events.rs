@@ -205,6 +205,10 @@ impl ConsoleApp {
             }
             return None;
         }
+        if self.menu() == Menu::Sources && self.focus == Focus::Panel {
+            self.handle_sources_key(key);
+            return None;
+        }
         if self.menu() == Menu::Proxy && self.focus == Focus::Panel {
             self.handle_proxy_key(key);
             return None;

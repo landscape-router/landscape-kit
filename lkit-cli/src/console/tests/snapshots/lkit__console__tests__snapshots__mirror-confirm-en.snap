@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit           ┌Confirm mirror switch─────────────────────────────────────┐                   │"
 "│  Download proxy   │Switch the Debian package sources to USTC? The current    │                   │"
 "│  Frontend         │sources are backed up first and can be restored here      │                   │"
-"│                   │later.                                                    │                   │"
+"│  Release source   │later.                                                    │                   │"
 "│                   │                                                          │                   │"
 "│                   │[x] Comment out the CD-ROM source entry                   │                   │"
 "│                   │[ ] Also replace the Debian security repository           │                   │"

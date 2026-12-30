@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││                                                                          │"
 "│  Download ┌Confirm delete────────────────────────────────────────────────────────────┐           │"
 "│  Frontend │20260807-131500-ab12cd34  version 1.2.3. The backup file will be          │           │"
-"│           │permanently removed.                                                      │           │"
+"│  Release s│permanently removed.                                                      │           │"
 "│           │                                                                          │           │"
 "│           │Ctrl+C Exit  Enter Delete  Esc Cancel                                     │           │"
 "│           │                                                                          │           │"

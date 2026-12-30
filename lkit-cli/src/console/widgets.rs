@@ -12,6 +12,7 @@ pub(crate) enum Menu {
     Reinit,
     Proxy,
     Frontend,
+    Sources,
     /// 卸载面板：暂时从 TUI 侧栏隐藏（功能经 `lkit uninstall` CLI 提供），
     /// 面板渲染、键处理与确认层代码保留；重新启用时把 `Self::Uninstall`
     /// 加回 `ALL` 并放开 `menu_available` 的注释。
@@ -20,7 +21,7 @@ pub(crate) enum Menu {
 }
 
 impl Menu {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Overview,
         Self::Install,
         Self::Backup,
@@ -30,6 +31,7 @@ impl Menu {
         Self::Reinit,
         Self::Proxy,
         Self::Frontend,
+        Self::Sources,
         // Self::Uninstall, // TODO(uninstall-console): 暂隐藏,CLI `lkit uninstall` 保留
     ];
 
@@ -48,6 +50,7 @@ impl Menu {
                     "Frontend".into()
                 }
             }
+            Self::Sources => crate::tr!(crate::keys::CONSOLE_SOURCES_MENU),
             Self::Proxy => crate::tr!(crate::keys::CONSOLE_PROXY_MENU),
             Self::Reinit => crate::tr!(crate::keys::CONSOLE_REINIT_MENU),
             Self::Uninstall => crate::tr!(crate::keys::CONSOLE_UNINSTALL_MENU),
@@ -59,6 +62,31 @@ impl Menu {
 pub(crate) enum Focus {
     Navigation,
     Panel,
+}
+
+pub(super) fn display_value(value: &str, width: usize, editing: bool) -> String {
+    let mut text = match value.rsplit_once('@') {
+        Some((_, host)) => format!("••••@{host}"),
+        None => value.to_owned(),
+    };
+    if editing {
+        text.push('▏');
+    } else if text.is_empty() {
+        text.push('—');
+    }
+    if text.width() > width {
+        let mut used = 1;
+        let mut offset = text.len();
+        for (i, ch) in text.char_indices().rev() {
+            used += ch.width().unwrap_or(0);
+            if used > width {
+                break;
+            }
+            offset = i;
+        }
+        text = format!("…{}", &text[offset..]);
+    }
+    text
 }
 
 /// 模拟 Paragraph 在指定宽度下的按字符换行,返回占用的行数。

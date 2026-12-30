@@ -15,7 +15,7 @@ expression: terminal.backend()
 "│  Reinit              ││                                                                          │"
 "│  Download proxy      ││                                                                          │"
 "│  Frontend            ││                                                                          │"
-"│           ┌Creating backup───────────────────────────────────────────────────────────┐           │"
+"│  Release s┌Creating backup───────────────────────────────────────────────────────────┐           │"
 "│           │Exporting configuration from the running Landscape...                     │           │"
 "│           │                                     0%                                   │           │"
 "│           └──────────────────────────────────────────────────────────────────────────┘           │"

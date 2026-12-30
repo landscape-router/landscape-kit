@@ -93,7 +93,10 @@ fixture 构建会校验所有已编译的用例，只执行选中的分组。
 Rust 工作流选中 CLI 时，对 Linux 的 HTTP/SSE 接口、
 状态客户端与多终端交互运行[定向单元测试](scenarios/functional/daemon.md#dae-27)。
 fixture 工作流在全量回归及选中 `network`、`daemon` 或 `console` 时，并行运行
-[双终端 E2E](scenarios/functional/daemon.md#dae-28)。该任务复用 fixture 构建的二进制，在仅启用回环网卡的独立网络命名空间中以 root 运行。
+双终端 E2E，覆盖[任务接管](scenarios/functional/daemon.md#dae-28)、
+[语言与代理](scenarios/functional/daemon.md#dae-29)、[Flare](scenarios/functional/daemon.md#dae-30)
+和[版本来源与核验策略](scenarios/functional/daemon.md#dae-31)。
+该任务复用 fixture 构建的二进制，在仅启用回环网卡的独立网络命名空间中以 root 运行。
 
 选中的任务按触发时机分配长场景。PR 即使选中整个矩阵也采用下表的 PR 范围。
 合到 `main` 或 `dev` 后仍按影响范围选测。每日和手动完整 CI 覆盖所有长场景。
