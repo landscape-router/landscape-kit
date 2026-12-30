@@ -24,6 +24,7 @@ commands::frontend::tests
 flare::identity::tests
 flare::handshake::tests
 flare::server::tests
+flare::status::tests
 backup::rollback::tests
 check::init::tests
 check::daemon::tests

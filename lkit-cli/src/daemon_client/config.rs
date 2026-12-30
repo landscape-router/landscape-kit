@@ -1,5 +1,6 @@
 //! Short, bounded HTTP requests for session preferences. Never display response bodies.
 use super::{client, decode};
+use crate::deployment::config::flare_settings::{Patch, Secret, View};
 use crate::deployment::config::preferences::{ProxyPatch, ProxyView, Ui};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -25,6 +26,9 @@ async fn request<T: DeserializeOwned>(
     match response.status() {
         StatusCode::OK => decode(response).await.map_err(|_| UNAVAILABLE),
         StatusCode::CONFLICT => Err("config_changed"),
+        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE if section == "flare" => {
+            Err("invalid_flare")
+        }
         StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE => Err("invalid_proxy"),
         StatusCode::INTERNAL_SERVER_ERROR => Err("config_unavailable"),
         _ => Err(UNAVAILABLE),
@@ -79,4 +83,21 @@ pub(crate) fn patch_proxy(patch: ProxyPatch) -> Result<ProxyView, &'static str> 
         "proxy",
         Some(serde_json::to_vec(&patch).map_err(|_| UNAVAILABLE)?),
     )
+}
+
+pub(crate) fn read_flare() -> Result<View, &'static str> {
+    run(Method::GET, "flare", None)
+}
+pub(crate) async fn poll_flare() -> Result<View, &'static str> {
+    request(Method::GET, "flare", None).await
+}
+pub(crate) fn patch_flare(patch: Patch) -> Result<View, &'static str> {
+    run(
+        Method::PATCH,
+        "flare",
+        Some(serde_json::to_vec(&patch).map_err(|_| UNAVAILABLE)?),
+    )
+}
+pub(crate) fn reveal_psk() -> Result<Secret, &'static str> {
+    run(Method::POST, "flare/psk", Some(b"{}".to_vec()))
 }

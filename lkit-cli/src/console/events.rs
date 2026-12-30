@@ -537,7 +537,8 @@ impl ConsoleApp {
         }
     }
 
-    fn close_psk_dialog(&mut self) {
+    pub(super) fn close_psk_dialog(&mut self) {
+        self.show_psk_revision.clear();
         self.show_psk = false;
         self.deploy_daemon_confirming = false;
         self.show_psk_editing = false;
@@ -550,19 +551,49 @@ impl ConsoleApp {
             self.flare.handle_picker_key(key.code);
             return None;
         }
-        if self.flare.editing {
+        if let Some(input) = &mut self.flare.port_edit {
             match key.code {
-                KeyCode::Enter | KeyCode::Esc => {
-                    self.flare.editing = false;
+                KeyCode::Esc => {
+                    self.flare.port_edit = None;
+                    self.flare.notice.clear();
+                }
+                KeyCode::Enter => {
+                    if crate::deployment::config::flare_settings::ports(input).is_ok() {
+                        self.flare.ports = self.flare.port_edit.take().unwrap();
+                        self.flare.notice.clear();
+                    } else {
+                        self.flare.notice = crate::tr!(crate::keys::CONSOLE_FLARE_INVALID_PORTS);
+                    }
                 }
                 KeyCode::Backspace => {
-                    self.flare.psk.pop();
+                    input.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    input.clear()
+                }
+                KeyCode::Char(c) if !c.is_control() && input.len() < 4096 => input.push(c),
+                _ => {}
+            }
+            return None;
+        }
+        if let Some(input) = &mut self.flare.psk_edit {
+            match key.code {
+                KeyCode::Enter => {
+                    self.flare.psk = self.flare.psk_edit.take().unwrap();
+                    self.flare.public = false;
+                }
+                KeyCode::Esc => self.flare.psk_edit = None,
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    input.clear()
                 }
                 KeyCode::Char(character)
                     if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && self.flare.psk.chars().count() < 1024 =>
+                        && input.chars().count() < 1024 =>
                 {
-                    self.flare.psk.push(character);
+                    input.push(character);
                 }
                 _ => {}
             }
@@ -571,14 +602,17 @@ impl ConsoleApp {
         match key.code {
             KeyCode::Enter | KeyCode::Char('e' | 'E') => {
                 self.flare.notice.clear();
-                self.flare.public = false;
-                self.flare.editing = true;
+                self.flare.psk_edit = Some(self.flare.psk.clone());
+            }
+            KeyCode::Char('p' | 'P') => {
+                self.flare.notice.clear();
+                self.flare.port_edit = Some(self.flare.ports.clone());
             }
             KeyCode::Char('d' | 'D') => self.flare.open_picker(),
             KeyCode::Char('t' | 'T') => self.flare.disabled = !self.flare.disabled,
             KeyCode::Char(' ') => self.flare.public = !self.flare.public,
             KeyCode::Char('s' | 'S') => self.save_flare_dialog(),
-            KeyCode::Esc => self.flare.open = false,
+            KeyCode::Esc => self.flare = Default::default(),
             _ => {}
         }
         None

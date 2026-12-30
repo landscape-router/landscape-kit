@@ -156,5 +156,6 @@ jobs:
             export LKIT_E2E=1 RUST_TEST_THREADS=1
             python3 scripts/ci/run-test-selection.py --filter network::terminals \
               --filter console_screen::daemon_preferences \
+              --filter console_screen::daemon_flare_preferences \
               --report "$1/terminal-inventory.json" -- "$2"
           ' bash "$RUNNER_TEMP" "$FIXTURE_BINARY"

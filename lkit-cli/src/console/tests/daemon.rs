@@ -138,7 +138,7 @@ fn deploy_confirm_runs_in_background_and_writes_the_result_to_the_notice() {
 }
 
 #[test]
-fn running_daemon_enter_opens_the_show_psk_dialog() {
+fn running_daemon_without_socket_cannot_reveal_or_write_keys() {
     let _language = LanguageGuard::set(Language::En);
     let (_guard, territory) =
         territory_with_pidfile("enter-ignored", &format!("{}\n", std::process::id()));
@@ -149,10 +149,9 @@ fn running_daemon_enter_opens_the_show_psk_dialog() {
         !app.deploy_daemon_confirming,
         "Enter must not open the deploy confirm when the daemon is running"
     );
-    assert!(
-        app.show_psk,
-        "Enter must open the show psk dialog when the daemon is running"
-    );
+    assert!(!app.show_psk);
+    assert!(matches!(app.notice, Notice::Error(_)));
+    assert!(app.show_psk_value.is_empty());
     drop(_guard);
     let _ = std::fs::remove_dir_all(&territory);
 }
@@ -324,7 +323,11 @@ fn flare_dialog_selects_devices_preserves_missing_names_and_cancels_changes() {
     let (_guard, territory) = territory_with_pidfile("flare-devices", "99999999\n");
     let mut app = overview_app();
     app.focus = Focus::Panel;
-    let section = update_flare(|s| s.devices = "old0".parse().unwrap()).unwrap();
+    let section = update_flare(|s| {
+        s.devices = "old0".parse().unwrap();
+        s.token = Some("independent".into());
+    })
+    .unwrap();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     app.handle_key(key(KeyCode::Char('f')));
     let picker = || DevicePicker::new(&section.devices, [("eth0".into(), "UP".into())]);
@@ -343,7 +346,7 @@ fn flare_dialog_selects_devices_preserves_missing_names_and_cancels_changes() {
     assert!(text.contains("Unavailable") && text.contains("[x]  eth0"));
     app.handle_key(key(KeyCode::Enter));
     app.handle_key(key(KeyCode::Char('t')));
-    update_flare(|s| s.token = Some("independent".into())).unwrap();
+    crate::deployment::config::write_language(Language::Zh).unwrap();
     app.handle_key(key(KeyCode::Char('s')));
     let saved = load_flare().unwrap();
     assert_eq!(saved.devices, FlareDevices::exclude("eth0,old0").unwrap());
@@ -525,8 +528,7 @@ fn overview_does_not_show_show_psk_row_when_daemon_is_down() {
 #[test]
 fn show_psk_dialog_displays_the_configured_psk_in_plain_text() {
     let _language = LanguageGuard::set(Language::En);
-    let (_guard, territory) =
-        territory_with_pidfile("show-psk-render", &format!("{}\n", std::process::id()));
+    let (_guard, territory) = territory_with_pidfile("show-psk-render", "99999999\n");
     crate::deployment::config::save_flare(&crate::deployment::config::FlareSection {
         psk: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
         ..crate::deployment::config::default_flare_section()
@@ -534,8 +536,8 @@ fn show_psk_dialog_displays_the_configured_psk_in_plain_text() {
     .unwrap();
     let mut app = overview_app();
     app.focus = Focus::Panel;
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(app.show_psk, "Enter must open the show psk dialog");
+    app.open_show_psk();
+    assert!(app.show_psk);
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let content = terminal_content(&terminal);
@@ -552,8 +554,7 @@ fn show_psk_dialog_displays_the_configured_psk_in_plain_text() {
 #[test]
 fn show_psk_dialog_edits_both_fields_and_saves() {
     let _language = LanguageGuard::set(Language::En);
-    let (_guard, territory) =
-        territory_with_pidfile("show-psk-save", &format!("{}\n", std::process::id()));
+    let (_guard, territory) = territory_with_pidfile("show-psk-save", "99999999\n");
     crate::deployment::config::save_flare(&crate::deployment::config::FlareSection {
         psk: Some("an-existing-recovery-code".into()),
         ..crate::deployment::config::default_flare_section()
@@ -561,7 +562,7 @@ fn show_psk_dialog_edits_both_fields_and_saves() {
     .unwrap();
     let mut app = overview_app();
     app.focus = Focus::Panel;
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.open_show_psk();
     assert_eq!(
         app.show_psk_value, "an-existing-recovery-code",
         "the dialog must prefill the configured psk"
@@ -588,8 +589,7 @@ fn show_psk_dialog_edits_both_fields_and_saves() {
 #[test]
 fn show_psk_dialog_edits_the_psk_field_and_saves_the_new_value() {
     let _language = LanguageGuard::set(Language::En);
-    let (_guard, territory) =
-        territory_with_pidfile("show-psk-edit", &format!("{}\n", std::process::id()));
+    let (_guard, territory) = territory_with_pidfile("show-psk-edit", "99999999\n");
     crate::deployment::config::save_flare(&crate::deployment::config::FlareSection {
         psk: Some("an-existing-recovery-code".into()),
         ..crate::deployment::config::default_flare_section()
@@ -597,7 +597,7 @@ fn show_psk_dialog_edits_the_psk_field_and_saves_the_new_value() {
     .unwrap();
     let mut app = overview_app();
     app.focus = Focus::Panel;
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.open_show_psk();
     // psk 字段:Enter 进入编辑,清空旧值后输入新值。
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     for _ in 0.."an-existing-recovery-code".chars().count() {
@@ -628,8 +628,7 @@ fn show_psk_dialog_edits_the_psk_field_and_saves_the_new_value() {
 #[test]
 fn show_psk_dialog_rejects_a_mismatched_confirmation_without_saving() {
     let _language = LanguageGuard::set(Language::En);
-    let (_guard, territory) =
-        territory_with_pidfile("show-psk-mismatch", &format!("{}\n", std::process::id()));
+    let (_guard, territory) = territory_with_pidfile("show-psk-mismatch", "99999999\n");
     crate::deployment::config::save_flare(&crate::deployment::config::FlareSection {
         psk: Some("an-existing-recovery-code".into()),
         ..crate::deployment::config::default_flare_section()
@@ -637,7 +636,7 @@ fn show_psk_dialog_rejects_a_mismatched_confirmation_without_saving() {
     .unwrap();
     let mut app = overview_app();
     app.focus = Focus::Panel;
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.open_show_psk();
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     for character in "a-different-code".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
@@ -659,4 +658,46 @@ fn show_psk_dialog_rejects_a_mismatched_confirmation_without_saving() {
     );
     drop(_guard);
     let _ = std::fs::remove_dir_all(&territory);
+}
+
+#[test]
+fn flare_ports_preserve_credentials_and_protect_stale_dialogs() {
+    use crate::deployment::config::{load_flare, update_flare};
+    use KeyCode::*;
+    let _lang = LanguageGuard::set(Language::En);
+    let _territory = DaemonTerritory::new("flare-conflict", false);
+    update_flare(|s| {
+        s.psk = Some("hidden-recovery-code".into());
+        s.token = Some("hidden-token".into());
+    })
+    .unwrap();
+    let mut first = overview_app();
+    let mut second = overview_app();
+    first.open_flare_dialog();
+    second.open_show_psk();
+    let press = |app: &mut ConsoleApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+    assert!(first.flare.psk.is_empty());
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|frame| render(frame, &mut first)).unwrap();
+    let text = terminal_content(&terminal);
+    assert!(!text.contains("hidden-"));
+    press(&mut first, Char('e'));
+    first.handle_paste("do-not-commit");
+    press(&mut first, Esc);
+    assert!(first.flare.psk.is_empty());
+    press(&mut first, Char('p'));
+    first.handle_key(KeyEvent::new(Char('u'), KeyModifiers::CONTROL));
+    first.handle_paste("80,9900-9902");
+    press(&mut first, Enter);
+    press(&mut first, Char('s'));
+    let saved = load_flare().unwrap();
+    assert_eq!(saved.forward_ports, [80, 9900, 9901, 9902]);
+    assert_eq!(saved.psk.as_deref(), Some("hidden-recovery-code"));
+    assert_eq!(saved.token.as_deref(), Some("hidden-token"));
+    second.show_psk_confirmation = second.show_psk_value.clone();
+    second.save_show_psk_dialog();
+    assert!(second.show_psk && second.notice.contains("changed"));
+    assert_eq!(load_flare().unwrap(), saved);
 }

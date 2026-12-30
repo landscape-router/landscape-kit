@@ -150,7 +150,7 @@ pub(crate) struct SetupArgs {
     #[arg(long, value_name = "ETHERTYPE", value_parser = parse_ethertype)]
     pub(crate) ethertype: Option<u16>,
 
-    /// Local ports the server may be asked to forward to 127.0.0.1
+    /// Allowed local ports or ranges, e.g. 22,6443,8000-8010 (650 ports maximum)
     #[arg(long, value_name = "P1,P2...")]
     pub(crate) forward_ports: Option<String>,
 
@@ -174,9 +174,9 @@ pub(crate) async fn run(args: &Flare) -> std::process::ExitCode {
 async fn run_inner(args: &Flare) -> Result<(), Box<dyn std::error::Error>> {
     match &args.cmd {
         Some(FlareCmd::Sniff(args)) => run_sniff(args).await,
-        Some(FlareCmd::Serve(args)) => run_serve(args, None).await,
+        Some(FlareCmd::Serve(args)) => run_serve(args, None, None).await,
         Some(FlareCmd::Setup(args)) => run_setup(args),
-        None => run_serve(&ServeArgs::default(), None).await,
+        None => run_serve(&ServeArgs::default(), None, None).await,
     }
 }
 
@@ -192,6 +192,7 @@ pub(crate) async fn run(_args: &Flare) -> std::process::ExitCode {
 pub(crate) async fn run_serve(
     args: &ServeArgs,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    report: Option<tokio::sync::watch::Sender<Vec<String>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let psk = if shutdown.is_some() {
         args.psk.clone()
@@ -219,7 +220,7 @@ pub(crate) async fn run_serve(
         forward_ports: &forward_ports,
         discover_token: args.token.as_deref().unwrap_or(""),
     };
-    crate::flare::server::run(&cfg, shutdown).await
+    crate::flare::server::run(&cfg, shutdown, report).await
 }
 
 #[cfg(target_os = "linux")]
@@ -419,6 +420,21 @@ mod tests {
     }
 
     #[test]
+    fn setup_port_ranges_are_bounded_and_ordered() {
+        use crate::deployment::config::flare_settings::ports;
+        assert_eq!(
+            ports("22, 8080-8082,65535").unwrap(),
+            [22, 8080, 8081, 8082, 65535]
+        );
+        assert_eq!(ports("1-650").unwrap().len(), 650);
+        for bad in [
+            "", "0", "0-10", "65536", "1-65535", "2-1", "80,1-650", "1-2-3", "3,,4",
+        ] {
+            assert!(ports(bad).is_err());
+        }
+    }
+
+    #[test]
     fn setup_validates_devices_and_forward_ports() {
         let (guard, temp) = territory("validate");
         let invalid_dev = SetupArgs {
@@ -458,10 +474,10 @@ mod tests {
 #[cfg(target_os = "linux")]
 fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
     use crate::deployment::config::{
-        FLARE_PSK_MIN_LENGTH, default_flare_section, read_flare, update_flare,
+        FLARE_PSK_MIN_LENGTH,
+        flare_settings::{Patch, ports},
     };
-
-    let section = read_flare()?.unwrap_or_else(default_flare_section);
+    let section = crate::preferences::read_flare()?;
     let modifying = args.enabled.is_some()
         || args.exclude_dev.is_some()
         || args.public_discovery
@@ -473,14 +489,10 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
         || args.forward_ports.is_some()
         || args.token.is_some();
     if !modifying {
-        println!(
-            "flare: public discovery: {}",
-            section.public_discovery.unwrap_or(section.psk.is_none())
-        );
-        if let Ok(fingerprint) = crate::flare::identity::fingerprint() {
+        println!("flare: public discovery: {}", section.public_discovery);
+        if let Some(fingerprint) = section.fingerprint.as_ref() {
             println!("flare: device fingerprint: {fingerprint}");
         }
-        let psk = section.psk.as_deref().unwrap_or("<not configured>");
         println!(
             "flare: device {} (ethertype 0x{:04x}), forward ports: {}",
             section.device_name,
@@ -493,10 +505,16 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
             section.devices.mode(),
             section.devices.names().join(", ")
         );
-        println!("flare: psk {psk}");
-        match section.token.as_deref() {
-            Some(token) => println!("flare: discovery token {token}"),
-            None => println!("flare: discovery token <unset>"),
+        println!("flare: psk configured: {}", section.psk_set);
+        println!("flare: discovery token configured: {}", section.token_set);
+        if let Some(runtime) = section.runtime {
+            println!("flare: state: {:?}", runtime.state);
+            println!("flare: listening: {}", runtime.listening.join(", "));
+            if !runtime.missing.is_empty() {
+                println!("flare: unavailable: {}", runtime.missing.join(", "));
+            }
+        } else {
+            println!("flare: daemon not deployed");
         }
         return Ok(());
     }
@@ -515,48 +533,31 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
         (None, None) => None,
         _ => return Err("--dev and --exclude-dev are mutually exclusive".into()),
     };
-    let ports = args
+    let forward_ports = args
         .forward_ports
         .as_deref()
-        .map(parse_port_list)
-        .transpose()?;
-    if ports
-        .as_ref()
-        .is_some_and(|p| p.len() > landscape_terrain_proto::protocol::v6::MAX_FORWARD_PORTS)
-    {
-        return Err("at most 650 allowed ports fit in one session reply".into());
-    }
-    update_flare(|section| {
-        if let Some(enabled) = args.enabled {
-            section.enabled = enabled;
-        }
-        if args.public_discovery {
-            section.public_discovery = Some(true);
-            section.psk = None;
-        }
-        if let Some(psk) = &args.psk {
-            section.public_discovery = Some(false);
-            section.psk = Some(psk.clone());
-        }
-        if let Some(name) = &args.device_name {
-            section.device_name = name.clone();
-        }
-        if let Some(mac) = args.mac {
-            section.mac = Some(landscape_terrain_proto::transport::fmt_mac(&mac));
-        }
-        if let Some(devices) = devices {
-            section.devices = devices;
-        }
-        if let Some(ethertype) = args.ethertype {
-            section.ethertype = ethertype;
-        }
-        if let Some(ports) = ports {
-            section.forward_ports = ports;
-        }
-        if let Some(token) = &args.token {
-            section.token = Some(token.clone());
-        }
-    })?;
-    println!("flare: daemon-hosted flare configuration updated (written to config.toml)");
+        .map(ports)
+        .transpose()
+        .map_err(|_| crate::tr!(crate::keys::CONSOLE_FLARE_INVALID_PORTS))?;
+    let patch = Patch {
+        revision: section.revision,
+        enabled: args.enabled,
+        public_discovery: if args.public_discovery {
+            Some(true)
+        } else {
+            args.psk.as_ref().map(|_| false)
+        },
+        psk: args.psk.clone().map(Some),
+        token: args.token.clone().map(Some),
+        device_name: args.device_name.clone(),
+        mac: args
+            .mac
+            .map(|mac| Some(landscape_terrain_proto::transport::fmt_mac(&mac))),
+        devices,
+        ethertype: args.ethertype,
+        forward_ports,
+    };
+    crate::preferences::patch_flare(patch)?;
+    println!("flare: configuration saved");
     Ok(())
 }

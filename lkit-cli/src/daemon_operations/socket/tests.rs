@@ -1089,3 +1089,78 @@ async fn config_rejects_bad_input_without_echoing_or_writing_it() {
         "[proxy]\nall = 'secret"
     );
 }
+
+#[test]
+fn config_flare_credentials_and_revisions_are_isolated() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let view = call("GET", "/config/flare", Value::Null);
+    assert_eq!(view["public_discovery"], true);
+    let patch = |body| call("PATCH", "/config/flare", body);
+    let private = patch(
+        json!({"revision":view["revision"],"public_discovery":false,"psk":"a-secret-psk","token":"a-secret-token","forward_ports":[22,443],"devices":{"mode":"include","names":["lan0"]}}),
+    );
+    assert_eq!(private["psk_set"], true);
+    assert_eq!(private["token_set"], true);
+    assert_eq!(private, call("GET", "/config/flare", Value::Null));
+    assert!(!private.to_string().contains("secret"));
+    assert_eq!(
+        call("POST", "/config/flare/psk", json!({})),
+        json!({"psk":"a-secret-psk","revision":private["revision"]})
+    );
+    assert_eq!(
+        call("GET", "/config/flare/psk", Value::Null),
+        protocol::failure("method_not_allowed")
+    );
+    call("PUT", "/config/ui", json!({"language":"zh"}));
+    let next = patch(json!({"revision":private["revision"],"psk":"another-secret-psk"}));
+    assert_ne!(next["revision"], private["revision"]);
+    assert_eq!(next["forward_ports"], json!([22, 443]));
+    assert_eq!(
+        patch(json!({"revision":private["revision"],"enabled":false})),
+        protocol::failure("config_changed")
+    );
+    let cleared = patch(json!({"revision":next["revision"],"public_discovery":true,"token":null}));
+    assert_eq!(cleared["psk_set"], false);
+    assert_eq!(cleared["token_set"], false);
+    assert!(
+        !std::fs::read_to_string(layout::territory_config_file())
+            .unwrap()
+            .contains("secret")
+    );
+}
+
+#[tokio::test]
+async fn config_flare_rejects_invalid_edits_without_writing() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let v = exchange(http("GET", "/config/flare", "").as_bytes()).await;
+    for (mut body, status) in [
+        (json!({"enabled":null}), 400),
+        (json!({"psk_set":true}), 400),
+        (json!({"devices":[]}), 400),
+        (json!({"devices":"any"}), 400),
+        (json!({"public_discovery":false}), 422),
+        (json!({"public_discovery":false,"psk":"short"}), 422),
+        (json!({"public_discovery":true,"psk":"a-secret-psk"}), 422),
+        (json!({"forward_ports":[]}), 422),
+        (json!({"forward_ports":[0]}), 422),
+        (json!({"forward_ports":vec![80;651]}), 422),
+        (
+            json!({"devices":{"mode":"include","names":["bad/name"]}}),
+            400,
+        ),
+        (json!({"ethertype":42}), 422),
+        (json!({"mac":"secret"}), 422),
+    ] {
+        body["revision"] = v["revision"].clone();
+        let (code, reply) = send_request(
+            Default::default(),
+            http("PATCH", "/config/flare", &body.to_string()).as_bytes(),
+        )
+        .await;
+        assert_eq!(code, status);
+        assert!(!reply.to_string().contains("secret"));
+    }
+    assert!(!layout::territory_config_file().exists());
+}

@@ -351,12 +351,12 @@ fn language_key_remains_text_in_flare_psk_editing() {
     let _language = LanguageGuard::set(Language::En);
     let mut app = ConsoleApp::new();
     app.flare.open = true;
-    app.flare.editing = true;
+    app.flare.psk_edit = Some(String::new());
 
     app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
 
     assert_eq!(crate::i18n::current(), Language::En);
-    assert_eq!(app.flare.psk, "l");
+    assert_eq!(app.flare.psk_edit.as_deref(), Some("l"));
     assert!(app.flare.open, "the dialog must stay open");
 }
 

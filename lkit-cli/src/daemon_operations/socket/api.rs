@@ -29,7 +29,8 @@ pub(super) fn error(code: &'static str) -> Error {
         | "upload_committed"
         | "upload_conflict"
         | "quota_exceeded" => StatusCode::CONFLICT,
-        "invalid_proxy"
+        "invalid_flare"
+        | "invalid_proxy"
         | "invalid_backup"
         | "incompatible_backup"
         | "invalid_package"
@@ -149,6 +150,8 @@ impl Api {
             | Command::Config
             | Command::Ui
             | Command::SetUi(_)
+            | Command::Flare
+            | Command::PatchFlare(_)
             | Command::Proxy
             | Command::PatchProxy(_)
             | Command::List
@@ -299,6 +302,24 @@ fn routes() -> Router<Api> {
                     api.run(Command::SetUi(parse(request).await?)).await
                 },
             ),
+        )
+        .route(
+            "/config/flare",
+            get(|State(api): State<Api>| api.run(Command::Flare)).patch(
+                |State(api): State<Api>, request| async move {
+                    api.run(Command::PatchFlare(parse(request).await?)).await
+                },
+            ),
+        )
+        .route(
+            "/config/flare/psk",
+            post(|State(api): State<Api>, request| async move {
+                parse::<Empty>(request).await?;
+                let key = api
+                    .blocking(|| crate::deployment::config::flare_settings::reveal().map_err(error))
+                    .await?;
+                Ok::<_, Error>(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(key)))
+            }),
         )
         .route(
             "/config/proxy",

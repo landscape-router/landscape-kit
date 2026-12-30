@@ -1,6 +1,7 @@
 //! Interactive preference writes go through the daemon once it is installed.
 #[cfg(target_os = "linux")]
 use crate::daemon_client::config as remote;
+use crate::deployment::config::flare_settings::{self, Patch, Secret, View};
 use crate::deployment::config::preferences::{self as local, ProxyPatch, ProxyView};
 
 #[cfg(target_os = "linux")]
@@ -47,4 +48,36 @@ pub(crate) fn patch_proxy(patch: ProxyPatch) -> Result<ProxyView, String> {
         return remote::patch_proxy(patch).map_err(message);
     }
     local::patch_proxy(patch).map_err(message)
+}
+
+fn flare_message(code: &str) -> String {
+    match code {
+        "config_changed" => crate::tr!(crate::keys::CONSOLE_FLARE_CHANGED),
+        "invalid_flare" => crate::tr!(crate::keys::CONSOLE_FLARE_INVALID),
+        _ => message(code),
+    }
+}
+
+pub(crate) fn read_flare() -> Result<View, String> {
+    #[cfg(target_os = "linux")]
+    if managed() {
+        return remote::read_flare().map_err(flare_message);
+    }
+    flare_settings::read().map_err(flare_message)
+}
+
+pub(crate) fn patch_flare(patch: Patch) -> Result<View, String> {
+    #[cfg(target_os = "linux")]
+    if managed() {
+        return remote::patch_flare(patch).map_err(flare_message);
+    }
+    flare_settings::patch(patch).map_err(flare_message)
+}
+
+pub(crate) fn reveal_psk() -> Result<Secret, String> {
+    #[cfg(target_os = "linux")]
+    if managed() {
+        return remote::reveal_psk().map_err(flare_message);
+    }
+    flare_settings::reveal().map_err(flare_message)
 }

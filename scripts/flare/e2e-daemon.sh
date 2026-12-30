@@ -109,6 +109,13 @@ if ! docker logs "$SRV" 2>&1 | grep "server .* ready" >/dev/null; then
   exit 1
 fi
 echo "daemon-hosted flare server ready"
+settings=$(docker exec "$SRV" /opt/bin/lkit flare setup)
+grep -Fxq 'flare: listening: eth0' <<<"$settings"
+grep -Fxq 'flare: unavailable: missing0' <<<"$settings"
+if [[ $settings == *"$PSK"* || $settings == *"$TOKEN"* ]]; then
+  echo "FAIL: setup disclosed a discovery credential"
+  exit 1
+fi
 test "$(docker exec "$SRV" cat /tmp/territory/run/lkit.pid)" = "$daemon_pid"
 
 echo "== bpffs preparation failure must be diagnostic only =="
@@ -156,6 +163,7 @@ if [[ $FLARE_E2E_MODE == full ]]; then
       docker logs "$SRV" 2>&1 | tail -20
       exit 1
     fi
+    docker exec "$SRV" /opt/bin/lkit flare setup | grep -E '^flare: listening: .*missing0' >/dev/null
     docker exec "$SRV" ip link del missing0
   done
   test "$(docker exec "$SRV" cat /tmp/territory/run/lkit.pid)" = "$daemon_pid"

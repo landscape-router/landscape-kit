@@ -16,7 +16,7 @@ Landscape 后端负责管理员授权、操作确认和参数映射。浏览器�
 
 通过 Unix socket 发送 HTTP/1.1 请求，每条连接处理一次请求。所有接口都使用 `/v1` 前缀。
 POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}`。未知字段、重复字段和类型错误会被拒绝。
-只有代理地址允许显式 `null`，表示删除。GET 和 DELETE 不需要正文。文件内容使用 `application/octet-stream`。
+代理地址和配置接口中指定的可清空字段允许显式 `null`，表示删除。GET 和 DELETE 不需要正文。文件内容使用 `application/octet-stream`。
 
 | HTTP 状态 | 响应 |
 | --- | --- |
@@ -40,7 +40,7 @@ POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}
 ## 能力发现
 
 `GET /v1/info` 返回协议版本 `protocol_version=1`、daemon 构建版本 `lkit_version`、功能列表
-`capabilities`（`state`、`events`、`operations`、`network`、`config`、`service`、`upgrade`、`backups`、`uploads`）
+`capabilities`（`state`、`events`、`operations`、`network`、`config`、`config.flare`、`service`、`upgrade`、`backups`、`uploads`）
 以及上传限制 `max_upload_bytes`、`reservation_ttl_seconds`、`upload_ttl_seconds`。
 
 ## 管理方法
@@ -50,9 +50,11 @@ POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}
 
 | HTTP 方法及路径 | 输入 | 响应或任务类型 |
 | --- | --- | --- |
-| `GET /config` | 无 | [语言与下载代理](config.md) |
+| `GET /config` | 无 | [语言、下载代理与 Flare](config.md) |
 | `GET /config/ui`、`PUT /config/ui` | 写入时传 `language` | 语言预设 |
 | `GET /config/proxy`、`PATCH /config/proxy` | 写入时传 `revision` 和修改字段 | 脱敏代理视图 |
+| `GET /config/flare`、`PATCH /config/flare` | 写入时传 `revision` 和修改字段 | [Flare 配置及监听状态](config.md#flare-恢复通道) |
+| `POST /config/flare/psk` | 空对象，仅用于显式查看 | 发现密钥和配置版本 |
 | `GET /state`、`GET /events` | 无 | 全局快照、全局 SSE |
 | `GET /operations` | 无 | `operations` 数组，最近 20 条任务，按 ID 降序 |
 | `GET /operations/{id}`、`GET /operations/{id}/events` | 任务 ID | 单条任务、单任务 SSE |

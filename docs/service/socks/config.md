@@ -1,4 +1,4 @@
-# 界面语言与下载代理
+# 语言、下载代理与 Flare 配置
 
 [本机管理协议](README.md) 的 `config` 能力通过同一条 Unix socket 提供配置读写。
 写入成功返回 HTTP 200 和保存后的视图。写入受 `config.lock` 保护，原子替换配置文件，
@@ -6,11 +6,13 @@
 
 | 方法 | 输入 | 响应 |
 | --- | --- | --- |
-| `GET /v1/config` | 无 | 同一次读取的 `ui` 和 `proxy` 视图 |
+| `GET /v1/config` | 无 | 同一次读取的 `ui`、`proxy` 和 `flare` 视图 |
 | `GET /v1/config/ui` | 无 | `language` 为 `en`、`zh` 或 `null` |
 | `PUT /v1/config/ui` | 必填 `language`，只接受 `en` 或 `zh` | 保存后的 `ui` 视图 |
 | `GET /v1/config/proxy` | 无 | 脱敏的 `proxy` 视图 |
 | `PATCH /v1/config/proxy` | 必填 `revision` 和要修改的字段 | 保存后的 `proxy` 视图，包含新 `revision` |
+
+Flare 接口由 `config.flare` 能力标识。代理和 Flare 分别检查本段版本，切换语言不影响任一版本。
 
 ## 语言
 
@@ -35,9 +37,49 @@
 daemon 在配置锁内重新读取文件并比较版本号。修改凭据也会改变版本号，修改语言或其他配置段不影响它。
 daemon 重启后应重新读取版本号。请求断开、超时或发生冲突时，先重新读取配置，再决定是否提交草稿。
 
+## Flare 恢复通道
+
+`GET /v1/config/flare` 返回配置和运行状态。`PATCH /v1/config/flare` 需要最近一次读取的
+`revision`，只写入指定字段，返回保存后的视图。指定密钥或令牌时，请勿记录请求正文。
+
+| 字段 | 读取与写入 |
+| --- | --- |
+| `revision` | Flare 配置版本，包含密钥和令牌变更。daemon 重启后重新获取 |
+| `enabled` | 布尔值，关闭监听时保留配置 |
+| `public_discovery` | 布尔值。显式设为 `true` 会清除 PSK。设为 `false` 时需要已有密钥或同时提交新密钥 |
+| `psk_set`、`token_set` | 只读，分别表示已配置发现密钥和令牌 |
+| `psk`、`token` | 只写。省略保留原值，`null` 清除。私有模式不能单独清除 PSK。新密钥至少 12 字节，不接受控制字符 |
+| `devices` | 对象，`mode` 为 `all`、`include` 或 `exclude`。后两种模式需要网卡名数组 `names`。空包含列表表示不监听 |
+| `forward_ports` | 允许映射的本机 TCP 端口数组，含 1 至 650 个介于 1 和 65535 的整数，整体替换 |
+| `device_name`、`mac`、`ethertype` | 设备名称、可清空的 MAC 地址、整数形式的以太网类型（0x88B5 至 0x88B7） |
+| `fingerprint` | 只读的本机身份指纹，尚不可用时为 `null` |
+| `runtime` | 只读，daemon 最近观察到的监听状态 |
+
+只有用户主动查看发现密钥时才调用 `POST /v1/config/flare/psk`。请求正文为空对象，
+响应只含 `revision` 和 `psk`，未配置时密钥为 `null`。响应带 `Cache-Control: no-store`。
+调用方应避免缓存或记录明文。常规查询、写入响应和事件均不包含密钥或令牌明文。
+
+### 监听状态
+
+HTTP 200 表示配置已保存。daemon 在检查周期内应用变更，客户端可重读视图核对结果。
+`runtime.active_revision` 标识实际打开监听的配置，尚未监听时为 `null`。
+`listening` 为已绑定的网卡名数组，`any` 表示通配监听。网卡绑定不保证物理链路可用。
+`missing` 列出包含模式下未绑定的指定网卡。
+
+| `runtime.state` | 含义 |
+| --- | --- |
+| `pending` | 等待应用或正在启动，仍在监听的旧配置可能与当前配置不同 |
+| `running` | 已按当前配置打开监听 |
+| `partial` | 只绑定了部分指定网卡 |
+| `failed` | 监听任务退出，daemon 会重试 |
+| `disabled` | 已停止监听，或包含列表为空 |
+
+## 配置错误
+
 | 状态 | `error.code` | 处理方式 |
 | --- | --- | --- |
 | 400 | `invalid_params` | 检查字段、类型和版本号格式 |
 | 409 | `config_changed` | 保留草稿，提示用户重新读取，避免自动覆盖他人修改 |
 | 422 | `invalid_proxy` | 检查地址、模式和直连规则 |
+| 422 | `invalid_flare` | 检查发现模式、密钥、网卡和端口列表 |
 | 500 | `config_unavailable`、`config_write_failed` | 检查配置文件格式和读写权限 |

@@ -90,22 +90,38 @@ impl<'de> Deserialize<'de> for FlareDevices {
             Table(Policy),
         }
 
-        #[derive(Deserialize)]
-        #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
-        enum Policy {
-            All {},
-            Include { names: Vec<String> },
-            Exclude { names: Vec<String> },
-        }
-
         match Input::deserialize(d)? {
             Input::Legacy(value) => value.parse(),
             Input::Names(names) if names.is_empty() => Ok(Self::All),
             Input::Names(names) => Self::selected(names, false),
-            Input::Table(Policy::All {}) => Ok(Self::All),
-            Input::Table(Policy::Include { names }) => Self::selected(names, false),
-            Input::Table(Policy::Exclude { names }) => Self::selected(names, true),
+            Input::Table(policy) => policy.validated(),
         }
         .map_err(D::Error::custom)
     }
+}
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+enum Policy {
+    All {},
+    Include { names: Vec<String> },
+    Exclude { names: Vec<String> },
+}
+
+impl Policy {
+    fn validated(self) -> Result<FlareDevices, String> {
+        match self {
+            Self::All {} => Ok(FlareDevices::All),
+            Self::Include { names } => FlareDevices::selected(names, false),
+            Self::Exclude { names } => FlareDevices::selected(names, true),
+        }
+    }
+}
+
+// Accept shorthand only in configuration files. In particular, a bare empty
+// array must never expand an API request into a wildcard listener.
+pub(super) fn policy<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FlareDevices>, D::Error> {
+    Policy::deserialize(d)?
+        .validated()
+        .map(Some)
+        .map_err(D::Error::custom)
 }

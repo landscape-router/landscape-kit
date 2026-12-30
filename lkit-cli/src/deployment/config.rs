@@ -7,6 +7,7 @@ use super::plan::{InstallError, RepositoryChoice};
 use crate::i18n::Language;
 
 mod flare_devices;
+pub(crate) mod flare_settings;
 pub(crate) mod preferences;
 pub(crate) use flare_devices::FlareDevices;
 
@@ -600,16 +601,20 @@ pub(crate) fn load_flare() -> Option<FlareSection> {
 }
 
 pub(crate) fn read_flare() -> Result<Option<FlareSection>, InstallError> {
-    #[derive(Deserialize)]
-    struct FlareConfig {
-        flare: Option<FlareSection>,
-    }
     let text = match std::fs::read_to_string(layout::territory_config_file()) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(InstallError::Io(error)),
     };
-    toml::from_str::<FlareConfig>(&text)
+    flare_from_text(&text)
+}
+
+fn flare_from_text(text: &str) -> Result<Option<FlareSection>, InstallError> {
+    #[derive(Deserialize)]
+    struct FlareConfig {
+        flare: Option<FlareSection>,
+    }
+    toml::from_str::<FlareConfig>(text)
         .map(|c| c.flare)
         .map_err(|_| InstallError::CorruptedState("invalid flare configuration".into()))
 }

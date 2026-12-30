@@ -52,6 +52,7 @@ pub(super) struct ConsoleApp {
     /// Overview「查看/修改急救恢复码」弹窗:展示当前 `[flare]` 段 psk 明文,
     /// 内嵌 psk 与二次确认两个输入框,保存时校验一致后写回。
     pub(super) show_psk: bool,
+    pub(super) show_psk_revision: String,
     pub(super) show_psk_value: String,
     pub(super) show_psk_confirmation: String,
     pub(super) show_psk_field: PskDialogField,
@@ -97,6 +98,7 @@ impl ConsoleApp {
             takeover_choice: 0,
             deploy_daemon_confirming: false,
             show_psk: false,
+            show_psk_revision: String::new(),
             show_psk_value: String::new(),
             show_psk_confirmation: String::new(),
             show_psk_field: PskDialogField::Psk,
@@ -196,6 +198,8 @@ impl ConsoleApp {
     pub(super) fn update(&mut self) {
         #[cfg(target_os = "linux")]
         self.tasks.poll_cancel();
+        #[cfg(target_os = "linux")]
+        self.flare.poll();
         if self.takeover_pending()
             || matches!(
                 self.snapshot,
@@ -330,10 +334,21 @@ impl ConsoleApp {
             }
             return;
         }
-        // flare 弹窗:粘贴直接追加到急救恢复码。
         if self.flare.open {
-            let remaining = 1024_usize.saturating_sub(self.flare.psk.chars().count());
-            self.flare.psk.extend(
+            if let Some(input) = &mut self.flare.port_edit {
+                input.extend(
+                    value
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(4096usize.saturating_sub(input.len())),
+                );
+                return;
+            }
+            let Some(input) = &mut self.flare.psk_edit else {
+                return;
+            };
+            let remaining = 1024_usize.saturating_sub(input.chars().count());
+            input.extend(
                 value
                     .chars()
                     .filter(|character| !character.is_control())
@@ -538,7 +553,8 @@ impl ConsoleApp {
             || self.update.editing
             || self.reinit.editing
             || self.show_psk_editing
-            || self.flare.editing
+            || self.flare.port_edit.is_some()
+            || self.flare.psk_edit.is_some()
             || self
                 .network_wizard
                 .as_ref()

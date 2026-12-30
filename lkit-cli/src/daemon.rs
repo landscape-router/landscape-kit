@@ -379,10 +379,15 @@ fn spawn_flare_from(
     if let Some(mac) = section.mac.as_deref() {
         args.mac = landscape_terrain_proto::cli::parse_mac(mac).ok();
     }
+    let report = crate::flare::status::starting(
+        crate::deployment::config::flare_settings::revision(section),
+    );
     let handle = landscape_terrain_proto::concurrency::spawn_task(
         crate::task_names::DAEMON_FLARE,
         async move {
-            if let Err(error) = crate::commands::flare::run_serve(&args, Some(rx)).await {
+            if let Err(error) =
+                crate::commands::flare::run_serve(&args, Some(rx), Some(report)).await
+            {
                 eprintln!("lkit daemon: flare server failed: {error}");
             }
         },

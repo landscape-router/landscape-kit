@@ -321,3 +321,12 @@
 - 状态：`已覆盖`
 - 证据：[配置协议](../../../service/socks/config.md)、[HTTP 测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[代理面板](../../../../lkit-cli/src/console/tests/proxy.rs)、[双终端](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、[真实 socket](../../../../scripts/flare/daemon_socket.py)
 - 说明：一个终端切换语言后，新命令使用预设，已有终端保留原语言和代理草稿。两个终端使用相同版本保存代理时只有一个成功，另一方保留草稿。验证代理凭据脱敏、未修改字段保留、显式清空、重启后旧版本失效及托管服务不可达时禁止本地覆盖。
+
+## DAE-30
+
+**Flare 配置并发、凭据隔离与监听热更新**
+
+- 测试层：Rust 单元测试、Linux 双 PTY fixture E2E、隔离容器内真实 daemon
+- 状态：`已覆盖`
+- 证据：[配置协议](../../../service/socks/config.md#flare-恢复通道)、[HTTP 路由测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[监听状态](../../../../lkit-cli/src/flare/status.rs)、[双终端](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、[daemon socket](../../../../scripts/flare/daemon_socket.py)、[网卡热插拔](../../../../scripts/flare/e2e-daemon.sh)
+- 说明：两个终端并发编辑端口和启停时，拒绝过期保存并保留草稿。核对常规查询脱敏、显式查看和清除密钥、无效配置拒写、启停及失败重试。网卡缺失时报告部分监听，网卡上线后重新绑定。

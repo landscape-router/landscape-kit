@@ -62,9 +62,43 @@ def check_preferences():
     saved = request("config/proxy", update, method="PATCH")
     assert saved["all"] == {"url": "http://localhost:8080", "authenticated": True}
     assert request("config/proxy", update, 409, method="PATCH")["error"]["code"] == "config_changed"
-    assert request("config") == {"ui": {"language": "zh"}, "proxy": saved}
+    overview = request("config")
+    assert overview["ui"] == {"language": "zh"} and overview["proxy"] == saved
+    assert overview["flare"]["revision"] == request("config/flare")["revision"]
     assert "secret" not in json.dumps(saved)
     return saved
+
+
+def check_flare():
+    def wait_for(state):
+        for _ in range(100):
+            view = request("config/flare")
+            if view["runtime"]["state"] == state:
+                return view
+            time.sleep(0.1)
+        raise AssertionError(f"Flare did not reach {state}")
+
+    view = wait_for("running")
+    assert view["runtime"]["listening"] == ["any"]
+    private = dict(revision=view["revision"], public_discovery=False,
+                   psk="fixture-private-key", token="fixture-token",
+                   devices=dict(mode="include", names=["missing0"]))
+    saved = request("config/flare", private, method="PATCH")
+    assert saved["psk_set"] and saved["token_set"]
+    assert "fixture-" not in json.dumps([saved, request("config")])
+    assert wait_for("failed")["runtime"]["missing"] == ["missing0"]
+    assert request("config/flare", private, 409, method="PATCH")["error"]["code"] == "config_changed"
+    with closing(Daemon('localhost', timeout=5)) as client:
+        client.request("POST", "/v1/config/flare/psk", "{}", {"Content-Type": "application/json"})
+        with client.getresponse() as response:
+            assert response.status == 200 and response.getheader("Cache-Control") == "no-store"
+            assert json.load(response)["psk"] == private["psk"]
+    updated = dict(revision=saved["revision"], public_discovery=True,
+                   devices=dict(mode="all"), forward_ports=[22, 6443], token=None)
+    request("config/flare", updated, method="PATCH")
+    live = wait_for("running")
+    assert live["runtime"]["active_revision"] == live["revision"]
+    assert not live["psk_set"] and not live["token_set"]
 
 
 def check_download_and_shutdown(daemon):
@@ -124,6 +158,7 @@ for path, permissions in [(endpoint.parent, 0o700), (endpoint, 0o600)]:
     assert stat.S_IMODE(metadata.st_mode) == permissions
 assert stat.S_ISSOCK(endpoint.lstat().st_mode)
 saved_proxy = check_preferences()
+check_flare()
 assert request("service/restart", {}, 404)["error"]["code"] == "not_installed"
 for kind in ("package", "backup"):
     assert request("uploads", dict(kind=kind, size=1), 404)["error"]["code"] == "not_installed"

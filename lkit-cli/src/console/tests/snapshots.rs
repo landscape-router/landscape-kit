@@ -542,7 +542,8 @@ fn snapshot_flare_dialog_en() {
     assert_screen_snapshot("flare-dialog-en", 100, 28, |app| {
         app.snapshot = installed_snapshot();
         app.focus = Focus::Panel;
-        app.flare.open = true;
+        app.open_flare_dialog();
+        app.flare.public = false;
         app.flare.psk = "recovery-psk-example".into();
     });
 }

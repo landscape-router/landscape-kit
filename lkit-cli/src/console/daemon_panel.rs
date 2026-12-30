@@ -130,9 +130,15 @@ impl ConsoleApp {
     /// (查看分发),内嵌 psk 与二次确认两个输入框,保存时校验一致后写回。
     /// daemon 运行时 Overview 动作行/Enter 触发。
     pub(super) fn open_show_psk(&mut self) {
-        self.show_psk_value = crate::deployment::config::load_flare()
-            .and_then(|section| section.psk)
-            .unwrap_or_default();
+        let secret = match crate::preferences::reveal_psk() {
+            Ok(secret) => secret,
+            Err(error) => {
+                self.notice = Notice::Error(error);
+                return;
+            }
+        };
+        self.show_psk_value = secret.psk.unwrap_or_default();
+        self.show_psk_revision = secret.revision;
         self.show_psk_confirmation.clear();
         self.show_psk_field = PskDialogField::Psk;
         self.show_psk_editing = false;
@@ -167,13 +173,14 @@ impl ConsoleApp {
             self.notice = Notice::Error(crate::tr!(crate::keys::CONSOLE_DEPLOY_PSK_MISMATCH));
             return;
         }
-        match crate::deployment::config::update_flare(|section| {
-            section.public_discovery = Some(false);
-            section.psk = Some(psk)
+        match crate::preferences::patch_flare(crate::deployment::config::flare_settings::Patch {
+            revision: self.show_psk_revision.clone(),
+            psk: Some(Some(psk)),
+            public_discovery: Some(false),
+            ..Default::default()
         }) {
             Ok(_) => {
-                self.show_psk = false;
-                self.show_psk_editing = false;
+                self.close_psk_dialog();
                 self.notice = Notice::Success(crate::tr!(crate::keys::CONSOLE_FLARE_SAVED));
             }
             Err(error) => {

@@ -8,3 +8,5 @@ pub(crate) mod identity;
 pub(crate) mod server;
 #[cfg(target_os = "linux")]
 pub(crate) mod sniff;
+#[cfg(target_os = "linux")]
+pub(crate) mod status;

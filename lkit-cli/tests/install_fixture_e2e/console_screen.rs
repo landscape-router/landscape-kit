@@ -306,3 +306,88 @@ fn daemon_preferences() {
         assert!(term.wait_exit().unwrap().success());
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_flare_preferences() {
+    if !e2e_enabled() || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("dual-flare", "healthy", 10_000);
+    let _daemon = h.spawn_daemon(&h.daemon_runtime());
+    let setup = |args: &[&str]| {
+        let output = h
+            .command()
+            .args(["flare", "setup"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_success(&output);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let open = || {
+        let mut t = termlens::Terminal::builder()
+            .size(120, 32)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_LANG", "en")
+            .timeout(Duration::from_secs(20))
+            .spawn(LKIT)
+            .unwrap();
+        t.wait_until(|s| s.contains("Navigation")).unwrap();
+        t.send(Key::Right).unwrap();
+        t.send(Key::Char('f')).unwrap();
+        t.wait_until(|s| s.contains("Flare recovery channel") && s.contains("Listening  any"))
+            .unwrap();
+        t
+    };
+    let mut a = open();
+    let mut b = open();
+    a.send(Key::Char('p')).unwrap();
+    a.send(Key::Ctrl('u')).unwrap();
+    for c in "22,8080-8082".chars() {
+        a.send(Key::Char(c)).unwrap();
+    }
+    a.send(Key::Enter).unwrap();
+    a.send(Key::Char('s')).unwrap();
+    a.wait_until(|s| s.contains("22,8080,8081,8082") && s.contains("Listening  any"))
+        .unwrap();
+    b.send(Key::Char('t')).unwrap();
+    b.send(Key::Char('s')).unwrap();
+    b.wait_until(|s| s.contains("Flare settings changed") && s.contains("[ ] Enable Flare"))
+        .unwrap();
+    let current = setup(&[]);
+    assert!(current.contains("enabled: true") && current.contains("22,8080,8081,8082"));
+
+    a.send(Key::Char('t')).unwrap();
+    a.send(Key::Char('s')).unwrap();
+    a.wait_until(|s| s.contains("Not listening")).unwrap();
+    assert!(setup(&[]).contains("enabled: false"));
+    setup(&[
+        "--enabled",
+        "true",
+        "--psk",
+        "test-only-discovery-key",
+        "--token",
+        "test-only-token",
+    ]);
+    assert!(!setup(&[]).contains("test-only-"));
+    a.send(Key::Esc).unwrap();
+    a.wait_until(|s| !s.contains("Flare recovery channel"))
+        .unwrap();
+    a.send(Key::Char('f')).unwrap();
+    a.wait_until(|s| s.contains("Listening  any") && !s.contains("test-only-"))
+        .unwrap();
+    a.send(Key::Esc).unwrap();
+    a.wait_until(|s| !s.contains("Flare recovery channel"))
+        .unwrap();
+    a.send(Key::Enter).unwrap();
+    a.wait_until(|s| s.contains("test-only-discovery-key"))
+        .unwrap();
+    for mut term in [a, b] {
+        term.send(Key::Ctrl('c')).unwrap();
+        assert!(term.wait_exit().unwrap().success());
+    }
+}

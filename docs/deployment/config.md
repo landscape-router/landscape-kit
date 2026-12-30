@@ -59,7 +59,7 @@ location = "https://repo.example.com/landscape/"
   忽略，语言解析回落到系统 locale（见[语言预设](#语言预设)）；
 - 未知字段和未知 section 允许并忽略，供未来配置扩展。
 
-Linux 上控制台通过 [daemon 配置接口](../service/socks/config.md)保存语言和下载代理。
+Linux 上控制台通过 [daemon 配置接口](../service/socks/config.md)保存语言、下载代理和 Flare 设置。
 尚未部署 daemon 时可以直接在本机配置。已部署的 daemon 不可达时，保存会提示失败，
 避免绕过服务修改文件。两条路径都在 `config.lock` 保护下读写。
 
@@ -232,8 +232,13 @@ mode = "all"
 配置可读取 `devices = "any"`、`devices = "eth0,eth1"` 和 `forward_ports = "22,6443"`。
 修改 Flare 设置时统一写入子表和端口数组。端口列表允许 1 至 650 个非零 TCP 端口。
 
-控制台概览按 `f` 打开恢复通道，`t` 切换启停，`d` 选择网卡。左右切换模式，上下移动，空格勾选，Enter 应用或 Esc 取消，回到弹窗后按 `s` 保存。
+控制台概览按 `f` 打开恢复通道，`t` 切换启停，`p` 编辑允许映射的端口，`d` 选择网卡。左右切换模式，上下移动，空格勾选，Enter 应用或 Esc 取消，回到弹窗后按 `s` 保存。
 命令行可用 `lkit flare setup --dev eth0,eth1` 指定网卡，`--exclude-dev wan0` 排除网卡，`--dev any` 恢复全部监听，`--enabled false` 或 `--enabled true` 控制启停。
+控制台和 `lkit flare setup --forward-ports 22,6443,8000-8010` 都接受逗号分隔的端口和闭区间，
+保存时展开成端口数组。运行 `lkit flare setup` 可核对实际监听和未绑定的指定网卡。
+普通查询只显示密钥和令牌是否已设置。概览中可单独查看发现密钥。切回公开发现会清除密钥。
+多终端同时编辑时，保存会核对 [Flare 配置版本](../service/socks/config.md#flare-恢复通道)。
+
 前台运行的 `lkit flare serve` 也接受互斥的 `--dev` 和 `--exclude-dev`。
 
 `mac` 和 `token` 可选。公开模式中的发现令牌对同网段可见。运行 `lkit flare setup --psk "$KEY"`，或设置 `public_discovery = false` 并提供 `psk`，即可启用私有发现。切回公开模式使用 `lkit flare setup --public-discovery`。daemon 在下个检查周期应用新的有效设置。

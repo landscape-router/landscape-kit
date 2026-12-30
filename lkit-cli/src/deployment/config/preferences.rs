@@ -19,6 +19,7 @@ pub(crate) struct SetUi {
 pub(crate) struct Overview {
     pub ui: Ui,
     pub proxy: ProxyView,
+    pub flare: super::flare_settings::View,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,7 +75,7 @@ pub(crate) struct ProxyPatch {
     pub no_proxy: Option<Vec<String>>,
 }
 
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     de: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(de).map(Some)
@@ -93,9 +94,13 @@ fn endpoint(raw: &Option<String>) -> Result<Option<Endpoint>, &'static str> {
 
 // Bind even credential-only edits without publishing a stable password fingerprint.
 fn revision(p: &ProxySection) -> String {
+    revision_for("proxy", (p.mode, &p.all, &p.http, &p.https, &p.no_proxy))
+}
+
+pub(super) fn revision_for(section: &str, value: impl Serialize) -> String {
     static NONCE: LazyLock<u128> = LazyLock::new(rand::random);
-    let fields = serde_json::to_string(&(*NONCE, p.mode, &p.all, &p.http, &p.https, &p.no_proxy))
-        .expect("proxy fields are serializable");
+    let fields = serde_json::to_string(&(*NONCE, section, value))
+        .expect("configuration fields are serializable");
     crate::release::artifacts::hash_str(&fields)
 }
 
@@ -147,6 +152,11 @@ pub(crate) fn overview() -> Result<Overview, &'static str> {
         ui: Ui {
             language: super::language_from_text(&text),
         },
+        flare: super::flare_settings::View::from_section(
+            super::flare_from_text(&text)
+                .map_err(|_| "config_unavailable")?
+                .unwrap_or_default(),
+        ),
         proxy: ProxyView::from_section(
             &super::proxy_from_text(&text).map_err(|_| "config_unavailable")?,
         )?,

@@ -341,6 +341,7 @@ fn open_link(
 pub async fn run(
     cfg: &ServerConfig<'_>,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    report: Option<tokio::sync::watch::Sender<Vec<String>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut bound = bindings(cfg.devices)?;
     let mut tx = open_link(cfg, &bound)?;
@@ -357,6 +358,9 @@ pub async fn run(
     let mut global_rate = RateBucket::new(GLOBAL_RATE_PER_SEC);
     let mut send_warn = SendWarnLimiter::default();
 
+    if let Some(tx_status) = &report {
+        tx_status.send_replace(tx.names().to_vec());
+    }
     let allowed: Arc<[u16]> = Arc::from(cfg.forward_ports);
     let (to_tx, mut to_rx) = mpsc::channel::<ServerStackMsg>(512);
     let mut pending_tx_bytes = 0usize;
@@ -400,6 +404,7 @@ pub async fn run(
                 if next != bound {
                     tx = open_link(cfg, &next)?;
                     bound = next;
+                    if let Some(tx_status)=&report { tx_status.send_replace(tx.names().to_vec()); }
                     println!("  [server] listening on {}", devs_display(tx.names()));
                 }
             }
