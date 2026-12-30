@@ -1,17 +1,11 @@
-# 全局状态、任务操作与备份的 HTTP 和 SSE 接口
+# 状态快照、任务操作与 SSE 订阅
 
-Linux 构建启用 `experimental-sse` 时，daemon 在 `/run/lkit/events.sock` 提供 HTTP/1.1。
-此功能默认关闭。它与 [daemon.sock](README.md) 使用相同的目录、文件权限和对端 UID 检查，
-仅允许本机 UID 0 连接，不监听 TCP 端口。两种入口共享持久化任务队列和备份目录。
-
-HTTP 同时处理最多 32 条连接，全局和单任务 SSE 共享其中最多 16 个名额。订阅满额时
-新的订阅返回 HTTP 503 和 `busy`，已连接的窗口不受影响。HTTP 总连接满时新请求等待。
-单次写入持续阻塞 5 秒时断开连接。网络决定通过[网络命令](../../commands/network.md)
-提交，不占用 SSE 名额。
+全局状态和单任务订阅共用 [daemon 本机接口](README.md#连接与权限)。
+SSE 名额已满时新订阅返回 HTTP 503 和 `busy`，已有订阅不受影响。查询和操作不占用订阅名额。
 
 ## 全局状态
 
-`GET /state` 返回 JSON 快照。`GET /events` 返回 `text/event-stream`，首个 `state`
+`GET /v1/state` 返回 JSON 快照。`GET /v1/events` 返回 `text/event-stream`，首个 `state`
 事件包含当前完整快照，状态变化时发送同样结构的完整快照。每 5 秒空闲时发送保活注释。
 各窗口共用同一份公开状态，语言及编辑内容留在客户端。
 
@@ -32,44 +26,35 @@ HTTP 同时处理最多 32 条连接，全局和单任务 SSE 共享其中最多
 
 状态查询不获取安装锁。连续更新可合并，任务从当前列表消失时按操作 ID
 [查询最终结果](../../commands/operation.md)。断开订阅不会取消任务。订阅失败时
-TUI 和 `lkit status --watch` 立即查询 `/state`，空闲时每 3 秒一次，有任务或事务时
+TUI 和 `lkit status --watch` 立即查询 `/v1/state`，空闲时每 3 秒一次，有任务或事务时
 每秒一次。每隔 5 至 30 秒重试订阅，收到首帧后停止轮询。
 
 ## 任务操作
 
-`POST /actions` 接受一个 `application/json` 对象，正文最多 16 KiB，请求头和正文分别限时 5 秒。
-`action` 指定动作。只允许下表中对应的字段，ID 为小写、带连字符的 UUID。
+下列 POST 接口使用 JSON 对象，省略可选字段时传 `{}`。
 
-| `action` | 必填目标 | 可选字段 | 受理条件 |
+| 路径 | 目标 | 可选字段 | 受理条件 |
 | --- | --- | --- | --- |
-| `cancel` | `operation_id` | 无 | 排队中或允许取消的下载阶段。重复取消返回原任务 ID。 |
-| `confirm` | `transaction_id` | `language` | 当前网络事务等待确认，期限和主机启动标识有效。 |
-| `rollback` | `transaction_id` | `language` | 当前网络事务仍等待决定，未接受确认。 |
+| `/v1/operations/{id}/cancel` | 任务 ID | 无 | 排队中或允许取消的下载阶段。重复取消返回原任务 ID |
+| `/v1/network/{id}/confirm` | 事务 ID | `language` | 当前网络事务等待确认，期限和主机启动标识有效 |
+| `/v1/network/{id}/rollback` | 事务 ID | `language` | 当前网络事务仍等待决定，未接受确认 |
 
 `language` 为 `zh` 或 `en`，省略时用 daemon 的语言。daemon 按事务查找安装根。
-受理返回 HTTP 202，正文包含 `success=true` 和 `operation_id`。取消返回目标任务 ID，
+受理返回 HTTP 202，正文包含 `operation_id`。取消返回目标任务 ID，
 网络决定返回独立任务 ID。任务的最终结果需按该 ID 查询。客户端断线不会撤回已受理的操作。
 
 daemon 在队列锁内按事务 ID 核对已有决定。排队中、执行中、恢复中或已成功的同一决定复用任务 ID，
 相反决定返回 HTTP 409、`error.code=decision_conflict` 及 `error.operation_id`。
 取消排队决定后，若事务仍允许处理，可以重新决定。失败或中断的决定不自动重放。
-此规则与管理 socket 的 `backup.confirm` 和 `backup.rollback` 共用。
+[按原恢复任务确认或回滚](README.md#恢复与网络确认)也使用同一队列。
 
 无效参数返回 400，找不到任务返回 404 和 `operation_not_found`。不能取消时返回 409 和
 `not_cancellable`，事务失效或确认窗口关闭时返回 409 和 `not_awaiting_confirmation`。
 没有收到有效回执时先用 [任务命令](../../commands/operation.md) 核对，避免重复提交。
 
-## 创建备份
-
-`POST /backups` 接受 `application/json` 对象，请求体最多 16 KiB，请求头和正文分别限时 5 秒。可选字段 `remark`
-遵循 [backup.create](README.md#创建与删除) 的限制。返回 HTTP 202 和包含
-`success`、`operation_id` 的 JSON 对象，表示任务已入队。若另一条 HTTP 请求正在提交，
-返回 503 和 `busy`。提交锁只覆盖入队过程。两次独立受理的请求即使备注相同，
-也会各自创建任务，daemon 持安装锁逐个执行。未收到回执时先用 `operation.list` 核对，避免重复提交。
-
 ## 单任务订阅与重连
 
-`GET /operations/{id}/events` 返回 `text/event-stream`，无效 ID 返回 400，找不到任务返回 404。
+`GET /v1/operations/{id}/events` 返回 `text/event-stream`，无效 ID 返回 400，找不到任务返回 404。
 每个 `operation` 事件的 `data` 是完整的[公开任务状态](README.md#任务查询与断线)，另有以下字段。
 
 | 字段 | 含义 |

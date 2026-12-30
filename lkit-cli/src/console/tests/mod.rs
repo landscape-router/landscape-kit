@@ -14,7 +14,7 @@ mod reinit;
 mod snapshots;
 mod software;
 mod support;
-#[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+#[cfg(target_os = "linux")]
 mod tasks;
 mod update;
 mod wizard;

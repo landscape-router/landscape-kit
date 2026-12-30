@@ -4,6 +4,7 @@ use super::{download, protocol};
 use crate::daemon_operations::{self as ops, frontend};
 use crate::deployment::legality;
 use crate::release::artifacts::{hash_reader, hex};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,7 +15,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::SemaphorePermit;
 use tokio::time::{Instant, timeout};
 
@@ -23,7 +24,8 @@ pub(super) const TTL: Duration = Duration::from_secs(1800);
 const MAX_PENDING: usize = 16;
 type Result<T> = std::result::Result<T, &'static str>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Kind {
     Package,
     Backup,
@@ -32,19 +34,16 @@ pub(super) enum Kind {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Begin {
+    kind: Kind,
     size: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Target {
-    upload_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Apply {
-    upload_id: String,
+    pub(super) kind: Kind,
+    #[serde(skip)]
+    pub(super) upload_id: String,
     sha256: String,
     #[serde(default)]
     authorize_root_execution: bool,
@@ -170,8 +169,7 @@ impl Uploads {
             .retain(|_, p| p.as_ref().is_none_or(|p| p.expires > now));
     }
 
-    pub(super) fn begin(&self, kind: Kind, args: Begin) -> Result<Upload> {
-        let size = args.size;
+    fn begin(&self, Begin { kind, size }: Begin) -> Result<Upload> {
         if size == 0 {
             return Err("invalid_params");
         }
@@ -213,8 +211,7 @@ impl Uploads {
         })
     }
 
-    pub(super) fn lookup(&self, target: Target, delete: bool) -> Result<Value> {
-        let id = target.upload_id;
+    fn lookup(&self, id: String, delete: bool) -> Result<Value> {
         ops::validate_id(&id).map_err(|_| "invalid_params")?;
         self.expire();
         let mut entries = self.0.lock().unwrap();
@@ -243,34 +240,76 @@ impl Uploads {
     }
 }
 
-impl Upload {
-    pub(super) fn ready(&self) -> Value {
-        json!({"ready":true,"upload_id":self.id})
-    }
+// Keep reservations outside Uploads: an in-flight Upload owns its registry entry.
+#[derive(Clone, Default)]
+pub(super) struct Registry {
+    pub(super) uploads: Uploads,
+    reservations: Arc<Mutex<HashMap<String, (Instant, Upload)>>>,
+}
 
-    pub(super) async fn receive(&self, reader: &mut (impl AsyncRead + Unpin)) -> Result<String> {
+impl Registry {
+    pub(super) fn expire(&self) {
+        self.reservations
+            .lock()
+            .unwrap()
+            .retain(|_, (until, _)| *until > Instant::now());
+    }
+    pub(super) fn reserve(&self, args: Begin) -> Result<Value> {
+        self.expire();
+        let input = self.uploads.begin(args)?;
+        let id = input.id.clone();
+        self.reservations
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (Instant::now() + download::IDLE_TIMEOUT, input));
+        Ok(json!({"upload_id":id}))
+    }
+    pub(super) fn take(&self, id: &str, size: u64) -> Result<Upload> {
+        ops::validate_id(id).map_err(|_| "invalid_params")?;
+        self.expire();
+        let (_, input) = self
+            .reservations
+            .lock()
+            .unwrap()
+            .remove(id)
+            .ok_or("upload_unavailable")?;
+        if size != input.size {
+            return Err("size_mismatch");
+        }
+        Ok(input)
+    }
+    pub(super) fn lookup(&self, id: String, delete: bool) -> Result<Value> {
+        self.expire();
+        if delete && self.reservations.lock().unwrap().remove(&id).is_some() {
+            return Ok(json!({}));
+        }
+        self.uploads.lookup(id, delete)
+    }
+}
+
+impl Upload {
+    pub(super) async fn receive(&self, body: axum::body::Body) -> Result<String> {
+        let mut chunks = body.into_data_stream();
         let mut output =
             tokio::fs::File::from_std(self.file.try_clone().map_err(|_| "storage_error")?);
         let mut remaining = self.size;
-        let mut buf = vec![0; 64 * 1024];
         let mut hash = Sha256::new();
-        loop {
-            let n = timeout(download::IDLE_TIMEOUT, reader.read(&mut buf))
-                .await
-                .map_err(|_| "timeout")?
-                .map_err(|_| "size_mismatch")?;
-            if n == 0 {
-                if remaining != 0 {
-                    return Err("size_mismatch");
-                }
-                break;
-            }
-            remaining = remaining.checked_sub(n as u64).ok_or("size_mismatch")?;
-            timeout(download::IDLE_TIMEOUT, output.write_all(&buf[..n]))
+        while let Some(chunk) = timeout(download::IDLE_TIMEOUT, chunks.next())
+            .await
+            .map_err(|_| "timeout")?
+        {
+            let chunk = chunk.map_err(|_| "size_mismatch")?;
+            remaining = remaining
+                .checked_sub(chunk.len() as u64)
+                .ok_or("size_mismatch")?;
+            timeout(download::IDLE_TIMEOUT, output.write_all(&chunk))
                 .await
                 .map_err(|_| "timeout")?
                 .map_err(|_| "storage_error")?;
-            hash.update(&buf[..n]);
+            hash.update(&chunk);
+        }
+        if remaining != 0 {
+            return Err("size_mismatch");
         }
         timeout(download::IDLE_TIMEOUT, output.flush())
             .await

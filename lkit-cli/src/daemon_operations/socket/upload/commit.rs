@@ -27,7 +27,8 @@ impl Apply {
 }
 
 impl Uploads {
-    pub(in super::super) fn apply(&self, kind: Kind, args: Apply) -> Result<String> {
+    pub(in super::super) fn apply(&self, args: Apply) -> Result<String> {
+        let kind = args.kind;
         ops::validate_id(&args.upload_id).map_err(|_| "invalid_params")?;
         if !lkit_repository::is_valid_sha256(&args.sha256)
             || (kind == Kind::Backup && args.allow_same_version)

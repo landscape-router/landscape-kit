@@ -14,10 +14,10 @@ SSH 断开或关闭观察页后，已提交给 daemon 的任务仍由 daemon 处
 查询成功只表示已读到记录。先看 `status`，任务结束后再看 `exit_code`。
 关联事务时，`transaction_id` 标识该事务，与操作 ID 用途不同。
 
-## 全局状态（Linux，`experimental-sse`）
+## 全局状态（Linux）
 
-当客户端和 daemon 均启用了 `experimental-sse` 时，root 用户可直接查看
-[全局状态](../service/socks/events.md#全局状态)。该构建选项默认关闭。
+root 用户可直接查看
+[全局状态](../service/socks/events.md#全局状态)。
 
 | 命令 | 行为 |
 | --- | --- |
@@ -26,10 +26,10 @@ SSH 断开或关闭观察页后，已提交给 daemon 的任务仍由 daemon 处
 | `lkit status --json` | 向标准输出写入一次结构化快照。与 `--watch` 互斥。 |
 
 一次性查询成功返回 0，任务本身的结果见快照。无法获取快照时输出错误，返回非零。
-未部署 daemon 或 daemon 缺少状态接口时，用 `lkit operation list` 和 `status <id>`
-查询持久化任务。观察期间订阅满额会显示“定时刷新”，断线后自动尝试恢复。
+daemon 不可达时，用 `lkit operation list` 和 `status <id>`
+查询持久化任务。观察期间订阅满额会显示“定时刷新”，启动时 daemon 不可达或观察期间断线时会自动重连。
 
-Linux 的 `experimental-sse` 构建中，CLI 和 TUI 统一通过 [任务操作接口](../service/socks/events.md#任务操作)
+Linux 上，CLI 和 TUI 统一通过 [任务操作接口](../service/socks/events.md#任务操作)
 提交取消、网络确认和手工回滚。接口不可用时不会直接修改本机队列，仍可用
 `lkit operation list` 和 `lkit operation status <id>` 查询记录。取消成功受理后，
 下载任务仍需完成清理，最终以任务状态为准。

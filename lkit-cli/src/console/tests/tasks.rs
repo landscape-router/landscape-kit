@@ -1,9 +1,10 @@
 use super::super::*;
 use super::support::*;
 use crate::commands::network::NetworkAction;
+use crate::daemon_client::Feed;
+use crate::daemon_protocol::{Action, Decision, Pending, Snapshot as State};
 use crate::deployment::{layout, transaction::Phase};
 use crate::i18n::Language;
-use crate::task_status::{Action, Decision, Feed, Pending, Snapshot as State};
 use ratatui::backend::TestBackend;
 use std::sync::Arc;
 

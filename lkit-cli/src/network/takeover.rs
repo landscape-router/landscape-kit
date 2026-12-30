@@ -829,7 +829,7 @@ async fn submit_native(args: &Network) -> Result<u8, InstallError> {
     } else {
         crate::daemon_operations::Kind::NetworkRollback
     };
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    #[cfg(target_os = "linux")]
     if let Some(id) = args.expected_transaction() {
         return crate::daemon_operations::request_network_and_wait(kind, id.into()).await;
     }

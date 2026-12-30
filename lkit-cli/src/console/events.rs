@@ -39,7 +39,7 @@ impl ConsoleApp {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(ConsoleAction::Quit);
         }
-        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        #[cfg(target_os = "linux")]
         if self.tasks.open || (key.code == KeyCode::F(4) && self.tasks.enabled()) {
             return self.tasks.key(key.code);
         }

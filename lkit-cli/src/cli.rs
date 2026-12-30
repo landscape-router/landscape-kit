@@ -47,7 +47,7 @@ pub(crate) fn localized_command() -> clap::Command {
             arg.help(crate::tr_static!(keys::MAIN_LANG_HELP))
         });
     let command = localize_subcommands(command);
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    #[cfg(target_os = "linux")]
     let command = command.mut_subcommand("status", |cmd| {
         cmd.about(crate::tr_static!("tasks.about"))
             .mut_arg("watch", |a| a.help(crate::tr_static!("tasks.watch")))

@@ -139,7 +139,7 @@ pub(super) async fn run_locked(
             set_stage(&record.id, Stage::Preparing)?;
             let metadata =
                 backup::create_manual_backup_locked(&root, runtime, remark, None, |_progress| {
-                    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+                    #[cfg(target_os = "linux")]
                     socket::events::progress(&record.id, _progress);
                 })
                 .await?;

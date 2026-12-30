@@ -1,7 +1,8 @@
 //! The highlighted row is bound to an ID, never to its position in the queue.
 use super::{ConsoleAction, ConsoleApp, Notice, network_wizard::Snapshot as Local};
 use crate::commands::{Commands, Network};
-use crate::task_status::{Action, Decision, Feed, Pending, Snapshot, Task};
+use crate::daemon_client::Feed;
+use crate::daemon_protocol::{Action, Decision, Pending, Snapshot, Task};
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,

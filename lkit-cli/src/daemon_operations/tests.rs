@@ -1702,24 +1702,16 @@ fn socket_rollback_is_bound_to_the_pending_restore_and_expired_confirmation_is_r
         .confirmation_deadline = deadline;
     fixture.write_tx(&tx);
     reconcile(&mut restore, Some(Ok(()))).unwrap();
-    let call = |method: &str| {
-        socket::test_dispatch(
-            &serde_json::to_vec(&serde_json::json!({
-                "version":1,"method":method,"params":{"operation_id":restore.id}
-            }))
-            .unwrap(),
-        )
-    };
     assert_eq!(
-        call("operation.status")["result"]["confirmation_deadline"],
+        socket::test_status(&restore)["confirmation_deadline"],
         serde_json::json!(deadline)
     );
     assert_eq!(
-        call("backup.confirm")["error"]["code"],
-        "not_awaiting_confirmation"
+        socket::restore_decision(restore.clone(), true, fixture_boot_id),
+        Err("not_awaiting_confirmation")
     );
     assert!(claim_kind(true).unwrap().is_none());
-    let reply = call("backup.rollback");
+    let reply = socket::restore_decision(restore, false, fixture_boot_id).unwrap();
     let queued = claim_kind(true).unwrap().unwrap();
     assert_eq!(reply["operation_id"], queued.id);
     assert_eq!(queued.kind, Kind::NetworkRollback);

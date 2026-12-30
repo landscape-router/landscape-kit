@@ -19,11 +19,10 @@ impl TestWorld {
         let base = std::env::var_os("LKIT_TEST_WORLD_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let root = base.join(format!(
-            "lkit-cli-fixture-{name}-{}-{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        // Leave room for /territory/run/control/daemon.sock in Linux's sun_path.
+        let root = base.join(format!("lkit-cli-fixture-{name:.8}-{unique:x}"));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir(&root).unwrap();
         Self::from_root(root)
     }
 

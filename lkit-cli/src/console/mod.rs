@@ -14,7 +14,7 @@ mod proxy_panel;
 mod reinit;
 mod render;
 mod software;
-#[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+#[cfg(target_os = "linux")]
 mod tasks;
 mod terminal;
 mod update;
@@ -65,22 +65,19 @@ pub(crate) fn run() -> Result<ConsoleAction, String> {
     if unsafe { libc::geteuid() } == 0 && !crate::daemon::is_running() {
         app.notice = Notice::Info(crate::tr!(crate::keys::CONSOLE_DAEMON_NOT_RUNNING_NOTICE));
     }
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    #[cfg(target_os = "linux")]
     let mut feed = (unsafe { libc::geteuid() } == 0).then(|| {
         // F4 must work on the very first frame. Wait for daemon authority before
         // making the local takeover screen actionable.
-        app.apply_feed(crate::task_status::Feed::Connecting);
-        crate::task_status::subscribe()
+        app.apply_feed(crate::daemon_client::Feed::Connecting);
+        crate::daemon_client::subscribe()
     });
     loop {
-        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        #[cfg(target_os = "linux")]
         if let Some(rx) = &mut feed
             && rx.has_changed().unwrap_or(true)
         {
             let value = rx.borrow_and_update().clone();
-            if matches!(value, crate::task_status::Feed::Unsupported) {
-                feed = None;
-            }
             app.apply_feed(value);
         }
         app.update();
@@ -96,7 +93,7 @@ pub(crate) fn run() -> Result<ConsoleAction, String> {
         match event::read().map_err(|error| format!("read terminal event: {error}"))? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 if let Some(action) = app.handle_key(key) {
-                    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+                    #[cfg(target_os = "linux")]
                     let Some(action) = app.task_guard(action) else {
                         continue;
                     };

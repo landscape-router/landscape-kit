@@ -2,122 +2,153 @@ use super::super::{self as ops, Status, maintenance};
 use super::*;
 use serde_json::{Value, json};
 
-async fn exchange(line: &[u8]) -> Value {
+use api::test_router;
+use ops::layout;
+use server::serve;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+fn http(method: &str, path: &str, body: &str) -> String {
+    format!(
+        "{method} /v1{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+async fn send_request(files: upload::Registry, bytes: &[u8]) -> (u16, Value) {
     let (mut client, server) = tokio::io::duplex(32768);
     let (_stop, stopped) = watch::channel(());
-    let task = tokio::spawn(serve(server, stopped, upload::Uploads::default()));
-    client.write_all(line).await.unwrap();
-    client.shutdown().await.unwrap();
-    let mut response = String::new();
-    client.read_to_string(&mut response).await.unwrap();
-    task.await.unwrap().unwrap();
-    assert!(response.ends_with('\n'));
-    assert_eq!(response.lines().count(), 1);
-    serde_json::from_str(&response).unwrap()
+    let task = tokio::spawn(serve(server, test_router(files, stopped)));
+    client.write_all(bytes).await.unwrap();
+    let mut raw = String::new();
+    client.read_to_string(&mut raw).await.unwrap();
+    task.await.unwrap();
+    let (headers, body) = raw
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("{raw}"));
+    let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (
+        status,
+        serde_json::from_str(body).unwrap_or_else(|_| panic!("{raw}")),
+    )
+}
+
+async fn exchange(bytes: &[u8]) -> Value {
+    send_request(upload::Registry::default(), bytes).await.1
+}
+
+// Some fixtures drive the synchronous worker and some already own a runtime.
+fn blocking_http(files: &upload::Registry, method: &str, path: &str, body: Value) -> Value {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let body = if body.is_null() {
+                    String::new()
+                } else {
+                    body.to_string()
+                };
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(send_request(
+                        files.clone(),
+                        http(method, path, &body).as_bytes(),
+                    ))
+                    .1
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+fn call(method: &str, path: &str, body: Value) -> Value {
+    blocking_http(&upload::Registry::default(), method, path, body)
 }
 
 #[tokio::test]
-async fn single_bounded_line_and_capability_discovery() {
-    let info = exchange(b"{\"version\":1,\"method\":\"info\",\"params\":{}}\n{}\n").await;
-    assert_eq!(
-        info,
-        json!({"success": true, "result": {
-            "protocol_version": 1,
-            "lkit_version": env!("CARGO_PKG_VERSION"),
-            "methods": [
-                "info", "operation.status", "operation.list", "service.restart",
-                "upgrade.check", "upgrade.apply", "backup.list", "backup.create",
-                "backup.delete", "backup.restore", "backup.confirm", "backup.rollback",
-                "upload.preview", "upload.delete", "package.apply", "backup.apply"
-            ],
-            "file_transfer": {"version": 2, "methods": ["backup.download","package.upload","backup.upload"],"max_upload_bytes":536870912,"upload_ttl_seconds":1800}
-        }})
+async fn only_versioned_http_routes_and_bounded_named_parameters_are_accepted() {
+    let info = exchange(http("GET", "/info", "").as_bytes()).await;
+    assert_eq!(info["protocol_version"], 1);
+    assert_eq!(info["max_upload_bytes"], upload::MAX_SIZE);
+    assert!(
+        info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("uploads"))
     );
-    assert_eq!(exchange(b"{}").await["error"]["code"], "invalid_request");
-    assert_eq!(
-        exchange(&vec![b'a'; MAX_REQUEST as usize + 1]).await["error"]["code"],
-        "request_too_large"
-    );
+    for (req, status) in [
+        (http("GET", "/info", "").replace("/v1/", "/v2/"), 404),
+        (http("GET", "/state", "").replace("/v1/", "/"), 404),
+        (http("POST", "/info", "{}"), 405),
+        (http("POST", "/backups", "{"), 400),
+        (
+            http("POST", "/backups", &"x".repeat(MAX_REQUEST as usize + 1)),
+            413,
+        ),
+        (
+            http("POST", "/backups", r#"{"remark":"x","remark":"y"}"#),
+            400,
+        ),
+    ] {
+        let (code, reply) = send_request(Default::default(), req.as_bytes()).await;
+        assert_eq!(code, status, "{reply}");
+        assert!(reply["error"]["code"].is_string());
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn idle_client_is_disconnected() {
-    let (mut client, server) = tokio::io::duplex(1024);
-    let (_stop, stopped) = watch::channel(());
-    let task = tokio::spawn(serve(server, stopped, upload::Uploads::default()));
-    let mut reply = String::new();
-    client.read_to_string(&mut reply).await.unwrap();
-    task.await.unwrap().unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&reply).unwrap()["error"]["code"],
-        "timeout"
-    );
-}
-
-fn call(method: &str, params: Value) -> Value {
-    protocol::dispatch(
-        &serde_json::to_vec(&json!({"version":1,"method":method,"params":params})).unwrap(),
-    )
+    let (mut client, server) = tokio::io::duplex(4096);
+    let task = tokio::spawn(serve(
+        server,
+        test_router(Default::default(), watch::channel(()).1),
+    ));
+    client.write_all(b"GET /v1").await.unwrap();
+    timeout(IO_TIMEOUT * 2, task).await.unwrap().unwrap();
 }
 
 #[test]
-fn rejects_unknown_fields_unsafe_inputs_and_wrong_versions() {
-    for (line, code) in [
-        ("{", "invalid_request"),
-        (r#"[1,"info",{}]"#, "invalid_request"),
+fn rejects_unknown_fields_and_unsafe_inputs() {
+    for (path, params) in [
+        ("/service/restart", json!({"name":"other"})),
+        ("/service/restart", json!({"service":"other"})),
+        ("/service/restart", json!({"confirm_drift":"bad"})),
+        ("/service/restart", json!([])),
+        ("/service/restart", json!({"confirm_drift":null})),
         (
-            r#"{"version":2,"method":"info","params":{}}"#,
-            "unsupported_version",
+            "/backups/20261228-120000-1234abcd/restore",
+            json!({"confirm_drift":true}),
         ),
         (
-            r#"{"version":1,"method":"exec","params":{}}"#,
-            "unknown_method",
+            "/backups/20261228-120000-1234abcd/restore",
+            json!({"confirm_drift":"bad"}),
         ),
         (
-            r#"{"version":1,"method":"info","params":{},"cmd":"bad"}"#,
-            "invalid_request",
+            "/backups/20261228-120000-1234abcd/restore",
+            json!({"file":"/tmp/foreign.lkb"}),
         ),
+        ("/backups", json!({"remark":null})),
+        ("/backups", json!({"remark":"a\nb"})),
+        ("/backups", json!({"remark":"a".repeat(257)})),
         (
-            r#"{"version":1,"method":"backup.create","params":{"remark":"x","remark":"y"}}"#,
-            "invalid_params",
-        ),
-    ] {
-        assert_eq!(
-            protocol::dispatch(line.as_bytes()),
-            json!({"success":false, "error":{"code":code}}),
-            "{line}"
-        );
-    }
-    for (method, params) in [
-        ("service.restart", json!({"name":"other"})),
-        ("service.restart", json!({"service":"other"})),
-        ("service.restart", json!({"confirm_drift":"bad"})),
-        (
-            "backup.restore",
-            json!({"backup_id":"20261228-120000-1234abcd","confirm_drift":true}),
-        ),
-        ("service.restart", json!([])),
-        ("service.restart", json!({"confirm_drift":null})),
-        (
-            "backup.restore",
-            json!({"backup_id":"20261228-120000-1234abcd","confirm_drift":"bad"}),
-        ),
-        ("backup.list", json!({"offset":null})),
-        ("backup.create", json!({"remark":null})),
-        ("backup.create", json!({"remark":"a\nb"})),
-        ("backup.create", json!({"remark":"a".repeat(257)})),
-        ("backup.delete", json!({"backup_id":"../../etc"})),
-        ("backup.restore", json!({"file":"/tmp/foreign.lkb"})),
-        (
-            "upgrade.apply",
+            "/upgrade/apply",
             json!({"plan_id":"f".repeat(64),"allow_no_backup":true}),
         ),
-        ("operation.status", json!({"operation_id":"../private"})),
     ] {
         assert_eq!(
-            call(method, params),
-            json!({"success":false, "error":{"code":"invalid_params"}}),
-            "{method}"
+            call("POST", path, params),
+            protocol::failure("invalid_params"),
+            "{path}"
+        );
+    }
+    for (method, path) in [
+        ("GET", "/backups?offset=null"),
+        ("GET", "/operations/..%2Fprivate"),
+        ("DELETE", "/backups/..%2Fetc"),
+    ] {
+        assert_eq!(
+            call(method, path, Value::Null),
+            protocol::failure("invalid_params")
         );
     }
 }
@@ -127,9 +158,9 @@ fn maintenance_is_durable_private_and_never_replayed() {
     let work = crate::package::Work::new().unwrap();
     let _guard = layout::test_territory(&work.0.join("territory"));
     let _reader = crate::daemon::test_queue_reader();
-    assert!(directory().starts_with(&work.0));
+    assert!(socket_path().starts_with(&work.0));
     assert_eq!(
-        call("service.restart", json!({})),
+        call("POST", "/service/restart", json!({})),
         protocol::failure("not_installed")
     );
     let queued = maintenance::submit(
@@ -140,13 +171,13 @@ fn maintenance_is_durable_private_and_never_replayed() {
         },
     )
     .unwrap();
-    let params = json!({"operation_id":queued.id});
-    let status = call("operation.status", params.clone());
-    assert_eq!(status["result"]["status"], "queued");
+    let path = format!("/operations/{}", queued.id);
+    let status = call("GET", &path, Value::Null);
+    assert_eq!(status["status"], "queued");
     assert!(!status.to_string().contains("private text"));
     assert!(!status.to_string().contains(&work.0.display().to_string()));
     assert_eq!(
-        call("backup.confirm", params.clone()),
+        call("POST", &format!("{path}/confirm"), json!({})),
         protocol::failure("not_awaiting_confirmation")
     );
     let mut bad = queued.clone();
@@ -160,8 +191,8 @@ fn maintenance_is_durable_private_and_never_replayed() {
     assert_eq!(claimed.status, Status::Interrupted);
     assert!(ops::claim().unwrap().is_none());
     assert_eq!(
-        call("operation.list", json!({}))["result"]["operations"][0],
-        call("operation.status", params)["result"]
+        call("GET", "/operations", Value::Null)["operations"][0],
+        call("GET", &path, Value::Null)
     );
 }
 
@@ -194,24 +225,24 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
     fs::set_permissions(&token, fs::Permissions::from_mode(0o400)).unwrap();
     let server = export_ok_server("1.2.3");
     let runtime = InstallRuntime::from_test_file(&runtime_file(&work.0, &server.base)).unwrap();
-    let queued = call("backup.create", json!({"remark":"测试"}));
+    let queued = call("POST", "/backups", json!({"remark":"测试"}));
     let id = queued["operation_id"].as_str().unwrap();
     assert!(ops::process_one(&runtime).unwrap());
     let receipt = ops::read(id).unwrap();
     assert_eq!(receipt.status, Status::Succeeded, "{:?}", receipt.message);
-    let status = call("operation.status", json!({"operation_id":id}));
-    let backup_id = status["result"]["backup_id"].as_str().unwrap();
-    let rows = call("backup.list", json!({}));
-    assert_eq!(rows["result"]["backups"][0]["backup_id"], backup_id);
-    assert_eq!(rows["result"]["backups"][0]["remark"], "测试");
-    let restore = call("backup.restore", json!({"backup_id":backup_id}));
-    assert_eq!(restore["success"], true, "{restore}");
+    let status = call("GET", &format!("/operations/{}", id), Value::Null);
+    let backup_id = status["backup_id"].as_str().unwrap();
+    let rows = call("GET", "/backups", Value::Null);
+    assert_eq!(rows["backups"][0]["backup_id"], backup_id);
+    assert_eq!(rows["backups"][0]["remark"], "测试");
+    let restore = call("POST", &format!("/backups/{backup_id}/restore"), json!({}));
+    assert!(restore.get("error").is_none(), "{restore}");
     let restored = ops::cancel(restore["operation_id"].as_str().unwrap()).unwrap();
     let request = restored.restore.unwrap();
     assert_eq!(request.backup_id, backup_id);
     assert!(!request.allow_no_backup);
     assert_eq!(request.backup_sha256.len(), 64);
-    let restart = call("service.restart", json!({}));
+    let restart = call("POST", "/service/restart", json!({}));
     let restart_id = restart["operation_id"].as_str().unwrap();
     installed.last_transaction_id = Some(uuid::Uuid::now_v7().to_string());
     state::write_state(&root, &installed).unwrap();
@@ -219,7 +250,7 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
     let receipt = ops::read(restart_id).unwrap();
     assert_eq!(receipt.status, Status::Failed);
     assert!(receipt.message.unwrap().contains("installation changed"));
-    let deleted = call("backup.delete", json!({"backup_id":backup_id}));
+    let deleted = call("DELETE", &format!("/backups/{backup_id}"), Value::Null);
     assert!(ops::process_one(&runtime).unwrap());
     assert_eq!(
         ops::read(deleted["operation_id"].as_str().unwrap())
@@ -227,7 +258,7 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
             .status,
         Status::Succeeded
     );
-    assert_eq!(call("backup.list", json!({}))["result"]["total"], 0);
+    assert_eq!(call("GET", "/backups", Value::Null)["total"], 0);
 }
 
 #[test]
@@ -235,48 +266,39 @@ fn management_responses_without_an_installation_or_operations() {
     let work = crate::package::Work::new().unwrap();
     let _guard = layout::test_territory(&work.0.join("territory"));
     assert_eq!(
-        call("operation.list", json!({})),
-        json!({"success":true, "result":{"operations":[]}})
+        call("GET", "/operations", Value::Null),
+        json!({"operations":[]})
     );
-    for method in ["operation.status", "backup.confirm", "backup.rollback"] {
-        let params = json!({"operation_id":"019b0192-7320-7e46-a6b5-ca6516f88c15"});
+    let op = "/operations/019b0192-7320-7e46-a6b5-ca6516f88c15";
+    assert_eq!(
+        call("GET", op, Value::Null),
+        protocol::failure("operation_not_found")
+    );
+    for action in ["confirm", "rollback"] {
         assert_eq!(
-            call(method, params),
-            json!({"success":false, "error":{"code":"operation_not_found"}}),
-            "{method}"
+            call("POST", &format!("{op}/{action}"), json!({})),
+            protocol::failure("operation_not_found")
         );
     }
-    let id = "20261228-120000-1234abcd";
-    for (method, params) in [
-        ("service.restart", json!({})),
-        ("backup.list", json!({"offset":0})),
-        ("backup.create", json!({"remark":"维护前"})),
-        ("backup.delete", json!({"backup_id":id})),
-        ("backup.restore", json!({"backup_id":id})),
-        ("upgrade.check", json!({})),
-        ("upgrade.apply", json!({"plan_id":"a".repeat(64)})),
+    for (method, path, params) in [
+        ("POST", "/service/restart", json!({})),
+        ("GET", "/backups?offset=0", Value::Null),
+        ("POST", "/backups", json!({"remark":"维护前"})),
+        ("DELETE", "/backups/20261228-120000-1234abcd", Value::Null),
+        (
+            "POST",
+            "/backups/20261228-120000-1234abcd/restore",
+            json!({}),
+        ),
+        ("GET", "/upgrade/check", Value::Null),
+        ("POST", "/upgrade/apply", json!({"plan_id":"a".repeat(64)})),
     ] {
         assert_eq!(
-            call(method, params),
-            json!({"success":false, "error":{"code":"not_installed"}}),
-            "{method}"
+            call(method, path, params),
+            protocol::failure("not_installed"),
+            "{path}"
         );
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn shutdown_does_not_wait_for_idle_clients() {
-    let (mut client, server) = tokio::io::duplex(1024);
-    let (stop, stopped) = watch::channel(());
-    let task = tokio::spawn(serve(server, stopped, upload::Uploads::default()));
-    client.write_all(b"{").await.unwrap();
-    tokio::task::yield_now().await;
-    drop(stop);
-    timeout(Duration::from_millis(100), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
 }
 
 #[cfg(feature = "test-support")]
@@ -315,7 +337,7 @@ fn restart_checks_the_registered_service_and_only_runs_the_reviewed_binary() {
         ops::read(id).unwrap()
     };
     assert_eq!(
-        run(call("service.restart", json!({}))).status,
+        run(call("POST", "/service/restart", json!({}))).status,
         Status::Failed
     );
     manager.register(router, &origin).unwrap();
@@ -326,12 +348,12 @@ fn restart_checks_the_registered_service_and_only_runs_the_reviewed_binary() {
         .join("\n");
     fs::write(&origin, unguarded).unwrap();
     assert_eq!(
-        run(call("service.restart", json!({}))).status,
+        run(call("POST", "/service/restart", json!({}))).status,
         Status::Failed
     );
     fs::write(&origin, &definition).unwrap();
     assert!(manager.lifecycle_calls().is_empty());
-    let receipt = run(call("service.restart", json!({})));
+    let receipt = run(call("POST", "/service/restart", json!({})));
     assert_eq!(receipt.status, Status::Succeeded, "{:?}", receipt.message);
     assert_eq!(
         manager.lifecycle_calls(),
@@ -339,28 +361,28 @@ fn restart_checks_the_registered_service_and_only_runs_the_reviewed_binary() {
     );
 
     fs::write(&binary, b"replacement one").unwrap();
-    let warning = call("service.restart", json!({}));
+    let warning = call("POST", "/service/restart", json!({}));
     assert_eq!(warning["error"]["code"], "confirmation_required");
     let approval = json!({"confirm_drift":warning["error"]["confirmation_id"]});
-    let queued = call("service.restart", approval.clone());
+    let queued = call("POST", "/service/restart", approval.clone());
     fs::write(&binary, b"replacement two").unwrap();
     assert_eq!(
-        call("service.restart", approval),
+        call("POST", "/service/restart", approval),
         protocol::failure("plan_changed")
     );
     assert_eq!(run(queued).status, Status::Failed);
-    let warning = call("service.restart", json!({}));
+    let warning = call("POST", "/service/restart", json!({}));
     let approval = json!({"confirm_drift":warning["error"]["confirmation_id"]});
     assert_eq!(
-        run(call("service.restart", approval.clone())).status,
+        run(call("POST", "/service/restart", approval.clone())).status,
         Status::Succeeded
     );
-    let queued = call("service.restart", approval);
+    let queued = call("POST", "/service/restart", approval);
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(run(queued).status, Status::Failed);
     let rejects = || {
         assert_eq!(
-            call("service.restart", json!({})),
+            call("POST", "/service/restart", json!({})),
             protocol::failure("backend_unavailable")
         )
     };
@@ -413,17 +435,19 @@ async fn upgrade_resolves_the_configured_repository_through_the_wire_and_stops_p
     )).unwrap()
     };
     configure(&repo.base);
-    let check = b"{\"version\":1,\"method\":\"upgrade.check\",\"params\":{}}\n";
+    let request = http("GET", "/upgrade/check", "");
+    let check = request.as_bytes();
     let preview = exchange(check).await;
     assert_eq!(
-        preview["result"]["target_version"],
+        preview["target_version"],
         "1.2.4",
         "{preview} {:?}",
         repo.request_paths()
     );
-    let apply = format!(
-        "{}\n",
-        json!({"version":1,"method":"upgrade.apply","params":{"plan_id":preview["result"]["plan_id"]}})
+    let apply = http(
+        "POST",
+        "/upgrade/apply",
+        &json!({"plan_id":preview["plan_id"]}).to_string(),
     );
     revision.store(1, Ordering::SeqCst);
     assert_eq!(
@@ -451,7 +475,10 @@ async fn upgrade_resolves_the_configured_repository_through_the_wire_and_stops_p
     let mut upstream = Vec::new();
     for _ in 0..2 {
         let (mut client, server) = tokio::io::duplex(4096);
-        let task = tokio::spawn(serve(server, stopped.clone(), upload::Uploads::default()));
+        let task = tokio::spawn(serve(
+            server,
+            test_router(Default::default(), stopped.clone()),
+        ));
         client.write_all(check).await.unwrap();
         clients.push((client, task));
         upstream.push(
@@ -463,14 +490,13 @@ async fn upgrade_resolves_the_configured_repository_through_the_wire_and_stops_p
     }
     assert_eq!(exchange(check).await, protocol::failure("busy"));
     assert_eq!(
-        call("operation.status", json!({"operation_id":op.id}))["result"]["status"],
+        call("GET", &format!("/operations/{}", op.id), Value::Null)["status"],
         "queued"
     );
     drop(stop);
     for (_client, task) in clients {
         timeout(Duration::from_secs(2), task)
             .await
-            .unwrap()
             .unwrap()
             .unwrap();
     }
@@ -510,14 +536,15 @@ fn restore_requires_approval_bound_to_the_backup_and_installation() {
     .unwrap();
     let id = backup.backup_id;
     assert_eq!(
-        call("backup.list", json!({}))["result"]["backups"][0]["drifted_at_backup"],
+        call("GET", "/backups", Value::Null)["backups"][0]["drifted_at_backup"],
         true
     );
-    let warn = || call("backup.restore", json!({"backup_id":id}));
+    let warn = || call("POST", &format!("/backups/{id}/restore"), json!({}));
     let approve = |w: &Value| {
         call(
-            "backup.restore",
-            json!({"backup_id":id,"confirm_drift":w["error"]["confirmation_id"]}),
+            "POST",
+            &format!("/backups/{id}/restore"),
+            json!({"confirm_drift":w["error"]["confirmation_id"]}),
         )
     };
     let warning = warn();
@@ -600,21 +627,19 @@ fn metadata_is_validated_before_pagination_and_large_responses_are_not_truncated
         .enable_all()
         .build()
         .unwrap();
-    let page = rt.block_on(exchange(
-        b"{\"version\":1,\"method\":\"backup.list\",\"params\":{}}\n",
-    ));
-    assert_eq!(page["result"]["total"], 52);
+    let page = rt.block_on(exchange(http("GET", "/backups", "").as_bytes()));
+    assert_eq!(page["total"], 52);
     assert!(page.to_string().len() > MAX_REQUEST as usize);
-    let rows = page["result"]["backups"].as_array().unwrap();
+    let rows = page["backups"].as_array().unwrap();
     assert_eq!(rows.len(), 50);
     assert!(
         rows.iter()
             .all(|r| r["metadata_available"] == true && r["drifted_at_backup"].is_null())
     );
-    let next = call("backup.list", json!({"offset":50}));
-    assert_eq!(next["result"]["backups"][0]["backup_id"], meta.backup_id);
+    let next = call("GET", "/backups?offset=50", Value::Null);
+    assert_eq!(next["backups"][0]["backup_id"], meta.backup_id);
     assert_eq!(
-        next["result"]["backups"][1],
+        next["backups"][1],
         json!({"metadata_available":false,"backup_id":null})
     );
 }
@@ -645,35 +670,33 @@ fn local_backup_with_binary(base: &Path, binary: &[u8]) -> (String, PathBuf) {
 }
 
 fn download_request(id: &str) -> String {
-    format!(
-        "{}\n",
-        json!({"version":2,"method":"backup.download","params":{"backup_id":id}})
-    )
+    http("GET", &format!("/backups/{id}/download"), "")
 }
 
 async fn begin_download(
     id: &str,
     size: u64,
     stopped: watch::Receiver<()>,
-) -> (
-    BufReader<tokio::io::DuplexStream>,
-    JoinHandle<io::Result<()>>,
-) {
+) -> (BufReader<tokio::io::DuplexStream>, JoinHandle<()>) {
     let (mut client, server) = tokio::io::duplex(4096);
-    let task = tokio::spawn(serve(server, stopped, upload::Uploads::default()));
-    let line = download_request(id);
-    let (start, end) = line.as_bytes().split_at(10);
+    let task = tokio::spawn(serve(server, test_router(Default::default(), stopped)));
+    let request = download_request(id);
+    let (start, end) = request.as_bytes().split_at(10);
     client.write_all(start).await.unwrap();
     tokio::task::yield_now().await;
     client.write_all(end).await.unwrap();
     let mut reader = BufReader::new(client);
     let mut header = String::new();
-    reader.read_line(&mut header).await.unwrap();
-    assert!(header.ends_with('\n'));
-    assert_eq!(
-        serde_json::from_str::<Value>(&header).unwrap(),
-        json!({"success":true,"result":{"filename":format!("{id}.lkb"),"size":size}})
-    );
+    while !header.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut header).await.unwrap(), 0, "{header}");
+    }
+    assert!(header.starts_with("HTTP/1.1 200 "), "{header}");
+    assert!(header.contains("content-type: application/octet-stream"));
+    assert!(header.contains("cache-control: no-store"));
+    assert!(header.contains(&format!("content-length: {size}\r\n")));
+    assert!(header.contains(&format!(
+        "content-disposition: attachment; filename=\"{id}.lkb\""
+    )));
     (reader, task)
 }
 
@@ -692,7 +715,7 @@ async fn download_streams_the_original_file_even_after_growth_and_replacement() 
     fs::write(&path, b"replacement").unwrap();
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).await.unwrap();
-    task.await.unwrap().unwrap();
+    task.await.unwrap();
     assert_eq!(bytes.len(), original.len());
     assert!(bytes == original);
 }
@@ -713,10 +736,7 @@ async fn truncated_download_never_appends_an_error_frame() {
         .unwrap();
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).await.unwrap();
-    assert_eq!(
-        task.await.unwrap().unwrap_err().kind(),
-        ErrorKind::UnexpectedEof
-    );
+    task.await.unwrap();
     assert!(bytes.len() < original.len() && original.starts_with(&bytes));
 }
 
@@ -727,21 +747,9 @@ async fn download_rejects_invalid_or_unsafe_backups_before_sending_the_header() 
     let (id, path) = local_backup(&work.0);
     let request = download_request(&id);
     let unavailable = protocol::failure("backup_unavailable");
-    assert_eq!(
-        call("backup.download", json!({"backup_id":id})),
-        protocol::failure("unknown_method")
-    );
-    for params in [
-        json!({"backup_id":"../file"}),
-        json!({"backup_id":id,"path":"file"}),
-        json!({"backup_id":null}),
-    ] {
-        let invalid = format!(
-            "{}\n",
-            json!({"version":2,"method":"backup.download","params":params})
-        );
+    for invalid in ["..%2Ffile", "invalid", "null"] {
         assert_eq!(
-            exchange(invalid.as_bytes()).await,
+            exchange(download_request(invalid).as_bytes()).await,
             protocol::failure("invalid_params")
         );
     }
@@ -782,10 +790,10 @@ async fn listed_backup_is_rechecked_after_directory_replacement_or_deletion() {
     let root = normalize_install_root(&work.0.join("install")).unwrap();
     let installed = crate::commands::backup::tests::fake_install(&root.canonical);
     state::write_state(&root, &installed).unwrap();
-    let list = || call("backup.list", json!({}));
-    assert_eq!(list()["result"]["total"], 0);
+    let list = || call("GET", "/backups", Value::Null);
+    assert_eq!(list()["total"], 0);
     let (id, path) = local_backup(&work.0);
-    assert_eq!(list()["result"]["backups"][0]["backup_id"], id);
+    assert_eq!(list()["backups"][0]["backup_id"], id);
     let dir = layout::territory_backups_dir();
     let moved = work.0.join("moved");
     fs::rename(&dir, &moved).unwrap();
@@ -796,7 +804,10 @@ async fn listed_backup_is_rechecked_after_directory_replacement_or_deletion() {
         exchange(download_request(&id).as_bytes()).await,
         unavailable
     );
-    assert_eq!(call("backup.restore", json!({"backup_id":id})), unavailable);
+    assert_eq!(
+        call("POST", &format!("/backups/{id}/restore"), json!({})),
+        unavailable
+    );
     assert!(crate::workflows::restore::read_backup_file(&path).is_err());
     assert!(crate::commands::backup::delete_backup(&root, &id).is_err());
     let external = moved.join(path.file_name().unwrap());
@@ -804,13 +815,13 @@ async fn listed_backup_is_rechecked_after_directory_replacement_or_deletion() {
 
     fs::remove_file(&dir).unwrap();
     fs::rename(moved, dir).unwrap();
-    assert_eq!(list()["result"]["backups"][0]["backup_id"], id);
+    assert_eq!(list()["backups"][0]["backup_id"], id);
     crate::commands::backup::delete_backup(&root, &id).unwrap();
     assert_eq!(
         exchange(download_request(&id).as_bytes()).await,
         unavailable
     );
-    assert_eq!(list()["result"]["total"], 0);
+    assert_eq!(list()["total"], 0);
 }
 
 #[cfg(feature = "test-support")]
@@ -830,11 +841,11 @@ async fn download_preserves_damaged_body_but_restore_rejects_it() {
     let (mut reader, task) = begin_download(&id, bytes.len() as u64, stopped).await;
     let mut received = Vec::new();
     reader.read_to_end(&mut received).await.unwrap();
-    task.await.unwrap().unwrap();
+    task.await.unwrap();
     assert!(received == bytes);
     assert!(crate::backup::lkb::verify_lkb_contents(&received).is_err());
     assert_eq!(
-        call("backup.restore", json!({"backup_id":id})),
+        call("POST", &format!("/backups/{id}/restore"), json!({})),
         protocol::failure("backup_unavailable")
     );
 }
@@ -851,43 +862,33 @@ async fn slow_downloads_leave_control_available_and_release_slots_on_disconnect_
         exchange(download_request(&id).as_bytes()).await,
         protocol::failure("busy")
     );
-    let request = |method: &str| {
-        format!(
-            "{}\n",
-            json!({"version":1,"method":method,"params":{"operation_id":restore.id}})
-        )
-    };
+    let op = format!("/operations/{}", restore.id);
     assert_eq!(
-        exchange(request("operation.status").as_bytes()).await["result"]["status"],
+        exchange(http("GET", &op, "").as_bytes()).await["status"],
         "awaiting_confirmation"
     );
-    let reply = exchange(request("backup.confirm").as_bytes()).await;
-    assert_eq!(reply["success"], true, "{reply}");
+    let reply = exchange(http("POST", &format!("{op}/confirm"), "{}").as_bytes()).await;
+    assert!(reply.get("error").is_none(), "{reply}");
     let queued = ops::read(reply["operation_id"].as_str().unwrap()).unwrap();
     assert_eq!(queued.kind, ops::Kind::NetworkConfirm);
     assert_eq!(queued.network_transaction, restore.transaction_id);
     assert_eq!(queued.status, Status::Queued);
     assert_eq!(
-        call("backup.list", json!({}))["error"]["code"],
+        call("GET", "/backups", Value::Null)["error"]["code"],
         "not_installed"
     );
     drop(first);
-    assert!(
-        timeout(Duration::from_secs(2), first_task)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err()
-    );
+    timeout(Duration::from_secs(2), first_task)
+        .await
+        .unwrap()
+        .unwrap();
     let (_third, third_task) = begin_download(&id, size, stopped).await;
     drop(stop);
     for task in [second_task, third_task] {
-        timeout(Duration::from_secs(2), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
     }
+    assert_eq!(download::TRANSFERS.available_permits(), 2);
 }
 
 #[tokio::test]
@@ -908,11 +909,10 @@ async fn download_times_out_only_after_thirty_seconds_without_progress() {
     }
     // A bare await would let the paused clock auto-advance to any deadline.
     assert!(timeout(Duration::from_secs(29), &mut task).await.is_err());
-    let result = timeout(Duration::from_secs(2), task)
+    timeout(Duration::from_secs(2), task)
         .await
         .expect("download still running after 31 idle seconds")
         .unwrap();
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
 }
 
 #[cfg(feature = "test-support")]

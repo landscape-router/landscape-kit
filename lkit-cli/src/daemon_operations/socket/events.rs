@@ -1,169 +1,31 @@
-//! Opt-in status and backup API. The durable queue remains authoritative.
-mod state;
-use super::{IO_TIMEOUT, MAX_CONNECTIONS, MAX_REQUEST, Server, bind, directory, protocol};
+//! Global and per-operation SSE streams share a bounded subscription pool.
+pub(super) mod state;
+use super::{
+    api::{Error, error, reserve},
+    protocol,
+};
 use crate::backup::lkb::BackupProgress;
 use crate::daemon_operations::{self as ops, Record, Status};
-use crate::deployment::runtime::InstallRuntime;
-use axum::Extension;
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
-use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{
+    Extension, Json,
+    extract::Path,
+    response::sse::{Event, KeepAlive, Sse},
+};
 use futures_util::stream;
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::service::TowerToHyperService;
 use rustix::fs::inotify;
 use serde_json::{Value, json};
 use state::Hub;
-use std::io;
-use std::os::fd::OwnedFd;
-use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
-use std::task::{Context, Poll};
-use std::time::Duration;
-use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::UnixStream;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::JoinSet;
-
-const MAX_STREAMS: usize = 16;
-const HTTP_CONNECTIONS: usize = MAX_STREAMS + MAX_CONNECTIONS;
-
-type Error = (StatusCode, Json<Value>);
-type Gate = Arc<Mutex<()>>;
-
-fn error(code: &'static str) -> Error {
-    let status = match code {
-        "invalid_params" => StatusCode::BAD_REQUEST,
-        "operation_not_found" | "not_installed" => StatusCode::NOT_FOUND,
-        "busy" => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (status, Json(protocol::failure(code)))
-}
-
-async fn parse<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Error> {
-    let Json(raw) = tokio::time::timeout(
-        IO_TIMEOUT,
-        Json::<Box<serde_json::value::RawValue>>::from_request(request, &()),
-    )
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::REQUEST_TIMEOUT,
-            Json(protocol::failure("timeout")),
-        )
-    })?
-    .map_err(|rejection| {
-        (
-            rejection.status(),
-            Json(protocol::failure("invalid_request")),
-        )
-    })?;
-    // Serde can also deserialize structs from positional arrays. Require the
-    // same named fields as the management socket, including duplicate checks.
-    if !raw.get().starts_with('{') {
-        return Err(error("invalid_params"));
-    }
-    serde_json::from_str(raw.get()).map_err(|_| error("invalid_params"))
-}
-
-async fn create(
-    State(gate): State<Gate>,
-    request: Request,
-) -> Result<(StatusCode, Json<Value>), Error> {
-    let input = parse(request).await?;
-    // Once accepted, finish persisting even if the HTTP client disconnects.
-    let guard = gate.try_lock_owned().map_err(|_| error("busy"))?;
-    let reply = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        protocol::create_backup(input)
-    })
-    .await
-    .map_err(|_| error("internal_error"))?
-    .map_err(error)?;
-    Ok((StatusCode::ACCEPTED, Json(reply)))
-}
-
-async fn action(request: Request) -> Result<(StatusCode, Json<Value>), Error> {
-    use crate::task_status::Request as Action;
-    let input = parse(request).await?;
-    let record = tokio::task::spawn_blocking(move || match input {
-        Action::Cancel { operation_id } => {
-            use crate::deployment::plan::InstallError;
-            ops::validate_id(&operation_id).map_err(|_| error("invalid_params"))?;
-            ops::cancel(&operation_id).map_err(|e| match e {
-                InstallError::Io(e) if e.kind() == io::ErrorKind::NotFound => {
-                    error("operation_not_found")
-                }
-                InstallError::ParameterUsage(_) => (
-                    StatusCode::CONFLICT,
-                    Json(protocol::failure("not_cancellable")),
-                ),
-                _ => error("internal_error"),
-            })
-        }
-        Action::Confirm {
-            transaction_id,
-            language,
-        } => crate::i18n::with_language(language, || {
-            decide(transaction_id, ops::Kind::NetworkConfirm)
-        }),
-        Action::Rollback {
-            transaction_id,
-            language,
-        } => crate::i18n::with_language(language, || {
-            decide(transaction_id, ops::Kind::NetworkRollback)
-        }),
-    })
-    .await
-    .map_err(|_| error("internal_error"))??;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"success":true,"operation_id":record.id})),
-    ))
-}
-
-fn decide(id: String, kind: ops::Kind) -> Result<Record, Error> {
-    use crate::deployment::{plan::InstallError, transaction::Phase};
-    use crate::network::takeover;
-    ops::validate_id(&id).map_err(|_| error("invalid_params"))?;
-    ops::enqueue_network(kind, id.clone(), || {
-        let (root, tx) = takeover::current_transaction()?;
-        if tx.transaction_id != id || tx.phase != Phase::AwaitingNetworkConfirmation {
-            return Err(InstallError::ParameterUsage(
-                "not awaiting confirmation".into(),
-            ));
-        }
-        if kind == ops::Kind::NetworkConfirm {
-            if !state::window_open(&tx) {
-                return Err(InstallError::ParameterUsage(
-                    "confirmation window closed".into(),
-                ));
-            }
-        } else {
-            takeover::validate_action(&tx, false)?;
-        }
-        Ok(root.canonical.to_string_lossy().into_owned())
-    })
-    .map_err(|e| match e {
-        ops::NetworkError::Conflict(id) => (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "success": false, "error": {"code":"decision_conflict","operation_id":id}
-            })),
-        ),
-        ops::NetworkError::Other(InstallError::ParameterUsage(_)) => (
-            StatusCode::CONFLICT,
-            Json(protocol::failure("not_awaiting_confirmation")),
-        ),
-        ops::NetworkError::Other(_) => error("submission_failed"),
-    })
-}
-
+use std::{
+    io,
+    os::fd::OwnedFd,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
+use tokio::{
+    io::unix::AsyncFd,
+    sync::{Semaphore, watch},
+};
+pub(super) const MAX_STREAMS: usize = 16;
 // Only one backup executes under the install lock. Keep just its latest
 // counters, never the current filename, remark or raw operation record.
 type Progress = Option<(String, Value)>;
@@ -259,13 +121,9 @@ async fn load(id: String) -> Result<Record, &'static str> {
         .map_err(|_| "internal_error")?
 }
 
-fn reserve(slots: Arc<Semaphore>) -> Result<OwnedSemaphorePermit, Error> {
-    slots.try_acquire_owned().map_err(|_| error("busy"))
-}
-
-async fn snapshot(
+pub(super) async fn snapshot(
     Extension(hub): Extension<Arc<Hub>>,
-) -> Result<Json<crate::task_status::Snapshot>, Error> {
+) -> Result<Json<crate::daemon_protocol::Snapshot>, Error> {
     let state = hub
         .refresh()
         .await
@@ -273,7 +131,7 @@ async fn snapshot(
     Ok(Json((*state).clone()))
 }
 
-async fn global(
+pub(super) async fn global(
     Extension(hub): Extension<Arc<Hub>>,
     Extension(slots): Extension<Arc<Semaphore>>,
 ) -> Result<impl axum::response::IntoResponse, Error> {
@@ -299,7 +157,7 @@ async fn global(
     Ok(Sse::new(updates).keep_alive(KeepAlive::default().interval(Duration::from_secs(5))))
 }
 
-async fn events(
+pub(super) async fn events(
     Extension(slots): Extension<Arc<Semaphore>>,
     Path(id): Path<String>,
 ) -> Result<impl axum::response::IntoResponse, Error> {
@@ -319,119 +177,6 @@ async fn events(
         Ok(Some((event, (sub, permit, false))))
     });
     Ok(Sse::new(updates).keep_alive(KeepAlive::default()))
-}
-
-fn router(gate: Gate, hub: Arc<Hub>) -> Router {
-    Router::new()
-        .route("/state", get(snapshot))
-        .route("/events", get(global))
-        .route("/backups", post(create))
-        .route("/actions", post(action))
-        .route("/operations/{id}/events", get(events))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST as usize))
-        .layer(Extension(hub))
-        .layer(Extension(Arc::new(Semaphore::new(MAX_STREAMS))))
-        .with_state(gate)
-}
-
-// Limit only time blocked on writes. An idle SSE reader may stay connected
-// indefinitely, but an abandoned socket must eventually release its permit.
-struct TimedIo<T> {
-    inner: T,
-    blocked: Option<Pin<Box<tokio::time::Sleep>>>,
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for TimedIo<T> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for TimedIo<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if result.is_ready() {
-            self.blocked = None;
-        } else {
-            let timer = self
-                .blocked
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep(IO_TIMEOUT)));
-            if timer.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-            }
-        }
-        result
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-// Reserve capacity for short requests independently of the SSE limit. Own the HTTP
-// connection tasks so shutdown also drops stalled clients and open streams.
-async fn serve(stream: UnixStream, app: Router) {
-    let _ = http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(IO_TIMEOUT)
-        .keep_alive(false)
-        .serve_connection(
-            TokioIo::new(TimedIo {
-                inner: stream,
-                blocked: None,
-            }),
-            TowerToHyperService::new(app),
-        )
-        .await;
-}
-
-pub(crate) async fn start(runtime: Arc<InstallRuntime>) -> io::Result<Option<Server>> {
-    if unsafe { libc::geteuid() } != 0 {
-        return Ok(None);
-    }
-    let (listener, bound) = bind(&directory(), "events.sock").await?;
-    let (stop, mut stopped) = watch::channel(());
-    let task = tokio::spawn(async move {
-        let gate = Gate::default();
-        let hub = Arc::new(Hub::new(Some(runtime)));
-        let app = router(gate.clone(), hub.clone());
-        let publisher = hub.publish();
-        tokio::pin!(publisher);
-        let mut clients = JoinSet::new();
-        loop {
-            tokio::select! {
-                biased;
-                _ = stopped.changed() => break,
-                _ = &mut publisher => break,
-                Some(_) = clients.join_next(), if !clients.is_empty() => {},
-                stream = listener.accept(), if clients.len() < HTTP_CONNECTIONS => match stream {
-                    Ok((stream, _)) if stream.peer_cred().is_ok_and(|cred| cred.uid() == 0) => {
-                        clients.spawn(serve(stream, app.clone()));
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        eprintln!("lkit daemon: events socket accept failed: {e}");
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                }
-            }
-        }
-        drop(listener);
-        drop(bound);
-        clients.shutdown().await;
-        let _finished = gate.lock().await;
-    });
-    Ok(Some(Server { stop, task }))
 }
 
 #[cfg(test)]

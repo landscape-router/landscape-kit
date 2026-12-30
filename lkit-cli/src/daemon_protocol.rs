@@ -1,30 +1,8 @@
 //! Shared, language-neutral status view. Never put operation payloads in this type.
-mod client;
-mod display;
-pub(crate) use client::{Feed, Options, run, submit, subscribe};
-
 use crate::daemon_operations::{Record, Stage, Status, timeline};
 use crate::deployment::transaction::Phase;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum Request {
-    Cancel {
-        operation_id: String,
-    },
-    Confirm {
-        transaction_id: String,
-        #[serde(default = "crate::i18n::current")]
-        language: crate::i18n::Language,
-    },
-    Rollback {
-        transaction_id: String,
-        #[serde(default = "crate::i18n::current")]
-        language: crate::i18n::Language,
-    },
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
@@ -157,5 +135,14 @@ impl Task {
             },
             exit_code: op.exit_code,
         }
+    }
+}
+
+pub(crate) fn socket_path() -> std::path::PathBuf {
+    use crate::deployment::layout;
+    if layout::lkit_territory() == std::path::Path::new(layout::LKIT_TERRITORY) {
+        "/run/lkit/daemon.sock".into()
+    } else {
+        layout::territory_run_dir().join("control/daemon.sock")
     }
 }

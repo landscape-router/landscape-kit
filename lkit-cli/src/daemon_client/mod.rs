@@ -1,10 +1,26 @@
-use super::{Request, Snapshot};
-use crate::daemon_operations::socket;
+//! Local HTTP client shared by the CLI and TUI.
+mod display;
+use crate::daemon_protocol::{Snapshot, socket_path};
 use crate::deployment::plan::InstallError;
 use reqwest::{Client, Response, StatusCode};
 use std::{process::ExitCode, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
+
+#[derive(Debug)]
+pub(crate) enum Request {
+    Cancel {
+        operation_id: String,
+    },
+    Confirm {
+        transaction_id: String,
+        language: crate::i18n::Language,
+    },
+    Rollback {
+        transaction_id: String,
+        language: crate::i18n::Language,
+    },
+}
 
 const REQUEST: Duration = Duration::from_secs(4);
 const LIMIT: usize = 256 * 1024;
@@ -20,7 +36,6 @@ pub(crate) struct Options {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Feed {
     Connecting,
-    Unsupported,
     Offline,
     Live(Arc<Snapshot>),
     Polling(Arc<Snapshot>),
@@ -39,18 +54,13 @@ impl Feed {
             Self::Polling(_) => crate::tr!("tasks.polling"),
             Self::Offline => crate::tr!("tasks.offline"),
             Self::Connecting => crate::tr!("tasks.connecting"),
-            Self::Unsupported => crate::tr!("tasks.unsupported"),
         }
     }
 }
 
 fn client() -> Result<Client, Feed> {
-    let path = socket::directory().join("events.sock");
-    if !path.exists() {
-        return Err(Feed::Unsupported);
-    }
     Client::builder()
-        .unix_socket(path)
+        .unix_socket(socket_path())
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(REQUEST)
@@ -62,14 +72,13 @@ fn client() -> Result<Client, Feed> {
 async fn get(client: &Client, route: &str) -> Result<Response, Feed> {
     let reply = timeout(
         REQUEST,
-        client.get(format!("http://localhost/{route}")).send(),
+        client.get(format!("http://localhost/v1/{route}")).send(),
     )
     .await
     .map_err(|_| Feed::Offline)?
     .map_err(|_| Feed::Offline)?;
     match reply.status() {
         StatusCode::OK => Ok(reply),
-        StatusCode::NOT_FOUND => Err(Feed::Unsupported),
         _ => Err(Feed::Offline),
     }
 }
@@ -94,23 +103,46 @@ async fn decode<T: serde::de::DeserializeOwned>(mut response: Response) -> Resul
 }
 
 pub(crate) async fn submit(request: Request) -> Result<String, InstallError> {
+    if !socket_path().exists() {
+        return Err(InstallError::Preflight(Feed::Offline.label()));
+    }
     let client = client().map_err(|mode| InstallError::Preflight(mode.label()))?;
     let unknown = || InstallError::Preflight(crate::tr!("tasks.unknown_receipt"));
+    let (id, route, body) = match &request {
+        Request::Cancel { operation_id: id } => {
+            (id, format!("operations/{id}/cancel"), serde_json::json!({}))
+        }
+        Request::Confirm {
+            transaction_id: id,
+            language,
+        } => (
+            id,
+            format!("network/{id}/confirm"),
+            serde_json::json!({"language":language}),
+        ),
+        Request::Rollback {
+            transaction_id: id,
+            language,
+        } => (
+            id,
+            format!("network/{id}/rollback"),
+            serde_json::json!({"language":language}),
+        ),
+    };
+    crate::daemon_operations::validate_id(id)?;
     let response = client
-        .post("http://localhost/actions")
+        .post(format!("http://localhost/v1/{route}"))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_vec(&request).map_err(InstallError::StateWrite)?)
+        .body(serde_json::to_vec(&body).map_err(InstallError::StateWrite)?)
         .timeout(REQUEST)
         .send()
         .await
         .map_err(|_| unknown())?;
     let status = response.status();
-    if status == StatusCode::NOT_FOUND && response.content_length() == Some(0) {
-        return Err(InstallError::Preflight(Feed::Unsupported.label()));
-    }
     let value: serde_json::Value = decode(response).await.map_err(|_| unknown())?;
-    if status == StatusCode::ACCEPTED && value["success"] == true {
+    if status == StatusCode::ACCEPTED {
         let id = value["operation_id"].as_str().ok_or_else(unknown)?;
+        crate::daemon_operations::validate_id(id).map_err(|_| unknown())?;
         if let Request::Cancel { operation_id } = &request
             && operation_id != id
         {
@@ -193,10 +225,7 @@ async fn follow(tx: &watch::Sender<Feed>) {
 async fn watch_endpoint(tx: &watch::Sender<Feed>, client: &Client) {
     let mut backoff = 5u64;
     loop {
-        if let Err(Feed::Unsupported) = stream(client, tx).await {
-            publish(tx, Feed::Unsupported);
-            return;
-        }
+        let _ = stream(client, tx).await;
         if matches!(&*tx.borrow(), Feed::Live(_)) {
             publish(tx, Feed::Offline);
             backoff = 5;
@@ -212,10 +241,6 @@ async fn watch_endpoint(tx: &watch::Sender<Feed>, client: &Client) {
                         seconds = 1;
                     }
                     publish(tx, Feed::Polling(Arc::new(state)));
-                }
-                Err(Feed::Unsupported) => {
-                    publish(tx, Feed::Unsupported);
-                    return;
                 }
                 Err(_) => publish(tx, Feed::Offline),
             }
@@ -339,7 +364,7 @@ mod tests {
                 let mut bytes = [0u8; 2048];
                 let n = socket.read(&mut bytes).await.unwrap();
                 let request = std::str::from_utf8(&bytes[..n]).unwrap();
-                if request.starts_with("GET /events ") {
+                if request.starts_with("GET /v1/events ") {
                     if count == 0 {
                         socket.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                         continue;
@@ -357,7 +382,7 @@ mod tests {
                     assert_eq!(*rx.borrow_and_update(), Feed::Offline);
                     break;
                 }
-                assert!(request.starts_with("GET /state "));
+                assert!(request.starts_with("GET /v1/state "));
                 let body = serde_json::to_string(&sample("old", 9)).unwrap();
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
                 if count == 0 {

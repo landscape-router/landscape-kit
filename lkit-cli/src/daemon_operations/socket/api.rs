@@ -1,0 +1,377 @@
+//! HTTP routing, error mapping and the shutdown barrier for durable work.
+use super::{
+    IO_TIMEOUT, MAX_REQUEST, download, events, protocol, server::HTTP_CONNECTIONS, upload,
+};
+use crate::daemon_operations::{self as ops, Record};
+use axum::{
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, FromRequest, Path, RawQuery, Request, State},
+    http::StatusCode,
+    response::Response,
+    routing::{delete, get, post, put},
+};
+use protocol::Command;
+use serde_json::{Value, json};
+use std::{io, sync::Arc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+pub(super) type Error = (StatusCode, Json<Value>);
+
+pub(super) fn error(code: &'static str) -> Error {
+    let status = match code {
+        "invalid_params" | "size_mismatch" => StatusCode::BAD_REQUEST,
+        "file_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+        "timeout" => StatusCode::REQUEST_TIMEOUT,
+        "confirmation_required"
+        | "not_awaiting_confirmation"
+        | "plan_changed"
+        | "not_cancellable"
+        | "upload_committed"
+        | "upload_conflict"
+        | "quota_exceeded" => StatusCode::CONFLICT,
+        "invalid_backup" | "incompatible_backup" | "invalid_package" | "downgrade_not_allowed" => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        "upload_unavailable" | "backup_unavailable" | "operation_not_found" | "not_installed" => {
+            StatusCode::NOT_FOUND
+        }
+        "busy" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(protocol::failure(code)))
+}
+
+async fn parse<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Error> {
+    let Json(raw) = tokio::time::timeout(
+        IO_TIMEOUT,
+        Json::<Box<serde_json::value::RawValue>>::from_request(request, &()),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            Json(protocol::failure("timeout")),
+        )
+    })?
+    .map_err(|rejection| {
+        (
+            rejection.status(),
+            Json(protocol::failure("invalid_request")),
+        )
+    })?;
+    // Serde can also deserialize structs from positional arrays. Require the
+    // declared field names and reject duplicates.
+    if !raw.get().starts_with('{') {
+        return Err(error("invalid_params"));
+    }
+    serde_json::from_str(raw.get()).map_err(|_| error("invalid_params"))
+}
+
+fn decide(id: String, kind: ops::Kind) -> Result<Record, Error> {
+    use crate::deployment::{plan::InstallError, transaction::Phase};
+    use crate::network::takeover;
+    ops::validate_id(&id).map_err(|_| error("invalid_params"))?;
+    ops::enqueue_network(kind, id.clone(), || {
+        let (root, tx) = takeover::current_transaction()?;
+        if tx.transaction_id != id || tx.phase != Phase::AwaitingNetworkConfirmation {
+            return Err(InstallError::ParameterUsage(
+                "not awaiting confirmation".into(),
+            ));
+        }
+        if kind == ops::Kind::NetworkConfirm {
+            if !events::state::window_open(&tx) {
+                return Err(InstallError::ParameterUsage(
+                    "confirmation window closed".into(),
+                ));
+            }
+        } else {
+            takeover::validate_action(&tx, false)?;
+        }
+        Ok(root.canonical.to_string_lossy().into_owned())
+    })
+    .map_err(|e| match e {
+        ops::NetworkError::Conflict(id) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": {"code":"decision_conflict","operation_id":id}
+            })),
+        ),
+        ops::NetworkError::Other(InstallError::ParameterUsage(_)) => (
+            StatusCode::CONFLICT,
+            Json(protocol::failure("not_awaiting_confirmation")),
+        ),
+        ops::NetworkError::Other(_) => error("submission_failed"),
+    })
+}
+
+pub(super) fn reserve(slots: Arc<Semaphore>) -> Result<OwnedSemaphorePermit, Error> {
+    slots.try_acquire_owned().map_err(|_| error("busy"))
+}
+
+#[derive(Clone)]
+pub(super) struct Api {
+    pub(super) files: upload::Registry,
+    pub(super) stopped: watch::Receiver<()>,
+    pub(super) work: Arc<Semaphore>,
+}
+
+impl Api {
+    pub(super) fn new(stopped: watch::Receiver<()>) -> Self {
+        Self {
+            files: upload::Registry::default(),
+            stopped,
+            work: Arc::new(Semaphore::new(HTTP_CONNECTIONS)),
+        }
+    }
+
+    // A disconnected HTTP client must not detach a submission from daemon.lock.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let permit = reserve(self.work.clone())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|_| error("internal_error"))?
+    }
+
+    async fn run(self, command: Command) -> Result<(StatusCode, Json<Value>), Error> {
+        let files = self.files.clone();
+        let stopped = self.stopped.clone();
+        let status = match command {
+            Command::Reserve(_) => StatusCode::CREATED,
+            Command::Info
+            | Command::List
+            | Command::Status(_)
+            | Command::Backups(_)
+            | Command::Lookup(..)
+            | Command::Upgrade(None) => StatusCode::OK,
+            _ => StatusCode::ACCEPTED,
+        };
+        let reply = self
+            .blocking(move || protocol::handle(command, stopped, &files).map_err(error))
+            .await?;
+        if reply.get("error").is_some() {
+            return Err((StatusCode::CONFLICT, Json(reply)));
+        }
+        Ok((status, Json(reply)))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    #[serde(default = "crate::i18n::current")]
+    language: crate::i18n::Language,
+}
+
+async fn cancel(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    use crate::deployment::plan::InstallError;
+    parse::<Empty>(request).await?;
+    ops::validate_id(&id).map_err(|_| error("invalid_params"))?;
+    let record = api
+        .blocking(move || {
+            ops::cancel(&id).map_err(|e| match e {
+                InstallError::Io(e) if e.kind() == io::ErrorKind::NotFound => {
+                    error("operation_not_found")
+                }
+                InstallError::ParameterUsage(_) => error("not_cancellable"),
+                _ => error("internal_error"),
+            })
+        })
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"operation_id":record.id})),
+    ))
+}
+
+async fn network<const CONFIRM: bool>(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    let Decision { language } = parse(request).await?;
+    let kind = if CONFIRM {
+        ops::Kind::NetworkConfirm
+    } else {
+        ops::Kind::NetworkRollback
+    };
+    let record = api
+        .blocking(move || crate::i18n::with_language(language, || decide(id, kind)))
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"operation_id":record.id})),
+    ))
+}
+
+async fn restore_decision<const CONFIRM: bool>(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    parse::<Empty>(request).await?;
+    api.run(Command::RestoreDecision(id, CONFIRM)).await
+}
+
+async fn backups(
+    State(api): State<Api>,
+    RawQuery(query): RawQuery,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    let offset = match query {
+        None => 0,
+        Some(q) => q
+            .strip_prefix("offset=")
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| error("invalid_params"))?,
+    };
+    api.run(Command::Backups(offset)).await
+}
+
+async fn download(State(api): State<Api>, Path(id): Path<String>) -> Result<Response, Error> {
+    api.blocking(move || Ok(download::Download::open(&id).map_err(error)?.response(&id)))
+        .await
+}
+
+async fn content(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Json<Value>, Error> {
+    let headers = request.headers();
+    if headers.get("content-type").is_none_or(|v| {
+        !v.as_bytes()
+            .eq_ignore_ascii_case(b"application/octet-stream")
+    }) {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(protocol::failure("invalid_request")),
+        ));
+    }
+    let size = headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok()?.parse().ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::LENGTH_REQUIRED,
+                Json(protocol::failure("size_mismatch")),
+            )
+        })?;
+    let input = api.files.take(&id, size).map_err(error)?;
+    let hash = input.receive(request.into_body()).await.map_err(error)?;
+    api.blocking(move || input.verify(hash).map(Json).map_err(error))
+        .await
+}
+
+fn routes() -> Router<Api> {
+    Router::new()
+        .route(
+            "/info",
+            get(|State(api): State<Api>| api.run(Command::Info)),
+        )
+        .route(
+            "/operations",
+            get(|State(api): State<Api>| api.run(Command::List)),
+        )
+        .route(
+            "/operations/{id}",
+            get(|State(api): State<Api>, Path(id)| api.run(Command::Status(id))),
+        )
+        .route("/operations/{id}/cancel", post(cancel))
+        .route("/operations/{id}/confirm", post(restore_decision::<true>))
+        .route("/operations/{id}/rollback", post(restore_decision::<false>))
+        .route("/network/{id}/confirm", post(network::<true>))
+        .route("/network/{id}/rollback", post(network::<false>))
+        .route(
+            "/service/restart",
+            post(|State(api): State<Api>, r| async move {
+                api.run(Command::Restart(parse(r).await?)).await
+            }),
+        )
+        .route(
+            "/upgrade/check",
+            get(|State(api): State<Api>| api.run(Command::Upgrade(None))),
+        )
+        .route(
+            "/upgrade/apply",
+            post(|State(api): State<Api>, r| async move {
+                api.run(Command::Upgrade(Some(parse(r).await?))).await
+            }),
+        )
+        .route(
+            "/backups",
+            get(backups).post(|State(api): State<Api>, r| async move {
+                api.run(Command::Create(parse(r).await?)).await
+            }),
+        )
+        .route(
+            "/backups/{id}",
+            delete(|State(api): State<Api>, Path(id)| api.run(Command::Delete(id))),
+        )
+        .route("/backups/{id}/download", get(download))
+        .route(
+            "/backups/{id}/restore",
+            post(|State(api): State<Api>, Path(id), r| async move {
+                api.run(Command::Restore(id, parse(r).await?)).await
+            }),
+        )
+        .route(
+            "/uploads",
+            post(|State(api): State<Api>, r| async move {
+                api.run(Command::Reserve(parse(r).await?)).await
+            }),
+        )
+        .route("/uploads/{id}/content", put(content))
+        .route(
+            "/uploads/{id}",
+            get(|State(api): State<Api>, Path(id)| api.run(Command::Lookup(id, false)))
+                .delete(|State(api): State<Api>, Path(id)| api.run(Command::Lookup(id, true))),
+        )
+        .route(
+            "/uploads/{id}/apply",
+            post(|State(api): State<Api>, Path(id), r| async move {
+                api.run(Command::ApplyUpload(id, parse(r).await?)).await
+            }),
+        )
+}
+pub(super) fn router(api: Api, hub: Arc<events::state::Hub>) -> Router {
+    let routes = routes()
+        .route("/state", get(events::snapshot))
+        .route("/events", get(events::global))
+        .route("/operations/{id}/events", get(events::events))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST as usize))
+        .layer(Extension(hub))
+        .layer(Extension(Arc::new(Semaphore::new(events::MAX_STREAMS))))
+        .with_state(api);
+    Router::new()
+        .nest("/v1", routes)
+        .fallback(|| async { (StatusCode::NOT_FOUND, Json(protocol::failure("not_found"))) })
+        .method_not_allowed_fallback(|| async {
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Json(protocol::failure("method_not_allowed")),
+            )
+        })
+}
+
+#[cfg(test)]
+pub(super) fn test_router(files: super::upload::Registry, stopped: watch::Receiver<()>) -> Router {
+    router(
+        Api {
+            files,
+            ..Api::new(stopped)
+        },
+        Arc::new(events::state::Hub::new(None)),
+    )
+}

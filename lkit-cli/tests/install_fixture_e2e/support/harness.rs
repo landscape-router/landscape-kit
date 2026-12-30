@@ -295,13 +295,19 @@ esac
             .join(lkit_test_fixture::DAEMON_CAPABILITIES_PID);
         let pid = daemon.id().to_string();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !std::fs::read_to_string(&signal).is_ok_and(|value| value.trim() == pid) {
+        let socket = self.run_dir().join("control/daemon.sock");
+        while !std::fs::read_to_string(&signal).is_ok_and(|value| value.trim() == pid)
+            || (cfg!(target_os = "linux")
+                && checkpoint != Some("daemon-starting")
+                && std::os::unix::net::UnixStream::connect(&socket).is_err())
+        {
             if let Some(status) = daemon.child.try_wait().unwrap() {
                 panic!("lkit daemon {pid} exited before publishing capabilities: {status}");
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "lkit daemon {pid} did not finish publishing capabilities"
+                "lkit daemon {pid} did not finish publishing capabilities or binding {}",
+                socket.display()
             );
             std::thread::sleep(std::time::Duration::from_millis(200));
         }

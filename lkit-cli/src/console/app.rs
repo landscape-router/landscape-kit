@@ -22,7 +22,7 @@ pub(super) enum ExitState {
 }
 
 pub(super) struct ConsoleApp {
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    #[cfg(target_os = "linux")]
     pub(super) tasks: super::tasks::Panel,
     pub(super) menu_index: usize,
     pub(super) frontend: super::frontend::Panel,
@@ -68,7 +68,7 @@ impl ConsoleApp {
         Self {
             menu_index: 0,
             frontend: Default::default(),
-            #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+            #[cfg(target_os = "linux")]
             tasks: Default::default(),
             overview_active: true,
             identity: if matches!(snapshot, Snapshot::Installed { .. }) {
@@ -136,7 +136,7 @@ impl ConsoleApp {
         else {
             return false;
         };
-        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        #[cfg(target_os = "linux")]
         if !self.tasks.permits_network(id) {
             return false;
         }
@@ -158,7 +158,7 @@ impl ConsoleApp {
     }
 
     pub(super) fn menu_available(&self, menu: Menu) -> bool {
-        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        #[cfg(target_os = "linux")]
         if self.tasks.blocked()
             && matches!(
                 menu,
@@ -194,7 +194,7 @@ impl ConsoleApp {
     }
 
     pub(super) fn update(&mut self) {
-        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        #[cfg(target_os = "linux")]
         self.tasks.poll_cancel();
         if self.takeover_pending()
             || matches!(
@@ -299,7 +299,7 @@ impl ConsoleApp {
     }
 
     pub(super) fn handle_paste(&mut self, value: &str) {
-        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        #[cfg(target_os = "linux")]
         if self.tasks.open {
             return;
         }

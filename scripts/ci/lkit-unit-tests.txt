@@ -109,6 +109,10 @@ console::tests::app::trial_screen_shows_both_builds_and_requires_an_explicit_une
 daemon_operations::tests
 daemon_operations::custom::tests
 daemon_operations::bootstrap::tests
+daemon_operations::socket::server::tests
+daemon_operations::socket::events::tests
+daemon_client::tests
+console::tests::tasks
 daemon_operations::socket::tests
 daemon_operations::socket::protocol::tests
 daemon_operations::timeline::tests

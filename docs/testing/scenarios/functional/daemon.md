@@ -234,7 +234,7 @@
 - 测试层：Rust 单元测试（内存双工流、临时地盘、回环导出服务）
 - 状态：`已覆盖`
 - 证据：[协议规格](../../../service/socks/README.md)、[请求与备份测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[升级计划测试](../../../../lkit-cli/src/daemon_operations/socket/protocol.rs)
-- 说明：检查单行限制、超时、参数拒绝、回执脱敏和中断不重放。模拟服务管理器验证重启保护，回环仓库覆盖升级检查、资源变化、繁忙及停机取消。校验备份分页、漂移确认、恢复入队及网络确认窗口。
+- 说明：检查HTTP 路由、JSON 大小限制、超时、参数拒绝、回执脱敏和中断不重放。模拟服务管理器验证重启保护，回环仓库覆盖升级检查、资源变化、繁忙及停机取消。校验备份分页、漂移确认、恢复入队及网络确认窗口。
 
 ## DAE-22
 
@@ -243,7 +243,7 @@
 - 测试层：Docker daemon E2E（CI，隔离网络）
 - 状态：`已覆盖`
 - 证据：[容器入口](../../../../scripts/flare/e2e-daemon.sh)、[真实 socket 测试](../../../../scripts/flare/daemon_socket.py)
-- 说明：使用固定路径验证属主权限、真实查询、未安装时拒绝重启、崩溃残留清理、正常退出清理、对端 UID 校验、活跃 socket 和异常目录保护、退出时保留被替换的路径。
+- 说明：使用固定路径验证属主权限、16 条 SSE 和两条慢下载并存时查询状态、订阅及下载满额返回 503、未安装时拒绝重启、崩溃残留清理、正常退出清理、对端 UID 校验、活跃 socket 和异常目录保护、退出时保留被替换的路径。
 
 ## DAE-23
 
@@ -261,8 +261,8 @@
 
 - 测试层：Rust 单元测试（临时地盘、Unix socket 对与内存双工流）、Docker daemon E2E（CI，隔离网络）
 - 状态：`已覆盖`
-- 证据：[上传协议](../../../service/socks/upload.md)、[上传与确认测试](../../../../lkit-cli/src/daemon_operations/socket/tests/uploads.rs)、[容器握手测试](../../../../scripts/flare/daemon_socket.py)
-- 说明：验证分段传输、半关闭、长度与配额、归档校验、同名备份隔离、显式授权、同版本替换、拒绝降级和漂移确认。检查预览失效、并发重试、重启后回执、取消及过期清理。容器验证能力发现、无安装时拒绝上传及重启清理。
+- 证据：[上传协议](../../../service/socks/upload.md)、[上传与确认测试](../../../../lkit-cli/src/daemon_operations/socket/tests/uploads.rs)、[容器接口测试](../../../../scripts/flare/daemon_socket.py)
+- 说明：验证正文类型、缺少长度、断线清理、申请过期、传输超时、长度与配额、归档校验、同名备份隔离、显式授权、同版本替换、拒绝降级和漂移确认。检查预览失效、并发重试、重启后回执、取消及过期清理。容器验证能力发现、无安装时拒绝上传及重启清理。
 - 说明：归档声明与主机架构相同时，分别以非 ELF、截断程序和异架构程序验证上传与本地恢复均不入队。模拟删除失败，检查错误响应、原 ID 重试、过期后自动清理，以及清理时保留进行中的上传和有效预览。
 - 证据：[恢复副本校验](../../../../lkit-cli/src/workflows/restore/native.rs)验证原文件和事务副本的元数据被改写时，复制或解包阶段会拒绝与已确认摘要不符的内容。
 
@@ -278,7 +278,7 @@
   正常程序包确认后暂时持有安装锁，在另一份备份上传途中强制终止 daemon 子进程。
   监管进程拉起新 daemon 后，半份备份被清理，原任务和输入保留，重试确认得到同一任务 ID。
   释放锁后核对事务、运行程序摘要、API 版本、HTTPS 页面和业务配置。
-- 说明：删除原本地备份后上传外部文件，用独立 LAN 客户端验证恢复结果，调用 `backup.confirm` 提交。
+- 说明：删除原本地备份后上传外部文件，用独立 LAN 客户端验证恢复结果，调用 `POST /v1/operations/{id}/confirm` 提交。
   完整回归还会让另一份恢复任务等待真实的 600 秒确认期限，核对原任务、事务、退出码及回滚后的业务数据。
   PR 快速回归跳过生产超时等待。详见 [JNY-02](real-install-recovery.md#jny-02) 和 [JNY-04](real-install-recovery.md#jny-04)。
 
@@ -286,19 +286,19 @@
 
 **备份任务的 HTTP 提交和 SSE 订阅**
 
-- 测试层：Rust 单元测试（Linux、`experimental-sse`、临时地盘和 Unix socket 对）
+- 测试层：Rust 单元测试（Linux、临时地盘和 Unix socket 对）
 - 状态：`部分覆盖`
 - 证据：[HTTP 与 SSE 接口](../../../service/socks/events.md)、[订阅测试](../../../../lkit-cli/src/daemon_operations/socket/events/tests.rs)
-- 说明：检查无效请求、正文超时、取消推送、多个客户端观察同一任务、断线后的最新进度、敏感字段过滤、终态关闭与中断恢复。启用 `test-support` 时使用回环导出服务验证 HTTP 创建的备份与管理 socket 返回相同的备份 ID。
+- 说明：检查无效请求、正文超时、取消推送、多个客户端观察同一任务、断线后的最新进度、敏感字段过滤、终态关闭与中断恢复。启用 `test-support` 时使用回环导出服务验证单任务事件与任务详情返回相同的备份 ID。
 - 缺口：真实进程重启和内存开销需在隔离环境单独验证。
 
 ## DAE-27
 
 **多终端观察任务、满载降级与绑定事务的确认**
 
-- 测试层：Rust 单元测试（Linux、`experimental-sse`，临时地盘、Unix socket 对、回环 HTTP 和内存终端）
+- 测试层：Rust 单元测试（Linux，临时地盘、Unix socket 对、回环 HTTP 和内存终端）
 - 状态：`部分覆盖`
-- 证据：[全局状态](../../../service/socks/events.md#全局状态)、[订阅与限流](../../../../lkit-cli/src/daemon_operations/socket/events/tests.rs)、[客户端重连](../../../../lkit-cli/src/task_status/client.rs)、[终端操作](../../../../lkit-cli/src/console/tests/tasks.rs)、[事务核对](../../../../lkit-cli/src/network/takeover.rs)
+- 证据：[全局状态](../../../service/socks/events.md#全局状态)、[订阅与限流](../../../../lkit-cli/src/daemon_operations/socket/events/tests.rs)、[客户端重连](../../../../lkit-cli/src/daemon_client/mod.rs)、[终端操作](../../../../lkit-cli/src/console/tests/tasks.rs)、[事务核对](../../../../lkit-cli/src/network/takeover.rs)
 - 说明：验证订阅配额与短请求隔离、慢连接写超时、进度合并、重启后接收首帧、原任务与决定的独立回执、保留编辑草稿、断线和过期提示禁止确认。
 - 缺口：真实多终端跨 SSH 断线、daemon 重启与网络接管的组合场景需要隔离环境验证。
 
@@ -306,7 +306,7 @@
 
 **双终端确认、取消与回滚**
 
-- 测试层：Linux fixture E2E，启用 `experimental-sse`，真实 daemon、两个独立 PTY、模拟服务管理器与网络设备
+- 测试层：Linux fixture E2E，真实 daemon、两个独立 PTY、模拟服务管理器与网络设备
 - 状态：`已覆盖`
 - 证据：[双终端场景](../../../../lkit-cli/tests/install_fixture_e2e/network.rs)、[工作流](../../../../.github/workflows/test-fixture-e2e.yml)、[操作协议](../../../service/socks/events.md#任务操作)
 - 说明：安装锁暂时阻止领取。A 终端提交确认后断开，B 终端的旧回滚提示失效。相反请求收到已有操作 ID。

@@ -82,7 +82,7 @@ pub fn begin(
     ))?;
     transaction::mark_phase(root, tx, Phase::AwaitingTrialConfirmation)
 }
-#[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn deadline(tx: &TransactionFile) -> Result<DateTime<Utc>, InstallError> {
     Ok(read(tx)?.deadline)
 }

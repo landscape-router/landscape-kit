@@ -1,10 +1,11 @@
 //! A download owns its checked file and transfer slot until the stream closes.
 use crate::backup::lkb::read_backup_metadata_streamed;
 use crate::backup::local::BackupDir;
+use axum::{body::Body, response::Response};
 use std::fs::File;
 use std::io::{self, Seek};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::timeout;
 
@@ -18,8 +19,10 @@ pub(super) struct Download {
 }
 
 impl Download {
-    // The protocol parser has already restricted id to a single backup ID.
     pub(super) fn open(id: &str) -> Result<Self, &'static str> {
+        if !crate::backup::lkb::backup_id_format_ok(id) {
+            return Err("invalid_params");
+        }
         let slot = TRANSFERS.try_acquire().map_err(|_| "busy")?;
         let (file, size) = open_backup(id).ok_or("backup_unavailable")?;
         Ok(Self {
@@ -29,25 +32,33 @@ impl Download {
         })
     }
 
-    pub(super) async fn send(self, stream: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
-        let mut source = tokio::fs::File::from_std(self.file).take(self.size);
-        let mut buf = vec![0; 64 * 1024];
-        while source.limit() > 0 {
-            let n = timeout(IDLE_TIMEOUT, source.read(&mut buf)).await??;
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            // A slow reader can keep making progress for longer than one timeout.
-            let mut pending = &buf[..n];
-            while !pending.is_empty() {
-                let written = timeout(IDLE_TIMEOUT, stream.write(pending)).await??;
-                if written == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
+    pub(super) fn response(self, id: &str) -> Response {
+        let source = tokio::fs::File::from_std(self.file).take(self.size);
+        let stream = futures_util::stream::try_unfold(
+            (source, self._slot),
+            |(mut source, slot)| async move {
+                if source.limit() == 0 {
+                    return Ok::<_, io::Error>(None);
                 }
-                pending = &pending[written..];
-            }
-        }
-        Ok(())
+                let mut buf = vec![0; 64 * 1024];
+                let n = timeout(IDLE_TIMEOUT, source.read(&mut buf)).await??;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                buf.truncate(n);
+                Ok(Some((buf, (source, slot))))
+            },
+        );
+        Response::builder()
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", self.size)
+            .header(
+                "Content-Disposition",
+                format!("attachment; filename=\"{id}.lkb\""),
+            )
+            .header("Cache-Control", "no-store")
+            .body(Body::from_stream(stream))
+            .expect("validated backup id")
     }
 }
 

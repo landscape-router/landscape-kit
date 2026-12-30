@@ -28,7 +28,7 @@
 - [`reconcile`](commands/reconcile.md)：协调初始化完成状态、service unit 或仓库来源变化。
 - [`set-mirror`](commands/mirror.md)：切换主机软件包源到国内镜像或官方源。
 - [`software`](commands/software.md)：安装常用软件（Docker 等），可选择官方仓库或国内镜像。
-- [`operation` 与 `status`](commands/operation.md)：断线后找回任务、查询进度和继续处理。全局 `status` 需要 Linux 实验构建。
+- [`operation` 与 `status`](commands/operation.md)：断线后找回任务、查询进度和继续处理。全局 `status` 需要 Linux 系统。
 - [`network`](commands/network.md)：确认或回滚待定的网络接管。
 - [`check`](check.md)：主机环境检查。
 

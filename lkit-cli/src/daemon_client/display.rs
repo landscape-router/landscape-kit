@@ -1,4 +1,6 @@
-use super::{Action, Decision, Pending, Snapshot, Status, Task, timeline};
+use crate::daemon_operations::{Status, timeline};
+use crate::daemon_protocol::{Action, Decision, Pending, Snapshot, Task};
+use crate::deployment::transaction::Phase;
 use chrono::Utc;
 use std::fmt::Write;
 
@@ -51,10 +53,10 @@ impl Task {
 impl Pending {
     pub fn summary(&self) -> String {
         let left = (self.deadline - Utc::now()).num_seconds().max(0);
-        if self.phase == super::Phase::RollingBack {
+        if self.phase == Phase::RollingBack {
             return crate::tr!("tasks.kind.network_rollback");
         }
-        if self.phase == super::Phase::Finalizing {
+        if self.phase == Phase::Finalizing {
             return crate::tr!("tasks.finalizing");
         }
         if left == 0 {

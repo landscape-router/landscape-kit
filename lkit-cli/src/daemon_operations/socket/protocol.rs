@@ -2,8 +2,7 @@
 #[cfg(test)]
 use super::super::tests::fixture_boot_id as current_boot_id;
 use super::super::*;
-use super::download::Download;
-use super::{Transfer, upload};
+use super::upload;
 use crate::backup::lkb::{backup_id_format_ok, validate_remark};
 use crate::commands::{backup, update};
 use crate::deployment::{config, legality, plan::TargetVersion, root::InstallRoot};
@@ -11,48 +10,28 @@ use crate::deployment::{config, legality, plan::TargetVersion, root::InstallRoot
 use crate::network::takeover::current_boot_id;
 use crate::workflows::restore::{RestoreArgs, prepare_restore};
 use maintenance::Action;
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, json};
 use std::time::Duration;
 
-const METHODS: &[&str] = &[
-    "info",
-    "operation.status",
-    "operation.list",
-    "service.restart",
-    "upgrade.check",
-    "upgrade.apply",
-    "backup.list",
-    "backup.create",
-    "backup.delete",
-    "backup.restore",
-    "backup.confirm",
-    "backup.rollback",
-    "upload.preview",
-    "upload.delete",
-    "package.apply",
-    "backup.apply",
-];
+pub(super) enum Command {
+    Info,
+    Status(String),
+    List,
+    RestoreDecision(String, bool),
+    Backups(usize),
+    Upgrade(Option<Apply>),
+    Restore(String, Restart),
+    Restart(Restart),
+    Create(Create),
+    Delete(String),
+    Reserve(upload::Begin),
+    Lookup(String, bool),
+    ApplyUpload(String, upload::Apply),
+}
 
 // Keep capacity for status/confirmation even during slow repository or archive reads.
 static HEAVY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request<'a> {
-    version: u32,
-    method: String,
-    #[serde(borrow)]
-    params: &'a RawValue,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Empty {}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Operation {
-    operation_id: String,
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Create {
@@ -61,19 +40,7 @@ pub(super) struct Create {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Backup {
-    backup_id: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Restart {
-    #[serde(default, deserialize_with = "confirmation")]
-    confirm_drift: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Restore {
-    backup_id: String,
+pub(super) struct Restart {
     #[serde(default, deserialize_with = "confirmation")]
     confirm_drift: Option<String>,
 }
@@ -88,104 +55,41 @@ fn confirmation<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Page {
-    #[serde(default)]
-    offset: usize,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Apply {
+pub(super) struct Apply {
     plan_id: String,
 }
 
 type Reply = Result<Value, &'static str>;
 
-impl Request<'_> {
-    fn parse<T: serde::de::DeserializeOwned>(&self) -> Result<T, &'static str> {
-        if !self.params.get().starts_with('{') {
-            return Err("invalid_params");
-        }
-        serde_json::from_str(self.params.get()).map_err(|_| "invalid_params")
-    }
-}
-
 pub(super) fn failure(code: &str) -> Value {
-    json!({"success":false,"error":{"code":code}})
-}
-fn result(value: Value) -> Reply {
-    Ok(json!({"success":true,"result":value}))
+    json!({"error":{"code":code}})
 }
 fn submitted(record: Result<Record, InstallError>) -> Reply {
     let record = record.map_err(|_| "submission_failed")?;
-    Ok(json!({"success":true,"operation_id":record.id}))
+    Ok(json!({"operation_id":record.id}))
 }
-#[cfg(test)]
-pub(in crate::daemon_operations) fn dispatch(line: &[u8]) -> Value {
-    let (_stop, stopped) = tokio::sync::watch::channel(());
-    dispatch_until_stop(line, stopped, &upload::Uploads::default())
-        .map(|(header, _)| header)
-        .unwrap_or_else(failure)
-}
-
-pub(super) fn dispatch_until_stop(
-    line: &[u8],
-    stopped: tokio::sync::watch::Receiver<()>,
-    uploads: &upload::Uploads,
-) -> Result<(Value, Option<Transfer>), &'static str> {
-    if line.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return Err("invalid_request");
-    }
-    let req: Request = serde_json::from_slice(line).map_err(|_| "invalid_request")?;
-    match (req.version, req.method.as_str()) {
-        (2, "package.upload" | "backup.upload") => {
-            let kind = if req.method == "package.upload" {
-                upload::Kind::Package
-            } else {
-                upload::Kind::Backup
-            };
-            let input = uploads.begin(kind, req.parse()?)?;
-            Ok((result(input.ready())?, Some(Transfer::Upload(input))))
-        }
-        (1, "upload.preview" | "upload.delete") => Ok((
-            result(uploads.lookup(req.parse()?, req.method == "upload.delete")?)?,
-            None,
-        )),
-        (1, "package.apply" | "backup.apply") => {
+pub(super) fn handle(
+    command: Command,
+    mut stopped: tokio::sync::watch::Receiver<()>,
+    uploads: &upload::Registry,
+) -> Reply {
+    match command {
+        Command::Info => Ok(json!({
+            "protocol_version":1, "lkit_version":env!("CARGO_PKG_VERSION"),
+            "capabilities":["state","events","operations","network","service","upgrade","backups","uploads"],
+            "max_upload_bytes":upload::MAX_SIZE,"upload_ttl_seconds":upload::TTL.as_secs(),
+            "reservation_ttl_seconds":super::download::IDLE_TIMEOUT.as_secs()
+        })),
+        Command::Reserve(input) => uploads.reserve(input),
+        Command::Lookup(id, delete) => uploads.lookup(id, delete),
+        Command::ApplyUpload(id, mut input) => {
             let _permit = HEAVY.try_acquire().map_err(|_| "busy")?;
-            let kind = if req.method == "package.apply" {
-                upload::Kind::Package
-            } else {
-                upload::Kind::Backup
-            };
-            let id = uploads.apply(kind, req.parse()?)?;
-            Ok((json!({"success":true,"operation_id":id}), None))
+            input.upload_id = id;
+            let id = uploads.uploads.apply(input)?;
+            Ok(json!({"operation_id":id}))
         }
-        (1, _) => handle(req, stopped).map(|header| (header, None)),
-        (2, "backup.download") => {
-            let id = backup_id(&req)?;
-            let download = Download::open(&id)?;
-            let header = result(json!({"filename":format!("{id}.lkb"),"size":download.size}))?;
-            Ok((header, Some(Transfer::Download(download))))
-        }
-        _ => Err("unsupported_version"),
-    }
-}
-
-fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Reply {
-    match req.method.as_str() {
-        "info" => {
-            req.parse::<Empty>()?;
-            result(json!({
-                "protocol_version":1, "lkit_version":env!("CARGO_PKG_VERSION"), "methods":METHODS,
-                "file_transfer":{"version":2,"methods":["backup.download","package.upload","backup.upload"],"max_upload_bytes":upload::MAX_SIZE,"upload_ttl_seconds":upload::TTL.as_secs()}
-            }))
-        }
-        "operation.status" => {
-            let op = operation(&req)?;
-            result(status(&op))
-        }
-        "operation.list" => {
-            req.parse::<Empty>()?;
+        Command::Status(id) => Ok(status(&read_operation(&id)?)),
+        Command::List => {
             let ops = list()
                 .map_err(|_| "internal_error")?
                 .iter()
@@ -193,15 +97,12 @@ fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Re
                 .take(20)
                 .map(status)
                 .collect::<Vec<_>>();
-            result(json!({"operations":ops}))
+            Ok(json!({"operations":ops}))
         }
-        "backup.confirm" | "backup.rollback" => restore_decision(
-            operation(&req)?,
-            req.method == "backup.confirm",
-            current_boot_id,
-        ),
-        "backup.list" => {
-            let page = req.parse::<Page>()?;
+        Command::RestoreDecision(id, confirm) => {
+            restore_decision(read_operation(&id)?, confirm, current_boot_id)
+        }
+        Command::Backups(offset) => {
             let _permit = HEAVY.try_acquire().map_err(|_| "busy")?;
             let root = installed_root()?;
             let rows = backup::list_backups_with(&root, backup::BackupListCheck::Metadata)
@@ -209,7 +110,7 @@ fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Re
             let total = rows.len();
             let backups = rows
                 .into_iter()
-                .skip(page.offset)
+                .skip(offset)
                 .take(50)
                 .map(|(metadata, path)| {
                     let id = path
@@ -230,19 +131,15 @@ fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Re
                     }
                 })
                 .collect::<Vec<_>>();
-            result(json!({"total":total,"backups":backups}))
+            Ok(json!({"total":total,"backups":backups}))
         }
-        "upgrade.check" | "upgrade.apply" => {
-            let apply = if req.method == "upgrade.apply" {
-                let apply = req.parse::<Apply>()?;
-                if !lkit_repository::is_valid_sha256(&apply.plan_id) {
-                    return Err("invalid_params");
-                }
-                Some(apply)
-            } else {
-                req.parse::<Empty>()?;
-                None
-            };
+        Command::Upgrade(apply) => {
+            if apply
+                .as_ref()
+                .is_some_and(|a| !lkit_repository::is_valid_sha256(&a.plan_id))
+            {
+                return Err("invalid_params");
+            }
             let _permit = HEAVY.try_acquire().map_err(|_| "busy")?;
             let (root, installed) = installation()?;
             let repo = config::resolve_default_choice().map_err(|_| "upgrade_unavailable")?;
@@ -263,11 +160,7 @@ fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Re
             })?;
             upgrade(resolved, apply)
         }
-        "backup.restore" => {
-            let Restore {
-                backup_id: id,
-                confirm_drift,
-            } = req.parse()?;
+        Command::Restore(id, Restart { confirm_drift }) => {
             if !backup_id_format_ok(&id) {
                 return Err("invalid_params");
             }
@@ -292,7 +185,7 @@ fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Re
                 .as_ref()
                 .is_some_and(|b| b.drifted_at_backup);
             if let Some(warning) = check_drift(
-                &req.method,
+                "backup.restore",
                 &state_identity,
                 &id,
                 &prepared.sha256,
@@ -314,15 +207,14 @@ fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Re
                 },
             ))
         }
-        "service.restart" => {
-            let Restart { confirm_drift } = req.parse()?;
+        Command::Restart(Restart { confirm_drift }) => {
             let _permit = HEAVY.try_acquire().map_err(|_| "busy")?;
             let (root, installed) = installation()?;
             let state_identity = identity(&installed)?;
             let backend = legality::inspect_restart_backend(&root, &installed)
                 .map_err(|_| "backend_unavailable")?;
             if let Some(warning) = check_drift(
-                &req.method,
+                "service.restart",
                 &state_identity,
                 &installed.active_version,
                 &backend.disk_sha256,
@@ -339,17 +231,17 @@ fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Re
                 },
             ))
         }
-        "backup.create" => create_backup(req.parse()?),
-        "backup.delete" => submit_backup(Action::Delete {
-            backup_id: backup_id(&req)?,
-        }),
-        _ => Err("unknown_method"),
+        Command::Create(Create { remark }) => {
+            validate_remark(&remark).map_err(|_| "invalid_params")?;
+            submit_backup(Action::Create { remark })
+        }
+        Command::Delete(backup_id) => {
+            if !backup_id_format_ok(&backup_id) {
+                return Err("invalid_params");
+            }
+            submit_backup(Action::Delete { backup_id })
+        }
     }
-}
-
-pub(super) fn create_backup(Create { remark }: Create) -> Reply {
-    validate_remark(&remark).map_err(|_| "invalid_params")?;
-    submit_backup(Action::Create { remark })
 }
 
 fn submit_backup(action: Action) -> Reply {
@@ -388,7 +280,13 @@ pub(in crate::daemon_operations) fn restore_decision(
     } else {
         Kind::NetworkRollback
     };
-    submitted(submit_network(op.install_root, kind, tx.transaction_id))
+    match enqueue_network(kind, tx.transaction_id, || Ok(op.install_root)) {
+        Ok(record) => submitted(Ok(record)),
+        Err(NetworkError::Conflict(id)) => {
+            Ok(json!({"error":{"code":"decision_conflict","operation_id":id}}))
+        }
+        Err(NetworkError::Other(_)) => Err("submission_failed"),
+    }
 }
 
 // A confirmation only covers the exact installation and the reviewed bytes.
@@ -405,20 +303,13 @@ fn check_drift(
         crate::release::artifacts::hash_str(&format!("{method}:{identity}:{subject}:{sha256}"));
     match supplied {
         Some(id) if id != expected || !drifted => Err("plan_changed"),
-        None if drifted => Ok(Some(json!({"success":false,"error":{
+        None if drifted => Ok(Some(json!({"error":{
             "code":"confirmation_required", "confirmation_id":expected, "sha256":sha256
         }}))),
         _ => Ok(None),
     }
 }
 
-fn backup_id(req: &Request<'_>) -> Result<String, &'static str> {
-    let Backup { backup_id } = req.parse()?;
-    if !backup_id_format_ok(&backup_id) {
-        return Err("invalid_params");
-    }
-    Ok(backup_id)
-}
 fn installed_root() -> Result<InstallRoot, &'static str> {
     state::discover_landscape_root()
         .map_err(|_| "installation_unavailable")?
@@ -433,11 +324,6 @@ pub(super) fn installation() -> Result<(InstallRoot, state::InstallState), &'sta
 }
 pub(super) fn identity(installed: &state::InstallState) -> Result<String, &'static str> {
     installation_identity(installed).map_err(|_| "internal_error")
-}
-
-fn operation(req: &Request<'_>) -> Result<Record, &'static str> {
-    let Operation { operation_id } = req.parse()?;
-    read_operation(&operation_id)
 }
 
 pub(super) fn read_operation(id: &str) -> Result<Record, &'static str> {
@@ -458,7 +344,7 @@ impl Record {
     }
 }
 
-pub(super) fn status(op: &Record) -> Value {
+pub(in crate::daemon_operations) fn status(op: &Record) -> Value {
     // Never send raw errors, paths, repository URLs or persisted request payloads.
     let kind = op.public_kind();
     let backup_id = match &op.maintenance {
@@ -519,7 +405,7 @@ fn upgrade(resolved: update::ResolvedUpdate, apply: Option<Apply>) -> Reply {
             Some(switch),
         ));
     }
-    result(json!({
+    Ok(json!({
         "current_version": resolved.current.to_string(),
         "target_version": resolved.target.to_string(),
         "available": available,
@@ -552,13 +438,13 @@ mod tests {
             ),
         };
         let plan = upgrade(resolved.clone(), None).unwrap();
-        let id = plan["result"]["plan_id"].as_str().unwrap();
+        let id = plan["plan_id"].as_str().unwrap();
         let apply = || Some(Apply { plan_id: id.into() });
         let mut changed = resolved.clone();
         changed.approval.as_mut().unwrap().webserver.sha256 = "0".repeat(64);
         assert_eq!(upgrade(changed, apply()), Err("plan_changed"));
         resolved.backend_warning = Some("drifted".into());
-        assert!(upgrade(resolved.clone(), None).unwrap()["result"]["plan_id"].is_null());
+        assert!(upgrade(resolved.clone(), None).unwrap()["plan_id"].is_null());
         assert_eq!(upgrade(resolved.clone(), apply()), Err("plan_changed"));
         resolved.backend_warning = None;
         assert!(list().unwrap().is_empty());

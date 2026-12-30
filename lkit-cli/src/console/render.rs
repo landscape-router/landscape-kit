@@ -43,7 +43,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
         }
         return;
     }
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    #[cfg(target_os = "linux")]
     if app.tasks.open {
         app.tasks.render(frame);
         return;
@@ -73,7 +73,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
     ])
     .areas(frame.area());
     render_header(frame, app, header);
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    #[cfg(target_os = "linux")]
     app.tasks
         .banner(frame, Rect::new(header.x, header.y + 1, header.width, 1));
     let [navigation, panel] =
@@ -408,7 +408,7 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: Rect) {
     let focused = app.focus == Focus::Panel;
     // 左栏:Landscape 安装信息。
     let landscape_lines = overview_landscape_lines(app);
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    #[cfg(target_os = "linux")]
     let landscape_lines = app.tasks.overview(landscape_lines, area);
     // 窄面板回退为上下堆叠,保证 72 列终端(面板约 46 列)可用。
     if area.width < 52 {

@@ -143,17 +143,10 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
     crate::network::ifup::bring_up_physical_interfaces(&runtime.sys_class_net, &runtime.ip_command);
 
     #[cfg(target_os = "linux")]
-    let control = crate::daemon_operations::socket::start()
+    let control = crate::daemon_operations::socket::start(runtime.clone())
         .await
         .unwrap_or_else(|error| {
             eprintln!("lkit daemon: local control socket unavailable: {error}");
-            None
-        });
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
-    let events = crate::daemon_operations::socket::events::start(runtime.clone())
-        .await
-        .unwrap_or_else(|error| {
-            eprintln!("lkit daemon: experimental events socket unavailable: {error}");
             None
         });
     // daemon 恒常托管 Landscape Terrain 服务端(L2 防失联通道)。daemon 退出时
@@ -200,10 +193,6 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
         if shutdown {
             break;
         }
-    }
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
-    if let Some(events) = events {
-        events.shutdown().await;
     }
     #[cfg(target_os = "linux")]
     if let Some(control) = control {

@@ -2,6 +2,7 @@
 //! by other processes. No installation lock or service probe on the async runtime.
 use super::{LIVE, ops};
 use crate::daemon_operations::{Kind, Record, Status};
+use crate::daemon_protocol::{Action, Decision, Deployment, Pending, Snapshot, Task};
 use crate::deployment::{
     plan::InstallError,
     runtime::InstallRuntime,
@@ -9,15 +10,14 @@ use crate::deployment::{
     transaction::{self, Phase, TransactionFile},
 };
 use crate::service::manager::ManagedService;
-use crate::task_status::{Action, Decision, Deployment, Pending, Snapshot, Task};
 use chrono::Utc;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
-pub(super) type Frame = Option<Arc<Snapshot>>;
+pub(in crate::daemon_operations::socket) type Frame = Option<Arc<Snapshot>>;
 
-pub(super) struct Hub {
+pub(in crate::daemon_operations::socket) struct Hub {
     runtime: Option<Arc<InstallRuntime>>,
     id: String,
     pub frames: watch::Sender<Frame>,
@@ -154,7 +154,7 @@ fn deployment_state(
     pending_for(&tx, records)
 }
 
-pub(super) fn window_open(tx: &TransactionFile) -> bool {
+pub(in crate::daemon_operations::socket) fn window_open(tx: &TransactionFile) -> bool {
     #[cfg(test)]
     if let Some(guard) = &tx.restore_confirmation {
         return crate::workflows::restore::confirmation::check_window_in_boot(

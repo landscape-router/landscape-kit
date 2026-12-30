@@ -1,12 +1,9 @@
 """Check the VM assertions without a daemon or access to host paths."""
-from contextlib import contextmanager
-from io import BytesIO
 import json
 from pathlib import Path
-import socket
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import socket_guest as guest
@@ -23,32 +20,40 @@ class UploadEvidenceTests(unittest.TestCase):
             preview = dict(version=guest.VERSION, upload_id=uid, size=path.stat().st_size,
                            sha256=guest.digest(path), frontend='package', same_version=True,
                            backup_id='external')
-            client = Mock()
-            client.sendfile.side_effect = lambda stream: self.assertEqual(stream.read(), path.read_bytes())
+            client = MagicMock()
+            client.sock.sendfile.side_effect = lambda stream: self.assertEqual(stream.read(), path.read_bytes())
+            response = client.getresponse.return_value.__enter__.return_value
 
-            @contextmanager
-            def exchange(version, method, params):
-                if version == 2:
-                    self.assertEqual((method, params), (preview['kind'] + '.upload', {'size': 9}))
-                    frames = [dict(ready=True, upload_id=uid), preview]
-                elif method == 'upload.preview':
-                    self.assertEqual(params, {'upload_id': uid})
-                    frames = [preview]
+            def exchange(method, route, body, headers):
+                if route == '/v1/uploads':
+                    self.assertEqual((method, json.loads(body)), ('POST', {'kind': preview['kind'], 'size': 9}))
+                    response.status, value = 201, dict(upload_id=uid)
+                elif route == f'/v1/uploads/{uid}':
+                    self.assertEqual(method, 'GET')
+                    response.status, value = 200, preview
                 else:
-                    self.assertEqual(method, preview['kind'] + '.apply')
-                    self.assertNotIn('authorize_root_execution', params)
-                    yield client, BytesIO(b'{"success":false,"error":{"code":"confirmation_required"}}\n')
-                    return
-                yield client, BytesIO(b''.join(json.dumps(dict(success=True, result=r)).encode() + b'\n'
-                                               for r in frames))
+                    self.assertEqual((method, route), ('POST', f'/v1/uploads/{uid}/apply'))
+                    self.assertEqual(json.loads(body)['kind'], preview['kind'])
+                    self.assertNotIn('authorize_root_execution', json.loads(body))
+                    response.status, value = 409, {'error': {'code': 'confirmation_required'}}
+                response.read.return_value = json.dumps(value).encode()
 
-            with patch.object(guest, 'connection', exchange):
+            def content():
+                client.putrequest.assert_called_with('PUT', f'/v1/uploads/{uid}/content')
+                client.putheader.assert_any_call('Content-Length', '9')
+                response.status = 200
+                response.read.return_value = json.dumps(preview).encode()
+
+            client.request.side_effect = exchange
+            client.endheaders.side_effect = content
+            with patch.object(guest, 'Daemon', return_value=client):
                 for kind in ('package', 'backup'):
                     preview['kind'] = kind
                     approval = guest.upload(kind, path)
                     self.assertTrue(approval['authorize_root_execution'])
                     self.assertEqual(approval.get('allow_same_version', False), kind == 'package')
-                    client.shutdown.assert_called_with(socket.SHUT_WR)
+                    client.sock.sendfile.assert_called_once()
+                    client.sock.sendfile.reset_mock()
                 preview['sha256'] = '0' * 64
                 with self.assertRaisesRegex(AssertionError, 'preview'):
                     guest.upload('backup', path)

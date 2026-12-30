@@ -14,7 +14,7 @@ lkit --non-interactive install ... # 严格非交互命令模式
 
 ## 查看其他终端提交的任务
 
-Linux 客户端与 daemon 均启用 `experimental-sse` 时，root 用户可从概览或标题下方的
+Linux 上，root 用户可从概览或标题下方的
 状态行查看当前任务。宽屏概览显示阶段、可用的进度和已用时间。排队数与待确认倒计时
 随状态更新。不同窗口独立保留语言、页面与草稿。
 
@@ -24,8 +24,7 @@ Linux 客户端与 daemon 均启用 `experimental-sse` 时，root 用户可从�
 旧提示失效。已有窗口收到待确认通知时保留表单，暂停冲突的部署入口。
 
 每个窗口使用一条[全局订阅](../service/socks/events.md#全局状态)。订阅受限时切换为定时刷新。
-状态失联时请用[任务命令](../commands/operation.md)核对原记录。未部署 daemon 或缺少
-状态接口时，仍可使用本机概览。
+状态失联时请用[任务命令](../commands/operation.md)核对原记录。daemon 不可达时仍可使用本机概览，连接恢复后自动刷新。
 
 ## 控制台布局
 

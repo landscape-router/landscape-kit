@@ -1,5 +1,7 @@
 """Smoke test for the root daemon in a disposable, network-isolated CI container."""
 
+from contextlib import ExitStack, closing
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -12,16 +14,21 @@ import time
 endpoint = Path("/run/lkit/daemon.sock")
 
 
-def request(method, version=1, **params):
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(5)
-        client.connect(str(endpoint))
-        payload = {"version": version, "method": method, "params": params}
-        client.sendall(json.dumps(payload).encode() + b"\n")
-        with client.makefile("rb") as stream:
-            line = stream.readline()
-            assert line.endswith(b"\n") and stream.read(1) == b""
-            return json.loads(line)
+class Daemon(HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(endpoint))
+
+
+def request(route, params=None, expected=200):
+    with closing(Daemon('localhost', timeout=5)) as client:
+        client.request('GET' if params is None else 'POST', '/v1/' + route,
+                       json.dumps(params) if params is not None else None,
+                       {'Content-Type': 'application/json'})
+        with client.getresponse() as response:
+            assert response.status == expected, response.status
+            return json.load(response)
 
 
 def start():
@@ -33,15 +40,9 @@ def start():
         except (FileNotFoundError, ConnectionRefusedError):
             time.sleep(0.1)
             continue
-        assert info["result"]["protocol_version"] == 1
-        assert "backup.restore" in info["result"]["methods"]
-        assert info["result"]["file_transfer"]["version"] == 2
-        assert {"backup.download", "backup.upload", "package.upload"} <= set(
-            info["result"]["file_transfer"]["methods"]
-        )
-        assert {"upload.preview", "upload.delete", "package.apply", "backup.apply"} <= set(
-            info["result"]["methods"]
-        )
+        assert info["protocol_version"] == 1
+        assert {"backups", "uploads", "events", "network"} <= set(info["capabilities"])
+        assert not endpoint.with_name("events.sock").exists()
         return daemon
     raise AssertionError("control socket not ready")
 
@@ -65,27 +66,35 @@ def check_download_and_shutdown(daemon):
     with path.open("xb") as out:
         path.chmod(0o600)
         out.write(content)
-    line = json.dumps({"version": 2, "method": "backup.download", "params": {"backup_id": backup_id}}).encode() + b"\n"
 
-    def begin(client):
-        client.settimeout(5)
-        client.connect(str(endpoint))
-        client.sendall(line)
-        client.shutdown(socket.SHUT_WR)
-        stream = client.makefile("rb")
-        assert json.loads(stream.readline()) == {
-            "success": True, "result": {"filename": path.name, "size": len(content)}
-        }
-        return stream
+    def begin():
+        with closing(Daemon('localhost', timeout=5)) as client:
+            client.request('GET', f'/v1/backups/{backup_id}/download')
+            stream = client.getresponse()
+            assert stream.status == 200
+            assert stream.getheader('Content-Disposition') == f'attachment; filename="{path.name}"'
+            assert stream.getheader('Content-Length') == str(len(content))
+            assert stream.getheader('Cache-Control') == 'no-store'
+            return stream
 
-    with socket.socket(socket.AF_UNIX) as slow, begin(slow) as stalled:
-        with socket.socket(socket.AF_UNIX) as client, begin(client) as reader:
-            assert request("operation.list")["result"]["operations"] == []
+    with ExitStack() as subscriptions, begin() as stalled:
+        with begin() as reader:
+            # Fill both streaming pools on the same listener. Short requests
+            # must still be served and existing streams must remain usable.
+            for _ in range(16):
+                client = subscriptions.enter_context(closing(Daemon('localhost', timeout=5)))
+                client.request('GET', '/v1/events')
+                events = subscriptions.enter_context(client.getresponse())
+                assert events.status == 200 and events.readline().strip() == b'event: state'
+            assert request("events", expected=503)["error"]["code"] == "busy"
+            assert request(f"backups/{backup_id}/download", expected=503)["error"]["code"] == "busy"
+            assert request("state")["daemon_id"]
+            assert request("operations")["operations"] == []
             path.unlink()
             assert reader.read() == content
         daemon.terminate()
         assert daemon.wait(timeout=10) == 0
-        assert len(stalled.read()) < len(content)
+        assert len(stalled.read(len(content))) < len(content)
 
 
 daemon = start()
@@ -94,10 +103,10 @@ for path, permissions in [(endpoint.parent, 0o700), (endpoint, 0o600)]:
     assert (metadata.st_uid, metadata.st_gid) == (0, 0)
     assert stat.S_IMODE(metadata.st_mode) == permissions
 assert stat.S_ISSOCK(endpoint.lstat().st_mode)
-assert request("service.restart")["error"]["code"] == "not_installed"
-for method in ("package.upload", "backup.upload"):
-    assert request(method, 2, size=1)["error"]["code"] == "not_installed"
-    assert request(method, 2, size=1 << 30)["error"]["code"] == "file_too_large"
+assert request("service/restart", {}, 404)["error"]["code"] == "not_installed"
+for kind in ("package", "backup"):
+    assert request("uploads", dict(kind=kind, size=1), 404)["error"]["code"] == "not_installed"
+    assert request("uploads", dict(kind=kind, size=1 << 30), 413)["error"]["code"] == "file_too_large"
 
 # Exercise the peer credential check independently of filesystem permissions.
 # This container has no network or other clients.
@@ -112,7 +121,7 @@ if pid == 0:
         peer.settimeout(5)
         peer.connect(str(endpoint))
         try:
-            peer.sendall(b'{"version":1,"method":"info","params":{}}\n')
+            peer.sendall(b'GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n')
             assert peer.recv(1) == b""
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -133,7 +142,7 @@ stale.touch()
 workspace.mkdir(mode=0o700)
 daemon = start()
 assert not stale.exists() and not workspace.exists()
-assert request("operation.list")["result"]["operations"] == []
+assert request("operations")["operations"] == []
 check_download_and_shutdown(daemon)
 assert not endpoint.exists()
 

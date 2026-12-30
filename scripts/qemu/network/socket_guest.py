@@ -1,5 +1,6 @@
 """Exercise the production root socket inside the disposable Debian router."""
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
+from http.client import HTTPConnection, RemoteDisconnected
 import fcntl
 import json
 import os
@@ -21,64 +22,70 @@ JOURNEY = BASE / 'journey'
 BACKUP = JOURNEY / 'original.lkb'
 
 
-def response(stream, method, error=None):
-    line = stream.readline(65536)
-    check(line.endswith(b'\n'), f'{method} missing response')
-    reply = json.loads(line)
-    code = reply.get('error', {}).get('code')
-    check(reply['success'] is (error is None) and code == error, f'{method} returned {code}')
-    return reply
+class Daemon(HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(ENDPOINT)
 
 
-@contextmanager
-def connection(version, method, params):
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(120)
-        client.connect(ENDPOINT)
-        client.sendall(json.dumps(dict(version=version, method=method, params=params)).encode() + b'\n')
-        with client.makefile('rb') as stream:
-            yield client, stream
+def response(client, expected, error=None):
+    with client.getresponse() as stream:
+        reply = json.load(stream)
+        code = reply.get('error', {}).get('code')
+        check(stream.status == expected and code == error, f'HTTP {stream.status} returned {code}')
+        return reply
 
 
-def request(method, *, error=None, **params):
-    with connection(1, method, params) as (_, stream):
-        return response(stream, method, error)
+def request(method, route, params=None, *, expected=200, error=None):
+    with closing(Daemon('localhost', timeout=120)) as client:
+        client.request(method, '/v1' + route, json.dumps(params) if params is not None else None,
+                       {'Content-Type': 'application/json'})
+        return response(client, expected, error)
 
 
 @contextmanager
 def begin(kind, path):
-    method = kind + '.upload'
-    with connection(2, method, dict(size=path.stat().st_size)) as (client, stream):
-        ready = response(stream, method)['result']
-        check(ready['ready'] is True and str(UUID(ready['upload_id'])) == ready['upload_id'],
-              'invalid upload handshake')
-        yield client, stream, ready['upload_id']
+    size = path.stat().st_size
+    uid = request('POST', '/uploads', dict(kind=kind, size=size), expected=201)['upload_id']
+    check(str(UUID(uid)) == uid, 'invalid upload ID')
+    with closing(Daemon('localhost', timeout=120)) as client:
+        client.putrequest('PUT', f'/v1/uploads/{uid}/content')
+        client.putheader('Content-Type', 'application/octet-stream')
+        client.putheader('Content-Length', str(size))
+        client.endheaders()
+        yield client, uid
+
+
+def confirm(kind, approval, **kwargs):
+    params = dict(approval, kind=kind)
+    uid = params.pop('upload_id')
+    return request('POST', f'/uploads/{uid}/apply', params, **kwargs)
 
 
 def upload(kind, path):
     before = set(OPS.glob('*.json'))
-    with begin(kind, path) as (client, stream, uid):
+    with begin(kind, path) as (client, uid):
         with path.open('rb') as source:
-            client.sendfile(source)
-        client.shutdown(socket.SHUT_WR)
-        preview = response(stream, kind + '.upload')['result']
+            client.sock.sendfile(source)
+        preview = response(client, 200)
     check(preview['kind'] == kind and preview['version'] == VERSION and preview['upload_id'] == uid
           and preview['sha256'] == digest(path) and preview['size'] == path.stat().st_size,
           'preview does not describe the uploaded file')
-    check(request('upload.preview', upload_id=uid)['result'] == preview, 'preview changed')
+    check(request('GET', f'/uploads/{uid}') == preview, 'preview changed')
     approval = dict(upload_id=uid, sha256=preview['sha256'])
     if kind == 'package':
         check(preview['same_version'] and preview['frontend'] == 'package', 'wrong deployment plan')
         approval['allow_same_version'] = True
     else:
         check(preview['backup_id'] == (JOURNEY / 'backup-id').read_text(), 'wrong backup')
-    request(kind + '.apply', error='confirmation_required', **approval)
+    confirm(kind, approval, expected=409, error='confirmation_required')
     check(set(OPS.glob('*.json')) == before, 'upload or unapproved request created a task')
     return dict(approval, authorize_root_execution=True)
 
 
 def apply(kind, approval):
-    op = request(kind + '.apply', **approval)['operation_id']
+    op = confirm(kind, approval, expected=202)['operation_id']
     check(str(UUID(op)) == op, 'invalid operation id')
     receipt = read(OPS / f'{op}.json')
     check(receipt['upload']['id'] == approval['upload_id'], 'receipt references a different file')
@@ -88,7 +95,7 @@ def apply(kind, approval):
 
 
 def status(op):
-    result = request('operation.status', operation_id=op)['result']
+    result = request('GET', f'/operations/{op}')
     check(result['operation_id'] == op, 'wrong operation')
     return result
 
@@ -117,12 +124,12 @@ def transaction(op):
 
 def restart_during_upload():
     supervisor, child = pid(DAEMON), daemon_pid()
-    with begin('backup', BACKUP) as (client, _, uid):
+    with begin('backup', BACKUP) as (client, uid):
         with BACKUP.open('rb') as source:
-            client.sendall(source.read(4096))
+            client.send(source.read(4096))
         partial = OPS / f'.upload-{uid}.part'
         check(partial.is_file(), 'partial upload not staged')
-        request('upload.preview', upload_id=uid, error='busy')
+        request('GET', f'/uploads/{uid}', expected=503, error='busy')
         fd = os.pidfd_open(child)
         try:
             check(daemon_pid() == child, 'daemon changed before interruption')
@@ -135,13 +142,13 @@ def restart_during_upload():
     deadline = time.monotonic() + 45
     while True:
         try:
-            request('info')
+            request('GET', '/info')
             break
-        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
+        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, RemoteDisconnected):
             check(time.monotonic() < deadline, 'daemon socket did not return')
             time.sleep(0.25)
     check(pid(DAEMON) == supervisor and daemon_pid() != child, 'supervisor did not replace daemon')
-    request('upload.preview', upload_id=uid, error='upload_unavailable')
+    request('GET', f'/uploads/{uid}', expected=404, error='upload_unavailable')
     check(not partial.exists(), 'partial upload survived restart')
 
 
@@ -209,7 +216,7 @@ def finish(action):
         wait(op, 'restore', 'failed', 5)
         check(transaction(op)['phase'] == 'rolled_back', 'wrong expired restore')
         return
-    decision = request('backup.confirm', operation_id=op)['operation_id']
+    decision = request('POST', f'/operations/{op}/confirm', {}, expected=202)['operation_id']
     wait(decision, 'network_confirm', 'succeeded')
     wait(op, 'restore', 'succeeded')
     tx = transaction(op)

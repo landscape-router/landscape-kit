@@ -23,7 +23,7 @@ lkit network rollback [--transaction <ID>]
   匹配且仍处于 `awaiting_network_confirmation`。省略时选择命令执行时的当前事务。
   在其他窗口继续操作时建议指定 ID，避免处理刚出现的另一笔事务。
 - 手工确认与回滚由 daemon 执行。CLI 输出操作 ID 后观察结果。SSH 断开或 Ctrl+C 只退出观察。
-  Linux 的 `experimental-sse` 构建通过 [任务操作接口](../service/socks/events.md#任务操作)
+  Linux 上通过 [任务操作接口](../service/socks/events.md#任务操作)
   提交事务 ID。指定 ID 重试同一决定时，若已有未结束或成功的决定，返回已有操作的结果。
   相反决定会提示冲突及已有操作 ID。新决定才要求目标仍处于待确认阶段。
 - 请求仅排队时可取消。领取后与自动恢复共用安装锁；网络操作优先于等待中的普通修改

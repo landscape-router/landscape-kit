@@ -5,7 +5,6 @@ edition.workspace = true
 
 [features]
 default = []
-experimental-sse = ["dep:axum", "dep:hyper", "dep:hyper-util"]
 test-support = ["dep:lkit-test-fixture", "dep:termlens"]
 
 [[bin]]
@@ -68,7 +67,7 @@ tokio = { workspace = true, features = ["test-util"] }
 toml = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-axum = { workspace = true, optional = true, features = ["json", "tokio"] }
-hyper = { workspace = true, optional = true, features = ["http1", "server"] }
-hyper-util = { workspace = true, optional = true, features = ["tokio", "service"] }
+axum = { workspace = true, features = ["json", "tokio"] }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
 zeroize = "1"

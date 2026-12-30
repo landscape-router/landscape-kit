@@ -234,7 +234,7 @@ fn request_language() -> Option<crate::i18n::Language> {
 pub(crate) fn directory() -> PathBuf {
     layout::territory_run_dir().join("operations")
 }
-fn validate_id(id: &str) -> Result<(), InstallError> {
+pub(crate) fn validate_id(id: &str) -> Result<(), InstallError> {
     if uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
         Ok(())
     } else {
@@ -640,15 +640,15 @@ fn submit_operation(
     Ok(record)
 }
 pub(crate) async fn request_cancel(id: &str) -> Result<Record, InstallError> {
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    #[cfg(target_os = "linux")]
     {
-        crate::task_status::submit(crate::task_status::Request::Cancel {
+        crate::daemon_client::submit(crate::daemon_client::Request::Cancel {
             operation_id: id.into(),
         })
         .await?;
         read(id)
     }
-    #[cfg(not(all(target_os = "linux", feature = "experimental-sse")))]
+    #[cfg(not(target_os = "linux"))]
     cancel(id)
 }
 
@@ -1651,6 +1651,7 @@ mod tests;
 fn is_network(kind: Kind) -> bool {
     matches!(kind, Kind::NetworkConfirm | Kind::NetworkRollback)
 }
+#[cfg(any(test, not(target_os = "linux")))]
 fn submit_network(
     root: String,
     kind: Kind,
@@ -1739,12 +1740,12 @@ pub(crate) async fn submit_network_and_wait(
     kind: Kind,
     transaction_id: String,
 ) -> Result<u8, InstallError> {
-    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    #[cfg(target_os = "linux")]
     {
         let _ = root;
         request_network_and_wait(kind, transaction_id).await
     }
-    #[cfg(not(all(target_os = "linux", feature = "experimental-sse")))]
+    #[cfg(not(target_os = "linux"))]
     {
         crate::daemon::require_capability("network-operations-v1.pid")?;
         wait_for_result(
@@ -1756,12 +1757,12 @@ pub(crate) async fn submit_network_and_wait(
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+#[cfg(target_os = "linux")]
 pub(crate) async fn request_network_and_wait(
     kind: Kind,
     transaction_id: String,
 ) -> Result<u8, InstallError> {
-    use crate::task_status::Request;
+    use crate::daemon_client::Request;
     let language = crate::i18n::current();
     let request = match kind {
         Kind::NetworkConfirm => Request::Confirm {
@@ -1774,7 +1775,7 @@ pub(crate) async fn request_network_and_wait(
         },
         _ => return Err(error("invalid network action")),
     };
-    let id = crate::task_status::submit(request).await?;
+    let id = crate::daemon_client::submit(request).await?;
     wait_for_result(read(&id)?, "network-operations-v1.pid", false).await
 }
 fn execute_network(runtime: &InstallRuntime, record: &mut Record) -> Result<(), InstallError> {

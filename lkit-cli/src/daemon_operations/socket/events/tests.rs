@@ -1,12 +1,19 @@
+use super::super::{
+    IO_TIMEOUT, MAX_REQUEST,
+    api::{Api, router},
+    server::serve,
+};
 use super::*;
 use crate::daemon_operations::maintenance;
 use crate::deployment::layout;
+use axum::Router;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::time::timeout;
 
 async fn request(method: &str, path: &str, body: &str) -> BufReader<UnixStream> {
     send(
-        router(Gate::default(), Arc::new(Hub::new(None))),
+        router(Api::new(watch::channel(()).1), Arc::new(Hub::new(None))),
         method,
         path,
         body,
@@ -18,7 +25,7 @@ async fn send(app: Router, method: &str, path: &str, body: &str) -> BufReader<Un
     let (mut client, server) = UnixStream::pair().unwrap();
     tokio::spawn(serve(server, app));
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} /v1{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     client.write_all(request.as_bytes()).await.unwrap();
@@ -165,9 +172,9 @@ async fn stalled_submission_times_out_before_enqueue() {
     let (mut client, server) = UnixStream::pair().unwrap();
     tokio::spawn(serve(
         server,
-        router(Gate::default(), Arc::new(Hub::new(None))),
+        router(Api::new(watch::channel(()).1), Arc::new(Hub::new(None))),
     ));
-    client.write_all(b"POST /backups HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{").await.unwrap();
+    client.write_all(b"POST /v1/backups HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{").await.unwrap();
     let mut reply = String::new();
     timeout(IO_TIMEOUT * 2, client.read_to_string(&mut reply))
         .await
@@ -178,7 +185,7 @@ async fn stalled_submission_times_out_before_enqueue() {
 
 #[cfg(feature = "test-support")]
 #[tokio::test]
-async fn accepted_backup_matches_the_management_socket_receipt() {
+async fn accepted_backup_matches_the_operation_receipt() {
     use crate::commands::backup::tests::{export_ok_server, fake_install, runtime_file};
     use crate::deployment::{root::normalize_install_root, runtime::InstallRuntime, state};
     use std::os::unix::fs::PermissionsExt;
@@ -222,10 +229,10 @@ async fn accepted_backup_matches_the_management_socket_receipt() {
         "{:?}",
         ops::read(id).unwrap().message
     );
-    let query = json!({"version":1,"method":"operation.status","params":{"operation_id":id}});
-    let status = protocol::dispatch(query.to_string().as_bytes());
+    let raw = response(request("GET", &format!("/operations/{id}"), "").await).await;
+    let status: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert!(snapshot["backup_id"].is_string());
-    assert_eq!(snapshot["backup_id"], status["result"]["backup_id"]);
+    assert_eq!(snapshot["backup_id"], status["backup_id"]);
 }
 
 #[tokio::test]
@@ -235,7 +242,7 @@ async fn global_streams_reserve_short_requests_and_release_capacity() {
     let _reader = crate::daemon::test_queue_reader();
     let id = queued();
     let hub = Arc::new(Hub::new(None));
-    let app = router(Gate::default(), hub.clone());
+    let app = router(Api::new(watch::channel(()).1), hub.clone());
     let mut clients = Vec::new();
     for i in 0..MAX_STREAMS {
         let path = if i == 0 {
@@ -257,7 +264,7 @@ async fn global_streams_reserve_short_requests_and_release_capacity() {
     assert!(rejected.starts_with("HTTP/1.1 503"), "{rejected}");
     let short = response(send(app.clone(), "GET", "/state", "").await).await;
     assert!(short.starts_with("HTTP/1.1 200"), "{short}");
-    let body: crate::task_status::Snapshot =
+    let body: crate::daemon_protocol::Snapshot =
         serde_json::from_str(short.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(body.queued_count, 1);
     drop(clients.pop());
@@ -280,7 +287,7 @@ async fn global_fanout_progress_terminal_results_and_reconnect() {
     let a = queued();
     let b = queued();
     let hub = Arc::new(Hub::new(None));
-    let app = router(Gate::default(), hub.clone());
+    let app = router(Api::new(watch::channel(()).1), hub.clone());
     let mut left = send(app.clone(), "GET", "/events", "").await;
     let mut right = send(app.clone(), "GET", "/events", "").await;
     let initial = event(&mut left).await;
@@ -321,7 +328,7 @@ async fn network_decision_and_original_task_are_distinct() {
     let before = Hub::new(None).refresh().await.unwrap();
     let pending = before.pending_confirmation.as_ref().unwrap();
     assert_eq!(pending.operation_id.as_deref(), Some(original.id.as_str()));
-    assert!(pending.allows(crate::task_status::Action::Confirm));
+    assert!(pending.allows(crate::daemon_protocol::Action::Confirm));
     assert!(
         before
             .report()
@@ -360,24 +367,11 @@ async fn network_decision_and_original_task_are_distinct() {
     assert!(!during.report().contains("lkit network confirm"));
 }
 
-#[tokio::test(start_paused = true)]
-async fn slow_writer_times_out_only_under_backpressure() {
-    let (inner, mut reader) = tokio::io::duplex(1);
-    let mut writer = TimedIo {
-        inner,
-        blocked: None,
-    };
-    tokio::time::sleep(IO_TIMEOUT * 2).await;
-    writer.write_all(b"a").await.unwrap();
-    assert_eq!(reader.read_u8().await.unwrap(), b'a');
-    assert_eq!(
-        writer.write_all(b"bc").await.unwrap_err().kind(),
-        io::ErrorKind::TimedOut
-    );
+async fn submit_action(path: &str) -> (u16, Value) {
+    submit_body(path, "{}").await
 }
-
-async fn submit_action(body: &str) -> (u16, Value) {
-    let raw = response(request("POST", "/actions", body).await).await;
+async fn submit_body(path: &str, body: &str) -> (u16, Value) {
+    let raw = response(request("POST", path, body).await).await;
     let (head, body) = raw.split_once("\r\n\r\n").unwrap();
     (
         head.split_whitespace().nth(1).unwrap().parse().unwrap(),
@@ -389,8 +383,8 @@ async fn submit_action(body: &str) -> (u16, Value) {
 async fn concurrent_decisions_share_one_receipt_and_reject_the_opposite() {
     let (_fixture, original) = ops::tests::pending_socket_restore();
     let id = original.transaction_id.as_deref().unwrap();
-    let confirm = json!({"action":"confirm", "transaction_id": id}).to_string();
-    let rollback = json!({"action":"rollback", "transaction_id": id}).to_string();
+    let confirm = format!("/network/{id}/confirm");
+    let rollback = format!("/network/{id}/rollback");
     let (a, b, c) = tokio::join!(
         submit_action(&confirm),
         submit_action(&rollback),
@@ -410,7 +404,7 @@ async fn concurrent_decisions_share_one_receipt_and_reject_the_opposite() {
         &rollback
     };
     assert_eq!(submit_action(retry).await, winner);
-    let stop = json!({"action":"cancel", "operation_id":queued.id}).to_string();
+    let stop = format!("/operations/{}/cancel", queued.id);
     assert_eq!(
         submit_action(&stop).await.1["error"]["code"],
         "not_cancellable"
@@ -419,22 +413,32 @@ async fn concurrent_decisions_share_one_receipt_and_reject_the_opposite() {
 }
 
 #[tokio::test]
-async fn cancelled_decision_can_be_replaced_and_shared_with_backup_socket() {
+async fn cancelled_decision_can_be_replaced_and_shared_with_restore_decision() {
     let (_fixture, original) = ops::tests::pending_socket_restore();
     let id = original.transaction_id.as_deref().unwrap();
-    let rollback = json!({"action":"rollback","transaction_id":id}).to_string();
+    let rollback = format!("/network/{id}/rollback");
     let decision =
         protocol::restore_decision(original.clone(), false, ops::tests::fixture_boot_id).unwrap();
     assert_eq!(submit_action(&rollback).await, (202, decision.clone()));
-    let stop = json!({"action":"cancel","operation_id":decision["operation_id"]}).to_string();
+    let conflict = submit_action(&format!("/operations/{}/confirm", original.id)).await;
+    assert_eq!(conflict.0, 409);
+    assert_eq!(conflict.1["error"]["code"], "decision_conflict");
+    assert_eq!(
+        conflict.1["error"]["operation_id"],
+        decision["operation_id"]
+    );
+    let stop = format!(
+        "/operations/{}/cancel",
+        decision["operation_id"].as_str().unwrap()
+    );
     let (a, b) = tokio::join!(submit_action(&stop), submit_action(&stop));
     assert_eq!(a, b);
     assert_eq!(a, (202, decision.clone()));
     let cancelled = ops::read(decision["operation_id"].as_str().unwrap()).unwrap();
     assert_eq!(cancelled.status, ops::Status::Cancelled);
     assert_eq!(cancelled.revision, 2);
-    let confirm = json!({"action":"confirm","transaction_id":id,"language":"zh"}).to_string();
-    let (code, reply) = submit_action(&confirm).await;
+    let (code, reply) =
+        submit_body(&format!("/network/{id}/confirm"), r#"{"language":"zh"}"#).await;
     assert_eq!(code, 202);
     assert_ne!(reply["operation_id"], decision["operation_id"]);
     let claimed = ops::claim_kind(true).unwrap().unwrap();
@@ -451,17 +455,24 @@ async fn malformed_or_stale_actions_never_enqueue() {
     let (_fixture, original) = ops::tests::pending_socket_restore();
     let id = original.transaction_id.unwrap();
     for raw in [
-        json!({"action":"confirm","operation_id":id}).to_string(),
-        json!({"action":"confirm","transaction_id":id,"root":"/tmp"}).to_string(),
-        json!({"action":"cancel","operation_id":"../bad"}).to_string(),
-        format!(r#"{{"action":"confirm","action":"rollback","transaction_id":"{id}"}}"#),
-        format!(r#"{{"action":"confirm","transaction_id":"{id}","transaction_id":"{id}"}}"#),
+        r#"{"operation_id":"other"}"#,
+        r#"{"root":"/tmp"}"#,
+        r#"{"language":"zh","language":"en"}"#,
+        r#"{"transaction_id":"other"}"#,
     ] {
-        assert_eq!(submit_action(&raw).await.0, 400, "{raw}");
+        assert_eq!(
+            submit_body(&format!("/network/{id}/confirm"), raw).await.0,
+            400
+        );
     }
+    assert_eq!(submit_action("/operations/bad/cancel").await.0, 400);
     for action in ["confirm", "rollback"] {
-        let raw = json!({"action":action,"transaction_id":original.id}).to_string();
-        assert_eq!(submit_action(&raw).await.0, 409);
+        assert_eq!(
+            submit_action(&format!("/network/{}/{action}", original.id))
+                .await
+                .0,
+            409
+        );
     }
     assert_eq!(ops::list().unwrap().len(), 1);
 }
