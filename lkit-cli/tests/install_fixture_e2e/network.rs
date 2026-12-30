@@ -547,3 +547,163 @@ fn networkd_takeover_preserves_startup_choices_and_restores_the_group() {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+mod terminals {
+    use super::*;
+    use serde_json::Value;
+    use termlens::{Key, Terminal};
+
+    fn terminal(h: &InstallHarness, id: &str) -> Terminal {
+        let mut term = Terminal::builder()
+            .size(110, 32)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_LANG", "en")
+            .timeout(Duration::from_secs(30))
+            .spawn(LKIT)
+            .unwrap();
+        term.wait_until(|s| s.contains("Confirm now")).unwrap();
+        term.send(Key::F(4)).unwrap();
+        term.wait_until(|s| {
+            s.contains(id) && s.contains("C Confirm network") && s.contains("R Roll back")
+        })
+        .unwrap();
+        term
+    }
+
+    fn records(h: &InstallHarness) -> Vec<Value> {
+        let output = h.command().args(["operation", "list"]).output().unwrap();
+        assert_success(&output);
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn takeover(cancel_first: bool) {
+        assert_eq!(unsafe { libc::geteuid() }, 0, "events.sock requires root");
+        let h = InstallHarness::new("dual-terminal", "healthy", 10_000);
+        h.seed_host_services();
+        let mut config: Value =
+            serde_json::from_slice(&std::fs::read(&h.runtime_config).unwrap()).unwrap();
+        config["network_confirm_timeout_ms"] = 180_000.into();
+        write_json(&h.runtime_config, &config);
+        assert_success(&h.run_takeover());
+        let tx = read_only_transaction(&h.territory);
+        let id = tx["transaction_id"].as_str().unwrap();
+
+        // Prevent claiming the decision until both terminals have observed it.
+        let lock = std::fs::File::open(h.run_dir().join("install.lock")).unwrap();
+        lock.lock().unwrap();
+        let _daemon = h.spawn_daemon(&h.daemon_runtime());
+        let socket = h.run_dir().join("control/events.sock");
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !socket.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "events socket did not start"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let mut a = terminal(&h, id);
+        let mut b = terminal(&h, id);
+        b.send(Key::Char('r')).unwrap();
+        b.wait_until(|s| s.contains("Undo network changes?"))
+            .unwrap();
+        a.send(Key::Char('c')).unwrap();
+        a.wait_until(|s| s.contains("Enter to confirm")).unwrap();
+        a.send(Key::Enter).unwrap();
+        b.wait_until(|s| s.contains("Target changed") && !s.contains("Undo network changes?"))
+            .unwrap();
+        b.send(Key::Enter).unwrap();
+        let queued = records(&h);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0]["network_transaction"], id);
+        assert_eq!(queued[0]["status"], "queued");
+        let first = queued[0]["id"].as_str().unwrap();
+        a.wait_until(|s| s.contains(first)).unwrap();
+        drop(a); // The observer disappears while its request is still queued.
+        let decision = |action: &str| {
+            h.command()
+                .args(["--lang", "en", "network", action, "--transaction", id])
+                .output()
+                .unwrap()
+        };
+        let conflict = decision("rollback");
+        assert!(!conflict.status.success());
+        assert!(
+            String::from_utf8_lossy(&conflict.stderr).contains(first),
+            "{conflict:?}"
+        );
+        assert_eq!(records(&h).len(), 1);
+
+        if cancel_first {
+            // An unreachable endpoint must never cause a local queue write.
+            let moved = socket.with_extension("offline");
+            std::fs::rename(&socket, &moved).unwrap();
+            let cancel = h
+                .command()
+                .args(["operation", "cancel", first])
+                .output()
+                .unwrap();
+            std::fs::rename(&moved, &socket).unwrap();
+            assert!(!cancel.status.success());
+            assert_eq!(records(&h)[0]["status"], "queued");
+            b.send(Key::Down).unwrap();
+            b.wait_until(|s| s.contains(first) && s.contains("X Cancel"))
+                .unwrap();
+            b.send(Key::Char('x')).unwrap();
+            b.wait_until(|s| s.contains("Cancel this task?")).unwrap();
+            b.send(Key::Enter).unwrap();
+            b.wait_until(|s| s.contains("Cancellation requested") && s.contains("exit 130"))
+                .unwrap();
+            assert_eq!(records(&h)[0]["status"], "cancelled");
+            b.send(Key::Up).unwrap();
+            b.wait_until(|s| s.contains(id) && s.contains("R Roll back"))
+                .unwrap();
+            b.send(Key::Char('r')).unwrap();
+            b.wait_until(|s| s.contains("Undo network changes?"))
+                .unwrap();
+            b.send(Key::Enter).unwrap();
+            b.wait_until(|s| s.contains("lkit: operation")).unwrap();
+            drop(lock);
+            assert!(b.wait_exit().unwrap().success());
+            assert_eq!(read_only_transaction(&h.territory)["phase"], "rolled_back");
+            assert!(!h.state_path().exists());
+            let entries = records(&h);
+            assert_eq!(entries.len(), 2);
+            assert!(
+                entries
+                    .iter()
+                    .any(|op| op["kind"] == "network_rollback" && op["status"] == "succeeded")
+            );
+        } else {
+            drop(lock);
+            h.wait_for_status(&queued[0], "succeeded", Duration::from_secs(50));
+            b.wait_until(|s| s.contains("exit 0")).unwrap();
+            let retry = decision("confirm");
+            assert_success(&retry);
+            assert!(String::from_utf8_lossy(&retry.stderr).contains(first));
+            assert_eq!(records(&h).len(), 1);
+            assert_eq!(read_only_transaction(&h.territory)["phase"], "committed");
+            assert!(h.state_path().exists());
+        }
+    }
+
+    #[test]
+    fn disconnected_confirmation_is_observed_and_reuses_its_receipt() {
+        if !e2e_enabled() {
+            return;
+        }
+        let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        takeover(false);
+    }
+
+    #[test]
+    fn another_terminal_can_cancel_a_queued_confirmation_then_roll_back() {
+        if !e2e_enabled() {
+            return;
+        }
+        let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        takeover(true);
+    }
+}

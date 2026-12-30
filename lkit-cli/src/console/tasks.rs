@@ -18,6 +18,7 @@ pub(super) struct Panel {
     selected: Option<String>,
     prompt: Option<Action>,
     notice: Option<String>,
+    cancelling: Option<tokio::sync::oneshot::Receiver<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -48,6 +49,18 @@ impl<'a> Row<'a> {
 }
 
 impl Panel {
+    pub fn poll_cancel(&mut self) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if let Some(rx) = &mut self.cancelling {
+            self.notice = Some(match rx.try_recv() {
+                Ok(message) => message,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Closed) => crate::tr!("tasks.unknown_receipt"),
+            });
+            self.cancelling = None;
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         self.feed.is_some()
     }
@@ -70,7 +83,7 @@ impl Panel {
     }
     pub fn permits_network(&self, id: &str) -> bool {
         match &self.feed {
-            None | Some(Feed::Unsupported) => true,
+            None => true,
             _ => self
                 .state()
                 .and_then(|s| s.pending_confirmation.as_ref())
@@ -114,9 +127,16 @@ impl Panel {
                     });
                 }
                 Row::Operation(t) => {
-                    self.notice = Some(match crate::daemon_operations::cancel(&t.operation_id) {
-                        Ok(_) => crate::tr!("tasks.cancelled"),
-                        Err(error) => error.to_string(),
+                    let id = t.operation_id.clone();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    self.cancelling = Some(rx);
+                    self.notice = Some(crate::tr!("tasks.submitting"));
+                    tokio::spawn(async move {
+                        let message = match crate::daemon_operations::request_cancel(&id).await {
+                            Ok(_) => crate::tr!("tasks.cancelled"),
+                            Err(error) => error.to_string(),
+                        };
+                        let _ = tx.send(format!("{id} · {message}"));
                     });
                 }
             }
@@ -150,7 +170,7 @@ impl Panel {
                     KeyCode::Char('r' | 'R') => Action::Rollback,
                     _ => return None,
                 };
-                if self.current().is_some_and(|r| r.allows(action)) {
+                if self.cancelling.is_none() && self.current().is_some_and(|r| r.allows(action)) {
                     self.prompt = Some(action);
                 }
             }

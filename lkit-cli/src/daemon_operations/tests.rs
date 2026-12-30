@@ -293,6 +293,7 @@ fn cancellation_wins_before_preparation_and_cannot_be_overwritten() {
     set_stage(&record.id, Stage::Downloading).unwrap();
     let accepted = cancel(&record.id).unwrap();
     assert!(accepted.cancel_requested);
+    assert_eq!(cancel(&record.id).unwrap().revision, accepted.revision);
     assert_eq!(accepted.status, Status::Running);
     assert!(set_stage(&record.id, Stage::Preparing).is_err());
     let dir = layout::territory_transactions_dir().join(&tx.transaction_id);

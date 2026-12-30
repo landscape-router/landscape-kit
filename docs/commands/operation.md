@@ -29,6 +29,11 @@ SSH 断开或关闭观察页后，已提交给 daemon 的任务仍由 daemon 处
 未部署 daemon 或 daemon 缺少状态接口时，用 `lkit operation list` 和 `status <id>`
 查询持久化任务。观察期间订阅满额会显示“定时刷新”，断线后自动尝试恢复。
 
+Linux 的 `experimental-sse` 构建中，CLI 和 TUI 统一通过 [任务操作接口](../service/socks/events.md#任务操作)
+提交取消、网络确认和手工回滚。接口不可用时不会直接修改本机队列，仍可用
+`lkit operation list` 和 `lkit operation status <id>` 查询记录。取消成功受理后，
+下载任务仍需完成清理，最终以任务状态为准。
+
 ## 根据状态选择下一步
 
 | `status` | 可以做什么 |

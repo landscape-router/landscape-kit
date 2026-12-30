@@ -124,3 +124,34 @@ jobs:
           path: ${{ runner.temp }}/fixture-diagnostics
           if-no-files-found: ignore
           retention-days: 7
+
+  multi-terminal:
+    name: Dual-terminal daemon actions
+    if: >-
+      inputs.shards == '' || inputs.shards == '[]' ||
+      contains(fromJSON(inputs.shards), 'network') ||
+      contains(fromJSON(inputs.shards), 'daemon') ||
+      contains(fromJSON(inputs.shards), 'console')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cli-test-ci
+          save-if: 'false'
+      - name: Build experimental CLI and two-terminal fixtures
+        run: |
+          set -euo pipefail
+          binary=$(cargo test --locked --profile ci -p lkit-cli --features test-support,experimental-sse \
+            --test install_fixture_e2e --no-run --message-format=json-render-diagnostics | jq -er -s \
+            '[.[] | select(.reason == "compiler-artifact" and .target.name == "install_fixture_e2e" and .profile.test) | .executable] | unique | if length == 1 then .[0] else error("expected one fixture test binary") end')
+          echo "FIXTURE_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Run two PTYs against a root daemon with only loopback networking
+        run: |
+          sudo unshare --net bash -euc '
+            ip link set lo up
+            export LKIT_E2E=1 RUST_TEST_THREADS=1
+            python3 scripts/ci/run-test-selection.py --filter network::terminals \
+              --report "$1/terminal-inventory.json" -- "$2"
+          ' bash "$RUNNER_TEMP" "$FIXTURE_BINARY"

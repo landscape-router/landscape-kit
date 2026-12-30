@@ -639,6 +639,19 @@ fn submit_operation(
     save(&record)?;
     Ok(record)
 }
+pub(crate) async fn request_cancel(id: &str) -> Result<Record, InstallError> {
+    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    {
+        crate::task_status::submit(crate::task_status::Request::Cancel {
+            operation_id: id.into(),
+        })
+        .await?;
+        read(id)
+    }
+    #[cfg(not(all(target_os = "linux", feature = "experimental-sse")))]
+    cancel(id)
+}
+
 pub(crate) fn cancel(id: &str) -> Result<Record, InstallError> {
     let _guard = queue_lock()?;
     let mut record = read(id)?;
@@ -656,10 +669,15 @@ pub(crate) fn cancel(id: &str) -> Result<Record, InstallError> {
         Status::Running
             if record.kind != Kind::Service
                 && record.stage == Stage::Downloading
-                && record.cancellable => {}
+                && record.cancellable =>
+        {
+            if record.cancel_requested {
+                return Ok(record);
+            }
+        }
         _ => {
-            return Err(error(
-                "operation can only be cancelled while queued or downloading",
+            return Err(InstallError::ParameterUsage(
+                "operation can only be cancelled while queued or downloading".into(),
             ));
         }
     }
@@ -1543,7 +1561,7 @@ async fn wait_for_result(
                 last_revision = Some(current.revision);
             }
             match screen.poll_action().map_err(error)? {
-                Some(PresentationAction::Stop) => match cancel(&record.id) {
+                Some(PresentationAction::Stop) => match request_cancel(&record.id).await {
                     Ok(_) => screen.cancel_requested(),
                     Err(e) => {
                         screen.capture_log(&e.to_string());
@@ -1638,11 +1656,49 @@ fn submit_network(
     kind: Kind,
     transaction_id: String,
 ) -> Result<Record, InstallError> {
+    enqueue_network(kind, transaction_id, || Ok(root)).map_err(|e| match e {
+        NetworkError::Conflict(id) => {
+            error(format!("network decision conflicts with operation {id}"))
+        }
+        NetworkError::Other(e) => e,
+    })
+}
+
+enum NetworkError {
+    Conflict(String),
+    Other(InstallError),
+}
+
+impl From<InstallError> for NetworkError {
+    fn from(value: InstallError) -> Self {
+        Self::Other(value)
+    }
+}
+
+// All submission paths share this critical section. A lost reply can be
+// recovered even after the worker has committed and removed the pending state.
+fn enqueue_network(
+    kind: Kind,
+    transaction_id: String,
+    resolve_root: impl FnOnce() -> Result<String, InstallError>,
+) -> Result<Record, NetworkError> {
     if !is_network(kind) {
-        return Err(error("invalid network operation kind"));
+        return Err(error("invalid network operation kind").into());
     }
     validate_id(&transaction_id)?;
     let _guard = submission_lock("network-operations-v1.pid")?;
+    if let Some(existing) = list()?.into_iter().rev().find(|r| {
+        is_network(r.kind)
+            && r.network_transaction.as_ref() == Some(&transaction_id)
+            && (!r.status.terminal() || r.status == Status::Succeeded)
+    }) {
+        return if existing.kind == kind {
+            Ok(existing)
+        } else {
+            Err(NetworkError::Conflict(existing.id))
+        };
+    }
+    let root = resolve_root()?;
     let record = Record {
         upload: None,
         schema_version: 6,
@@ -1683,13 +1739,43 @@ pub(crate) async fn submit_network_and_wait(
     kind: Kind,
     transaction_id: String,
 ) -> Result<u8, InstallError> {
-    crate::daemon::require_capability("network-operations-v1.pid")?;
-    wait_for_result(
-        submit_network(root, kind, transaction_id)?,
-        "network-operations-v1.pid",
-        false,
-    )
-    .await
+    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    {
+        let _ = root;
+        request_network_and_wait(kind, transaction_id).await
+    }
+    #[cfg(not(all(target_os = "linux", feature = "experimental-sse")))]
+    {
+        crate::daemon::require_capability("network-operations-v1.pid")?;
+        wait_for_result(
+            submit_network(root, kind, transaction_id)?,
+            "network-operations-v1.pid",
+            false,
+        )
+        .await
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+pub(crate) async fn request_network_and_wait(
+    kind: Kind,
+    transaction_id: String,
+) -> Result<u8, InstallError> {
+    use crate::task_status::Request;
+    let language = crate::i18n::current();
+    let request = match kind {
+        Kind::NetworkConfirm => Request::Confirm {
+            transaction_id,
+            language,
+        },
+        Kind::NetworkRollback => Request::Rollback {
+            transaction_id,
+            language,
+        },
+        _ => return Err(error("invalid network action")),
+    };
+    let id = crate::task_status::submit(request).await?;
+    wait_for_result(read(&id)?, "network-operations-v1.pid", false).await
 }
 fn execute_network(runtime: &InstallRuntime, record: &mut Record) -> Result<(), InstallError> {
     let root = crate::deployment::root::normalize_install_root(std::path::Path::new(

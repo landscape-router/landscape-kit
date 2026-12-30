@@ -194,6 +194,8 @@ impl ConsoleApp {
     }
 
     pub(super) fn update(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+        self.tasks.poll_cancel();
         if self.takeover_pending()
             || matches!(
                 self.snapshot,

@@ -823,6 +823,29 @@ async fn submit_native(args: &Network) -> Result<u8, InstallError> {
             "network commands require root".into(),
         ));
     }
+    let confirm = matches!(args.action, NetworkAction::Confirm { .. });
+    let kind = if confirm {
+        crate::daemon_operations::Kind::NetworkConfirm
+    } else {
+        crate::daemon_operations::Kind::NetworkRollback
+    };
+    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    if let Some(id) = args.expected_transaction() {
+        return crate::daemon_operations::request_network_and_wait(kind, id.into()).await;
+    }
+    let (root, tx) = current_transaction()?;
+    check_target(args, &tx.transaction_id, tx.phase)?;
+    validate_action(&tx, confirm)?;
+    crate::daemon_operations::submit_network_and_wait(
+        root.canonical.to_string_lossy().into_owned(),
+        kind,
+        tx.transaction_id,
+    )
+    .await
+}
+
+pub(crate) fn current_transaction()
+-> Result<(InstallRoot, transaction::TransactionFile), InstallError> {
     let root = match state::discover_landscape_root()? {
         Some(root) => root,
         None => state::discover_landscape_root_from_unfinished_transaction()?
@@ -830,20 +853,7 @@ async fn submit_native(args: &Network) -> Result<u8, InstallError> {
     };
     let tx = transaction::find_unfinished(&root)?
         .ok_or_else(|| InstallError::ParameterUsage("no pending network transaction".into()))?;
-    check_target(args, &tx.transaction_id, tx.phase)?;
-    let confirm = matches!(args.action, NetworkAction::Confirm { .. });
-    validate_action(&tx, confirm)?;
-    let kind = if confirm {
-        crate::daemon_operations::Kind::NetworkConfirm
-    } else {
-        crate::daemon_operations::Kind::NetworkRollback
-    };
-    crate::daemon_operations::submit_network_and_wait(
-        root.canonical.to_string_lossy().into_owned(),
-        kind,
-        tx.transaction_id,
-    )
-    .await
+    Ok((root, tx))
 }
 
 pub(crate) fn validate_action(

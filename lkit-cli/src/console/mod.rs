@@ -66,7 +66,12 @@ pub(crate) fn run() -> Result<ConsoleAction, String> {
         app.notice = Notice::Info(crate::tr!(crate::keys::CONSOLE_DAEMON_NOT_RUNNING_NOTICE));
     }
     #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
-    let mut feed = (unsafe { libc::geteuid() } == 0).then(crate::task_status::subscribe);
+    let mut feed = (unsafe { libc::geteuid() } == 0).then(|| {
+        // F4 must work on the very first frame. Wait for daemon authority before
+        // making the local takeover screen actionable.
+        app.apply_feed(crate::task_status::Feed::Connecting);
+        crate::task_status::subscribe()
+    });
     loop {
         #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
         if let Some(rx) = &mut feed

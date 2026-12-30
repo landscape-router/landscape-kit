@@ -155,7 +155,7 @@ async fn run_command(command: Commands, from_console: bool) -> ExitCode {
         Commands::Frontend(args) => commands::frontend::run(&args).await,
         Commands::Package(args) => commands::package::run(args).await,
         Commands::Custom(args) => commands::custom::run(args).await,
-        Commands::Operation(args) => commands::operation::run(&args),
+        Commands::Operation(args) => commands::operation::run(&args).await,
         #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
         Commands::Status(args) => task_status::run(args).await,
         Commands::Daemon(args) => daemon::run(&args).await,

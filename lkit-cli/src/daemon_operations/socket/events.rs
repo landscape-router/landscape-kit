@@ -45,10 +45,7 @@ fn error(code: &'static str) -> Error {
     (status, Json(protocol::failure(code)))
 }
 
-async fn create(
-    State(gate): State<Gate>,
-    request: Request,
-) -> Result<(StatusCode, Json<Value>), Error> {
+async fn parse<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Error> {
     let Json(raw) = tokio::time::timeout(
         IO_TIMEOUT,
         Json::<Box<serde_json::value::RawValue>>::from_request(request, &()),
@@ -71,7 +68,14 @@ async fn create(
     if !raw.get().starts_with('{') {
         return Err(error("invalid_params"));
     }
-    let input = serde_json::from_str(raw.get()).map_err(|_| error("invalid_params"))?;
+    serde_json::from_str(raw.get()).map_err(|_| error("invalid_params"))
+}
+
+async fn create(
+    State(gate): State<Gate>,
+    request: Request,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    let input = parse(request).await?;
     // Once accepted, finish persisting even if the HTTP client disconnects.
     let guard = gate.try_lock_owned().map_err(|_| error("busy"))?;
     let reply = tokio::task::spawn_blocking(move || {
@@ -82,6 +86,82 @@ async fn create(
     .map_err(|_| error("internal_error"))?
     .map_err(error)?;
     Ok((StatusCode::ACCEPTED, Json(reply)))
+}
+
+async fn action(request: Request) -> Result<(StatusCode, Json<Value>), Error> {
+    use crate::task_status::Request as Action;
+    let input = parse(request).await?;
+    let record = tokio::task::spawn_blocking(move || match input {
+        Action::Cancel { operation_id } => {
+            use crate::deployment::plan::InstallError;
+            ops::validate_id(&operation_id).map_err(|_| error("invalid_params"))?;
+            ops::cancel(&operation_id).map_err(|e| match e {
+                InstallError::Io(e) if e.kind() == io::ErrorKind::NotFound => {
+                    error("operation_not_found")
+                }
+                InstallError::ParameterUsage(_) => (
+                    StatusCode::CONFLICT,
+                    Json(protocol::failure("not_cancellable")),
+                ),
+                _ => error("internal_error"),
+            })
+        }
+        Action::Confirm {
+            transaction_id,
+            language,
+        } => crate::i18n::with_language(language, || {
+            decide(transaction_id, ops::Kind::NetworkConfirm)
+        }),
+        Action::Rollback {
+            transaction_id,
+            language,
+        } => crate::i18n::with_language(language, || {
+            decide(transaction_id, ops::Kind::NetworkRollback)
+        }),
+    })
+    .await
+    .map_err(|_| error("internal_error"))??;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"success":true,"operation_id":record.id})),
+    ))
+}
+
+fn decide(id: String, kind: ops::Kind) -> Result<Record, Error> {
+    use crate::deployment::{plan::InstallError, transaction::Phase};
+    use crate::network::takeover;
+    ops::validate_id(&id).map_err(|_| error("invalid_params"))?;
+    ops::enqueue_network(kind, id.clone(), || {
+        let (root, tx) = takeover::current_transaction()?;
+        if tx.transaction_id != id || tx.phase != Phase::AwaitingNetworkConfirmation {
+            return Err(InstallError::ParameterUsage(
+                "not awaiting confirmation".into(),
+            ));
+        }
+        if kind == ops::Kind::NetworkConfirm {
+            if !state::window_open(&tx) {
+                return Err(InstallError::ParameterUsage(
+                    "confirmation window closed".into(),
+                ));
+            }
+        } else {
+            takeover::validate_action(&tx, false)?;
+        }
+        Ok(root.canonical.to_string_lossy().into_owned())
+    })
+    .map_err(|e| match e {
+        ops::NetworkError::Conflict(id) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "success": false, "error": {"code":"decision_conflict","operation_id":id}
+            })),
+        ),
+        ops::NetworkError::Other(InstallError::ParameterUsage(_)) => (
+            StatusCode::CONFLICT,
+            Json(protocol::failure("not_awaiting_confirmation")),
+        ),
+        ops::NetworkError::Other(_) => error("submission_failed"),
+    })
 }
 
 // Only one backup executes under the install lock. Keep just its latest
@@ -246,6 +326,7 @@ fn router(gate: Gate, hub: Arc<Hub>) -> Router {
         .route("/state", get(snapshot))
         .route("/events", get(global))
         .route("/backups", post(create))
+        .route("/actions", post(action))
         .route("/operations/{id}/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_REQUEST as usize))
         .layer(Extension(hub))

@@ -100,3 +100,26 @@ fn disconnect_and_expiry_cannot_confirm_stale_target() {
     press(&mut app, KeyCode::Char('c'));
     assert!(press(&mut app, KeyCode::Enter).is_none());
 }
+
+#[test]
+fn f4_works_before_first_frame_but_decisions_wait_for_daemon() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let mut app = ConsoleApp::new();
+    app.snapshot = pending_takeover_snapshot();
+    app.apply_feed(Feed::Connecting);
+    assert!(!app.takeover_confirm_allowed());
+    press(&mut app, KeyCode::F(4));
+    assert!(app.tasks.open);
+    press(&mut app, KeyCode::Char('c'));
+    app.apply_feed(pending("tx-1"));
+    assert!(press(&mut app, KeyCode::Enter).is_none());
+    press(&mut app, KeyCode::Char('c'));
+    let Some(ConsoleAction::Command {
+        command: Commands::Network(network),
+    }) = press(&mut app, KeyCode::Enter)
+    else {
+        panic!("expected network confirmation")
+    };
+    assert_eq!(network.expected_transaction(), Some("tx-1"));
+}

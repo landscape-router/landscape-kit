@@ -1,4 +1,4 @@
-# 全局状态与备份任务的 HTTP 和 SSE 接口
+# 全局状态、任务操作与备份的 HTTP 和 SSE 接口
 
 Linux 构建启用 `experimental-sse` 时，daemon 在 `/run/lkit/events.sock` 提供 HTTP/1.1。
 此功能默认关闭。它与 [daemon.sock](README.md) 使用相同的目录、文件权限和对端 UID 检查，
@@ -34,6 +34,30 @@ HTTP 同时处理最多 32 条连接，全局和单任务 SSE 共享其中最多
 [查询最终结果](../../commands/operation.md)。断开订阅不会取消任务。订阅失败时
 TUI 和 `lkit status --watch` 立即查询 `/state`，空闲时每 3 秒一次，有任务或事务时
 每秒一次。每隔 5 至 30 秒重试订阅，收到首帧后停止轮询。
+
+## 任务操作
+
+`POST /actions` 接受一个 `application/json` 对象，正文最多 16 KiB，请求头和正文分别限时 5 秒。
+`action` 指定动作。只允许下表中对应的字段，ID 为小写、带连字符的 UUID。
+
+| `action` | 必填目标 | 可选字段 | 受理条件 |
+| --- | --- | --- | --- |
+| `cancel` | `operation_id` | 无 | 排队中或允许取消的下载阶段。重复取消返回原任务 ID。 |
+| `confirm` | `transaction_id` | `language` | 当前网络事务等待确认，期限和主机启动标识有效。 |
+| `rollback` | `transaction_id` | `language` | 当前网络事务仍等待决定，未接受确认。 |
+
+`language` 为 `zh` 或 `en`，省略时用 daemon 的语言。daemon 按事务查找安装根。
+受理返回 HTTP 202，正文包含 `success=true` 和 `operation_id`。取消返回目标任务 ID，
+网络决定返回独立任务 ID。任务的最终结果需按该 ID 查询。客户端断线不会撤回已受理的操作。
+
+daemon 在队列锁内按事务 ID 核对已有决定。排队中、执行中、恢复中或已成功的同一决定复用任务 ID，
+相反决定返回 HTTP 409、`error.code=decision_conflict` 及 `error.operation_id`。
+取消排队决定后，若事务仍允许处理，可以重新决定。失败或中断的决定不自动重放。
+此规则与管理 socket 的 `backup.confirm` 和 `backup.rollback` 共用。
+
+无效参数返回 400，找不到任务返回 404 和 `operation_not_found`。不能取消时返回 409 和
+`not_cancellable`，事务失效或确认窗口关闭时返回 409 和 `not_awaiting_confirmation`。
+没有收到有效回执时先用 [任务命令](../../commands/operation.md) 核对，避免重复提交。
 
 ## 创建备份
 

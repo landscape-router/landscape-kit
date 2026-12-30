@@ -154,7 +154,7 @@ fn deployment_state(
     pending_for(&tx, records)
 }
 
-fn window_open(tx: &TransactionFile) -> bool {
+pub(super) fn window_open(tx: &TransactionFile) -> bool {
     #[cfg(test)]
     if let Some(guard) = &tx.restore_confirmation {
         return crate::workflows::restore::confirmation::check_window_in_boot(

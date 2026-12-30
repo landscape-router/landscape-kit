@@ -1,5 +1,6 @@
-use super::Snapshot;
+use super::{Request, Snapshot};
 use crate::daemon_operations::socket;
+use crate::deployment::plan::InstallError;
 use reqwest::{Client, Response, StatusCode};
 use std::{process::ExitCode, sync::Arc, time::Duration};
 use tokio::sync::watch;
@@ -74,7 +75,10 @@ async fn get(client: &Client, route: &str) -> Result<Response, Feed> {
 }
 
 async fn once(client: &Client) -> Result<Snapshot, Feed> {
-    let mut response = get(client, "state").await?;
+    decode(get(client, "state").await?).await
+}
+
+async fn decode<T: serde::de::DeserializeOwned>(mut response: Response) -> Result<T, Feed> {
     timeout(REQUEST, async {
         let mut data = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| Feed::Offline)? {
@@ -87,6 +91,47 @@ async fn once(client: &Client) -> Result<Snapshot, Feed> {
     })
     .await
     .map_err(|_| Feed::Offline)?
+}
+
+pub(crate) async fn submit(request: Request) -> Result<String, InstallError> {
+    let client = client().map_err(|mode| InstallError::Preflight(mode.label()))?;
+    let unknown = || InstallError::Preflight(crate::tr!("tasks.unknown_receipt"));
+    let response = client
+        .post("http://localhost/actions")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(&request).map_err(InstallError::StateWrite)?)
+        .timeout(REQUEST)
+        .send()
+        .await
+        .map_err(|_| unknown())?;
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND && response.content_length() == Some(0) {
+        return Err(InstallError::Preflight(Feed::Unsupported.label()));
+    }
+    let value: serde_json::Value = decode(response).await.map_err(|_| unknown())?;
+    if status == StatusCode::ACCEPTED && value["success"] == true {
+        let id = value["operation_id"].as_str().ok_or_else(unknown)?;
+        if let Request::Cancel { operation_id } = &request
+            && operation_id != id
+        {
+            return Err(unknown());
+        }
+        return Ok(id.into());
+    }
+    let msg = match value["error"]["code"].as_str() {
+        Some("decision_conflict") => crate::tr!(
+            "tasks.conflict",
+            id = value["error"]["operation_id"]
+                .as_str()
+                .ok_or_else(unknown)?
+        ),
+        Some("not_awaiting_confirmation") => crate::tr!("tasks.stale_target"),
+        Some("not_cancellable") => crate::tr!("tasks.not_cancellable"),
+        Some("operation_not_found") => crate::tr!("tasks.not_found"),
+        Some("invalid_params") => crate::tr!("tasks.invalid_id"),
+        _ => return Err(unknown()),
+    };
+    Err(InstallError::ParameterUsage(msg))
 }
 
 // Axum emits a single JSON data line per state event. Chunk boundaries are

@@ -13,7 +13,7 @@ enum Action {
     Cancel { id: String },
 }
 
-pub fn run(args: &OperationCommand) -> ExitCode {
+pub async fn run(args: &OperationCommand) -> ExitCode {
     use crate::daemon_operations as operations;
     if crate::cli::debug_enabled()
         && let Action::Status { id } = &args.action
@@ -38,7 +38,7 @@ pub fn run(args: &OperationCommand) -> ExitCode {
             serde_json::to_string_pretty(&r)
                 .map_err(crate::deployment::plan::InstallError::StateWrite)
         }),
-        Action::Cancel { id } => operations::cancel(id).and_then(|r| {
+        Action::Cancel { id } => operations::request_cancel(id).await.and_then(|r| {
             serde_json::to_string_pretty(&r)
                 .map_err(crate::deployment::plan::InstallError::StateWrite)
         }),

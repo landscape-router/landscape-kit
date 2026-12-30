@@ -375,3 +375,93 @@ async fn slow_writer_times_out_only_under_backpressure() {
         io::ErrorKind::TimedOut
     );
 }
+
+async fn submit_action(body: &str) -> (u16, Value) {
+    let raw = response(request("POST", "/actions", body).await).await;
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    (
+        head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        serde_json::from_str(body).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn concurrent_decisions_share_one_receipt_and_reject_the_opposite() {
+    let (_fixture, original) = ops::tests::pending_socket_restore();
+    let id = original.transaction_id.as_deref().unwrap();
+    let confirm = json!({"action":"confirm", "transaction_id": id}).to_string();
+    let rollback = json!({"action":"rollback", "transaction_id": id}).to_string();
+    let (a, b, c) = tokio::join!(
+        submit_action(&confirm),
+        submit_action(&rollback),
+        submit_action(&confirm)
+    );
+    assert_eq!(a, c);
+    let (winner, loser) = if a.0 == 202 { (a, b) } else { (b, a) };
+    assert_eq!(winner.0, 202);
+    assert_eq!(loser.0, 409);
+    assert_eq!(loser.1["error"]["code"], "decision_conflict");
+    assert_eq!(loser.1["error"]["operation_id"], winner.1["operation_id"]);
+    let queued = ops::claim_kind(true).unwrap().unwrap();
+    assert_eq!(winner.1["operation_id"], queued.id);
+    let retry = if queued.kind == ops::Kind::NetworkConfirm {
+        &confirm
+    } else {
+        &rollback
+    };
+    assert_eq!(submit_action(retry).await, winner);
+    let stop = json!({"action":"cancel", "operation_id":queued.id}).to_string();
+    assert_eq!(
+        submit_action(&stop).await.1["error"]["code"],
+        "not_cancellable"
+    );
+    assert_eq!(ops::list().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn cancelled_decision_can_be_replaced_and_shared_with_backup_socket() {
+    let (_fixture, original) = ops::tests::pending_socket_restore();
+    let id = original.transaction_id.as_deref().unwrap();
+    let rollback = json!({"action":"rollback","transaction_id":id}).to_string();
+    let decision =
+        protocol::restore_decision(original.clone(), false, ops::tests::fixture_boot_id).unwrap();
+    assert_eq!(submit_action(&rollback).await, (202, decision.clone()));
+    let stop = json!({"action":"cancel","operation_id":decision["operation_id"]}).to_string();
+    let (a, b) = tokio::join!(submit_action(&stop), submit_action(&stop));
+    assert_eq!(a, b);
+    assert_eq!(a, (202, decision.clone()));
+    let cancelled = ops::read(decision["operation_id"].as_str().unwrap()).unwrap();
+    assert_eq!(cancelled.status, ops::Status::Cancelled);
+    assert_eq!(cancelled.revision, 2);
+    let confirm = json!({"action":"confirm","transaction_id":id,"language":"zh"}).to_string();
+    let (code, reply) = submit_action(&confirm).await;
+    assert_eq!(code, 202);
+    assert_ne!(reply["operation_id"], decision["operation_id"]);
+    let claimed = ops::claim_kind(true).unwrap().unwrap();
+    assert_eq!(claimed.kind, ops::Kind::NetworkConfirm);
+    assert_eq!(claimed.language, Some(crate::i18n::Language::Zh));
+    assert_eq!(
+        ops::read(&original.id).unwrap().status,
+        ops::Status::AwaitingConfirmation
+    );
+}
+
+#[tokio::test]
+async fn malformed_or_stale_actions_never_enqueue() {
+    let (_fixture, original) = ops::tests::pending_socket_restore();
+    let id = original.transaction_id.unwrap();
+    for raw in [
+        json!({"action":"confirm","operation_id":id}).to_string(),
+        json!({"action":"confirm","transaction_id":id,"root":"/tmp"}).to_string(),
+        json!({"action":"cancel","operation_id":"../bad"}).to_string(),
+        format!(r#"{{"action":"confirm","action":"rollback","transaction_id":"{id}"}}"#),
+        format!(r#"{{"action":"confirm","transaction_id":"{id}","transaction_id":"{id}"}}"#),
+    ] {
+        assert_eq!(submit_action(&raw).await.0, 400, "{raw}");
+    }
+    for action in ["confirm", "rollback"] {
+        let raw = json!({"action":action,"transaction_id":original.id}).to_string();
+        assert_eq!(submit_action(&raw).await.0, 409);
+    }
+    assert_eq!(ops::list().unwrap().len(), 1);
+}

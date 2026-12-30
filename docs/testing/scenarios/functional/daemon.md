@@ -301,3 +301,14 @@
 - 证据：[全局状态](../../../service/socks/events.md#全局状态)、[订阅与限流](../../../../lkit-cli/src/daemon_operations/socket/events/tests.rs)、[客户端重连](../../../../lkit-cli/src/task_status/client.rs)、[终端操作](../../../../lkit-cli/src/console/tests/tasks.rs)、[事务核对](../../../../lkit-cli/src/network/takeover.rs)
 - 说明：验证订阅配额与短请求隔离、慢连接写超时、进度合并、重启后接收首帧、原任务与决定的独立回执、保留编辑草稿、断线和过期提示禁止确认。
 - 缺口：真实多终端跨 SSH 断线、daemon 重启与网络接管的组合场景需要隔离环境验证。
+
+## DAE-28
+
+**双终端确认、取消与回滚**
+
+- 测试层：Linux fixture E2E，启用 `experimental-sse`，真实 daemon、两个独立 PTY、模拟服务管理器与网络设备
+- 状态：`已覆盖`
+- 证据：[双终端场景](../../../../lkit-cli/tests/install_fixture_e2e/network.rs)、[工作流](../../../../.github/workflows/test-fixture-e2e.yml)、[操作协议](../../../service/socks/events.md#任务操作)
+- 说明：安装锁暂时阻止领取。A 终端提交确认后断开，B 终端的旧回滚提示失效。相反请求收到已有操作 ID。
+  释放安装锁后验证提交结果和重试回执。另一路径在 socket 不可达时检查 CLI 不会直接修改队列，
+  再由 B 终端取消排队的确认、提交回滚并核对最终事务与安装状态。
