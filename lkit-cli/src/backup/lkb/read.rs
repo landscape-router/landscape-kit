@@ -159,29 +159,63 @@ pub(crate) fn extract_lkb(bytes: &[u8], target_dir: &Path) -> Result<BackupMetad
 /// writes files, and only explicit verification applies today's config checks.
 fn read_archive(bytes: &[u8], target_dir: Option<&Path>) -> Result<BackupMetadata, InstallError> {
     let metadata = verify_lkb(bytes)?;
-    read_body(&bytes[LKB_METADATA_CAPACITY..], metadata, target_dir)
+    read_body(&bytes[LKB_METADATA_CAPACITY..], metadata, target_dir, false)
 }
 
-/// The upload is immutable after EOF. Verify without allocating the whole backup.
-#[cfg(target_os = "linux")]
-pub(crate) fn verify_staged(file: &mut std::fs::File) -> Result<BackupMetadata, InstallError> {
-    use std::io::{Seek, SeekFrom};
+pub(super) enum StreamMode<'a> {
+    Container,
+    Restore(Option<&'a Path>),
+}
+
+pub(crate) fn read_restore(
+    file: &mut std::fs::File,
+    len: u64,
+    target_dir: Option<&Path>,
+) -> Result<(BackupMetadata, String), InstallError> {
+    read_stream(file, len, StreamMode::Restore(target_dir))
+}
+
+/// Hash the exact compressed bytes consumed, including padding and any bytes
+/// after the tar end marker. Never allocate a buffer sized by the input file.
+pub(super) fn read_stream(
+    file: &mut std::fs::File,
+    len: u64,
+    mode: StreamMode<'_>,
+) -> Result<(BackupMetadata, String), InstallError> {
+    use crate::release::artifacts::HashingReader;
+    use std::io::Seek;
     file.rewind()?;
+    if len <= LKB_MIN_LEN {
+        return Err(invalid_backup("backup too short".into()));
+    }
+    let mut limited = file.take(len + 1);
+    let mut whole = HashingReader::new(&mut limited);
     let mut header = vec![0; LKB_METADATA_CAPACITY];
-    file.read_exact(&mut header)?;
+    whole.read_exact(&mut header)?;
     let metadata = read_backup_metadata(&header)?;
-    let (digest, _) = crate::release::artifacts::hash_reader(&mut *file)?;
-    if metadata.checksum.strip_prefix("sha256:") != Some(digest.as_str()) {
+    let mut body = HashingReader::new(&mut whole);
+    let metadata = match mode {
+        StreamMode::Container => metadata,
+        StreamMode::Restore(target_dir) => read_body(&mut body, metadata, target_dir, true)?,
+    };
+    std::io::copy(&mut body, &mut std::io::sink())?;
+    if metadata.checksum.strip_prefix("sha256:") != Some(body.finish().as_str()) {
         return Err(invalid_backup("backup checksum mismatch".into()));
     }
-    file.seek(SeekFrom::Start(LKB_METADATA_CAPACITY as u64))?;
-    read_body(file, metadata, None)
+    let sha256 = whole.finish();
+    if limited.limit() != 1 {
+        return Err(invalid_backup(
+            "backup size changed during verification".into(),
+        ));
+    }
+    Ok((metadata, sha256))
 }
 
 fn read_body(
     body: impl Read,
     metadata: BackupMetadata,
     target_dir: Option<&Path>,
+    restore: bool,
 ) -> Result<BackupMetadata, InstallError> {
     if let Some(dir) = target_dir {
         create_secure_dir(dir, 0o700)?;
@@ -221,6 +255,9 @@ fn read_body(
             )));
         }
         let normalized = parts.join("/");
+        if restore && normalized == "static.zip" && entry.size() == 0 {
+            return Err(invalid_backup("backup static.zip is empty".into()));
+        }
         if normalized == "static.zip" && !entry_type.is_file() {
             return Err(invalid_backup("static.zip must be a regular file".into()));
         }
@@ -246,13 +283,26 @@ fn read_body(
             output.sync_all()?;
         } else if normalized == "landscape_init.toml" {
             verify_config(&mut entry, &metadata.landscape_version)?;
-        } else if normalized == "landscape-webserver"
-            && let Some(backend) = &metadata.backend
-            && crate::release::artifacts::hash_reader(&mut entry)?.0 != backend.binary_sha256
-        {
-            return Err(invalid_backup(
-                "backup backend.binary_sha256 does not match the archived binary".into(),
-            ));
+        } else if normalized == "landscape-webserver" {
+            let size = entry.size();
+            let mut binary = crate::release::artifacts::HashingReader::new(&mut entry);
+            if restore {
+                let arch = crate::package::elf_reader(&mut binary, size)
+                    .map_err(|e| invalid_backup(format!("invalid backup executable: {e}")))?;
+                if arch != metadata.architecture.into() {
+                    return Err(invalid_backup(
+                        "backup ELF architecture differs from metadata".into(),
+                    ));
+                }
+            }
+            if let Some(backend) = &metadata.backend {
+                std::io::copy(&mut binary, &mut std::io::sink())?;
+                if binary.finish() != backend.binary_sha256 {
+                    return Err(invalid_backup(
+                        "backup backend.binary_sha256 does not match the archived binary".into(),
+                    ));
+                }
+            }
         }
         extracted_files.insert(normalized);
     }

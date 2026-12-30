@@ -123,18 +123,24 @@ pub(crate) async fn start() -> io::Result<Option<Server>> {
     if unsafe { libc::geteuid() } != 0 {
         return Ok(None);
     }
-    let (listener, bound) = bind(&directory()).await?;
-    upload::cleanup()?;
     let uploads = upload::Uploads::default();
+    uploads.sweep();
+    let (listener, bound) = bind(&directory()).await?;
     let (stop, mut stopped) = watch::channel(());
     let task = tokio::spawn(async move {
         let mut clients = JoinSet::new();
-        let mut sweep = tokio::time::interval(Duration::from_secs(60));
+        let mut cleanup = JoinSet::new();
+        let period = Duration::from_secs(60);
+        let mut sweep = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             tokio::select! {
                 biased;
                 _ = stopped.changed() => break,
-                _ = sweep.tick() => uploads.expire(),
+                _ = sweep.tick(), if cleanup.is_empty() => {
+                    let uploads = uploads.clone();
+                    cleanup.spawn_blocking(move || uploads.sweep());
+                }
+                Some(_) = cleanup.join_next(), if !cleanup.is_empty() => {},
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 stream = listener.accept(), if clients.len() < MAX_CONNECTIONS => match stream {
                     Ok((stream, _)) if stream.peer_cred().is_ok_and(|cred| cred.uid() == 0) => {
@@ -152,6 +158,7 @@ pub(crate) async fn start() -> io::Result<Option<Server>> {
         drop(listener);
         // Finish accepted submissions before releasing the instance lock.
         while clients.join_next().await.is_some() {}
+        while cleanup.join_next().await.is_some() {}
     });
     Ok(Some(Server { stop, task }))
 }

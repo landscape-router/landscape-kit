@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::PathBuf;
 
 use super::artifacts::{hash_file, hash_str};
@@ -83,9 +85,52 @@ pub(crate) async fn restore_version<P: DocsProbe>(
 }
 
 pub(crate) struct PreparedRestore {
-    pub bytes: Vec<u8>,
+    file: File,
+    size: u64,
     pub sha256: String,
     pub metadata: BackupMetadata,
+}
+
+impl PreparedRestore {
+    fn verify(mut file: File) -> Result<Self, InstallError> {
+        let size = file.metadata()?.len();
+        let (metadata, sha256) = super::backup::read_restore(&mut file, size, None)?;
+        Ok(Self {
+            file,
+            size,
+            sha256,
+            metadata,
+        })
+    }
+
+    pub(crate) fn from_path(path: &std::path::Path) -> Result<Self, InstallError> {
+        Self::verify(backup::open_backup_file(path)?)
+    }
+
+    // The source might have been edited in place after preflight. Compare
+    // the durable copy with the digest the administrator actually reviewed.
+    fn snapshot(&mut self, path: &std::path::Path) -> Result<(), InstallError> {
+        self.file.rewind()?;
+        rollback_util::write_stream_atomic(path, (&mut self.file).take(self.size + 1), 0o600)?;
+        let mut copy = File::open(path)?;
+        if crate::release::artifacts::hash_reader(&mut copy)? != (self.sha256.clone(), self.size) {
+            return Err(InstallError::InvalidBackup(
+                "backup changed during copy".into(),
+            ));
+        }
+        self.file = copy;
+        Ok(())
+    }
+
+    fn extract(&mut self, dir: &std::path::Path) -> Result<(), InstallError> {
+        let (_, digest) = super::backup::read_restore(&mut self.file, self.size, Some(dir))?;
+        if digest != self.sha256 {
+            return Err(InstallError::InvalidBackup(
+                "backup changed during extraction".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn prepare_restore(
@@ -93,17 +138,10 @@ pub(crate) fn prepare_restore(
     state: &InstallState,
     args: &RestoreArgs,
 ) -> Result<PreparedRestore, InstallError> {
-    let (bytes, sha256) = resolve_target_backup(root, args)?;
-    let metadata = super::backup::verify_lkb_contents(&bytes)?;
-    check_architecture(state, &metadata)?;
-    let target_version = lkit_repository::parse_deploy_version(&metadata.landscape_version)
-        .map_err(|error| InstallError::InvalidBackup(format!("invalid backup version: {error}")))?;
-    rollback_util::validate_release_target_dir(root, &target_version.to_string())?;
-    Ok(PreparedRestore {
-        bytes,
-        sha256,
-        metadata,
-    })
+    let prepared = PreparedRestore::verify(resolve_target_backup(args)?)?;
+    check_architecture(state, &prepared.metadata)?;
+    rollback_util::validate_release_target_dir(root, &prepared.metadata.landscape_version)?;
+    Ok(prepared)
 }
 
 fn verify_restore_identity(
@@ -132,14 +170,10 @@ async fn restore_prepared<P: DocsProbe>(
     manager: &dyn ServiceManager,
     args: &RestoreArgs,
     options: &RestoreOptions<'_, P>,
-    prepared: PreparedRestore,
+    mut prepared: PreparedRestore,
     runtime: Option<&crate::deployment::runtime::InstallRuntime>,
 ) -> Result<RestoreOutcome, InstallError> {
-    let PreparedRestore {
-        bytes,
-        sha256: file_sha256,
-        metadata,
-    } = prepared;
+    let metadata = prepared.metadata.clone();
     let native = control::active();
     let is_systemd = native || state.service.manager == StateServiceManager::Systemd;
     let from_version =
@@ -169,22 +203,22 @@ async fn restore_prepared<P: DocsProbe>(
         (Some(id), None) if !native => BackupRef {
             backup_id: id.clone(),
             path: format!("backups/{id}.lkb"),
-            sha256: file_sha256,
+            sha256: prepared.sha256.clone(),
         },
         (None, Some(_)) | (Some(_), None) => {
             create_secure_dir(&tx_dir, 0o700)?;
             let copied = tx_dir.join("target-backup.lkb");
-            write_file_atomic(&copied, &bytes, 0o600)?;
-            let copied_bytes = std::fs::read(&copied).map_err(InstallError::Io)?;
-            verify_lkb(&copied_bytes)?;
-            let (copied_sha256, _) = hash_file(&copied)?;
+            if let Err(error) = prepared.snapshot(&copied) {
+                let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
+                return Err(error);
+            }
             BackupRef {
                 backup_id: metadata.backup_id.clone(),
                 path: format!(
                     "transactions/{}/target-backup.lkb",
                     transaction.transaction_id
                 ),
-                sha256: copied_sha256,
+                sha256: prepared.sha256.clone(),
             }
         }
         _ => {
@@ -261,7 +295,7 @@ async fn restore_prepared<P: DocsProbe>(
     }
     let restore_dir = tx_dir.join("restore");
     let _ = std::fs::remove_dir_all(&restore_dir);
-    if let Err(error) = extract_lkb(&bytes, &restore_dir) {
+    if let Err(error) = prepared.extract(&restore_dir) {
         let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
         return Err(error);
     }
@@ -543,7 +577,6 @@ mod tests {
     use super::super::export;
     use chrono::Utc;
 
-    pub(super) const PAYLOAD_1_2_3: &[u8] = b"webserver payload 1.2.3";
     pub(super) const PAYLOAD_1_3_0: &[u8] = b"webserver payload 1.3.0";
     pub(super) const ZIP_1_2_3: &[u8] = b"zip payload 1.2.3";
     pub(super) const ZIP_1_3_0: &[u8] = b"zip payload 1.3.0";
@@ -646,7 +679,7 @@ mod tests {
         let geo = source.join("geo_tmp");
         std::fs::create_dir_all(static_dir.join("assets")).unwrap();
         std::fs::create_dir_all(geo.join("ip")).unwrap();
-        std::fs::write(&binary, PAYLOAD_1_2_3).unwrap();
+        std::fs::write(&binary, crate::package::tests::synthetic_elf(62)).unwrap();
         std::fs::write(static_dir.join("index.html"), "static 1.2.3").unwrap();
         std::fs::write(geo.join("ip/geo.dat"), "geo 1.2.3").unwrap();
         let backup_ref = lkb::create_backup(
@@ -798,7 +831,8 @@ mod tests {
             super::super::config::load_repository().unwrap().is_none(),
             "restore must not write the repository record"
         );
-        let (webserver_sha, webserver_size) = sha256_bytes(PAYLOAD_1_2_3);
+        let (webserver_sha, webserver_size) =
+            sha256_bytes(&crate::package::tests::synthetic_elf(62));
         assert_eq!(updated.assets.webserver.sha256, webserver_sha);
         assert_eq!(updated.assets.webserver.size, webserver_size);
         // static_archive 身份从备份内现场打包的 static.zip 计算,与恢复内容一致。
@@ -814,7 +848,7 @@ mod tests {
         let release = install_root.canonical.join("releases/1.2.3");
         assert_eq!(
             std::fs::read(release.join("landscape-webserver")).unwrap(),
-            PAYLOAD_1_2_3
+            crate::package::tests::synthetic_elf(62)
         );
         assert_eq!(
             std::fs::read_to_string(release.join("static/index.html")).unwrap(),

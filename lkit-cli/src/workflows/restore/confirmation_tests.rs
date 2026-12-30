@@ -1571,7 +1571,11 @@ async fn restore_preflight_rejects_file_and_symlink_target_before_stopping_servi
     let src = fixture.directory.join("target-2.0.0-source");
     std::fs::create_dir_all(src.join("static")).unwrap();
     std::fs::create_dir_all(src.join("geo_tmp")).unwrap();
-    std::fs::write(src.join("landscape-webserver"), b"v2.0.0-bin").unwrap();
+    std::fs::write(
+        src.join("landscape-webserver"),
+        crate::package::tests::synthetic_elf(62),
+    )
+    .unwrap();
     std::fs::write(src.join("static/index.html"), b"2.0.0-idx").unwrap();
     let target_backup = lkb::create_backup(
         &layout::territory_backups_dir(),

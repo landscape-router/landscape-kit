@@ -177,6 +177,12 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
     let mut installed = fake_install(&root.canonical);
     installed.assets.webserver.architecture =
         serde_json::from_value(json!(std::env::consts::ARCH)).unwrap();
+    let binary = root.canonical.join("current/landscape-webserver");
+    fs::write(&binary, crate::package::tests::host_elf()).unwrap();
+    (
+        installed.assets.webserver.sha256,
+        installed.assets.webserver.size,
+    ) = crate::release::artifacts::hash_file(&binary).unwrap();
     fs::set_permissions(
         root.canonical.join("current/landscape-webserver"),
         fs::Permissions::from_mode(0o755),
@@ -485,7 +491,7 @@ fn restore_requires_approval_bound_to_the_backup_and_installation() {
     state::write_state(&root, &installed).unwrap();
     let release = root.canonical.join("current");
     let binary = release.join("landscape-webserver");
-    fs::write(&binary, b"local replacement").unwrap();
+    fs::write(&binary, crate::package::tests::host_elf()).unwrap();
     let backend = legality::build_backup_backend_metadata(&root, &installed).unwrap();
     let backup = lkb::create_backup_with_backend(
         &layout::territory_backups_dir(),
@@ -614,10 +620,14 @@ fn metadata_is_validated_before_pagination_and_large_responses_are_not_truncated
 }
 
 fn local_backup(base: &Path) -> (String, PathBuf) {
+    local_backup_with_binary(base, &crate::package::tests::host_elf())
+}
+
+fn local_backup_with_binary(base: &Path, binary: &[u8]) -> (String, PathBuf) {
     fs::create_dir(base.join("static")).unwrap();
     fs::write(base.join("static/index.html"), "hello").unwrap();
     fs::create_dir(base.join("geo_tmp")).unwrap();
-    fs::write(base.join("binary"), b"binary\0\xff\n").unwrap();
+    fs::write(base.join("binary"), binary).unwrap();
     let backup = crate::backup::lkb::create_backup(
         &layout::territory_backups_dir(),
         &semver::Version::new(1, 2, 3),

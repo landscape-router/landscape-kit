@@ -11,7 +11,7 @@ use crate::release::{
 use crate::strict_tar::{self, Compression, MAX_INPUT, MAX_METADATA, invalid};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -119,6 +119,11 @@ pub fn open(path: &Path, limit: u64) -> Result<File> {
 pub(crate) fn elf(path: &Path) -> Result<Architecture> {
     let mut f = open(path, 1 << 30)?;
     let len = f.metadata()?.len();
+    elf_reader(&mut f, len)
+}
+
+/// Validate the same headers directly from an archive entry without extracting it.
+pub(crate) fn elf_reader(f: &mut impl Read, len: u64) -> Result<Architecture> {
     let mut h = [0u8; 64];
     f.read_exact(&mut h)
         .map_err(|_| invalid("truncated ELF64 header"))?;
@@ -147,7 +152,9 @@ pub(crate) fn elf(path: &Path) -> Result<Architecture> {
         258 => Architecture::Loongarch64,
         _ => return Err(invalid("unsupported ELF machine")),
     };
-    f.seek(SeekFrom::Start(start))?;
+    if std::io::copy(&mut f.take(start - 64), &mut std::io::sink())? != start - 64 {
+        return Err(invalid("truncated ELF program header offset"));
+    }
     let mut executable = false;
     for _ in 0..count {
         let mut p = [0u8; 56];

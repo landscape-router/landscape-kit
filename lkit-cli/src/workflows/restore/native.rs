@@ -258,8 +258,7 @@ mod tests {
             console_confirmed: false,
             allow_no_backup: false,
         };
-        let prepared = prepare_restore(&root, &installed, &args).unwrap();
-        assert_eq!(prepared.bytes, bytes);
+        let mut prepared = prepare_restore(&root, &installed, &args).unwrap();
         assert_eq!(
             prepared.sha256,
             crate::release::artifacts::hex(&Sha256::digest(&bytes))
@@ -272,7 +271,20 @@ mod tests {
         assert_eq!(verify_lkb(&conflicting).unwrap().landscape_version, "1.2.4");
         let path = layout::territory_backups_dir()
             .join(format!("{}.lkb", args.backup_id.as_ref().unwrap()));
-        std::fs::write(path, conflicting).unwrap();
+        let mut copied = prepare_restore(&root, &installed, &args).unwrap();
+        let snapshot = temp.join("verified.lkb");
+        copied.snapshot(&snapshot).unwrap();
+        std::fs::write(&path, &conflicting).unwrap();
+        copied.extract(&temp.join("unchanged-copy")).unwrap();
+        std::fs::write(&snapshot, &conflicting).unwrap();
+        assert!(matches!(
+            copied.extract(&temp.join("changed-copy")),
+            Err(InstallError::InvalidBackup(message)) if message.contains("changed during extraction")
+        ));
+        assert!(matches!(
+            prepared.snapshot(&temp.join("snapshot.lkb")),
+            Err(InstallError::InvalidBackup(_))
+        ));
         assert!(matches!(prepare_restore(&root, &installed, &args),
             Err(InstallError::InvalidBackup(message)) if message.contains("landscape_init.toml")));
         assert!(!layout::territory_transactions_dir().exists());

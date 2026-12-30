@@ -270,7 +270,11 @@ fn valid_foreign_architecture_backup_is_not_reported_as_corrupt() {
     std::fs::create_dir_all(install.join("geo_tmp")).unwrap();
     std::fs::create_dir_all(install.join("releases/1.2.3")).unwrap();
     std::os::unix::fs::symlink("releases/1.2.3", install.join("current")).unwrap();
-    std::fs::write(install.join("webserver"), b"fixture backend").unwrap();
+    std::fs::write(
+        install.join("webserver"),
+        crate::package::tests::foreign_elf(),
+    )
+    .unwrap();
     std::fs::write(install.join("static/index.html"), b"fixture frontend").unwrap();
     let state: crate::deployment::state::InstallState = serde_json::from_value(serde_json::json!({
         "schema_version": 1, "layout_version": 2,
@@ -293,7 +297,7 @@ fn valid_foreign_architecture_backup_is_not_reported_as_corrupt() {
         &state,
     )
     .unwrap();
-    let foreign_arch = if std::env::consts::ARCH == "aarch64" {
+    let foreign_arch = if std::env::consts::ARCH != "x86_64" {
         "x86_64"
     } else {
         "aarch64"

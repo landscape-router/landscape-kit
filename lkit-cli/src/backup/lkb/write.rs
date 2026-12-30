@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::super::plan::InstallError;
 use super::super::transaction::BackupRef;
-use super::verify_lkb;
+use super::read::{StreamMode, read_stream};
 use super::{
     BACKUP_ID_ATTEMPTS, BackupArchitecture, BackupBackendMetadata, BackupContents, BackupMetadata,
     BackupProgress, BackupScope, LKB_HEADER_LEN, LKB_MAGIC, LKB_METADATA_CAPACITY, MAX_TAR_BYTES,
@@ -199,9 +199,11 @@ pub(crate) fn create_backup_with_backend(
         }
         let tmp = tmp_dir.join(format!("{backup_id}.tmp"));
         let tmp_cleanup = TmpCleanup(tmp.clone());
-        let (file_sha256, _) = write_lkb_container(&tmp, &metadata_json, &archive_tmp)?;
-        let written = std::fs::read(&tmp).map_err(InstallError::Io)?;
-        verify_lkb(&written)?;
+        let (file_sha256, len) = write_lkb_container(&tmp, &metadata_json, &archive_tmp)?;
+        let (_, actual) = read_stream(&mut File::open(&tmp)?, len, StreamMode::Container)?;
+        if actual != file_sha256 {
+            return Err(invalid_backup("backup changed before publication".into()));
+        }
         let final_path = backups_dir.join(format!("{backup_id}.lkb"));
         match publish_no_replace(&tmp, &final_path) {
             Ok(()) => {

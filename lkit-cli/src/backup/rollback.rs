@@ -2165,6 +2165,14 @@ pub(crate) fn copy_tree_into(source: &Path, target: &Path) -> Result<(), Install
 }
 
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), InstallError> {
+    write_stream_atomic(path, bytes, mode)
+}
+
+pub(crate) fn write_stream_atomic(
+    path: &Path,
+    mut source: impl std::io::Read,
+    mode: u32,
+) -> Result<(), InstallError> {
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -2194,7 +2202,7 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<
     let mut cleanup = TempFileCleanup::new(temporary.clone());
     file.set_permissions(std::fs::Permissions::from_mode(mode))
         .map_err(InstallError::Io)?;
-    file.write_all(bytes).map_err(InstallError::Io)?;
+    std::io::copy(&mut source, &mut file)?;
     file.sync_all().map_err(InstallError::Io)?;
     drop(file);
     std::fs::rename(&temporary, path).map_err(InstallError::Io)?;

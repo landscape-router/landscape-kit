@@ -6,14 +6,12 @@ use super::super::plan::InstallError;
 use super::super::root::InstallRoot;
 use super::super::state::{InstallState, StateArchitecture};
 use super::RestoreArgs;
-use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::os::unix::fs::OpenOptionsExt;
 
 /// 解析目标备份:ID 只解析 lkit 地盘 `backups/`,外部文件必须 root 所有、
-/// 权限不宽于 `0600` 的普通文件。返回完整字节与文件级 SHA-256。
-pub(super) fn resolve_target_backup(
-    _root: &InstallRoot,
-    args: &RestoreArgs,
-) -> Result<(Vec<u8>, String), InstallError> {
+/// 权限不宽于 `0600` 的普通文件。持有已验证的文件句柄。
+pub(super) fn resolve_target_backup(args: &RestoreArgs) -> Result<File, InstallError> {
     match (&args.backup_id, &args.file_path) {
         (Some(id), None) => {
             if !lkb::backup_id_format_ok(id) {
@@ -21,15 +19,9 @@ pub(super) fn resolve_target_backup(
                     "--backup {id} does not match the backup ID format YYYYMMDD-HHMMSS-<8 lowercase hex>"
                 )));
             }
-            let bytes = crate::backup::local::read_id(id)?;
-            let sha256 = crate::release::artifacts::hex(&Sha256::digest(&bytes));
-            Ok((bytes, sha256))
+            Ok(crate::backup::local::BackupDir::open()?.open_id(id)?.0)
         }
-        (None, Some(path)) => {
-            let bytes = read_backup_file(path)?;
-            let sha256 = crate::release::artifacts::hex(&Sha256::digest(&bytes));
-            Ok((bytes, sha256))
-        }
+        (None, Some(path)) => open_backup_file(path),
         _ => Err(InstallError::ParameterUsage(
             "--backup and --file cannot be combined; one of them is required".into(),
         )),
@@ -38,7 +30,7 @@ pub(super) fn resolve_target_backup(
 
 // The console and queued restore worker retain a path between selection and
 // execution. Reopen local backups by ID even when the caller only has a path.
-pub(crate) fn read_backup_file(path: &Path) -> Result<Vec<u8>, InstallError> {
+pub(super) fn open_backup_file(path: &Path) -> Result<File, InstallError> {
     if path.parent() == Some(crate::deployment::layout::territory_backups_dir().as_path())
         && let Some(id) = path
             .file_name()
@@ -46,10 +38,22 @@ pub(crate) fn read_backup_file(path: &Path) -> Result<Vec<u8>, InstallError> {
             .and_then(|name| name.strip_suffix(".lkb"))
             .filter(|id| lkb::backup_id_format_ok(id))
     {
-        return crate::backup::local::read_id(id);
+        return Ok(crate::backup::local::BackupDir::open()?.open_id(id)?.0);
     }
     validate_backup_file(path)?;
-    Ok(std::fs::read(path)?)
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    crate::backup::local::validate_metadata(path, &file.metadata()?)?;
+    Ok(file)
+}
+
+pub(crate) fn read_backup_file(path: &Path) -> Result<Vec<u8>, InstallError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    open_backup_file(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// `.lkb` 文件:必须是 root 所有、权限不宽于 `0600` 的普通文件,

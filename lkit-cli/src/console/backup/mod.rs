@@ -139,18 +139,12 @@ impl BackupOps for RealBackupOps {
 }
 
 pub(super) fn verify_backup(path: PathBuf) -> Result<VerifiedBackup, String> {
-    use sha2::{Digest, Sha256};
-    let bytes = crate::workflows::restore::read_backup_file(&path).map_err(|e| e.to_string())?;
-    let metadata = crate::backup::lkb::verify_lkb_contents(&bytes).map_err(|e| e.to_string())?;
+    let prepared =
+        crate::workflows::restore::PreparedRestore::from_path(&path).map_err(|e| e.to_string())?;
     let message = crate::tr!(
         crate::keys::CONSOLE_BACKUP_VERIFIED,
-        backup_id = metadata.backup_id
+        backup_id = prepared.metadata.backup_id
     );
-    let prepared = crate::workflows::restore::PreparedRestore {
-        sha256: crate::release::artifacts::hex(&Sha256::digest(&bytes)),
-        bytes,
-        metadata,
-    };
     let confirmation = (|| {
         let root = crate::deployment::state::discover_landscape_root()
             .map_err(|e| e.to_string())?

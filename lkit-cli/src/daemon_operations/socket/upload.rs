@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -55,9 +55,19 @@ pub(super) struct Apply {
 }
 
 struct Temp(PathBuf);
+fn remove_part(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            eprintln!("lkit daemon: cannot remove {}: {e}", path.display());
+            Err("storage_error")
+        }
+    }
+}
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = remove_part(&self.0);
     }
 }
 
@@ -98,36 +108,60 @@ impl Drop for Upload {
     }
 }
 
-// Called only with the daemon instance lock, before accepting connections.
-pub(super) fn cleanup() -> io::Result<()> {
-    let entries = match fs::read_dir(ops::directory()) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some((id, ext)) = name
-            .to_str()
-            .and_then(|n| n.strip_prefix(".upload-"))
-            .and_then(|n| n.split_once('.'))
-        else {
-            continue;
+impl Uploads {
+    // Called at startup and periodically under daemon.lock. A failed unlink
+    // (including one from Drop) is retried without keeping the preview alive.
+    pub(super) fn sweep(&self) {
+        self.expire();
+        let entries = match fs::read_dir(ops::directory()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => {
+                eprintln!("lkit daemon: cannot scan uploads: {e}");
+                return;
+            }
         };
-        if ops::validate_id(id).is_err() {
-            continue;
-        }
-        match ext {
-            "part" => fs::remove_file(entry.path())?,
-            "work" => fs::remove_dir_all(entry.path())?,
-            _ => {}
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    eprintln!("lkit daemon: cannot read upload entry: {e}");
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let Some((id, ext)) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(".upload-"))
+                .and_then(|n| n.split_once('.'))
+            else {
+                continue;
+            };
+            if ops::validate_id(id).is_err() {
+                continue;
+            }
+            // A workspace is live only while a transfer is being verified.
+            match self.0.lock().unwrap().get(id) {
+                Some(None) => continue,
+                Some(Some(_)) if ext == "part" => continue,
+                _ => {}
+            }
+            let result = match ext {
+                "part" => fs::remove_file(entry.path()),
+                "work" => fs::remove_dir_all(entry.path()),
+                _ => continue,
+            };
+            if let Err(e) = result
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "lkit daemon: cannot clean up {}: {e}",
+                    entry.path().display()
+                );
+            }
         }
     }
-    Ok(())
-}
 
-impl Uploads {
     pub(super) fn expire(&self) {
         let now = Instant::now();
         self.0
@@ -155,6 +189,8 @@ impl Uploads {
         }
         frontend::check_queue_pkg_quota(size).map_err(|_| "quota_exceeded")?;
         let path = ops::directory().join(format!(".upload-{id}.part"));
+        // Do not let the sweep see a file before its reservation.
+        let mut entries = self.0.lock().unwrap();
         let file = OpenOptions::new()
             .create_new(true)
             .read(true)
@@ -164,7 +200,7 @@ impl Uploads {
             .map_err(|_| "storage_error")?;
         let temp = Temp(path);
         file.set_len(size).map_err(|_| "storage_error")?;
-        self.0.lock().unwrap().insert(id.clone(), None);
+        entries.insert(id.clone(), None);
         Ok(Upload {
             uploads: self.clone(),
             id,
@@ -185,7 +221,8 @@ impl Uploads {
         match entries.get(&id) {
             Some(None) => Err("busy"),
             Some(Some(p)) if !delete => Ok(p.result.clone()),
-            Some(Some(_)) => {
+            Some(Some(p)) => {
+                remove_part(&p.temp.0)?;
                 entries.remove(&id);
                 Ok(json!({}))
             }
@@ -195,6 +232,8 @@ impl Uploads {
                     return Err("upload_committed");
                 }
                 if delete {
+                    // A prior timeout or expiry may have left an orphan.
+                    remove_part(&ops::directory().join(format!(".upload-{id}.part")))?;
                     Ok(json!({}))
                 } else {
                     Err("upload_unavailable")
@@ -268,8 +307,12 @@ impl Upload {
                 (m.version, None, to == from, current_drift, preview)
             }
             Kind::Backup => {
-                let m = crate::backup::lkb::verify_staged(&mut self.file)
-                    .map_err(|_| "invalid_backup")?;
+                let (m, verified) =
+                    crate::backup::lkb::read_restore(&mut self.file, self.size, None)
+                        .map_err(|_| "invalid_backup")?;
+                if verified != sha256 {
+                    return Err("plan_changed");
+                }
                 crate::workflows::restore::check_architecture(&installed, &m)
                     .map_err(|_| "incompatible_backup")?;
                 crate::backup::rollback::validate_release_target_dir(&root, &m.landscape_version)

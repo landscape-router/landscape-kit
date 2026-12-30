@@ -259,9 +259,9 @@ mod tests {
     use super::*;
 
     use super::super::tests::{
-        NonInteractiveGuard, PAYLOAD_1_2_3, PAYLOAD_1_3_0, TOKEN, YES, ZIP_1_2_3, ZIP_1_3_0,
-        activate_version, create_target_backup, export_server, install_state, installed_systemd,
-        interactive_guard, none_health, setup_current, temp_root,
+        NonInteractiveGuard, PAYLOAD_1_3_0, TOKEN, YES, ZIP_1_2_3, ZIP_1_3_0, activate_version,
+        create_target_backup, export_server, install_state, installed_systemd, interactive_guard,
+        none_health, setup_current, temp_root,
     };
     use super::super::{RestoreArgs, RestoreOptions, restore_version};
     use crate::backup::rollback::write_state_snapshot;

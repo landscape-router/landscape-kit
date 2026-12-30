@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::plan::InstallError;
 
-#[cfg(target_os = "linux")]
-pub(crate) use self::read::verify_staged;
+pub(crate) use self::read::read_restore;
 pub(crate) use self::read::{
     backup_id_format_ok, create_file_mode, create_secure_dir, extract_lkb, read_backup_metadata,
     read_backup_metadata_streamed, verify_lkb, verify_lkb_contents,
@@ -115,6 +114,17 @@ pub(crate) enum BackupArchitecture {
     Aarch64,
     Riscv64,
     Loongarch64,
+}
+
+impl From<BackupArchitecture> for crate::release::repository::Architecture {
+    fn from(arch: BackupArchitecture) -> Self {
+        match arch {
+            BackupArchitecture::X86_64 => Self::X86_64,
+            BackupArchitecture::Aarch64 => Self::Aarch64,
+            BackupArchitecture::Riscv64 => Self::Riscv64,
+            BackupArchitecture::Loongarch64 => Self::Loongarch64,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

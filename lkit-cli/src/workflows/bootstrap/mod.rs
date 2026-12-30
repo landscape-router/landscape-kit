@@ -2,7 +2,7 @@
 //! network plan may enter the operation record. The exported TOML stays private.
 mod network;
 use super::input::Prepared;
-use crate::backup::lkb::{BackupArchitecture, extract_lkb};
+use crate::backup::lkb::read_restore;
 use crate::deployment::{
     plan::InstallError,
     root::InstallRoot,
@@ -11,14 +11,12 @@ use crate::deployment::{
 use crate::network::config::NetworkPlan;
 use crate::package::{Work, elf, identity};
 use crate::release::{
-    artifacts::{BuiltRelease, WEBSERVER_BINARY, hex},
+    artifacts::{BuiltRelease, WEBSERVER_BINARY},
     repository::{Architecture, archive::extract_frontend_archive},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -62,7 +60,7 @@ impl Backup {
     pub(crate) fn open(path: &Path, expected: Option<&Request>) -> Result<Self, InstallError> {
         let source = std::path::absolute(path)?;
         super::restore::validate_backup_file(&source)?;
-        let file = fs::OpenOptions::new()
+        let mut file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&source)?;
@@ -76,28 +74,16 @@ impl Backup {
         if meta.len() > LIMIT {
             return Err(invalid("backup exceeds 512 MiB"));
         }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > LIMIT {
-            return Err(invalid("backup exceeds 512 MiB"));
-        }
-        let sha256 = hex(&Sha256::digest(&bytes));
+        let work = Work::new()?;
+        let base = work.0.join("backup");
+        let (info, sha256) = read_restore(&mut file, meta.len(), Some(&base))?;
         if expected.is_some_and(|r| r.sha256 != sha256 || r.source != source) {
             return Err(invalid("backup changed after confirmation"));
         }
-        let work = Work::new()?;
-        let base = work.0.join("backup");
-        let info = extract_lkb(&bytes, &base)?;
-        drop(bytes);
         let version = lkit_repository::parse_deploy_version(&info.landscape_version)
             .map_err(|_| invalid("invalid backup version"))?;
         let binary = base.join(WEBSERVER_BINARY);
-        let arch = match info.architecture {
-            BackupArchitecture::X86_64 => Architecture::X86_64,
-            BackupArchitecture::Aarch64 => Architecture::Aarch64,
-            BackupArchitecture::Riscv64 => Architecture::Riscv64,
-            BackupArchitecture::Loongarch64 => Architecture::Loongarch64,
-        };
+        let arch = info.architecture.into();
         if Some(arch) != Architecture::host() || elf(&binary)? != arch {
             return Err(invalid(
                 "backup architecture does not match the host and ELF",

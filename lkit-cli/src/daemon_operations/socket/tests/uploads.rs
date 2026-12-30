@@ -141,7 +141,7 @@ async fn package_requires_review_and_retries_survive_restart_and_cancellation() 
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert!(parts().is_empty());
     let restarted = Uploads::default();
-    upload::cleanup().unwrap();
+    restarted.sweep();
     ops::reinit::cleanup_orphan_inputs().unwrap();
     assert!(path.exists());
     assert_eq!(
@@ -201,7 +201,7 @@ async fn external_backup_isolated_from_same_id_local_backup_and_rechecked() {
     let prepared =
         crate::workflows::restore::prepare_restore(&root, &installed, &req.workflow_args())
             .unwrap();
-    assert_eq!(prepared.bytes, bytes);
+    assert_eq!(fs::read(&req.source).unwrap(), bytes);
     assert_eq!(prepared.sha256, req.backup_sha256);
     let mut changed = record.clone();
     changed.restore.as_mut().unwrap().source = path.clone();
@@ -256,6 +256,8 @@ async fn exact_body_length_format_and_quota_are_enforced() {
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
     assert!(line.contains("\"ready\":true"));
+    uploads.sweep();
+    assert_eq!(parts().len(), 1);
     assert_eq!(
         send(&uploads, "package.upload", b"123", 3).await["error"]["code"],
         "quota_exceeded"
@@ -367,4 +369,86 @@ async fn missing_write_shutdown_times_out_and_releases_the_reservation() {
         management(&uploads, "upload.preview", target)["error"]["code"],
         "upload_unavailable"
     );
+}
+
+#[tokio::test]
+async fn backup_preflight_checks_the_actual_executable_before_queuing() {
+    let work = Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    install(&work.0);
+    let _daemon = crate::daemon::test_queue_reader();
+    let uploads = Uploads::default();
+    let foreign = package::tests::foreign_elf();
+    for binary in [b"not ELF".as_slice(), &foreign[..64], &foreign] {
+        let source = Work::new().unwrap();
+        let (id, path) = local_backup_with_binary(&source.0, binary);
+        let bytes = fs::read(path).unwrap();
+        // The archive checksum and declared host architecture are both valid.
+        crate::backup::lkb::verify_lkb_contents(&bytes).unwrap();
+        assert_eq!(
+            send(&uploads, "backup.upload", &bytes, bytes.len() as u64).await["error"]["code"],
+            "invalid_backup"
+        );
+        assert_eq!(
+            management(&uploads, "backup.restore", json!({"backup_id":id}))["error"]["code"],
+            "backup_unavailable"
+        );
+        assert!(parts().is_empty());
+        assert!(ops::list().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn deletion_reports_storage_failure_and_sweep_retries_only_orphans() {
+    let work = Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    install(&work.0);
+    let uploads = Uploads::default();
+    let bytes = package_bytes(&work.0, "1.3.0");
+    let response = send(&uploads, "package.upload", &bytes, bytes.len() as u64).await;
+    let target = json!({"upload_id":response["result"]["upload_id"]});
+    let path = parts().pop().unwrap();
+    uploads.sweep();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    // A directory makes unlink fail deterministically even for root.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(
+        management(&uploads, "upload.delete", target.clone())["error"]["code"],
+        "storage_error"
+    );
+    assert_eq!(
+        management(&uploads, "upload.preview", target.clone())["success"],
+        true
+    );
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        management(&uploads, "upload.delete", target)["success"],
+        true
+    );
+    assert!(!path.exists());
+
+    let response = send(&uploads, "package.upload", &bytes, bytes.len() as u64).await;
+    let target = json!({"upload_id":response["result"]["upload_id"]});
+    let path = parts().pop().unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    tokio::time::pause();
+    tokio::time::advance(upload::TTL).await;
+    uploads.sweep();
+    assert_eq!(
+        management(&uploads, "upload.preview", target.clone())["error"]["code"],
+        "upload_unavailable"
+    );
+    assert_eq!(
+        management(&uploads, "upload.delete", target)["error"]["code"],
+        "storage_error"
+    );
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let workspace = path.with_extension("work");
+    fs::create_dir(&workspace).unwrap();
+    uploads.sweep();
+    assert!(!path.exists() && !workspace.exists());
 }
