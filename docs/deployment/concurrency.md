@@ -7,7 +7,7 @@
 
 各 crate 的名称只集中定义在一个 `src/task_names.rs` 文件中：
 
-- `lkit-cli`：daemon flare 服务、服务端连接与退出监听、控制台后台线程、镜像探测线程、runtime worker。
+- `lkit-cli`：daemon flare 服务、服务端连接与退出监听、控制台后台线程、镜像探测任务 `console.mirror.probe`、runtime worker。
 - `landscape-flare`：客户端任务、转发监听与连接、退出监听、runtime worker。
 - `landscape-terrain-proto`：链路层接收线程。
 - `lkit-test-fixture`：fixture 的 HTTP/HTTPS、DNS、退出定时任务与 runtime worker。

@@ -16,6 +16,5 @@ pub const CONSOLE_BACKUP_LIST: &str = "lkit-bak-list";
 pub const CONSOLE_BACKUP_CREATE: &str = "lkit-bak-create";
 pub const CONSOLE_BACKUP_VERIFY: &str = "lkit-bak-verify";
 pub const CONSOLE_UPDATE: &str = "lkit-update";
-pub const CONSOLE_MIRROR_PROBE: &str = "lkit-mir-probe";
+pub const CONSOLE_MIRROR_PROBE: &str = "console.mirror.probe";
 pub const CONSOLE_MIRROR_APPLY: &str = "lkit-mir-apply";
-pub const MIRROR_PROBE: &str = "lkit-probe";

@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use reqwest::StatusCode;
-use reqwest::blocking::Client;
+use futures_util::future::join_all;
 use reqwest::redirect::Policy;
+use reqwest::{Client, StatusCode};
 use url::Url;
 
 use super::apt::parse::{is_ports_arch, runtime_arch};
@@ -122,67 +122,76 @@ fn build_client(
     builder.build().ok()
 }
 
-/// 探测单个镜像对当前主机的可用性。`Official` 恒为可用（不探测）。
-pub(crate) fn probe(host: &Host, mirror: MirrorName) -> MirrorStatus {
+/// 一批探测共用代理配置、连接池和主机信息。
+struct ProbeBatch<'a> {
+    host: &'a Host,
+    arch: String,
+    releasever: Option<String>,
+    clients: Option<ProbeClientPair>,
+}
+
+impl<'a> ProbeBatch<'a> {
+    fn new(host: &'a Host) -> Self {
+        Self {
+            host,
+            arch: runtime_arch(),
+            releasever: releasever(),
+            clients: ProbeClientPair::new(),
+        }
+    }
+
+    async fn probe(&self, mirror: MirrorName) -> MirrorStatus {
+        let Some(target) = mirror_host(mirror) else {
+            return MirrorStatus::Available; // 官方源不探测。
+        };
+        let Some(pair) = &self.clients else {
+            return MirrorStatus::Unknown;
+        };
+        let Some(urls) = urls_for(
+            self.host.family,
+            self.host.codename.as_deref(),
+            &self.arch,
+            self.releasever.as_deref(),
+            target,
+        ) else {
+            return MirrorStatus::Unknown;
+        };
+        check_urls(pair, &urls).await
+    }
+}
+
+pub(crate) async fn probe(host: &Host, mirror: MirrorName) -> MirrorStatus {
     if mirror == MirrorName::Official {
         return MirrorStatus::Available;
     }
-    let Some(urls) = probe_urls(host, mirror) else {
-        // 无法解析探测目标（缺 apt 代号/dnf VERSION_ID）→ 未知，不误伤。
-        return MirrorStatus::Unknown;
-    };
-    let Some(pair) = ProbeClientPair::new() else {
-        return MirrorStatus::Unknown;
-    };
-    let mut any_available = false;
-    let mut any_unknown = false;
-    for url in &urls {
-        match check(&pair, url) {
-            MirrorStatus::Available => any_available = true,
-            MirrorStatus::Unavailable => {}
-            MirrorStatus::Unknown => any_unknown = true,
-        }
-    }
-    // 多个候选 URL 时（如 Fedora 的两种镜像布局）任一可用即可；只有全部候选
-    // 都明确 404 才判不可用，混有网络失败/403 时按未知处理（警告后继续），
-    // 避免单个布局变体或瞬时抖动误伤整体判定。
-    if any_available {
+    ProbeBatch::new(host).probe(mirror).await
+}
+
+pub(crate) async fn probe_all(host: &Host) -> HashMap<MirrorName, MirrorStatus> {
+    let batch = ProbeBatch::new(host);
+    let mirrors = MirrorName::all();
+    let statuses = join_all(mirrors.map(|mirror| batch.probe(mirror))).await;
+    mirrors.into_iter().zip(statuses).collect()
+}
+
+/// Fedora 等镜像有多个候选布局，任一命中即可，只有全部明确 404 才判不可用。
+async fn check_urls(pair: &ProbeClientPair, urls: &[String]) -> MirrorStatus {
+    let statuses = join_all(urls.iter().map(|url| check(pair, url))).await;
+    if statuses.contains(&MirrorStatus::Available) {
         MirrorStatus::Available
-    } else if any_unknown {
+    } else if statuses.is_empty() || statuses.contains(&MirrorStatus::Unknown) {
         MirrorStatus::Unknown
     } else {
         MirrorStatus::Unavailable
     }
 }
 
-/// 并行探测全部镜像（`Official` 不探测，恒为可用）。失败路径单次最多约 2 秒。
-pub(crate) fn probe_all(host: &Host) -> HashMap<MirrorName, MirrorStatus> {
-    let handles: Vec<_> = MirrorName::all()
-        .into_iter()
-        .filter(|mirror| *mirror != MirrorName::Official)
-        .map(|mirror| {
-            let host = host.clone();
-            landscape_terrain_proto::concurrency::spawn_thread(
-                crate::task_names::MIRROR_PROBE,
-                move || (mirror, probe(&host, mirror)),
-            )
-        })
-        .collect();
-    let mut statuses: HashMap<_, _> = handles
-        .into_iter()
-        .filter_map(|handle| handle.join().ok())
-        .collect();
-    statuses.insert(MirrorName::Official, MirrorStatus::Available);
-    statuses
-}
-
-/// 对单个 URL 做 HEAD 探测：404 → 不可用；其他 4xx/5xx 或网络错误 → 未知；
-/// 2xx/3xx（重定向已跟随）→ 可用。
-fn check(pair: &ProbeClientPair, url: &str) -> MirrorStatus {
+/// 对单个 URL 做 HEAD 探测，网络错误和未识别的响应按未知处理。
+async fn check(pair: &ProbeClientPair, url: &str) -> MirrorStatus {
     let Some(client) = pair.pick(url) else {
         return MirrorStatus::Unknown;
     };
-    match client.head(url).send() {
+    match client.head(url).send().await {
         Ok(response) => match response.status() {
             StatusCode::NOT_FOUND => MirrorStatus::Unavailable,
             StatusCode::OK | StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => {
@@ -193,21 +202,6 @@ fn check(pair: &ProbeClientPair, url: &str) -> MirrorStatus {
         },
         Err(_) => MirrorStatus::Unknown,
     }
-}
-
-/// 为当前主机构建每个镜像的探测 URL 列表。需要发行版代号（apt）或
-/// `VERSION_ID`（dnf 的 `$releasever`）；缺任一必需输入时返回 `None`
-/// （探测目标无法确定 → 未知）。
-fn probe_urls(host: &Host, mirror: MirrorName) -> Option<Vec<String>> {
-    let target = mirror_host(mirror)?;
-    let arch = runtime_arch();
-    urls_for(
-        host.family,
-        host.codename.as_deref(),
-        &arch,
-        releasever().as_deref(),
-        target,
-    )
 }
 
 /// 纯函数版本的探测 URL 构造（可单测）。`family` 之外的全部输入均为可选：
@@ -324,6 +318,9 @@ fn releasever() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
     use super::*;
     use crate::mirror::{Family, Host};
 
@@ -484,10 +481,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn official_is_never_probed() {
+    #[tokio::test]
+    async fn official_is_never_probed() {
         let host = host(Family::Debian, Some("trixie"));
-        assert_eq!(probe(&host, MirrorName::Official), MirrorStatus::Available);
+        assert_eq!(
+            probe(&host, MirrorName::Official).await,
+            MirrorStatus::Available
+        );
     }
 
     #[test]
@@ -527,41 +527,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn blocks_unspecified_initial_urls_and_cross_boundary_redirects() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn accept_head(listener: &TcpListener) -> TcpStream {
+        let (stream, _) = tokio::time::timeout(PROBE_TIMEOUT, listener.accept())
+            .await
+            .expect("未收到探测请求")
+            .unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let request = lines.next_line().await.unwrap().unwrap();
+        assert!(request.starts_with("HEAD /"), "{request}");
+        while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+        lines.into_inner().into_inner()
+    }
 
+    fn direct_clients() -> ProbeClientPair {
+        let client = build_client(true, None).unwrap();
+        ProbeClientPair {
+            external: client.clone(),
+            loopback: client,
+        }
+    }
+
+    #[tokio::test]
+    async fn probes_candidate_layouts_concurrently_and_combines_statuses() {
+        let pair = direct_clients();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let urls = [
+            format!("http://{addr}/linux/Release"),
+            format!("http://{addr}/Release"),
+        ];
+        for (first, second, expected) in [
+            ("404 Not Found", "200 OK", MirrorStatus::Available),
+            ("200 OK", "403 Forbidden", MirrorStatus::Available),
+            ("404 Not Found", "404 Not Found", MirrorStatus::Unavailable),
+            ("404 Not Found", "403 Forbidden", MirrorStatus::Unknown),
+            (
+                "503 Service Unavailable",
+                "404 Not Found",
+                MirrorStatus::Unknown,
+            ),
+        ] {
+            let serve = async {
+                // 两个请求都到达后才响应，串行探测会超时。
+                let a = accept_head(&listener).await;
+                let b = accept_head(&listener).await;
+                for (mut stream, status) in [(a, first), (b, second)] {
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            };
+            let (actual, ()) = tokio::join!(check_urls(&pair, &urls), serve);
+            assert_eq!(actual, expected, "{first}, {second}");
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_mirror_times_out_as_unknown() {
+        let pair = direct_clients();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/Release", listener.local_addr().unwrap());
+        let hold_open = async {
+            let stream = accept_head(&listener).await;
+            tokio::time::pause();
+            stream
+        };
+        let (status, _stream) = tokio::join!(
+            tokio::time::timeout(PROBE_TIMEOUT + Duration::from_secs(1), check(&pair, &url)),
+            hold_open
+        );
+        assert_eq!(status.expect("探测未按时结束"), MirrorStatus::Unknown);
+    }
+
+    #[tokio::test]
+    async fn blocks_unspecified_initial_urls_and_cross_boundary_redirects() {
         use crate::deployment::{config, layout};
         use crate::proxy::{ProxyMode, ProxySection};
 
-        let dir = std::env::temp_dir().join(format!("lkit-probe-redir-{}", uuid::Uuid::now_v7()));
-        let _guard = layout::test_territory(&dir);
-        config::save_proxy(&ProxySection {
-            mode: ProxyMode::Direct,
-            ..Default::default()
-        })
-        .unwrap();
-
-        let trap = TcpListener::bind("127.0.0.1:0").expect("bind 陷阱监听器");
-        let trap_addr = trap.local_addr().expect("读取陷阱地址");
-        let trap_hits = Arc::new(AtomicUsize::new(0));
-        let trap_counter = trap_hits.clone();
-        std::thread::spawn(move || {
-            for stream in trap.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                trap_counter.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        });
-
-        let pair = ProbeClientPair::new().expect("构建双通道客户端");
+        let trap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap.local_addr().unwrap();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let pair = {
+            let dir =
+                std::env::temp_dir().join(format!("lkit-probe-redir-{}", uuid::Uuid::now_v7()));
+            let _guard = layout::test_territory(&dir);
+            config::save_proxy(&ProxySection {
+                mode: ProxyMode::Direct,
+                ..Default::default()
+            })
+            .unwrap();
+            let pair = ProbeClientPair::with_resolve_override("mirror.example", origin_addr)
+                .expect("构建探测客户端");
+            let _ = std::fs::remove_dir_all(dir);
+            pair
+        };
+        let url = format!("http://mirror.example:{}/Release", origin_addr.port());
         for unsafe_initial in [
             format!("http://0.0.0.0:{}/Release", trap_addr.port()),
             format!("https://0.0.0.0:{}/Release", trap_addr.port()),
@@ -574,16 +636,10 @@ mod tests {
             "https://foo~bar.localhost:1/Release".to_owned(),
             "not-a-url".to_owned(),
         ] {
-            assert_eq!(
-                check(&pair, &unsafe_initial),
-                MirrorStatus::Unknown,
-                "{unsafe_initial} 应直接判为未知"
-            );
-            assert_eq!(
-                trap_hits.load(Ordering::SeqCst),
-                0,
-                "{unsafe_initial} 不应发起连接"
-            );
+            tokio::select! {
+                status = check(&pair, &unsafe_initial) => assert_eq!(status, MirrorStatus::Unknown, "{unsafe_initial} 应直接判为未知"),
+                _ = trap.accept() => panic!("{unsafe_initial} 不应发起连接"),
+            }
         }
 
         let port = trap_addr.port();
@@ -606,37 +662,25 @@ mod tests {
             "https://[::]:1/Release".to_owned(),
             "https://[::ffff:0.0.0.0]:1/Release".to_owned(),
         ] {
-            let origin = TcpListener::bind("127.0.0.1:0").expect("bind 起始服务器");
-            let origin_addr = origin.local_addr().expect("读取起始地址");
-            let location = target.clone();
-            std::thread::spawn(move || {
-                if let Some(Ok(mut stream)) = origin.incoming().next() {
-                    let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf);
-                    let response = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(response.as_bytes());
+            let serve = async {
+                let mut stream = accept_head(&origin).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            };
+            let probe = async {
+                tokio::select! {
+                    status = check(&pair, &url) => status,
+                    _ = trap.accept() => panic!("重定向到 {target} 不应发起连接"),
                 }
-            });
-            let pair = ProbeClientPair::with_resolve_override("mirror.example", origin_addr)
-                .expect("构建探测客户端");
-            let status = check(
-                &pair,
-                &format!("http://mirror.example:{}/Release", origin_addr.port()),
-            );
-            assert_eq!(
-                trap_hits.load(Ordering::SeqCst),
-                0,
-                "重定向到 {target} 不应跨边界连接"
-            );
+            };
+            let (status, ()) = tokio::join!(probe, serve);
             assert_eq!(
                 status,
                 MirrorStatus::Unknown,
                 "被拦截的重定向 {target} 应判为未知而非可用"
             );
         }
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

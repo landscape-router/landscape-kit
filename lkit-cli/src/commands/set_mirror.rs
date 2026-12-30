@@ -35,7 +35,7 @@ pub struct SetMirror {
     pub yes: bool,
 }
 
-pub fn run(args: &SetMirror) -> ExitCode {
+pub async fn run(args: &SetMirror) -> ExitCode {
     let host = match mirror::detect_host() {
         Ok(host) => host,
         Err(error) => {
@@ -47,7 +47,7 @@ pub fn run(args: &SetMirror) -> ExitCode {
         return run_check(&host);
     }
     if args.list {
-        return list_mirrors(&host);
+        return list_mirrors(&host).await;
     }
     if args.show {
         return show_sources(&host);
@@ -57,7 +57,7 @@ pub fn run(args: &SetMirror) -> ExitCode {
     }
     match args.mirror {
         Some(mirror) => {
-            let status = mirror::probe(&host, mirror);
+            let status = mirror::probe(&host, mirror).await;
             run_apply(
                 &host,
                 mirror,
@@ -67,11 +67,11 @@ pub fn run(args: &SetMirror) -> ExitCode {
                 status,
             )
         }
-        None => run_interactive(&host),
+        None => run_interactive(&host).await,
     }
 }
 
-fn list_mirrors(host: &Host) -> ExitCode {
+async fn list_mirrors(host: &Host) -> ExitCode {
     println!(
         "set-mirror: {}",
         crate::tr!(
@@ -79,7 +79,7 @@ fn list_mirrors(host: &Host) -> ExitCode {
             family = host.family.label()
         )
     );
-    let statuses = mirror::probe_all(host);
+    let statuses = mirror::probe_all(host).await;
     for (index, mirror) in mirror::list_mirrors().into_iter().enumerate() {
         let marker = match statuses
             .get(&mirror)
@@ -370,11 +370,11 @@ fn issue_label(kind: ParseIssueKind) -> String {
 }
 
 /// 无参数且非交互：需要至少一个参数。
-fn run_interactive(host: &Host) -> ExitCode {
+async fn run_interactive(host: &Host) -> ExitCode {
     if crate::interaction::interactive::is_non_interactive() {
         return fail_usage(crate::tr!(crate::keys::SET_MIRROR_REQUIRES_ARGS));
     }
-    let statuses = mirror::probe_all(host);
+    let statuses = mirror::probe_all(host).await;
     let selectable: Vec<MirrorName> = mirror::list_mirrors()
         .into_iter()
         .filter(|mirror| {

@@ -145,7 +145,7 @@ async fn run_command(command: Commands, from_console: bool) -> ExitCode {
         Commands::Reinit(args) => commands::reinit::run(&args).await,
         Commands::Backup(args) => commands::backup::run(&args).await,
         Commands::Reconcile(args) => commands::reconcile::run(&args).await,
-        Commands::SetMirror(args) => commands::set_mirror::run(&args),
+        Commands::SetMirror(args) => commands::set_mirror::run(&args).await,
         Commands::Software(args) => commands::software::run(&args),
         Commands::Uninstall(args) => commands::uninstall::run(&args).await,
         Commands::Self_(args) => commands::lkit_self::run(&args).await,

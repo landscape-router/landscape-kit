@@ -91,19 +91,16 @@ pub(crate) trait MirrorOps {
     fn refresh(&self, family: crate::mirror::Family) -> Receiver<Result<(), String>>;
 }
 
-/// 生产实现:后台线程并行探测全部镜像 / 真实刷新软件包索引。
+/// 生产实现：异步探测全部镜像，在独立线程刷新软件包索引。
 pub(crate) struct RealMirrorOps;
 
 impl MirrorOps for RealMirrorOps {
     fn probe(&self, host: Host) -> Receiver<HashMap<MirrorName, MirrorStatus>> {
         let (sender, receiver) = mpsc::channel();
-        let language = crate::i18n::current();
-        landscape_terrain_proto::concurrency::spawn_thread(
+        landscape_terrain_proto::concurrency::spawn_task(
             crate::task_names::CONSOLE_MIRROR_PROBE,
-            move || {
-                let statuses =
-                    crate::i18n::with_language(language, || crate::mirror::probe_all(&host));
-                let _ = sender.send(statuses);
+            async move {
+                let _ = sender.send(crate::mirror::probe_all(&host).await);
             },
         );
         receiver
@@ -187,7 +184,7 @@ pub(crate) struct MirrorPanel {
     pub(crate) ops: Arc<dyn MirrorOps>,
     pub(crate) host: Option<Result<Host, String>>,
     pub(crate) detected: bool,
-    /// 镜像可用性探测结果（worker 线程回填）。`None` = 未探测/探测中。
+    /// 镜像可用性探测结果（后台任务回填）。`None` = 未探测/探测中。
     pub(crate) availability: Option<HashMap<MirrorName, MirrorStatus>>,
     pub(crate) probing: bool,
     probing_rx: Option<Receiver<HashMap<MirrorName, MirrorStatus>>>,
@@ -226,7 +223,7 @@ impl MirrorPanel {
         }
     }
 
-    /// 后台 worker 探测全部镜像可用性（超时 2 秒/镜像，并行），不阻塞 TUI 主循环。
+    /// 异步探测全部镜像可用性（每个 URL 超时 2 秒，并发），不阻塞 TUI 主循环。
     pub(crate) fn start_probe(&mut self) {
         if self.probing || self.availability.is_some() {
             return;

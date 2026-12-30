@@ -7,6 +7,34 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use std::collections::HashMap;
 
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn mirror_task_returns_every_status_to_the_synchronous_panel() {
+    let dir = std::env::temp_dir().join(format!("lkit-panel-probe-{}", uuid::Uuid::now_v7()));
+    let _territory = crate::deployment::layout::test_territory(&dir);
+    let _paths = crate::mirror::test_support::TestPathsGuard::set(crate::mirror::MirrorPaths {
+        os_release: dir.join("os-release"),
+        ..crate::mirror::MirrorPaths::production()
+    });
+
+    // Debian 缺少代号时无法构造探测 URL，真实后台任务也不会访问网络。
+    let receiver = RealMirrorOps.probe(Host {
+        family: Family::Debian,
+        codename: None,
+    });
+    let statuses = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    for mirror in MirrorName::all() {
+        let expected = if mirror == MirrorName::Official {
+            MirrorStatus::Available
+        } else {
+            MirrorStatus::Unknown
+        };
+        assert_eq!(statuses[&mirror], expected, "{mirror:?}");
+    }
+}
+
 /// 面板就绪：进入 Mirror 菜单、聚焦面板并注入确定的主机身份。
 fn mirror_ready_app() -> ConsoleApp {
     let mut app = ConsoleApp::new();

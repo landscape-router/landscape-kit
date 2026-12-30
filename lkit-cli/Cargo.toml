@@ -40,7 +40,7 @@ futures-util = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
 lkit-repository = { workspace = true }
-reqwest = { workspace = true, features = ["blocking", "http2", "rustls-tls", "stream", "socks"] }
+reqwest = { workspace = true, features = ["http2", "rustls-tls", "stream", "socks"] }
 rust-i18n = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 semver = { workspace = true }
@@ -53,7 +53,7 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
-zip = { workspace = true, features = ["deflate"] }
+zip = { workspace = true }
 zstd = { workspace = true }
 lkit-test-fixture = { workspace = true, optional = true }
 termlens = { workspace = true, optional = true }

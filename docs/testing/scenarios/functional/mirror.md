@@ -205,13 +205,15 @@ apt/dnf/pacman/apk 源文件，换源前自动备份原文件，可一键恢复�
 - 证据：[`mirror::availability` 测试](../../../../lkit-cli/src/mirror/availability.rs)、
   [`console::tests::mirror`](../../../../lkit-cli/src/console/tests/mirror.rs)
 - 说明：换源前并行 HEAD 探测每个镜像站上"当前发行版"的真实文件（Debian/Ubuntu
-  `dists/<代号>/Release`、Fedora 换源后实际写入的
-  `fedora/linux/releases/<主版本>/Everything/<架构>/os/repodata/repomd.xml`、
+  `dists/<代号>/Release`、Fedora 的 `fedora/linux/releases/` 和
+  `fedora/releases/` 两种布局下的 `repomd.xml`、
   Rocky/AlmaLinux `repomd.xml`、Arch `core.db`；Ubuntu 按运行时架构选
   `ubuntu-ports`；dnf 家族按 `VERSION_ID` 主版本构造路径）。纯函数 URL 构造单测
   覆盖各家族与缺失输入（无代号/无 VERSION_ID → 未知）；`Official` 恒可用不探测。
-  明确 404 → 不可用：控制台面板置灰且导航/确认跳过、显式 `set-mirror` 直接拒绝；
+  全部候选都返回 404 → 不可用：控制台面板置灰且导航/确认跳过、显式 `set-mirror` 直接拒绝；
   网络失败/超时/TLS/403 → 未知：仍可选，确认层显示警告行；探测结果未就绪时全部
   视为可用。`--list` 标注 `[可用]/[不可用]/[未知]`。
-- 缺口：真实网络探测（404/403/超时分支）依赖镜像站实况，未纳入自动化断言；
-  面板 后台线程（探测中提示行）由状态注入测试覆盖，不发起真实请求。
+  回环 HTTP 测试检查 HEAD 方法、候选路径并发、200/404/403/503 混合响应、
+  超时和跨回环边界重定向。控制台测试使用缺少发行版代号的主机验证
+  后台任务能回传所有镜像的状态，并通过注入探测状态验证提示和选择行为。
+- 缺口：单元测试不访问公网镜像站，也不验证公网 TLS 握手。
