@@ -55,7 +55,7 @@ struct Operation {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Create {
+pub(super) struct Create {
     #[serde(default)]
     remark: String,
 }
@@ -339,26 +339,26 @@ fn handle(req: Request<'_>, mut stopped: tokio::sync::watch::Receiver<()>) -> Re
                 },
             ))
         }
-        "backup.create" | "backup.delete" => {
-            let action = match req.method.as_str() {
-                "backup.create" => {
-                    let Create { remark } = req.parse()?;
-                    validate_remark(&remark).map_err(|_| "invalid_params")?;
-                    Action::Create { remark }
-                }
-                _ => Action::Delete {
-                    backup_id: backup_id(&req)?,
-                },
-            };
-            let (root, installed) = installation()?;
-            submitted(maintenance::submit(
-                root.canonical.to_string_lossy().into_owned(),
-                identity(&installed)?,
-                action,
-            ))
-        }
+        "backup.create" => create_backup(req.parse()?),
+        "backup.delete" => submit_backup(Action::Delete {
+            backup_id: backup_id(&req)?,
+        }),
         _ => Err("unknown_method"),
     }
+}
+
+pub(super) fn create_backup(Create { remark }: Create) -> Reply {
+    validate_remark(&remark).map_err(|_| "invalid_params")?;
+    submit_backup(Action::Create { remark })
+}
+
+fn submit_backup(action: Action) -> Reply {
+    let (root, installed) = installation()?;
+    submitted(maintenance::submit(
+        root.canonical.to_string_lossy().into_owned(),
+        identity(&installed)?,
+        action,
+    ))
 }
 
 // Only an undecided restore can be accepted here. The worker rechecks the
@@ -437,13 +437,17 @@ pub(super) fn identity(installed: &state::InstallState) -> Result<String, &'stat
 
 fn operation(req: &Request<'_>) -> Result<Record, &'static str> {
     let Operation { operation_id } = req.parse()?;
-    validate_id(&operation_id).map_err(|_| "invalid_params")?;
-    read(&operation_id).map_err(|e| match e {
+    read_operation(&operation_id)
+}
+
+pub(super) fn read_operation(id: &str) -> Result<Record, &'static str> {
+    validate_id(id).map_err(|_| "invalid_params")?;
+    read(id).map_err(|e| match e {
         InstallError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => "operation_not_found",
         _ => "internal_error",
     })
 }
-fn status(op: &Record) -> Value {
+pub(super) fn status(op: &Record) -> Value {
     // Never send raw errors, paths, repository URLs or persisted request payloads.
     let (kind, backup_id) = match &op.maintenance {
         Some(r) => match &r.action {

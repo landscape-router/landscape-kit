@@ -1,5 +1,7 @@
 //! Linux local control endpoint. See docs/service/socks/README.md.
 mod download;
+#[cfg(feature = "experimental-sse")]
+pub(crate) mod events;
 mod protocol;
 mod upload;
 
@@ -78,9 +80,9 @@ impl Drop for BoundPath {
 }
 
 // The caller holds daemon.lock, including during stale socket cleanup.
-async fn bind(dir: &Path) -> io::Result<(UnixListener, BoundPath)> {
+async fn bind(dir: &Path, name: &str) -> io::Result<(UnixListener, BoundPath)> {
     prepare_directory(dir)?;
-    let path = dir.join("daemon.sock");
+    let path = dir.join(name);
     match fs::symlink_metadata(&path) {
         Ok(m) if m.file_type().is_socket() && m.uid() == 0 && m.gid() == 0 => {
             match timeout(Duration::from_secs(1), UnixStream::connect(&path)).await {
@@ -125,7 +127,7 @@ pub(crate) async fn start() -> io::Result<Option<Server>> {
     }
     let uploads = upload::Uploads::default();
     uploads.sweep();
-    let (listener, bound) = bind(&directory()).await?;
+    let (listener, bound) = bind(&directory(), "daemon.sock").await?;
     let (stop, mut stopped) = watch::channel(());
     let task = tokio::spawn(async move {
         let mut clients = JoinSet::new();

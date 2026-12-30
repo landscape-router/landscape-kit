@@ -281,3 +281,13 @@
 - 说明：删除原本地备份后上传外部文件，用独立 LAN 客户端验证恢复结果，调用 `backup.confirm` 提交。
   完整回归还会让另一份恢复任务等待真实的 600 秒确认期限，核对原任务、事务、退出码及回滚后的业务数据。
   PR 快速回归跳过生产超时等待。详见 [JNY-02](real-install-recovery.md#jny-02) 和 [JNY-04](real-install-recovery.md#jny-04)。
+
+## DAE-26
+
+**备份任务的 HTTP 提交和 SSE 订阅**
+
+- 测试层：Rust 单元测试（Linux、`experimental-sse`、临时地盘和 Unix socket 对）
+- 状态：`部分覆盖`
+- 证据：[HTTP 与 SSE 接口](../../../service/socks/events.md)、[订阅测试](../../../../lkit-cli/src/daemon_operations/socket/events/tests.rs)
+- 说明：检查无效请求、正文超时、取消推送、多个客户端观察同一任务、断线后的最新进度、敏感字段过滤、终态关闭与中断恢复。启用 `test-support` 时使用回环导出服务验证 HTTP 创建的备份与管理 socket 返回相同的备份 ID。
+- 缺口：默认 CI 不启用该 feature，进程重启和内存开销需在隔离环境单独验证。

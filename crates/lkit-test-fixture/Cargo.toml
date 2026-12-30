@@ -22,7 +22,7 @@ path = "src/bin/lkit-fixture-release.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-axum = { workspace = true }
+axum = { workspace = true, default-features = true }
 axum-server = { workspace = true, features = ["tls-rustls"] }
 clap = { workspace = true, features = ["derive"] }
 libc = { workspace = true }

@@ -17,7 +17,7 @@ edition = "2024"
 
 [workspace.dependencies]
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", default-features = false }
 axum-server = "0.8"
 aws-config = "1"
 aws-sdk-s3 = "1"
@@ -29,6 +29,8 @@ dotenvy = "0.15.7"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 glob = "0.3.4"
+hyper = "1"
+hyper-util = "0.1"
 insta = "1"
 libc = "0.2"
 lkit-repository = { path = "crates/lkit-repository" }

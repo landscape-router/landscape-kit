@@ -2530,12 +2530,15 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 name = "lkit-cli"
 version = "0.8.0-rc2"
 dependencies = [
+ "axum",
  "chrono",
  "clap",
  "crossterm",
  "dotenvy",
  "flate2",
  "futures-util",
+ "hyper 1.11.0",
+ "hyper-util",
  "insta",
  "landscape-terrain-proto",
  "libc",

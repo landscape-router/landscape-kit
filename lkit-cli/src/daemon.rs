@@ -149,6 +149,13 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
             eprintln!("lkit daemon: local control socket unavailable: {error}");
             None
         });
+    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    let events = crate::daemon_operations::socket::events::start()
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("lkit daemon: experimental events socket unavailable: {error}");
+            None
+        });
     // daemon 恒常托管 Landscape Terrain 服务端(L2 防失联通道)。daemon 退出时
     // drop shutdown 发送端,task 收到关闭通知后优雅退出。
     let mut flare = initial_flare();
@@ -193,6 +200,10 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
         if shutdown {
             break;
         }
+    }
+    #[cfg(all(target_os = "linux", feature = "experimental-sse"))]
+    if let Some(events) = events {
+        events.shutdown().await;
     }
     #[cfg(target_os = "linux")]
     if let Some(control) = control {
