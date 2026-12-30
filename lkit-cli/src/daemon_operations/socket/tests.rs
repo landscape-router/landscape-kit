@@ -1308,3 +1308,165 @@ async fn config_sources_reject_invalid_requests_without_writes_or_secrets() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 }
+
+#[test]
+fn config_frontend_tracks_one_snapshot_and_preserves_other_edits() {
+    use crate::deployment::config;
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let path = layout::territory_config_file();
+    let get = || call("GET", "/config/frontend", Value::Null);
+    let patch = |base: &Value, mut edit: Value| {
+        edit["revision"] = base["revision"].clone();
+        call("PATCH", "/config/frontend", edit)
+    };
+    let initial = get();
+    assert_eq!(initial, call("GET", "/config", Value::Null)["frontend"]);
+    assert_eq!(
+        initial["revision"],
+        config::frontend_section_fingerprint().unwrap()
+    );
+    assert!(!path.exists());
+    let added = patch(
+        &initial,
+        json!({"action":"add","id":"panel","location":"https://github.com/demo/panel/releases/tag/v1","asset":"ui.zip","pin_sha256":"a".repeat(64)}),
+    );
+    assert_eq!(added["sources"][0]["tag"], "v1", "{added}");
+    assert_eq!(added["sources"][0]["location"], "demo/panel");
+    assert!(added["active"].is_null());
+    assert_eq!(
+        added["revision"],
+        config::frontend_section_fingerprint().unwrap()
+    );
+    let stale = config::FrontendChange::prepare(added["revision"].as_str().unwrap(), None).unwrap();
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("extra = 14 # keep source note\n[proxy]\nmode = 'direct' # keep proxy\n");
+    std::fs::write(&path, text).unwrap();
+    let select = json!({"action":"select","id":"panel"});
+    assert_eq!(
+        patch(&initial, select.clone()),
+        protocol::failure("config_changed")
+    );
+    let active = patch(&added, select);
+    assert_eq!(active["active"], "panel");
+    assert!(stale.apply().is_err());
+    assert_eq!(get(), active);
+    let remove = json!({"action":"remove","id":"panel"});
+    assert_eq!(
+        patch(&active, remove.clone()),
+        protocol::failure("invalid_frontend")
+    );
+    assert_eq!(
+        patch(
+            &active,
+            json!({"action":"add","id":"panel","location":"org/different"})
+        ),
+        protocol::failure("invalid_frontend")
+    );
+    let changed = patch(
+        &active,
+        json!({"action":"add","id":"alternate","location":"https://example.org/ui","activate":true}),
+    );
+    assert_eq!(changed["active"], "alternate");
+    assert_eq!(changed["sources"][1]["location"], "https://example.org/ui/");
+    assert_eq!(changed["sources"][0], added["sources"][0]);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("extra = 14 # keep source note") && text.contains("# keep proxy"));
+    let official = patch(&changed, json!({"action":"select","id":"official"}));
+    assert!(official["active"].is_null());
+    let removed = patch(&official, remove);
+    assert_eq!(removed["sources"][0]["id"], "alternate");
+    assert_eq!(removed["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(removed, call("GET", "/config", Value::Null)["frontend"]);
+}
+
+#[tokio::test]
+async fn config_frontend_invalid_edits_never_write_or_echo_input() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let path = layout::territory_config_file();
+    let view = exchange(http("GET", "/config/frontend", "").as_bytes()).await;
+    for (mut body, status) in [
+        (json!({"action":"apply","id":"new"}), 400),
+        (
+            json!({"action":"select","id":"official","activate":true}),
+            400,
+        ),
+        (
+            json!({"action":"add","id":"new","location":"demo/ui","unexpected":true}),
+            400,
+        ),
+        (
+            json!({"action":"add","id":"new","location":"demo/ui","activate":null}),
+            400,
+        ),
+        (json!({"action":"remove","id":"missing"}), 422),
+        (json!({"action":"select","id":"missing"}), 422),
+        (
+            json!({"action":"add","id":"official","location":"owner/ui"}),
+            422,
+        ),
+        (
+            json!({"action":"add","id":"x","location":"https://a:secret@example.org/"}),
+            422,
+        ),
+        (
+            json!({"action":"add","id":"x","location":"https://github.com/demo/ui/issues"}),
+            422,
+        ),
+        (
+            json!({"action":"add","id":"x","location":"https://example.org/","asset":"ui.zip"}),
+            422,
+        ),
+        (
+            json!({"action":"add","id":"x","location":"demo/ui","tag":"v1","prerelease":true}),
+            422,
+        ),
+        (
+            json!({"action":"add","id":"x","location":"demo/ui","pin_sha256":"secret"}),
+            422,
+        ),
+    ] {
+        body["revision"] = view["revision"].clone();
+        let (code, reply) = send_request(
+            Default::default(),
+            http("PATCH", "/config/frontend", &body.to_string()).as_bytes(),
+        )
+        .await;
+        assert_eq!(code, status, "{body} {reply}");
+        assert!(!reply.to_string().contains("secret"));
+        assert!(!path.exists());
+    }
+    std::fs::create_dir_all(layout::lkit_territory()).unwrap();
+    let text = "schema_version=1\nrepository={kind='github',location='a/b'}\nfrontend={sources=[{id='x',kind='http',location='https://example.org/?secret'}]}";
+    std::fs::write(&path, text).unwrap();
+    let reply = exchange(http("GET", "/config/frontend", "").as_bytes()).await;
+    assert_eq!(reply, protocol::failure("config_unavailable"));
+    let overview = exchange(http("GET", "/config", "").as_bytes()).await;
+    assert!(overview["frontend"].is_null() && !overview.to_string().contains("secret"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn config_frontend_preserves_inline_sources() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    std::fs::create_dir_all(layout::lkit_territory()).unwrap();
+    let path = layout::territory_config_file();
+    std::fs::write(&path,"schema_version=1\nrepository={kind='github',location='a/b'}\nfrontend={extra=2,sources=[{id='x',kind='github',location='a/x',key=21}]}").unwrap();
+    let view = call("GET", "/config/frontend", Value::Null);
+    let added = call(
+        "PATCH",
+        "/config/frontend",
+        json!({"revision":view["revision"],"action":"add","id":"y","location":"a/y"}),
+    );
+    assert_eq!(added["sources"][1]["id"], "y");
+    let removed = call(
+        "PATCH",
+        "/config/frontend",
+        json!({"revision":added["revision"],"action":"remove","id":"y"}),
+    );
+    assert_eq!(removed, view);
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.contains("extra=2") && text.contains("key=21"));
+}

@@ -453,7 +453,7 @@ impl ConsoleApp {
         {
             crate::tr!(crate::keys::CONSOLE_HINT_CTRL_C_EXIT_EDIT)
         } else if self.menu() == Menu::Frontend && self.focus == Focus::Panel {
-            "↑↓ Select   Enter Preview / Apply   D Remove   Esc Back".into()
+            crate::tr!(crate::keys::CONSOLE_FRONTEND_HINT)
         } else if self.menu() == Menu::Update && self.focus == Focus::Panel {
             if let Some(plan) = &self.update.confirming {
                 if plan.needs_frontend_choice() {

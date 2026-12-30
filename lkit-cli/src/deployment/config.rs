@@ -8,6 +8,7 @@ use crate::i18n::Language;
 
 mod flare_devices;
 pub(crate) mod flare_settings;
+pub(crate) mod frontend_settings;
 pub(crate) mod preferences;
 pub(crate) mod sources;
 pub(crate) use flare_devices::FlareDevices;
@@ -313,7 +314,11 @@ pub(crate) fn load_frontend() -> Result<Option<FrontendSection>, InstallError> {
             )));
         }
     };
-    let config: ConfigFile = match toml::from_str(&text) {
+    frontend_from_text(&text, &path)
+}
+
+fn frontend_from_text(text: &str, path: &Path) -> Result<Option<FrontendSection>, InstallError> {
+    let config: ConfigFile = match toml::from_str(text) {
         Ok(config) => config,
         Err(error) => {
             return Err(InstallError::CorruptedState(format!(
@@ -332,7 +337,7 @@ pub(crate) fn load_frontend() -> Result<Option<FrontendSection>, InstallError> {
     let Some(section) = config.frontend else {
         return Ok(None);
     };
-    validate_frontend(&section, &path)
+    validate_frontend(&section, path)
 }
 
 fn validate_frontend(
@@ -402,29 +407,21 @@ fn validate_frontend(
                 id = source.id
             )));
         }
-        let provider = crate::release::repository::provider_for(
-            match source.kind {
-                RepositorySourceKind::Github => crate::release::repository::ProviderKind::Github,
-                RepositorySourceKind::Http => crate::release::repository::ProviderKind::Http,
-            },
-            &source.location,
-        )
+        let location = RepositorySource {
+            kind: source.kind,
+            location: source.location.clone(),
+        }
+        .normalized()
         .map_err(|error| {
             InstallError::CorruptedState(format!(
-                "{} contains an invalid frontend source {id:?}: {error}; fix or delete the [frontend] section to fall back to the official frontend",
+                "{} contains an invalid frontend source {:?}: {error}; fix or delete the [frontend] section to fall back to the official frontend",
                 path.display(),
-                id = source.id
+                source.id,
             ))
-        })?;
+        })?.location;
         sources.push(FrontendSource {
-            id: source.id.clone(),
-            name: source.name.clone(),
-            kind: source.kind,
-            location: provider.location().to_string(),
-            tag: source.tag.clone(),
-            prerelease: source.prerelease,
-            asset: source.asset.clone(),
-            pin_sha256: source.pin_sha256.clone(),
+            location,
+            ..source.clone()
         });
     }
     if let Some(active) = section
@@ -466,6 +463,7 @@ pub(crate) fn resolve_auto_probe_lenient() -> bool {
 }
 
 /// 计算当前 `[frontend]` 段的规范化 SHA-256 指纹，供 `frontend use` 做乐观锁并发校验。
+#[cfg(test)]
 pub(crate) fn frontend_section_fingerprint() -> Result<String, InstallError> {
     frontend_fingerprint(&load_frontend()?.unwrap_or_default())
 }
@@ -745,6 +743,7 @@ pub(crate) fn save_frontend(section: &FrontendSection) -> Result<(), InstallErro
     })
 }
 
+#[cfg(test)]
 pub(crate) fn update_frontend(
     update: impl FnOnce(&mut FrontendSection) -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
@@ -852,6 +851,29 @@ fn editable_config() -> Result<toml_edit::DocumentMut, InstallError> {
     Ok(document)
 }
 
+fn frontend_source_table(source: &FrontendSource) -> toml_edit::Table {
+    let mut item = toml_edit::Table::new();
+    item["id"] = toml_edit::value(source.id.clone());
+    if let Some(name) = source.name.as_deref() {
+        item["name"] = toml_edit::value(name);
+    }
+    item["kind"] = toml_edit::value(source.kind.key());
+    item["location"] = toml_edit::value(source.location.clone());
+    if let Some(tag) = source.tag.as_deref() {
+        item["tag"] = toml_edit::value(tag);
+    }
+    if source.prerelease {
+        item["prerelease"] = toml_edit::value(true);
+    }
+    if let Some(asset) = source.asset.as_deref() {
+        item["asset"] = toml_edit::value(asset);
+    }
+    if let Some(pin) = source.pin_sha256.as_deref() {
+        item["pin_sha256"] = toml_edit::value(pin);
+    }
+    item
+}
+
 fn set_frontend_section(document: &mut toml_edit::DocumentMut, section: &FrontendSection) {
     let mut table = toml_edit::Table::new();
     if let Some(active) = section.active.as_deref() {
@@ -860,29 +882,7 @@ fn set_frontend_section(document: &mut toml_edit::DocumentMut, section: &Fronten
     if !section.sources.is_empty() {
         let mut array = toml_edit::ArrayOfTables::new();
         for source in &section.sources {
-            let mut item = toml_edit::Table::new();
-            item["id"] = toml_edit::value(source.id.clone());
-            if let Some(name) = source.name.as_deref() {
-                item["name"] = toml_edit::value(name);
-            }
-            item["kind"] = toml_edit::value(match source.kind {
-                RepositorySourceKind::Github => "github",
-                RepositorySourceKind::Http => "http",
-            });
-            item["location"] = toml_edit::value(source.location.clone());
-            if let Some(tag) = source.tag.as_deref() {
-                item["tag"] = toml_edit::value(tag);
-            }
-            if source.prerelease {
-                item["prerelease"] = toml_edit::value(true);
-            }
-            if let Some(asset) = source.asset.as_deref() {
-                item["asset"] = toml_edit::value(asset);
-            }
-            if let Some(pin) = source.pin_sha256.as_deref() {
-                item["pin_sha256"] = toml_edit::value(pin);
-            }
-            array.push(item);
+            array.push(frontend_source_table(source));
         }
         table["sources"] = toml_edit::Item::ArrayOfTables(array);
     }

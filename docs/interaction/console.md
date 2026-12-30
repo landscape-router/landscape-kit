@@ -193,6 +193,10 @@ Software 与 Reinit，`Menu::ALL` 中 `Self::Uninstall` 以注释保留，面板
 保护备份 ID 与保留物清单；Esc 取消确认层并留在面板。卸载确认层与 restore 一样承担
 全部确认，命令不再请求 `/dev/tty` 二次确认。
 
+[Frontend 面板](ui/frontend.md)支持在安装前登记和选择前端源。输入地址后按 F3 仅登记，
+选中来源按 S 确认设为默认，D 删除非默认来源。以上操作都不会替换当前页面。
+已安装时按 Enter 可预览并确认立即应用。F5 重新读取配置，保留输入框草稿。
+
 Release source 面板（版本来源）由 root 编辑。左右键切换官方 GitHub、默认 HTTP 镜像、
 自定义 HTTP 仓库或自定义 GitHub 仓库。选中自定义地址后按 Enter 输入或粘贴，Ctrl+U 清空，
 Enter 接受当前字段，Esc 撤销输入。选中「自动对照官方版本」后按空格切换

@@ -1,4 +1,4 @@
-# 语言、下载代理、版本来源与 Flare 配置
+# 本机配置管理
 
 [本机管理协议](README.md) 的 `config` 能力通过同一条 Unix socket 提供配置读写。
 写入成功返回 HTTP 200 和保存后的视图。写入受 `config.lock` 保护，原子替换配置文件，
@@ -6,15 +6,17 @@
 
 | 方法 | 输入 | 响应 |
 | --- | --- | --- |
-| `GET /v1/config` | 无 | 同一次读取的 `ui`、`proxy`、`sources` 和 `flare` 视图 |
+| `GET /v1/config` | 无 | 同一次读取的 `ui`、`proxy`、`sources`、`frontend` 和 `flare` 视图 |
 | `GET /v1/config/ui` | 无 | `language` 为 `en`、`zh` 或 `null` |
 | `PUT /v1/config/ui` | 必填 `language`，只接受 `en` 或 `zh` | 保存后的 `ui` 视图 |
 | `GET /v1/config/sources` | 无 | 默认仓库与自动核验策略 |
 | `PATCH /v1/config/sources` | 至少一个完整的 `repository` 或 `verification` 对象 | 保存后的两个配置段和各自的版本号 |
+| `GET /v1/config/frontend` | 无 | 已登记的前端源、默认选择和配置版本 |
+| `PATCH /v1/config/frontend` | `revision`、`action` 和对应参数 | 保存后的前端配置 |
 | `GET /v1/config/proxy` | 无 | 脱敏的 `proxy` 视图 |
 | `PATCH /v1/config/proxy` | 必填 `revision` 和要修改的字段 | 保存后的 `proxy` 视图，包含新 `revision` |
 
-版本来源和 Flare 接口分别由 `config.sources` 和 `config.flare` 能力标识。切换语言不影响其他配置段的版本。
+版本来源、前端源和 Flare 接口分别由 `config.sources`、`config.frontend` 和 `config.flare` 能力标识。切换语言不影响其他配置段的版本。
 
 ## 语言
 
@@ -37,6 +39,26 @@ PATCH 省略未改动的对象，提交的对象必须包含表中全部字段�
 原样传回对应的 `revision`，daemon 在同一个配置锁内只检查已提交段的版本。
 任一段校验失败或版本过期时整次请求都不写入。成功后使用返回的两个对象刷新本地视图。
 daemon 重启后须重新读取。单次命令参数遵循[来源解析优先级](../../deployment/config.md#来源解析优先级)。
+
+## 自定义前端源
+
+`frontend` 视图包含 `revision`、可选的默认来源 ID `active` 和已登记来源数组 `sources`。
+省略 `active` 表示官方前端，省略 `sources` 表示列表为空。每个来源的字段见
+[前端配置](../../deployment/config.md#自定义前端frontend)。前端配置无效时，单独读取或修改返回
+`config_unavailable`，总览中的 `frontend` 为 `null`。
+
+每次 PATCH 传回该视图的 `revision`，用 `action` 指定一个操作。服务在配置锁内复核前端段版本，
+拒绝过期写入。修改语言、下载代理或版本仓库不会使前端版本失效。
+
+| `action` | 必填字段 | 行为 |
+| --- | --- | --- |
+| `add` | `id`、`location` | 登记新来源，禁止重复 ID 和保留名 `official`。可传 `name`、`tag`、`prerelease`、`asset`、`pin_sha256` 和 `activate`。仅 `activate=true` 时同时设为默认 |
+| `select` | `id` | 选择已登记来源或 `official`，供后续部署使用 |
+| `remove` | `id` | 删除已登记且未选为默认的来源 |
+
+`location` 接受 GitHub 仓库名、GitHub 地址或 HTTP 仓库地址，按
+[位置解析规则](../../commands/frontend.md#位置解析与归一化)确定类型。配置操作不访问仓库，也不替换运行中的页面。
+立即应用走 [`frontend use`](../../commands/frontend.md) 的预览与确认流程，使用同一份配置快照的版本号。
 
 ## 下载代理
 
@@ -98,6 +120,7 @@ HTTP 200 表示配置已保存。daemon 在检查周期内应用变更，客户�
 | --- | --- | --- |
 | 400 | `invalid_params` | 检查字段、类型和版本号格式 |
 | 409 | `config_changed` | 保留草稿，提示用户重新读取，避免自动覆盖他人修改 |
+| 422 | `invalid_frontend` | 检查来源 ID、默认选择、地址和发布选项 |
 | 422 | `invalid_repository` | 检查 GitHub 仓库名或 HTTP 仓库地址 |
 | 422 | `invalid_proxy` | 检查地址、模式和直连规则 |
 | 422 | `invalid_flare` | 检查发现模式、密钥、网卡和端口列表 |

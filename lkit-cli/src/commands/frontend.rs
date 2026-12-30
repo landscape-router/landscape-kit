@@ -11,14 +11,15 @@ use crate::daemon_operations::{
     submit_frontend_and_wait, submit_local_frontend_and_wait,
 };
 use crate::deployment::config::{
-    FRONTEND_OFFICIAL, FrontendSource, RepositorySourceKind, frontend_section_fingerprint,
-    load_frontend, update_frontend,
+    FRONTEND_OFFICIAL, FrontendSource, RepositorySourceKind, frontend_settings::Edit,
 };
 use crate::deployment::plan::InstallError;
 use crate::deployment::runtime::InstallRuntime;
 use crate::deployment::state;
+use crate::preferences;
 
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrontendAdd {
     /// Frontend source id (unique)
     pub id: String,
@@ -32,6 +33,7 @@ pub struct FrontendAdd {
     pub tag: Option<String>,
     /// Allow selecting the latest non-draft GitHub prerelease
     #[arg(long)]
+    #[serde(default)]
     pub prerelease: bool,
     /// Explicit frontend archive filename inside the GitHub release
     #[arg(long)]
@@ -39,8 +41,9 @@ pub struct FrontendAdd {
     /// Pin the expected 64-hex lowercase SHA-256 of the frontend archive
     #[arg(long)]
     pub pin_sha256: Option<String>,
-    /// Activate this source immediately after adding it
+    /// Set as the default for future deployments without replacing the running pages
     #[arg(long)]
+    #[serde(default)]
     pub activate: bool,
 }
 
@@ -179,7 +182,7 @@ pub(crate) fn parse_frontend_location(input: &str) -> Result<ParsedLocation, Ins
     }
     if trimmed.contains("://") {
         let url = Url::parse(trimmed).map_err(|error| {
-            InstallError::ParameterUsage(format!("invalid frontend URL {trimmed:?}: {error}"))
+            InstallError::ParameterUsage(format!("invalid frontend URL: {error}"))
         })?;
         let is_github_host = url.host_str().is_some_and(|host| {
             host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
@@ -187,28 +190,21 @@ pub(crate) fn parse_frontend_location(input: &str) -> Result<ParsedLocation, Ins
         if is_github_host {
             return parse_github_url(&url);
         }
-        let provider = crate::release::repository::provider_for(
-            crate::release::repository::ProviderKind::Http,
-            trimmed,
-        )
-        .map_err(|error| {
-            InstallError::ParameterUsage(format!("invalid HTTP frontend location: {error}"))
-        })?;
+        let url =
+            crate::release::repository::http::normalize_base_url(trimmed).map_err(|error| {
+                InstallError::ParameterUsage(format!("invalid HTTP frontend location: {error}"))
+            })?;
         return Ok(ParsedLocation {
             kind: RepositorySourceKind::Http,
-            location: provider.location().to_string(),
+            location: url.into(),
             tag: None,
             default_id: None,
         });
     }
-    let provider = crate::release::repository::provider_for(
-        crate::release::repository::ProviderKind::Github,
-        trimmed,
-    )
-    .map_err(|error| {
+    crate::release::repository::github::validate_repository_name(trimmed).map_err(|error| {
         InstallError::ParameterUsage(format!("invalid GitHub frontend location: {error}"))
     })?;
-    let location = provider.location().to_string();
+    let location = trimmed.to_owned();
     let default_id = default_source_id_from_github(&location);
     Ok(ParsedLocation {
         kind: RepositorySourceKind::Github,
@@ -259,14 +255,10 @@ fn parse_github_url(url: &Url) -> Result<ParsedLocation, InstallError> {
     };
     let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
     let candidate = format!("{owner}/{repo}");
-    let provider = crate::release::repository::provider_for(
-        crate::release::repository::ProviderKind::Github,
-        &candidate,
-    )
-    .map_err(|error| {
-        InstallError::ParameterUsage(format!("invalid GitHub frontend repository: {error}"))
+    crate::release::repository::github::validate_repository_name(&candidate).map_err(|error| {
+        InstallError::ParameterUsage(format!("invalid GitHub frontend location: {error}"))
     })?;
-    let location = provider.location().to_string();
+    let location = candidate;
     let default_id = default_source_id_from_github(&location);
     Ok(ParsedLocation {
         kind: RepositorySourceKind::Github,
@@ -400,7 +392,7 @@ fn merge_tag(
     }
 }
 
-fn add(args: &FrontendAdd) -> Result<(), InstallError> {
+pub(crate) fn registration(args: &FrontendAdd) -> Result<FrontendSource, InstallError> {
     if args.id.is_empty() || args.id == FRONTEND_OFFICIAL {
         return Err(InstallError::ParameterUsage(format!(
             "the id {:?} is invalid or reserved; choose another id",
@@ -416,28 +408,26 @@ fn add(args: &FrontendAdd) -> Result<(), InstallError> {
         args.asset.as_deref(),
         args.pin_sha256.as_deref(),
     )?;
-    update_frontend(|section| {
-        if section.sources.iter().any(|source| source.id == args.id) {
-            return Err(InstallError::ParameterUsage(format!(
-                "a frontend source with id {:?} already exists",
-                args.id
-            )));
-        }
-        section.sources.push(FrontendSource {
-            id: args.id.clone(),
-            name: args.name.clone(),
-            kind: parsed.kind,
-            location: parsed.location.clone(),
-            tag: tag.clone(),
-            prerelease: args.prerelease,
-            asset: args.asset.clone(),
-            pin_sha256: args.pin_sha256.clone(),
-        });
-        if args.activate {
-            section.active = Some(args.id.clone());
-        }
-        Ok(())
-    })?;
+    Ok(FrontendSource {
+        id: args.id.clone(),
+        name: args.name.clone(),
+        kind: parsed.kind,
+        location: parsed.location,
+        tag,
+        prerelease: args.prerelease,
+        asset: args.asset.clone(),
+        pin_sha256: args.pin_sha256.clone(),
+    })
+}
+
+fn edit_frontend(edit: Edit) -> Result<(), InstallError> {
+    let view = preferences::read_frontend()?;
+    preferences::patch_frontend(view.prepare(edit)?)?;
+    Ok(())
+}
+
+fn add(args: &FrontendAdd) -> Result<(), InstallError> {
+    edit_frontend(Edit::Add(args.clone()))?;
     println!(
         "frontend: {} source {:?} registered",
         if args.activate { "activated" } else { "added" },
@@ -475,7 +465,8 @@ async fn use_frontend(args: &FrontendUse) -> Result<u8, InstallError> {
     let installed = state::load_state(&root)?
         .ok_or_else(|| InstallError::Preflight("missing installation state".into()))?;
     let state_identity = installation_identity(&installed)?;
-    let expected_fp = frontend_section_fingerprint()?;
+    let view = preferences::read_frontend()?;
+    let expected_fp = view.revision;
 
     if args.target == FRONTEND_OFFICIAL {
         if args.id.is_some()
@@ -510,8 +501,7 @@ async fn use_frontend(args: &FrontendUse) -> Result<u8, InstallError> {
         return Ok(code);
     }
 
-    let section = load_frontend()?.unwrap_or_default();
-    let source = resolve_use_source(args, &section)?;
+    let source = resolve_use_source(args, &view.section)?;
     let (metadata, preview_sha256) = crate::frontend::archive::preview_source(&source).await?;
     show_preview(&metadata, Some(&installed.active_version));
     confirm_custom_frontend_trust(&source, args.yes)?;
@@ -549,7 +539,7 @@ async fn inspect(target: &str) -> Result<(), InstallError> {
         let section = if is_url {
             Default::default()
         } else {
-            load_frontend()?.unwrap_or_default()
+            preferences::read_frontend()?.section
         };
         let source = resolve_use_source(
             &FrontendUse {
@@ -844,25 +834,8 @@ pub(crate) fn prompt_yes(prompt: &str) -> Result<(), InstallError> {
 }
 
 fn select(args: &FrontendSelect) -> Result<(), InstallError> {
-    update_frontend(|section| {
-        if args.id == FRONTEND_OFFICIAL {
-            section.active = None;
-        } else {
-            if !section.sources.iter().any(|source| source.id == args.id) {
-                return Err(InstallError::ParameterUsage(format!(
-                    "unknown frontend source {:?}; valid values are: official, {}",
-                    args.id,
-                    section
-                        .sources
-                        .iter()
-                        .map(|source| source.id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            }
-            section.active = Some(args.id.clone());
-        }
-        Ok(())
+    edit_frontend(Edit::Select {
+        id: args.id.clone(),
     })?;
     println!(
         "frontend: configured {:?}. Deployed pages are unchanged. Run `lkit frontend use {}` to apply now.",
@@ -872,32 +845,15 @@ fn select(args: &FrontendSelect) -> Result<(), InstallError> {
 }
 
 fn remove(args: &FrontendRemove) -> Result<(), InstallError> {
-    update_frontend(|section| {
-        let Some(index) = section
-            .sources
-            .iter()
-            .position(|source| source.id == args.id)
-        else {
-            return Err(InstallError::ParameterUsage(format!(
-                "unknown frontend source {:?}",
-                args.id
-            )));
-        };
-        if section.active.as_deref() == Some(args.id.as_str()) {
-            return Err(InstallError::ParameterUsage(format!(
-                "source {:?} is active; select another source or `official` before removing it",
-                args.id
-            )));
-        }
-        section.sources.remove(index);
-        Ok(())
+    edit_frontend(Edit::Remove {
+        id: args.id.clone(),
     })?;
     println!("frontend: removed source {:?}", args.id);
     Ok(())
 }
 
 fn list() -> Result<(), InstallError> {
-    let section = load_frontend()?.unwrap_or_default();
+    let section = preferences::read_frontend()?.section;
     let active = section.active.as_deref().unwrap_or(FRONTEND_OFFICIAL);
     println!("active: {active}");
     if section.sources.is_empty() {
@@ -925,7 +881,7 @@ fn list() -> Result<(), InstallError> {
 }
 
 fn status() -> Result<(), InstallError> {
-    let section = load_frontend()?.unwrap_or_default();
+    let section = preferences::read_frontend()?.section;
     let active = section.active.as_deref().unwrap_or(FRONTEND_OFFICIAL);
     if active == FRONTEND_OFFICIAL {
         println!("configured: official (no custom frontend source is active)");
@@ -1033,7 +989,7 @@ fn status() -> Result<(), InstallError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::deployment::config::resolve_active_frontend;
+    use crate::deployment::config::{load_frontend, resolve_active_frontend};
     use crate::deployment::layout;
 
     use super::*;

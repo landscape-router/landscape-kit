@@ -5,7 +5,7 @@ use super::super::*;
 use super::upload;
 use crate::backup::lkb::{backup_id_format_ok, validate_remark};
 use crate::commands::{backup, update};
-use crate::deployment::config::{flare_settings, preferences, sources};
+use crate::deployment::config::{flare_settings, frontend_settings, preferences, sources};
 use crate::deployment::{config, legality, plan::TargetVersion, root::InstallRoot};
 #[cfg(not(test))]
 use crate::network::takeover::current_boot_id;
@@ -19,6 +19,8 @@ pub(super) enum Command {
     Config,
     Ui,
     SetUi(preferences::SetUi),
+    Frontend,
+    PatchFrontend(Box<frontend_settings::Patch>),
     Sources,
     PatchSources(sources::Patch),
     Proxy,
@@ -86,7 +88,7 @@ pub(super) fn handle(
     match command {
         Command::Info => Ok(json!({
             "protocol_version":1, "lkit_version":env!("CARGO_PKG_VERSION"),
-            "capabilities":["state","events","operations","network","config","config.sources","config.flare","service","upgrade","backups","uploads"],
+            "capabilities":["state","events","operations","network","config","config.frontend","config.sources","config.flare","service","upgrade","backups","uploads"],
             "max_upload_bytes":upload::MAX_SIZE,"upload_ttl_seconds":upload::TTL.as_secs(),
             "reservation_ttl_seconds":super::download::IDLE_TIMEOUT.as_secs()
         })),
@@ -108,6 +110,8 @@ pub(super) fn handle(
         Command::PatchFlare(patch) => Ok(json!(crate::flare::status::with_runtime(
             flare_settings::patch(*patch)?
         ))),
+        Command::Frontend => Ok(json!(frontend_settings::read()?)),
+        Command::PatchFrontend(patch) => Ok(json!(frontend_settings::patch(*patch)?)),
         Command::Sources => Ok(json!(sources::read()?)),
         Command::PatchSources(patch) => Ok(json!(sources::patch(patch)?)),
         Command::Proxy => Ok(json!(preferences::read_proxy()?)),

@@ -417,3 +417,6 @@ pub(crate) const CONSOLE_SOURCES_HINT: &str = "console.sources_hint";
 pub(crate) const CONSOLE_SOURCES_SAVED: &str = "console.sources_saved";
 pub(crate) const CONSOLE_SOURCES_CHANGED: &str = "console.sources_changed";
 pub(crate) const CONSOLE_SOURCES_INVALID: &str = "console.sources_invalid";
+pub(crate) const CONSOLE_FRONTEND_CHANGED: &str = "console.frontend_changed";
+pub(crate) const CONSOLE_FRONTEND_INVALID: &str = "console.frontend_invalid";
+pub(crate) const CONSOLE_FRONTEND_HINT: &str = "console.frontend_hint";

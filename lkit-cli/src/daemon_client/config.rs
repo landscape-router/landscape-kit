@@ -2,7 +2,7 @@
 use super::{client, decode};
 use crate::deployment::config::flare_settings::{Patch, Secret, View};
 use crate::deployment::config::preferences::{ProxyPatch, ProxyView, Ui};
-use crate::deployment::config::sources;
+use crate::deployment::config::{frontend_settings, sources};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
@@ -27,6 +27,11 @@ async fn request<T: DeserializeOwned>(
     match response.status() {
         StatusCode::OK => decode(response).await.map_err(|_| UNAVAILABLE),
         StatusCode::CONFLICT => Err("config_changed"),
+        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE
+            if section == "frontend" =>
+        {
+            Err("invalid_frontend")
+        }
         StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE
             if section == "sources" =>
         {
@@ -116,6 +121,20 @@ pub(crate) fn patch_sources(patch: sources::Patch) -> Result<sources::View, &'st
     run(
         Method::PATCH,
         "sources",
+        Some(serde_json::to_vec(&patch).map_err(|_| UNAVAILABLE)?),
+    )
+}
+
+pub(crate) fn read_frontend() -> Result<frontend_settings::View, &'static str> {
+    run(Method::GET, "frontend", None)
+}
+
+pub(crate) fn patch_frontend(
+    patch: frontend_settings::Patch,
+) -> Result<frontend_settings::View, &'static str> {
+    run(
+        Method::PATCH,
+        "frontend",
         Some(serde_json::to_vec(&patch).map_err(|_| UNAVAILABLE)?),
     )
 }

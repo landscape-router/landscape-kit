@@ -380,3 +380,6 @@ console.sources_hint = "↑↓ Select  ←→ Switch  Enter Edit  S Save  Esc Di
 console.sources_saved = "Source settings saved."
 console.sources_changed = "Source settings changed. Press Esc to reload before editing again."
 console.sources_invalid = "Use owner/repo or an HTTPS base URL without credentials, query or fragment. HTTP is allowed on loopback."
+console.frontend_changed = "Frontend settings changed. Reload and review before retrying."
+console.frontend_invalid = "Check the frontend source and its release options."
+console.frontend_hint = "↑↓ Select  Enter Preview  S Set default  D Remove  F5 Reload  Esc Back"

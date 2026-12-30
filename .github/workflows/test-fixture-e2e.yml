@@ -158,5 +158,6 @@ jobs:
               --filter console_screen::daemon_preferences \
               --filter console_screen::daemon_flare_preferences \
               --filter console_screen::daemon_source_preferences \
+              --filter console_screen::daemon_frontend_preferences \
               --report "$1/terminal-inventory.json" -- "$2"
           ' bash "$RUNNER_TEMP" "$FIXTURE_BINARY"

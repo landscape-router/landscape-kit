@@ -224,8 +224,15 @@ impl ConsoleApp {
             && matches!(
                 self.snapshot,
                 super::network_wizard::Snapshot::Installed { .. }
+                    | super::network_wizard::Snapshot::NotInstalled
             )
-            && let Some(action) = self.frontend.handle(key.code)
+            && let Some(action) = self.frontend.handle(
+                key.code,
+                matches!(
+                    self.snapshot,
+                    super::network_wizard::Snapshot::Installed { .. }
+                ),
+            )
         {
             return action;
         }

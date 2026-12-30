@@ -380,3 +380,6 @@ console.sources_hint = "↑↓ 选择  ←→ 切换  Enter 编辑  S 保存  Es
 console.sources_saved = "版本来源设置已保存。"
 console.sources_changed = "版本来源设置已变更。按 Esc 放弃草稿并重新读取。"
 console.sources_invalid = "请填写 owner/repo 或不含凭据、查询参数和片段的 HTTPS 地址。回环地址可用 HTTP。"
+console.frontend_changed = "前端配置已变更，请重新读取并核对后再试。"
+console.frontend_invalid = "请检查前端来源和发布选项。"
+console.frontend_hint = "↑↓ 选择  Enter 预览  S 设为默认  D 删除  F5 刷新  Esc 返回"

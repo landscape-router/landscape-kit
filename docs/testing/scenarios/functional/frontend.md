@@ -133,3 +133,12 @@
 - 证据：`update_shows_nonofficial_and_api_warnings_and_preserves_selection`（lkit-cli/src/console/tests/frontend.rs）。
 - 缺口：真实交互终端与 daemon 联动升级。
 - 说明：切换前端或升级后端超出 `api_min_version` / `api_max_version` 时输出明确兼容警告；交互 `update` 提供本次同步切回官方前端的选择。
+
+## FE-14
+
+**双终端登记前端源、设为默认与立即应用**
+
+- 测试层：Rust 单元测试、Linux 双 PTY fixture E2E、回环仓库
+- 状态：`已覆盖`
+- 证据：[配置接口](../../../service/socks/config.md#自定义前端源)、[HTTP 测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[控制台测试](../../../../lkit-cli/src/console/tests/frontend.rs)、[双终端](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
+- 说明：安装前登记与选择不下载页面，冲突后重新读取仍保留草稿。首次安装使用默认源，CLI 切换默认源后当前页面保持不变，确认立即应用后核对页面内容和部署记录。托管服务失联时拒绝写入。

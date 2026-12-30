@@ -80,6 +80,10 @@ lkit frontend status
 
 ## 配置管理命令（仅修改 `config.toml`）
 
+已部署 daemon 的 Linux 主机上，CLI 与控制台通过[前端配置接口](../service/socks/config.md#自定义前端源)
+读取、登记、选择和删除来源。未部署 daemon 时可以本机预配置。托管服务不可达时不会改写本地文件。
+配置操作不下载页面。保存基于读取时的前端段版本，遇到冲突时先核对其他终端的修改。
+
 - `frontend add`：向 `config.toml` 登记前端源（支持 `--activate` 同时设为激活项），不立即修改运行中的 `static/`；
 - `frontend select <ID | official>`：切换 `[frontend].active`，在下次 `install`/`update`/`switch` 或 `lkit repair static` 生效；
 - `frontend remove <ID>`：移除未激活的前端源（当前激活源须先切换到其他源或 `official`）；

@@ -42,7 +42,7 @@ fake systemctl 隔离外部 service manager，但资产发布与下载、文件�
 | 宿主网络适配 | `HNET-01` 至 `HNET-08` | [hostnet.md](functional/hostnet.md) |
 | 主机换源 | `MIR-01` 至 `MIR-13` | [mirror.md](functional/mirror.md) |
 | 常用软件安装 | `SFT-01` 至 `SFT-07` | [software.md](functional/software.md) |
-| 自定义前端 | `FE-01` 至 `FE-13` | [frontend.md](functional/frontend.md) |
+| 自定义前端 | `FE-01` 至 `FE-14` | [frontend.md](functional/frontend.md) |
 | lkit 自身生命周期 | `SS-01` 至 `SS-13` | [self.md](functional/self.md) |
 | Alpine / OpenRC 真实虚拟机 | `ALP-01` 至 `ALP-06` | [alpine.md](functional/alpine.md) |
 | Debian / SysVinit 真实虚拟机 | `SVI-01` 至 `SVI-06` | [sysvinit.md](functional/sysvinit.md) |

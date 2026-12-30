@@ -507,3 +507,126 @@ fn daemon_source_preferences() {
     assert!(other.request_paths().iter().any(|p| p.ends_with(".zst")));
     assert_eq!(std::fs::read_to_string(h.config_path()).unwrap(), saved);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_frontend_preferences() {
+    if !e2e_enabled() || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let first = RepositoryServer::start(frontend_files_for("1.0.0", "<h1>First UI</h1>"));
+    let next = RepositoryServer::start(frontend_files_for("1.1.0", "<h1>Next UI</h1>"));
+    let h = InstallHarness::new("dual-frontend", "healthy", 30_000);
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let cli = |args: &[&str]| {
+        let out = h
+            .command()
+            .env("LKIT_LANG", "en")
+            .arg("frontend")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_success(&out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let open = |url: &str, id: &str| {
+        let mut t = termlens::Terminal::builder()
+            .size(120, 32)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_LANG", "en")
+            .timeout(Duration::from_secs(20))
+            .spawn(LKIT)
+            .unwrap();
+        t.wait_until(|s| s.contains("Navigation")).unwrap();
+        for _ in 0..6 {
+            t.send(Key::Down).unwrap();
+        }
+        t.send(Key::Enter).unwrap();
+        t.send(Key::Enter).unwrap();
+        t.wait_until(|s| s.contains("F3 Register only")).unwrap();
+        for c in url.chars() {
+            t.send(Key::Char(c)).unwrap();
+        }
+        t.send(Key::Tab).unwrap();
+        for c in id.chars() {
+            t.send(Key::Char(c)).unwrap();
+        }
+        t
+    };
+    let mut a = open(&first.base_url, "first-ui");
+    let mut b = open(&next.base_url, "next-ui");
+    a.send(Key::F(3)).unwrap();
+    a.wait_until(|s| s.contains("Settings saved") && s.contains("first-ui"))
+        .unwrap();
+    assert!(cli(&["list"]).contains("active: official"));
+    a.send(Key::Char('s')).unwrap();
+    a.wait_until(|s| s.contains("Set default frontend") && s.contains("management API"))
+        .unwrap();
+    a.send(Key::Enter).unwrap();
+    a.wait_until(|s| s.contains("Configured  first-ui"))
+        .unwrap();
+    b.send(Key::F(3)).unwrap();
+    b.wait_until(|s| s.contains("Frontend settings changed") && s.contains("next-ui"))
+        .unwrap();
+    b.send(Key::F(5)).unwrap();
+    b.wait_until(|s| s.contains("next-ui") && !s.contains("Frontend settings changed"))
+        .unwrap();
+    b.send(Key::F(3)).unwrap();
+    b.wait_until(|s| s.contains("Settings saved") && s.contains("Configured  first-ui"))
+        .unwrap();
+    for mut term in [a, b] {
+        term.send(Key::Ctrl('c')).unwrap();
+        assert!(term.wait_exit().unwrap().success());
+    }
+    let list = cli(&["list"]);
+    assert!(list.contains("active: first-ui") && list.contains("next-ui"));
+    assert!(first.request_paths().is_empty() && next.request_paths().is_empty());
+    let install = h
+        .command()
+        .args([
+            "install",
+            "--non-interactive",
+            "--version",
+            VERSION,
+            "--repository",
+            &h.repository.base_url,
+            "--install-dir",
+        ])
+        .arg(&h.install_root)
+        .args(["--admin-user", "admin", "--password-file"])
+        .arg(&h.password)
+        .arg("--test-runtime")
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    assert_success(&install);
+    let live = h.install_root.join("current/static/index.html");
+    assert_eq!(std::fs::read_to_string(&live).unwrap(), "<h1>First UI</h1>");
+    cli(&["select", "next-ui"]);
+    let status = cli(&["status"]);
+    assert!(
+        status.contains("next-ui") && status.contains("source_id=first-ui"),
+        "{status}"
+    );
+    assert!(next.request_paths().is_empty());
+    assert_eq!(std::fs::read_to_string(&live).unwrap(), "<h1>First UI</h1>");
+    cli(&["use", "next-ui", "--yes"]);
+    assert_eq!(std::fs::read_to_string(&live).unwrap(), "<h1>Next UI</h1>");
+    assert!(cli(&["status"]).contains("source_id=next-ui"));
+    cli(&["remove", "first-ui"]);
+    cli(&["add", "another", "demo/another", "--tag", "v1"]);
+    let saved = std::fs::read(h.config_path()).unwrap();
+    let socket = h.run_dir().join("control/daemon.sock");
+    std::fs::rename(&socket, socket.with_extension("away")).unwrap();
+    let failed = h
+        .command()
+        .args(["frontend", "select", "official"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(std::fs::read(h.config_path()).unwrap(), saved);
+}

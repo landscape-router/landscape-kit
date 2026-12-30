@@ -40,7 +40,7 @@ POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}
 ## 能力发现
 
 `GET /v1/info` 返回协议版本 `protocol_version=1`、daemon 构建版本 `lkit_version`、功能列表
-`capabilities`（`state`、`events`、`operations`、`network`、`config`、`config.sources`、`config.flare`、`service`、`upgrade`、`backups`、`uploads`）
+`capabilities`（`state`、`events`、`operations`、`network`、`config`、`config.sources`、`config.frontend`、`config.flare`、`service`、`upgrade`、`backups`、`uploads`）
 以及上传限制 `max_upload_bytes`、`reservation_ttl_seconds`、`upload_ttl_seconds`。
 
 ## 管理方法
@@ -50,9 +50,10 @@ POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}
 
 | HTTP 方法及路径 | 输入 | 响应或任务类型 |
 | --- | --- | --- |
-| `GET /config` | 无 | [语言、下载代理、版本来源与 Flare](config.md) |
+| `GET /config` | 无 | [配置总览](config.md) |
 | `GET /config/ui`、`PUT /config/ui` | 写入时传 `language` | 语言预设 |
 | `GET /config/sources`、`PATCH /config/sources` | 写入时仅提交改动的配置段及各自的 `revision` | [默认仓库与自动核验](config.md#版本来源) |
+| `GET /config/frontend`、`PATCH /config/frontend` | 写入时传 `revision`、`action` 和对应参数 | [自定义前端源](config.md#自定义前端源) |
 | `GET /config/proxy`、`PATCH /config/proxy` | 写入时传 `revision` 和修改字段 | 脱敏代理视图 |
 | `GET /config/flare`、`PATCH /config/flare` | 写入时传 `revision` 和修改字段 | [Flare 配置及监听状态](config.md#flare-恢复通道) |
 | `POST /config/flare/psk` | 空对象，仅用于显式查看 | 发现密钥和配置版本 |

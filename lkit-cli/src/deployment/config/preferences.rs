@@ -19,6 +19,7 @@ pub(crate) struct SetUi {
 pub(crate) struct Overview {
     pub ui: Ui,
     pub sources: Option<super::sources::View>,
+    pub frontend: Option<super::frontend_settings::View>,
     pub proxy: ProxyView,
     pub flare: super::flare_settings::View,
 }
@@ -149,10 +150,12 @@ pub(crate) fn overview() -> Result<Overview, &'static str> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err("config_unavailable"),
     };
+    let frontend = super::frontend_settings::from_text(text.as_deref()).ok();
     let sources = super::sources::from_text(text.as_deref()).ok();
     let text = text.unwrap_or_default();
     Ok(Overview {
         sources,
+        frontend,
         ui: Ui {
             language: super::language_from_text(&text),
         },

@@ -1,13 +1,16 @@
 use super::{ConsoleAction, ConsoleApp, widgets::Focus};
 use crate::commands::{
     Commands,
-    frontend::{Frontend, FrontendAction, FrontendUse, resolve_use_source},
+    frontend::{Frontend, FrontendAction, FrontendAdd, FrontendUse, resolve_use_source},
 };
 use crate::daemon_operations::{
     FrontendOperationMode as Mode, FrontendOperationRequest as Request, installation_identity,
 };
 use crate::deployment::{
-    config::{self, FrontendSection, FrontendSource},
+    config::{
+        FRONTEND_OFFICIAL, FrontendSource,
+        frontend_settings::{Edit, View},
+    },
     plan::InstallError,
     state::{self, FrontendState},
 };
@@ -102,17 +105,17 @@ impl Drop for PreviewJob {
 #[derive(Default)]
 pub(super) struct Panel {
     loaded: bool,
-    pub section: FrontendSection,
+    pub view: View,
     deployed: Option<FrontendState>,
-    fingerprint: String,
     pub selected: usize,
     pub editing: bool,
-    pub fields: [String; 4],
+    pub fields: [String; 5],
     field: usize,
     pub prerelease: bool,
     pub preview: Option<Preview>,
     scroll: u16,
-    delete: Option<String>,
+    pending: Option<Edit>,
+    saved: bool,
     job: Option<PreviewJob>,
     error: Option<String>,
 }
@@ -128,8 +131,8 @@ impl Panel {
                 crate::workflows::status::Deployment::Trial(trial) => trial.candidate.frontend,
                 _ => None,
             };
-            self.fingerprint = config::frontend_section_fingerprint()?;
-            self.section = config::load_frontend()?.unwrap_or_default();
+            self.view = crate::preferences::read_frontend()?;
+            self.selected = self.selected.min(self.view.section.sources.len() + 1);
             Ok(())
         })();
         self.error = result.err().map(|e| e.to_string());
@@ -159,7 +162,7 @@ impl Panel {
             .ok_or_else(|| crate::strict_tar::invalid("Landscape installation required"))?;
         let state_identity = installation_identity(&installed)?;
         let version = installed.active_version;
-        let expected_config_fingerprint = self.fingerprint.clone();
+        let expected_config_fingerprint = self.view.revision.clone();
         if let Some(source) = source {
             let (tx, rx) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -216,37 +219,97 @@ impl Panel {
                 let _ = tx.send(result.map_err(|e| e.to_string()));
             });
         } else {
-            self.preview=Some(Preview{request:Request{version,state_identity,mode:Mode::Official{repository:None,expected_config_fingerprint}},text:tr("Restore official pages? Clear site data and Service Workers after replacing an untrusted UI.","恢复官方页面？替换不可信前端后请清除站点缓存和 Service Worker。").into()});
+            self.preview = Some(Preview {
+                request: Request {
+                    version,
+                    state_identity,
+                    mode: Mode::Official {repository: None, expected_config_fingerprint},
+                },
+                text: tr(
+                    "Restore official pages? Clear site data and Service Workers after replacing an untrusted UI.",
+                    "恢复官方页面？替换不可信前端后请清除站点缓存和 Service Worker。",
+                ).into(),
+            });
         }
         Ok(())
     }
-    fn enter(&mut self) -> Result<(), InstallError> {
+    fn input(&self) -> FrontendUse {
+        let [url, id, asset, pin, name] = self.fields.clone().map(|s| s.trim().to_string());
+        let optional = |s: String| (!s.is_empty()).then_some(s);
+        FrontendUse {
+            target: url,
+            id: optional(id),
+            asset: optional(asset),
+            name: optional(name),
+            pin_sha256: optional(pin),
+            prerelease: self.prerelease,
+            ..Default::default()
+        }
+    }
+
+    fn save(&mut self, edit: Edit) -> Result<(), InstallError> {
+        let selected = match &edit {
+            Edit::Add(_) => self.view.section.sources.len() + 2,
+            Edit::Remove { .. } => 0,
+            Edit::Select { .. } => self.selected,
+        };
+        self.view = crate::preferences::patch_frontend(self.view.prepare(edit)?)?;
+        self.selected = selected;
+        self.saved = true;
+        Ok(())
+    }
+
+    fn register(&mut self) -> Result<(), InstallError> {
+        let input = self.input();
+        let id = match input.id {
+            Some(id) => id,
+            None => crate::commands::frontend::parse_frontend_location(&input.target)?
+                .default_id
+                .ok_or_else(|| {
+                    InstallError::ParameterUsage("HTTP frontend URL requires an ID".into())
+                })?,
+        };
+        self.save(Edit::Add(FrontendAdd {
+            id,
+            location: input.target,
+            name: input.name,
+            tag: None,
+            prerelease: input.prerelease,
+            asset: input.asset,
+            pin_sha256: input.pin_sha256,
+            activate: false,
+        }))?;
+        self.editing = false;
+        self.fields = Default::default();
+        self.field = 0;
+        self.prerelease = false;
+        Ok(())
+    }
+
+    fn enter(&mut self, installed: bool) -> Result<(), InstallError> {
+        if !installed && (self.editing || self.selected != 0) {
+            return Err(InstallError::Preflight(
+                tr(
+                    "Install Landscape before applying pages",
+                    "安装 Landscape 后才能立即应用页面",
+                )
+                .into(),
+            ));
+        }
         if self.editing {
-            let [url, id, asset, pin] = self.fields.clone().map(|s| s.trim().to_string());
-            let optional = |s: String| (!s.is_empty()).then_some(s);
-            let source = resolve_use_source(
-                &FrontendUse {
-                    target: url,
-                    id: optional(id),
-                    asset: optional(asset),
-                    pin_sha256: optional(pin),
-                    prerelease: self.prerelease,
-                    ..Default::default()
-                },
-                &self.section,
-            )?;
+            let source = resolve_use_source(&self.input(), &self.view.section)?;
             self.start(Some(source))?;
             self.editing = false;
         } else if self.selected == 0 {
             self.editing = true
         } else if self.selected == 1 {
             self.start(None)?
-        } else if let Some(s) = self.section.sources.get(self.selected - 2) {
+        } else if let Some(s) = self.view.section.sources.get(self.selected - 2) {
             self.start(Some(s.clone()))?;
         }
         Ok(())
     }
-    pub fn handle(&mut self, key: KeyCode) -> Option<Option<ConsoleAction>> {
+    pub fn handle(&mut self, key: KeyCode, installed: bool) -> Option<Option<ConsoleAction>> {
         if self.job.is_some() {
             if key == KeyCode::Esc {
                 self.job = None
@@ -274,39 +337,57 @@ impl Panel {
             }
             return Some(None);
         }
-        if let Some(id) = self.delete.clone() {
-            if key == KeyCode::Enter {
-                let result = config::update_frontend_if_unchanged(&self.fingerprint, |s| {
-                    if s.active.as_ref() == Some(&id) {
-                        return Err(crate::strict_tar::invalid("Cannot remove active frontend"));
-                    }
-                    s.sources.retain(|v| v.id != id);
-                    Ok(())
-                });
-                self.delete = None;
-                match result {
-                    Ok(_) => {
-                        self.loaded = false;
-                        self.selected = 0;
-                        self.load()
-                    }
-                    Err(e) => self.error = Some(e.to_string()),
+        self.saved = false;
+        if self.pending.is_some() {
+            match key {
+                KeyCode::Enter => {
+                    let edit = self.pending.take().unwrap();
+                    self.error = self.save(edit).err().map(|e| e.to_string());
                 }
-            } else if key == KeyCode::Esc {
-                self.delete = None
+                KeyCode::Esc => self.pending = None,
+                KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+                KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+                _ => {}
             }
             return Some(None);
+        }
+        if key == KeyCode::F(5) {
+            self.loaded = false;
+            self.view = View::default();
+            self.deployed = None;
+            self.selected = 0;
+            self.load();
+            return Some(None);
+        }
+        if self.loaded && self.view.revision.is_empty() {
+            return match key {
+                KeyCode::Esc if self.editing => {
+                    self.editing = false;
+                    Some(None)
+                }
+                KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab | KeyCode::Left => None,
+                _ => Some(None),
+            };
         }
         self.error = None;
         match key {
             KeyCode::Enter => {
-                if let Err(e) = self.enter() {
+                if let Err(e) = self.enter(installed) {
                     self.error = Some(e.to_string())
                 }
             }
             KeyCode::Esc if self.editing => self.editing = false,
-            KeyCode::Tab | KeyCode::Down if self.editing => self.field = (self.field + 1) % 4,
-            KeyCode::BackTab | KeyCode::Up if self.editing => self.field = (self.field + 3) % 4,
+            KeyCode::Tab | KeyCode::Down if self.editing => {
+                self.field = (self.field + 1) % self.fields.len()
+            }
+            KeyCode::BackTab | KeyCode::Up if self.editing => {
+                self.field = (self.field + self.fields.len() - 1) % self.fields.len()
+            }
+            KeyCode::F(3) if self.editing => {
+                if let Err(error) = self.register() {
+                    self.error = Some(error.to_string());
+                }
+            }
             KeyCode::F(2) if self.editing => {
                 if !self.fields[0].contains("/releases/tag/") {
                     self.prerelease = !self.prerelease
@@ -314,20 +395,37 @@ impl Panel {
             }
             KeyCode::Char(c) if self.editing => self.paste(&c.to_string()),
             KeyCode::Backspace if self.editing => {
-                self.fields[self.field].pop();
+                if self.fields[self.field].pop() == Some('@') && self.field == 0 {
+                    self.fields[0].clear();
+                }
             }
             _ if self.editing => {}
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => {
-                self.selected = (self.selected + 1).min(self.section.sources.len() + 1)
+                self.selected = (self.selected + 1).min(self.view.section.sources.len() + 1)
+            }
+            KeyCode::Char('s' | 'S') if self.selected >= 1 => {
+                let id = if self.selected == 1 {
+                    FRONTEND_OFFICIAL.into()
+                } else {
+                    self.view.section.sources[self.selected - 2].id.clone()
+                };
+                self.scroll = 0;
+                self.pending = Some(Edit::Select { id });
             }
             KeyCode::Char('d' | 'D') if self.selected >= 2 => {
-                let id = self.section.sources[self.selected - 2].id.clone();
-                if self.section.active.as_ref() == Some(&id) {
-                    self.error =
-                        Some("Select a different frontend before removing this source".into())
+                let id = self.view.section.sources[self.selected - 2].id.clone();
+                if self.view.section.active.as_ref() == Some(&id) {
+                    self.error = Some(
+                        tr(
+                            "Select a different frontend before removing this source",
+                            "请先选择其他默认前端，再删除此来源。",
+                        )
+                        .into(),
+                    )
                 } else {
-                    self.delete = Some(id)
+                    self.scroll = 0;
+                    self.pending = Some(Edit::Remove { id })
                 }
             }
             _ => return None,
@@ -338,9 +436,27 @@ impl Panel {
 pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
     let p = &app.frontend;
     let focused = app.focus == Focus::Panel;
-    let active = p.section.active.as_deref().unwrap_or("official");
+    if matches!(app.snapshot, super::network_wizard::Snapshot::RootRequired) {
+        frame.render_widget(
+            Paragraph::new(crate::tr!(crate::keys::CONSOLE_ROOT_PRIVILEGES_REQUIRED))
+                .block(super::render::panel_block(&app.menu().label(), focused))
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    let available = !p.view.revision.is_empty();
+    let active = if available {
+        p.view
+            .section
+            .active
+            .as_deref()
+            .unwrap_or(FRONTEND_OFFICIAL)
+    } else {
+        "—"
+    };
     let deployed = p.deployed.as_ref();
-    let matches = deployed.is_some_and(|f| p.section.matches_deployed(f));
+    let matches = deployed.is_some_and(|f| p.view.section.matches_deployed(f));
     let mut lines = vec![
         Line::raw(format!(
             "{}  {}",
@@ -349,7 +465,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
         )),
         Line::raw(format!("{}  {active}", tr("Configured", "配置意图"))),
     ];
-    if !matches && deployed.is_some() {
+    if available && !matches && deployed.is_some() {
         lines.push(Line::styled(
             tr("Out of sync", "与配置源不同步"),
             Style::default().fg(Color::Yellow),
@@ -359,7 +475,10 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
         app.snapshot,
         super::network_wizard::Snapshot::Installed { .. }
     ) {
-        lines.push(Line::raw(tr("Installation required", "需要已安装的实例")))
+        lines.push(Line::raw(tr(
+            "Configure now. Apply after installation.",
+            "可预先配置，安装后可立即应用。",
+        )))
     }
     lines.push(Line::raw(""));
     let choices = [
@@ -372,7 +491,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
     let offset = (p.selected + 1).saturating_sub(count);
     for (i, row) in choices
         .into_iter()
-        .chain(p.section.sources.iter().map(|s| {
+        .chain(p.view.section.sources.iter().map(|s| {
             format!(
                 "{} {} {} · {} · {} · {}",
                 if active == s.id { "*" } else { " " },
@@ -402,6 +521,15 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
             style,
         ))
     }
+    if p.saved {
+        lines.push(Line::styled(
+            tr(
+                "Settings saved. Pages unchanged.",
+                "配置已保存，当前页面未改变。",
+            ),
+            Color::Green,
+        ));
+    }
     if let Some(e) = &p.error {
         lines.push(Line::styled(e.clone(), Style::default().fg(Color::Red)))
     }
@@ -417,21 +545,40 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
     );
     let (title, body) = if p.editing {
         let mut rows = Vec::new();
-        for (i, name) in ["URL / owner/repo", "ID", "Asset", "SHA-256"]
-            .iter()
-            .enumerate()
+        for (i, name) in [
+            "URL / owner/repo",
+            "ID",
+            "Asset",
+            "SHA-256",
+            tr("Name", "名称"),
+        ]
+        .iter()
+        .enumerate()
         {
             rows.push(format!(
                 "{} {name}  {}",
                 if i == p.field { ">" } else { " " },
-                p.fields[i]
+                if i == 0 {
+                    let raw = &p.fields[0];
+                    let url = raw
+                        .split_once(['?', '#'])
+                        .map_or(raw.as_str(), |(url, _)| url);
+                    super::widgets::display_value(url, 46, p.field == 0)
+                } else {
+                    super::widgets::display_value(&p.fields[i], 52, p.field == i)
+                }
             ))
         }
-        rows.push(format!("F2  prerelease  {}    Tab  next", p.prerelease));
+        rows.push(format!(
+            "F2  {}  {}    Tab  {}",
+            tr("prerelease", "允许预发布"),
+            if p.prerelease { "[x]" } else { "[ ]" },
+            tr("next", "下一项")
+        ));
         if let Some(e) = &p.error {
             rows.push(e.clone())
         }
-        ("Frontend source", rows.join("\n"))
+        (tr("Frontend source", "前端来源"), rows.join("\n"))
     } else if let Some(preview) = &p.preview {
         (
             if matches!(preview.request.mode, Mode::Official { .. }) {
@@ -441,8 +588,40 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
             },
             preview.text.clone(),
         )
-    } else if let Some(id) = &p.delete {
-        ("Remove frontend", format!("Remove {id}?"))
+    } else if let Some(Edit::Remove { id }) = &p.pending {
+        (
+            tr("Remove frontend", "删除前端源"),
+            format!("{} {id}?", tr("Remove", "删除")),
+        )
+    } else if let Some(Edit::Select { id }) = &p.pending {
+        let mut body = format!(
+            "{} {id}\n{}",
+            tr("Default frontend", "默认前端"),
+            tr(
+                "Current pages stay unchanged. Future deployments use this selection.",
+                "当前页面不变，后续部署使用这一来源。"
+            )
+        );
+        if let Some(source) = p.view.section.sources.iter().find(|s| s.id == *id) {
+            body.push_str(&format!(
+                "\n{}\n{} · {}",
+                tr(
+                    "Trust this frontend with full access to the management API?",
+                    "是否信任此前端访问全部管理 API？"
+                ),
+                source.location,
+                policy(source)
+            ));
+            if let Some(pin) = &source.pin_sha256 {
+                body.push_str(&format!("\nSHA-256  {pin}"));
+            } else if source.tag.is_none() {
+                body.push_str(tr(
+                    "\nFuture deployments follow new releases.",
+                    "\n后续部署将跟随新发布的版本。",
+                ));
+            }
+        }
+        (tr("Set default frontend", "设置默认前端"), body)
     } else {
         return;
     };
@@ -457,14 +636,24 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
     inside.height = inside.height.saturating_sub(1);
     let footer = Rect::new(inside.x, inside.bottom(), inside.width, 1);
     let mut paragraph = Paragraph::new(body.clone()).wrap(Wrap { trim: false });
-    let mut hint = "Enter  confirm    Esc  cancel";
-    if p.preview.is_some() {
+    let mut hint = if p.editing {
+        tr(
+            "F3 Register only   Enter Preview   F5 Reload   Esc Cancel",
+            "F3 仅登记   Enter 预览   F5 刷新   Esc 取消",
+        )
+    } else {
+        tr("Enter  confirm    Esc  cancel", "Enter 确认    Esc 取消")
+    };
+    if p.preview.is_some() || p.pending.is_some() {
         let rows = super::widgets::wrap_to_width(inside.width, &body);
         let max = (rows.len() as u16).saturating_sub(inside.height);
         paragraph = Paragraph::new(rows.into_iter().map(Line::raw).collect::<Vec<_>>())
             .scroll((p.scroll.min(max), 0));
         if max > 0 {
-            hint = "↑↓  scroll    Enter  confirm    Esc  cancel";
+            hint = tr(
+                "↑↓  scroll    Enter  confirm    Esc  cancel",
+                "↑↓ 滚动    Enter 确认    Esc 取消",
+            );
         }
     }
     frame.render_widget(paragraph, inside);

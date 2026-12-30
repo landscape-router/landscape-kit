@@ -13,6 +13,7 @@
 - 控制台「版本来源」面板保存默认仓库 `[repository]` 和自动核验策略 `[verification]`。
 - `lkit self install --flare-psk-file` 配置私有发现。Linux daemon 首次启动时会记录发现模式。
 - `lkit flare setup` 显式写回 `[flare]` 段。
+- [前端管理](../commands/frontend.md)中的登记、选择和删除修改 `[frontend]`。立即应用远程或官方页面成功时，部署事务也会更新该段。
 
 在「版本来源」面板按 S 保存或编辑 `config.toml` 可改变后续操作的默认来源。
 安装、更新或修复时临时选择仓库只影响本次操作，成功、失败、回滚或中断恢复都不会改写默认来源。
@@ -59,7 +60,7 @@ location = "https://repo.example.com/landscape/"
   忽略，语言解析回落到系统 locale（见[语言预设](#语言预设)）。
 - 未知字段和未知 section 允许并忽略，供未来配置扩展。
 
-Linux 上控制台通过 [daemon 配置接口](../service/socks/config.md)保存语言、下载代理、版本来源、自动核验策略和 Flare 设置。
+Linux 上控制台通过 [daemon 配置接口](../service/socks/config.md)保存语言、下载代理、版本来源、自动核验策略、前端源和 Flare 设置。
 尚未部署 daemon 时可以直接在本机配置。已部署的 daemon 不可达时，保存会提示失败，
 避免绕过服务修改文件。两条路径写入时都在 `config.lock` 保护下读取并修改配置。
 
