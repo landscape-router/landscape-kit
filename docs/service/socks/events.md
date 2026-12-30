@@ -21,8 +21,8 @@ SSE 名额已满时新订阅返回 HTTP 503 和 `busy`，已有订阅不受影�
 
 操作摘要含操作 ID、类型、状态、阶段、退出码和 `available_actions`。执行中的操作可带
 `started_at`（时间线中的开始时间）与 `progress`。下载进度按字节计，归档进度按文件数计。
-任务级动作是 `cancel`。网络事务可提供 `confirm` 和 `rollback`，决定入队后暂时隐藏。
-自定义版本试跑由独立的[试跑入口](../../commands/custom.md)校验和处理。
+任务级动作是 `cancel`。网络事务与自定义版本试跑可提供 `confirm` 和 `rollback`，决定入队后暂时隐藏。
+[试跑决定](../../commands/custom.md)仅供本机客户端提交。
 
 状态查询不获取安装锁。连续更新可合并，任务从当前列表消失时按操作 ID
 [查询最终结果](../../commands/operation.md)。断开订阅不会取消任务。订阅失败时
@@ -38,10 +38,12 @@ TUI 和 `lkit status --watch` 立即查询 `/v1/state`，空闲时每 3 秒一�
 | `/v1/operations/{id}/cancel` | 任务 ID | 无 | 排队中或允许取消的下载阶段。重复取消返回原任务 ID |
 | `/v1/network/{id}/confirm` | 事务 ID | `language` | 当前网络事务等待确认，期限和主机启动标识有效 |
 | `/v1/network/{id}/rollback` | 事务 ID | `language` | 当前网络事务仍等待决定，未接受确认 |
+| `/v1/local/trials/{id}/confirm` | 试跑事务 ID | `language` | 确认窗口有效，执行时核对候选程序、前端和服务 |
+| `/v1/local/trials/{id}/rollback` | 试跑事务 ID | `language` | 确认窗口有效，撤销候选版本 |
 
 `language` 为 `zh` 或 `en`，省略时用 daemon 的语言。daemon 按事务查找安装根。
 受理返回 HTTP 202，正文包含 `operation_id`。取消返回目标任务 ID，
-网络决定返回独立任务 ID。任务的最终结果需按该 ID 查询。客户端断线不会撤回已受理的操作。
+网络和试跑决定返回独立任务 ID。任务的最终结果需按该 ID 查询。客户端断线不会撤回已受理的操作。
 
 daemon 在队列锁内按事务 ID 核对已有决定。排队中、执行中、恢复中或已成功的同一决定复用任务 ID，
 相反决定返回 HTTP 409、`error.code=decision_conflict` 及 `error.operation_id`。
@@ -59,11 +61,10 @@ daemon 在队列锁内按事务 ID 核对已有决定。排队中、执行中、
 
 | 字段 | 含义 |
 | --- | --- |
-| `revision` | 持久化任务记录的修订号，同一修订号下可能有多次进度更新 |
 | `progress.phase` | 备份执行期间可选，取值为 `exporting`、`archiving` 或 `finalizing` |
 | `progress.done`、`progress.total` | 归档阶段已处理和预计处理的文件数 |
 
-连接建立后立即推送当前快照。daemon 通过 inotify 观察任务记录的原子替换，
+连接建立后立即推送当前快照，空闲时每 5 秒发送保活注释。同一 `revision` 下可能有多次进度更新。daemon 通过 inotify 观察任务记录的原子替换，
 包括其他进程提交的取消操作。备份回调只保留最新进度，不保存文件名。
 连续变化可能合并，客户端应整体替换快照，不依赖逐条回放，也不能仅按修订号去重。
 

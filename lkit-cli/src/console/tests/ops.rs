@@ -315,7 +315,10 @@ fn backup_create_and_verify_flow_through_mock_ops() {
         .unwrap();
     poll_backup(&mut app);
     sender
-        .send(BackupCreateMessage::Done(Ok(sample_backup_metadata())))
+        .send(BackupCreateMessage::Done(Ok((
+            sample_backup_metadata(),
+            None,
+        ))))
         .unwrap();
     drop(sender);
     poll_backup(&mut app);

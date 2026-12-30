@@ -630,3 +630,301 @@ fn daemon_frontend_preferences() {
     assert!(!failed.status.success());
     assert_eq!(std::fs::read(h.config_path()).unwrap(), saved);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_backup_survives_console_exit_and_other_terminal_observes_one_result() {
+    if !e2e_enabled() || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("dual-backup", "healthy", 30_000);
+    assert_success(&h.run());
+    let gate = h.run_dir().join("test-repair-backup-preparing.gate");
+    std::fs::write(&gate, "pause").unwrap();
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon_at_checkpoint(&runtime, "backup-preparing");
+    let open = || {
+        let mut term = termlens::Terminal::builder()
+            .size(120, 32)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_LANG", "en")
+            .timeout(Duration::from_secs(25))
+            .spawn(LKIT)
+            .unwrap();
+        term.wait_until(|s| s.contains("Navigation") && s.contains("Live"))
+            .unwrap();
+        term
+    };
+    let mut a = open();
+    a.send(Key::Down).unwrap(); // The installed host skips Install.
+    a.send(Key::Enter).unwrap();
+    a.wait_until(|s| s.contains("Create backup")).unwrap();
+    a.send(Key::Enter).unwrap();
+    a.wait_until(|s| s.contains("Remark:")).unwrap();
+    for c in "shared".chars() {
+        a.send(Key::Char(c)).unwrap();
+    }
+    a.send(Key::Enter).unwrap();
+    wait_for_checkpoint(&h, "backup-preparing", "maintenance");
+    a.send(Key::Ctrl('c')).unwrap();
+    assert!(a.wait_exit().unwrap().success());
+    let cli = |args: &[&str]| {
+        let output = h
+            .command()
+            .env("LKIT_LANG", "en")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_success(&output);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let state: serde_json::Value = serde_json::from_str(&cli(&["status", "--json"])).unwrap();
+    let task = &state["active_operation"];
+    assert_eq!(task["kind"], "backup_create");
+    let id = task["operation_id"].as_str().unwrap();
+    let mut b = open();
+    b.send(Key::F(4)).unwrap();
+    b.wait_until(|s| s.contains(id) && s.contains("Create backup"))
+        .unwrap();
+    std::fs::remove_file(gate).unwrap();
+    b.wait_until(|s| s.contains(id) && s.contains("Operation completed successfully"))
+        .unwrap();
+    b.send(Key::Ctrl('c')).unwrap();
+    assert!(b.wait_exit().unwrap().success());
+
+    let mut browser = open();
+    browser.send(Key::Down).unwrap();
+    browser.send(Key::Enter).unwrap();
+    browser.wait_until(|s| s.contains("shared")).unwrap();
+    let list = cli(&["backup", "list"]);
+    assert_eq!(list.lines().count(), 1, "{list}");
+    assert!(list.contains("remark=shared status=valid"));
+    let records: Vec<serde_json::Value> =
+        serde_json::from_str(&cli(&["operation", "list"])).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["id"], id);
+    let backup = list.split_whitespace().next().unwrap();
+    assert_eq!(records[0]["maintenance"]["created_backup_id"], backup);
+    cli(&["backup", "delete", "--backup", backup, "--yes"]);
+    assert!(!h.backups_dir().join(format!("{backup}.lkb")).exists());
+
+    browser
+        .wait_until(|s| !s.contains("shared") && s.contains("Create backup"))
+        .unwrap();
+    let missing = h
+        .command()
+        .args(["backup", "delete", "--backup", backup, "--yes"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let records: Vec<serde_json::Value> =
+        serde_json::from_str(&cli(&["operation", "list"])).unwrap();
+    assert!(
+        records
+            .iter()
+            .any(|r| r["maintenance"]["action"]["kind"] == "delete" && r["status"] == "failed")
+    );
+    let output = h.host.join("copy.lkb");
+    cli(&[
+        "backup",
+        "create",
+        "--remark",
+        "local",
+        "--output",
+        output.to_str().unwrap(),
+    ]);
+    cli(&["backup", "verify", "--file", output.to_str().unwrap()]);
+    assert!(cli(&["service", "status"]).contains("Running"));
+    browser
+        .wait_until(|s| s.contains("local") && !s.contains("shared"))
+        .unwrap();
+    browser.send(Key::Ctrl('c')).unwrap();
+    assert!(browser.wait_exit().unwrap().success());
+    let bad = h
+        .command()
+        .args(["service", "restart", "--confirm-drift", "bad"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    cli(&["service", "restart"]);
+    // Replace the fixture with another working build. Restart must be explicit.
+    let binary = h.install_root.join("current/landscape-webserver");
+    let candidate = h.host.join("modified-webserver");
+    std::fs::copy(&binary, &candidate).unwrap();
+    let mut contents = std::fs::read(&candidate).unwrap();
+    contents.extend_from_slice(b"modified fixture");
+    std::fs::write(&candidate, contents).unwrap();
+    std::fs::rename(candidate, binary).unwrap();
+    let warning = h
+        .command()
+        .env("LKIT_LANG", "en")
+        .args(["--non-interactive", "service", "restart"])
+        .output()
+        .unwrap();
+    assert_eq!(warning.status.code(), Some(2), "{warning:?}");
+    let stderr = String::from_utf8(warning.stderr).unwrap();
+    assert!(stderr.contains("SHA-256") && !stderr.contains("Type yes"));
+    let token = stderr
+        .split("--confirm-drift ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    cli(&["service", "restart", "--confirm-drift", token]);
+    assert!(cli(&["service", "status"]).contains("Running"));
+    let socket = h.run_dir().join("control/daemon.sock");
+    std::fs::rename(&socket, socket.with_extension("away")).unwrap();
+    // A crashed listener can leave its filesystem node behind.
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(cli(&["backup", "list"]).contains("remark=local"));
+    let before = cli(&["operation", "list"]);
+    for args in [
+        &["backup", "create", "--remark", "offline"][..],
+        &[
+            "repair",
+            "service",
+            "--test-runtime",
+            runtime.to_str().unwrap(),
+        ],
+    ] {
+        assert!(!h.command().args(args).output().unwrap().status.success());
+    }
+    assert_eq!(cli(&["operation", "list"]), before);
+}
+
+/// One CLI stages a trial, then a new terminal decides the exact transaction.
+#[test]
+fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("trial-handoff", "healthy", 30_000);
+    assert_success(&h.run());
+    let _daemon = h.spawn_daemon(&h.daemon_runtime());
+    let cli = |args: &[&str]| {
+        let out = h
+            .command()
+            .env("LKIT_LANG", "en")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_success(&out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let live = h.install_root.join("current");
+    let package = h.host.join("candidate.lkp");
+    let binary = h.host.join("candidate");
+    let mut bytes = std::fs::read(live.join("landscape-webserver")).unwrap();
+    bytes.extend_from_slice(b"trial build");
+    std::fs::write(&binary, bytes).unwrap();
+    let package = package.to_str().unwrap();
+    cli(&[
+        "package",
+        "create",
+        "--binary",
+        binary.to_str().unwrap(),
+        "--static",
+        live.join("static.zip").to_str().unwrap(),
+        "--version",
+        VERSION,
+        "-o",
+        package,
+    ]);
+    let original = std::fs::read(h.state_path()).unwrap();
+    for decision in ["rollback", "confirm"] {
+        cli(&[
+            "custom",
+            package,
+            "--trial",
+            "5m",
+            "--allow-same-version",
+            "--no-probe",
+            "--yes",
+        ]);
+        let state: serde_json::Value = serde_json::from_str(&cli(&["status", "--json"])).unwrap();
+        let pending = &state["pending_confirmation"];
+        let id = pending["transaction_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{state}"));
+        assert_eq!(pending["kind"], "trial");
+        assert_eq!(
+            pending["available_actions"],
+            serde_json::json!(["confirm", "rollback"])
+        );
+        assert!(
+            !h.command()
+                .args([
+                    "custom",
+                    "confirm",
+                    "--transaction",
+                    "01988520-c202-77ba-bbde-e90de59c6541"
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            !h.command()
+                .arg("reconcile")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut term = termlens::Terminal::builder()
+            .size(120, 32)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_LANG", "en")
+            .timeout(Duration::from_secs(45))
+            .spawn(LKIT)
+            .unwrap();
+        term.wait_until(|s| s.contains("Trial") || s.contains("trial"))
+            .unwrap();
+        term.send(Key::F(4)).unwrap();
+        term.wait_until(|s| s.contains(id) && s.contains("Keep trial version"))
+            .unwrap();
+        term.send(Key::Char(if decision == "confirm" { 'c' } else { 'r' }))
+            .unwrap();
+        term.wait_until(|s| {
+            s.contains(if decision == "confirm" {
+                "Keep this trial version?"
+            } else {
+                "Restore the previous version?"
+            })
+        })
+        .unwrap();
+        term.send(Key::Enter).unwrap();
+        assert!(
+            term.wait_exit().unwrap().success(),
+            "{}",
+            term.screen().text()
+        );
+        let history = || {
+            serde_json::from_str::<Vec<serde_json::Value>>(&cli(&["operation", "list"])).unwrap()
+        };
+        let records = history();
+        assert!(
+            records.iter().any(|r| r["transaction_id"] == id
+                && r["kind"] == format!("trial_{decision}")
+                && r["status"] == "succeeded"),
+            "{records:?}"
+        );
+        cli(&["custom", decision, "--transaction", id]);
+        assert_eq!(history().len(), records.len());
+        if decision == "rollback" {
+            assert_eq!(std::fs::read(h.state_path()).unwrap(), original);
+        } else {
+            let state: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+            assert_eq!(state["last_transaction_id"], id);
+        }
+    }
+}

@@ -1,6 +1,19 @@
 use super::*;
 use crate::deployment::root::normalize_install_root;
 
+#[test]
+fn cli_progress_only_shows_available_byte_counts() {
+    let fixture = Fixture::new();
+    let mut record = fixture.submit();
+    assert_eq!(cli_progress(&record), "Queued Checking");
+    record.status = Status::Running;
+    record.stage = Stage::Downloading;
+    record.downloaded_bytes = 42;
+    assert_eq!(cli_progress(&record), "Running Downloading 42 bytes");
+    record.total_bytes = Some(100);
+    assert_eq!(cli_progress(&record), "Running Downloading 42 / 100 bytes");
+}
+
 pub(super) struct Fixture {
     _guard: layout::TerritoryOverride,
     _reader: std::fs::File,
@@ -1340,8 +1353,16 @@ fn submission_rechecks_the_reader_after_staging_and_leaves_no_private_input() {
     let root = f.dir.display().to_string();
     let source = f.dir.join("pages.zip");
     std::fs::write(&source, b"archive").unwrap();
-    let enqueue =
-        || frontend::submit_local_archive(root.clone(), "1.2.3".into(), "a".repeat(64), &source);
+    let enqueue = || {
+        frontend::submit_local_archive(
+            root.clone(),
+            "1.2.3".into(),
+            "a".repeat(64),
+            &source,
+            &crate::release::artifacts::hash_file(&source).unwrap().0,
+            7,
+        )
+    };
     crate::daemon::require_capability(frontend::FRONTEND_CAPABILITY).unwrap();
     let run = layout::territory_run_dir();
     // The outgoing daemon still advertises its PID after the binary swap.
@@ -1619,12 +1640,15 @@ fn frontend_local_archive_stages_cancels_cleans_orphans_and_verifies_sha256() {
     let sample_zip = f.dir.join("ui.zip");
     std::fs::write(&sample_zip, b"fake-zip-payload").unwrap();
 
+    let (sha, size) = crate::release::artifacts::hash_file(&sample_zip).unwrap();
     // 1. 提交并取消：暂存 .pkg 随取消删除
     let record = frontend::submit_local_archive(
         f.dir.join("landscape").to_string_lossy().into_owned(),
         "0.30.0-dev.1".into(),
         "a".repeat(64),
         &sample_zip,
+        &sha,
+        size,
     )
     .unwrap();
     let staged = frontend::pkg_path(&record.id).unwrap();
@@ -1645,6 +1669,8 @@ fn frontend_local_archive_stages_cancels_cleans_orphans_and_verifies_sha256() {
         "0.30.0-dev.1".into(),
         "a".repeat(64),
         &sample_zip,
+        &sha,
+        size,
     )
     .unwrap();
     let staged2 = frontend::pkg_path(&record2.id).unwrap();
@@ -1752,4 +1778,39 @@ fn socket_confirm_only_accepts_the_current_boot_and_restore_transaction() {
     assert_eq!(reply["operation_id"], queued.id);
     assert_eq!(queued.kind, Kind::NetworkConfirm);
     assert_eq!(queued.network_transaction, tx_id);
+}
+
+#[test]
+fn trial_decisions_share_receipts_reject_conflicts_and_recover_rollback() {
+    let f = Fixture::new();
+    let (r, mut tx) = trial_record(&f);
+    tx.backup = Some(transaction::BackupRef {
+        backup_id: "saved".into(),
+        path: "backups/saved.lkb".into(),
+        sha256: "d".repeat(64),
+    });
+    let submit = |kind| {
+        enqueue_decision(kind, tx.transaction_id.clone(), || {
+            Ok(r.install_root.clone())
+        })
+    };
+    let first = submit(Kind::TrialRollback).ok().unwrap();
+    assert_eq!(submit(Kind::TrialRollback).ok().unwrap().id, first.id);
+    assert!(matches!(submit(Kind::TrialConfirm),Err(DecisionError::Conflict(id)) if id==first.id));
+    assert!(claim().unwrap().is_none());
+    let mut decision = claim_kind(true).unwrap().unwrap();
+    associate(&mut decision, &tx).unwrap();
+    f.write_tx(&tx);
+    reconcile(&mut decision, None).unwrap();
+    assert_eq!(decision.status, Status::Recovering);
+    record_trial_rollback_failure(&tx).unwrap();
+    assert_eq!(
+        observed_outcome(&read(&first.id).unwrap()),
+        Some((6, false))
+    );
+    tx.phase = transaction::Phase::RolledBack;
+    f.write_tx(&tx);
+    reconcile(&mut decision, None).unwrap();
+    assert_eq!(decision.status, Status::Succeeded);
+    assert_eq!(submit(Kind::TrialRollback).ok().unwrap().id, first.id);
 }

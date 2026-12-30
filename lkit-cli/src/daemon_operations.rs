@@ -3,6 +3,7 @@ pub(crate) mod bootstrap;
 pub(crate) mod custom;
 pub(crate) mod frontend;
 mod install;
+pub(crate) mod local;
 mod maintenance;
 mod migrate;
 #[cfg(target_os = "linux")]
@@ -71,6 +72,8 @@ pub(crate) enum Kind {
     Uninstall,
     NetworkConfirm,
     NetworkRollback,
+    TrialConfirm,
+    TrialRollback,
     Reinit,
     Install,
     Migrate,
@@ -182,6 +185,7 @@ pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uninstall: Option<UninstallRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Historical wire name shared by network and trial decisions (schema 6).
     pub network_transaction: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reinit: Option<ReinitRequest>,
@@ -269,7 +273,8 @@ pub(crate) fn queue_lock() -> Result<std::fs::File, InstallError> {
 /// and reconciling an existing record must still work during recovery.
 fn submission_lock(capability: &str) -> Result<std::fs::File, InstallError> {
     let guard = queue_lock()?;
-    crate::daemon::require_current_daemon(capability)?;
+    crate::daemon::require_current_daemon(capability)
+        .map_err(|e| InstallError::QueueReaderChanged(e.to_string()))?;
     Ok(guard)
 }
 
@@ -372,7 +377,7 @@ pub(crate) fn validate_record(id: &str, record: Record) -> Result<Record, Instal
     if record.reinit.is_some() {
         return Err(error("unexpected reinit payload"));
     }
-    if is_network(record.kind) {
+    if is_decision(record.kind) {
         if record.schema_version != 6
             || record.assets.is_some()
             || record.switch.is_some()
@@ -380,21 +385,21 @@ pub(crate) fn validate_record(id: &str, record: Record) -> Result<Record, Instal
             || record.uninstall.is_some()
             || record.resolved_version.is_some()
         {
-            return Err(error("invalid network operation schema"));
+            return Err(error("invalid decision operation schema"));
         }
         validate_id(
             record
                 .network_transaction
                 .as_deref()
-                .ok_or_else(|| error("missing network transaction"))?,
+                .ok_or_else(|| error("missing decision transaction"))?,
         )?;
         if record.transaction_id.is_some() && record.transaction_id != record.network_transaction {
-            return Err(error("network transaction identity mismatch"));
+            return Err(error("decision transaction identity mismatch"));
         }
         return Ok(record);
     }
     if record.network_transaction.is_some() {
-        return Err(error("unexpected network payload"));
+        return Err(error("unexpected decision payload"));
     }
     if record.kind == Kind::Uninstall {
         if record.schema_version != 5
@@ -689,20 +694,20 @@ pub(crate) fn cancel(id: &str) -> Result<Record, InstallError> {
 fn claim() -> Result<Option<Record>, InstallError> {
     claim_kind(false)
 }
-fn claim_kind(network: bool) -> Result<Option<Record>, InstallError> {
+fn claim_kind(decision: bool) -> Result<Option<Record>, InstallError> {
     let _guard = queue_lock()?;
     let records = list()?;
     if records.iter().any(|r| {
         matches!(
             r.status,
             Status::Running | Status::Recovering | Status::AwaitingConfirmation
-        ) && (!network || is_network(r.kind))
+        ) && (!decision || is_decision(r.kind))
     }) {
         return Ok(None);
     }
     let Some(mut record) = records
         .into_iter()
-        .find(|r| r.status == Status::Queued && is_network(r.kind) == network)
+        .find(|r| r.status == Status::Queued && is_decision(r.kind) == decision)
     else {
         return Ok(None);
     };
@@ -754,6 +759,11 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                         .reinit
                         .as_ref()
                         .is_some_and(|args| tx.from_version.as_deref() == Some(&args.from_version))
+            }
+            Kind::TrialConfirm | Kind::TrialRollback => {
+                record.network_transaction.as_deref() == Some(&tx.transaction_id)
+                    && tx.uses(Protocol::ProtectedSwitch)
+                    && tx.operation == transaction::Operation::Switch
             }
             Kind::NetworkConfirm | Kind::NetworkRollback => {
                 record.network_transaction.as_deref() == Some(&tx.transaction_id)
@@ -904,8 +914,8 @@ pub(crate) fn record_trial_rollback_failure(
     tx: &transaction::TransactionFile,
 ) -> Result<(), InstallError> {
     let _guard = queue_lock()?;
-    if let Some(mut record) = list()?.into_iter().find(|r| {
-        r.kind == Kind::Custom
+    for mut record in list()?.into_iter().filter(|r| {
+        matches!(r.kind, Kind::Custom | Kind::TrialRollback)
             && r.transaction_id.as_ref() == Some(&tx.transaction_id)
             && matches_transaction(r, tx)
             && !r.status.terminal()
@@ -978,15 +988,25 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
         {
             Status::AwaitingConfirmation
         }
-        Ok(Some(Phase::AwaitingNetworkConfirmation)) if is_network(record.kind) => {
+        Ok(Some(Phase::AwaitingNetworkConfirmation | Phase::AwaitingTrialConfirmation))
+            if is_decision(record.kind) =>
+        {
             if result.is_some() {
                 Status::Failed
             } else {
                 Status::Interrupted
             }
         }
-        Ok(Some(Phase::Committed)) if record.kind == Kind::NetworkRollback => Status::Failed,
-        Ok(Some(Phase::RolledBack)) if record.kind == Kind::NetworkRollback => Status::Succeeded,
+        Ok(Some(Phase::Committed))
+            if matches!(record.kind, Kind::NetworkRollback | Kind::TrialRollback) =>
+        {
+            Status::Failed
+        }
+        Ok(Some(Phase::RolledBack))
+            if matches!(record.kind, Kind::NetworkRollback | Kind::TrialRollback) =>
+        {
+            Status::Succeeded
+        }
         Ok(Some(Phase::Committed)) => Status::Succeeded,
         Ok(Some(Phase::RolledBack | Phase::Failed)) => Status::Failed,
         Ok(Some(_)) => Status::Recovering,
@@ -1095,7 +1115,7 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
         }
     }
     if let Some(record) = claim_kind(true)? {
-        return execute_record(record, |record| execute_network(runtime, record));
+        return execute_record(record, |record| execute_decision(runtime, record));
     }
     {
         let pending = list()?;
@@ -1269,8 +1289,13 @@ pub(crate) async fn submit_and_wait(
             official,
         })
     };
-    let record = submit_request(root.canonical.to_string_lossy().into_owned(), kind, assets)?;
-    wait_for_result(record, capability, false).await
+    local::run(
+        root.canonical.to_string_lossy().into_owned(),
+        local::Action::Repair { kind, assets },
+        capability,
+        false,
+    )
+    .await
 }
 
 pub(crate) async fn submit_switch_and_wait(
@@ -1284,13 +1309,13 @@ pub(crate) async fn submit_switch_and_wait(
     crate::daemon::require_capability(capability)?;
     let root =
         state::discover_landscape_root()?.ok_or_else(|| error("no Landscape installation"))?;
-    let record = submit_operation(
+    local::run(
         root.canonical.to_string_lossy().into_owned(),
-        Kind::Switch,
-        None,
-        Some(args),
-    )?;
-    wait_for_result(record, capability, false).await
+        local::Action::Switch(args),
+        capability,
+        false,
+    )
+    .await
 }
 fn validate_uninstall(args: &UninstallRequest) -> Result<(), InstallError> {
     if args.state_identity.len() != 64
@@ -1345,8 +1370,9 @@ pub(crate) async fn submit_uninstall_and_wait(
     fullscreen: bool,
 ) -> Result<u8, InstallError> {
     crate::daemon::require_capability("uninstall-v1.pid")?;
-    wait_for_result(
-        submit_uninstall(root, args)?,
+    local::run(
+        root,
+        local::Action::Uninstall(args),
         "uninstall-v1.pid",
         fullscreen,
     )
@@ -1416,8 +1442,13 @@ pub(crate) async fn submit_restore_and_wait(
     full_screen: bool,
 ) -> Result<u8, InstallError> {
     crate::daemon::require_capability("restore-v2.pid")?;
-    let record = submit_restore(root, args)?;
-    wait_for_result(record, "restore-v2.pid", full_screen).await
+    local::run(
+        root,
+        local::Action::Restore(args),
+        "restore-v2.pid",
+        full_screen,
+    )
+    .await
 }
 pub(crate) async fn submit_confirmed_switch_and_wait(
     runtime: &InstallRuntime,
@@ -1433,8 +1464,7 @@ pub(crate) async fn submit_confirmed_switch_and_wait(
     }
     let capability = switch_capability(&args);
     crate::daemon::require_capability(capability)?;
-    let record = submit_operation(root, Kind::Switch, None, Some(args))?;
-    wait_for_result(record, capability, full_screen).await
+    local::run(root, local::Action::Switch(args), capability, full_screen).await
 }
 pub(crate) fn set_message(id: &str, message: &str) -> Result<(), InstallError> {
     let _guard = queue_lock()?;
@@ -1482,18 +1512,28 @@ pub(crate) fn observed_outcome(record: &Record) -> Option<(u8, bool)> {
     })
 }
 
+pub(crate) fn announce(id: &str) {
+    eprintln!("lkit: operation {id} (query with `lkit operation status {id}`)");
+}
+
+fn cli_progress(record: &Record) -> String {
+    let phase = format!("{:?} {:?}", record.status, record.stage);
+    match (record.downloaded_bytes, record.total_bytes) {
+        (0, None) => phase,
+        (done, None) => format!("{phase} {done} bytes"),
+        (done, Some(total)) => format!("{phase} {done} / {total} bytes"),
+    }
+}
+
 async fn wait_for_result(
     record: Record,
-    capability: &str,
+    _capability: &str,
     full_screen: bool,
 ) -> Result<u8, InstallError> {
     use crate::interaction::presentation::{
         OperationPresentation, PresentationAction, operation_screen,
     };
-    eprintln!(
-        "lkit: operation {} (query with `lkit operation status {}`)",
-        record.id, record.id
-    );
+    announce(&record.id);
     let command = if record.kind == Kind::Uninstall {
         "uninstall"
     } else if record.kind == Kind::Install {
@@ -1512,17 +1552,20 @@ async fn wait_for_result(
         screen.capture_log(&format!("Operation {}", record.id));
     }
     let mut last_revision = None;
+    #[cfg(not(target_os = "linux"))]
     let mut unavailable_since = None;
+    #[cfg(target_os = "linux")]
+    let mut updates = crate::daemon_client::operations::track(&record.id)?;
+    let mut current = record;
     let mut displayed = None;
     let mut displayed_message = None;
     let mut event_sequence = 0;
     let mut debug_revision = None;
     let mut log_error_reported = false;
     loop {
-        let current = read(&record.id)?;
         let outcome = observed_outcome(&current);
         if presentation.is_some() || crate::cli::debug_enabled() {
-            match timeline::read_events(&record.id) {
+            match timeline::read_events(&current.id) {
                 Ok(entries) => {
                     for entry in entries.iter().filter(|e| e.sequence > event_sequence) {
                         if let Some(screen) = &mut presentation {
@@ -1561,7 +1604,7 @@ async fn wait_for_result(
                 last_revision = Some(current.revision);
             }
             match screen.poll_action().map_err(error)? {
-                Some(PresentationAction::Stop) => match request_cancel(&record.id).await {
+                Some(PresentationAction::Stop) => match request_cancel(&current.id).await {
                     Ok(_) => screen.cancel_requested(),
                     Err(e) => {
                         screen.capture_log(&e.to_string());
@@ -1573,7 +1616,7 @@ async fn wait_for_result(
                     if outcome.is_none() {
                         eprintln!(
                             "lkit: detached; query operation {} for its result",
-                            record.id
+                            current.id
                         );
                         return Ok(130);
                     }
@@ -1598,58 +1641,72 @@ async fn wait_for_result(
         if closed {
             presentation = None;
         }
-        if presentation.is_none() && displayed_message != current.message {
-            if let Some(message) = &current.message {
-                eprintln!("lkit: {message}");
-            }
-            displayed_message = current.message.clone();
-        }
-        let progress = (
-            current.status,
-            current.stage,
-            current.downloaded_bytes,
-            current.total_bytes,
-        );
-        if presentation.is_none() && displayed.as_ref() != Some(&progress) {
-            eprintln!(
-                "lkit: {:?} {:?} {} / {:?} bytes",
-                current.status, current.stage, current.downloaded_bytes, current.total_bytes
+        if presentation.is_none() {
+            let progress = (
+                current.status,
+                current.stage,
+                current.downloaded_bytes,
+                current.total_bytes,
             );
-            displayed = Some(progress);
-        }
-        if let Some((code, _)) = outcome
-            && presentation.is_none()
-        {
-            if let Some(message) = current.message {
-                if current.kind == Kind::Uninstall && code == 0 {
-                    println!("uninstall: {message}");
-                } else {
-                    eprintln!("lkit: {message}");
-                }
+            if displayed != Some(progress) {
+                eprintln!("lkit: {}", cli_progress(&current));
+                displayed = Some(progress);
             }
-            return Ok(code);
+            if displayed_message != current.message {
+                if let Some(message) = &current.message {
+                    if current.kind == Kind::Uninstall && matches!(outcome, Some((0, _))) {
+                        println!("uninstall: {message}");
+                    } else {
+                        eprintln!("lkit: {message}");
+                    }
+                }
+                displayed_message = current.message.clone();
+            }
+            if let Some((code, _)) = outcome {
+                return Ok(code);
+            }
         }
 
-        if !current.status.terminal() && crate::daemon::require_capability(capability).is_err() {
-            let since = unavailable_since.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= std::time::Duration::from_secs(30) {
-                return Err(error(format!(
-                    "daemon unavailable; operation {} remains recorded; query its status after daemon recovery",
-                    record.id
-                )));
+        #[cfg(target_os = "linux")]
+        {
+            let tick = tokio::time::sleep(std::time::Duration::from_millis(200));
+            if current.status.terminal() {
+                tick.await;
+            } else {
+                tokio::select! {
+                    result = crate::daemon_client::operations::refresh(&mut updates, &mut current) => {result?;}
+                    _ = tick, if presentation.is_some() || crate::cli::debug_enabled() => {}
+                }
             }
-        } else {
-            unavailable_since = None;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        #[cfg(not(target_os = "linux"))]
+        {
+            if !current.status.terminal() && crate::daemon::require_capability(_capability).is_err()
+            {
+                let since = unavailable_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= std::time::Duration::from_secs(30) {
+                    return Err(error(format!(
+                        "daemon unavailable; operation {} remains recorded; query its status after daemon recovery",
+                        current.id
+                    )));
+                }
+            } else {
+                unavailable_since = None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            current = read(&current.id)?;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests;
 
-fn is_network(kind: Kind) -> bool {
-    matches!(kind, Kind::NetworkConfirm | Kind::NetworkRollback)
+fn is_decision(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::NetworkConfirm | Kind::NetworkRollback | Kind::TrialConfirm | Kind::TrialRollback
+    )
 }
 #[cfg(any(test, not(target_os = "linux")))]
 fn submit_network(
@@ -1657,20 +1714,20 @@ fn submit_network(
     kind: Kind,
     transaction_id: String,
 ) -> Result<Record, InstallError> {
-    enqueue_network(kind, transaction_id, || Ok(root)).map_err(|e| match e {
-        NetworkError::Conflict(id) => {
+    enqueue_decision(kind, transaction_id, || Ok(root)).map_err(|e| match e {
+        DecisionError::Conflict(id) => {
             error(format!("network decision conflicts with operation {id}"))
         }
-        NetworkError::Other(e) => e,
+        DecisionError::Other(e) => e,
     })
 }
 
-enum NetworkError {
+enum DecisionError {
     Conflict(String),
     Other(InstallError),
 }
 
-impl From<InstallError> for NetworkError {
+impl From<InstallError> for DecisionError {
     fn from(value: InstallError) -> Self {
         Self::Other(value)
     }
@@ -1678,25 +1735,31 @@ impl From<InstallError> for NetworkError {
 
 // All submission paths share this critical section. A lost reply can be
 // recovered even after the worker has committed and removed the pending state.
-fn enqueue_network(
+fn enqueue_decision(
     kind: Kind,
     transaction_id: String,
     resolve_root: impl FnOnce() -> Result<String, InstallError>,
-) -> Result<Record, NetworkError> {
-    if !is_network(kind) {
-        return Err(error("invalid network operation kind").into());
+) -> Result<Record, DecisionError> {
+    if !is_decision(kind) {
+        return Err(error("invalid decision kind").into());
     }
     validate_id(&transaction_id)?;
-    let _guard = submission_lock("network-operations-v1.pid")?;
+    let _guard = submission_lock(
+        if matches!(kind, Kind::TrialConfirm | Kind::TrialRollback) {
+            custom::CAPABILITY
+        } else {
+            "network-operations-v1.pid"
+        },
+    )?;
     if let Some(existing) = list()?.into_iter().rev().find(|r| {
-        is_network(r.kind)
+        is_decision(r.kind)
             && r.network_transaction.as_ref() == Some(&transaction_id)
             && (!r.status.terminal() || r.status == Status::Succeeded)
     }) {
         return if existing.kind == kind {
             Ok(existing)
         } else {
-            Err(NetworkError::Conflict(existing.id))
+            Err(DecisionError::Conflict(existing.id))
         };
     }
     let root = resolve_root()?;
@@ -1735,6 +1798,57 @@ fn enqueue_network(
     save(&record)?;
     Ok(record)
 }
+pub(crate) async fn submit_reconcile(
+    root: String,
+    state_identity: String,
+    repository: Option<crate::deployment::plan::RepositoryChoice>,
+    approved: Option<String>,
+) -> Result<u8, InstallError> {
+    local::run(
+        root,
+        local::Action::Reconcile {
+            state_identity,
+            repository,
+            approved,
+        },
+        "operations-v3.pid",
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn submit_trial_and_wait(
+    confirm: bool,
+    transaction_id: String,
+) -> Result<u8, InstallError> {
+    crate::daemon::require_capability(custom::CAPABILITY)?;
+    #[cfg(target_os = "linux")]
+    let record = {
+        use crate::daemon_client::{self, Request};
+        let id = daemon_client::submit(Request::Trial {
+            transaction_id,
+            confirm,
+        })
+        .await?;
+        read(&id)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let record = {
+        let (root, tx) = crate::network::takeover::current_transaction()?;
+        crate::workflows::trial::validate_decision(&tx)?;
+        submit_network(
+            root.canonical.to_string_lossy().into_owned(),
+            if confirm {
+                Kind::TrialConfirm
+            } else {
+                Kind::TrialRollback
+            },
+            transaction_id,
+        )?
+    };
+    wait_for_result(record, custom::CAPABILITY, false).await
+}
+
 pub(crate) async fn submit_network_and_wait(
     root: String,
     kind: Kind,
@@ -1778,16 +1892,30 @@ pub(crate) async fn request_network_and_wait(
     let id = crate::daemon_client::submit(request).await?;
     wait_for_result(read(&id)?, "network-operations-v1.pid", false).await
 }
-fn execute_network(runtime: &InstallRuntime, record: &mut Record) -> Result<(), InstallError> {
+fn execute_decision(runtime: &InstallRuntime, record: &mut Record) -> Result<(), InstallError> {
     let root = crate::deployment::root::normalize_install_root(std::path::Path::new(
         &record.install_root,
     ))?;
     let tx = transaction::find_unfinished(&root)?
-        .ok_or_else(|| InstallError::ParameterUsage("no pending network transaction".into()))?;
+        .ok_or_else(|| InstallError::ParameterUsage("no pending decision".into()))?;
     if !matches_transaction(record, &tx) {
         return Err(InstallError::ParameterUsage(
-            "network transaction changed since submission".into(),
+            "transaction changed since submission".into(),
         ));
+    }
+    if matches!(record.kind, Kind::TrialConfirm | Kind::TrialRollback) {
+        crate::workflows::trial::validate_decision(&tx)?;
+        associate(record, &tx)?;
+        let confirm = record.kind == Kind::TrialConfirm;
+        set_stage(
+            &record.id,
+            if confirm {
+                Stage::Verifying
+            } else {
+                Stage::RollingBack
+            },
+        )?;
+        return crate::workflows::trial::decide_locked(&root, &tx, confirm, runtime);
     }
     // A rejected confirmation must not turn into a recovering operation that
     // waits forever for another session to decide the takeover's outcome.

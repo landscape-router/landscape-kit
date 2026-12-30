@@ -708,6 +708,8 @@ async fn apply_local_frontend(args: &FrontendApply) -> Result<u8, InstallError> 
         installed.active_version,
         state_identity,
         &zip_path,
+        sha256,
+        size,
         false,
     )
     .await

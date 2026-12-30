@@ -15,7 +15,7 @@ use super::discover_root;
 use super::exit_code;
 use super::scope_key;
 
-pub(super) fn run_list(_args: &BackupList) -> ExitCode {
+pub(super) async fn run_list(_args: &BackupList) -> ExitCode {
     let root = match discover_root() {
         Ok(Some(root)) => root,
         Ok(None) => {
@@ -31,7 +31,7 @@ pub(super) fn run_list(_args: &BackupList) -> ExitCode {
         }
     };
     let backups_dir = layout::territory_backups_dir();
-    let rows = match list_backups(&root) {
+    let rows = match catalog(&root, BackupListCheck::Full).await {
         Ok(rows) => rows,
         Err(error) => {
             eprintln!("backup: {error}");
@@ -85,13 +85,22 @@ pub(super) fn run_list(_args: &BackupList) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// 读取 lkit 地盘备份目录下的 `.lkb` 文件并完整校验,按创建时间降序排列。
-/// 目录缺失时返回空列表;校验失败的条目 metadata 为 `None`(视为损坏)。
-/// 临时目录或解包写入失败等环境错误直接返回,不得把全部备份误报为损坏。
-pub(crate) fn list_backups(
+/// Read-only inspection remains available for offline recovery.
+pub(crate) async fn catalog(
     root: &InstallRoot,
+    check: BackupListCheck,
 ) -> Result<Vec<(Option<BackupMetadata>, PathBuf)>, plan::InstallError> {
-    list_backups_with(root, BackupListCheck::Full)
+    #[cfg(target_os = "linux")]
+    if let Some(rows) =
+        crate::daemon_client::operations::backups(check == BackupListCheck::Full).await?
+    {
+        let dir = layout::territory_backups_dir();
+        return Ok(rows
+            .into_iter()
+            .map(|row| (row.metadata, dir.join(row.name)))
+            .collect());
+    }
+    list_backups_with(root, check)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,8 +255,8 @@ mod tests {
         (guard, territory)
     }
 
-    #[test]
-    fn list_marks_symlinks_and_unsafe_permissions_invalid() {
+    #[tokio::test]
+    async fn list_marks_symlinks_and_unsafe_permissions_invalid() {
         let (_guard, territory) = setup("list");
         let source = territory.parent().unwrap().join("source");
         std::fs::create_dir_all(source.join("static/assets")).unwrap();
@@ -281,7 +290,7 @@ mod tests {
         let args = BackupList { test_runtime: None };
         #[cfg(not(feature = "test-support"))]
         let args = BackupList {};
-        assert_eq!(run_list(&args), ExitCode::FAILURE);
+        assert_eq!(run_list(&args).await, ExitCode::FAILURE);
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 
@@ -368,8 +377,8 @@ mod tests {
         tar_gz
     }
 
-    #[test]
-    fn list_marks_content_incomplete_backups_invalid() {
+    #[tokio::test]
+    async fn list_marks_content_incomplete_backups_invalid() {
         // 构造 checksum 有效、但缺少 landscape_init.toml 的归档:
         // verify_lkb 通过,内容完整性校验必须拒绝。
         let tar_gz = gzip_tar(&raw_tar(&[
@@ -392,7 +401,26 @@ mod tests {
         let args = BackupList { test_runtime: None };
         #[cfg(not(feature = "test-support"))]
         let args = BackupList {};
-        assert_eq!(run_list(&args), ExitCode::FAILURE);
+        assert_eq!(run_list(&args).await, ExitCode::FAILURE);
+        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn missing_daemon_still_allows_offline_backup_catalog() {
+        let (_guard, territory) = setup("offline-catalog");
+        let root = crate::deployment::root::InstallRoot {
+            install_root: territory.clone(),
+            canonical: territory.clone(),
+        };
+        let dir = territory.join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bad.lkb"), b"bad").unwrap();
+        for mode in [BackupListCheck::Metadata, BackupListCheck::Full] {
+            let rows = catalog(&root, mode).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].0.is_none());
+        }
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 

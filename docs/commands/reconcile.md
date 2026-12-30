@@ -6,6 +6,10 @@
 lkit reconcile [--repository [<BASE_URL>]] [--accept-service-change]
 ```
 
+Linux 上，CLI 向 daemon 提交维护任务并按任务 ID 跟踪结果。存在未完成事务时先处理该事务。
+CLI 在提交前请求确认已修改的 systemd 服务定义，非交互调用可用 `--accept-service-change`。
+daemon 取得安装锁后核对安装身份和已确认的服务定义摘要。排队期间内容变化时拒绝写入，需要重新核对。
+
 该命令不切换版本、不修复发布资产。它用于确认受管服务定义内容变化、核对显式
 仓库覆盖的资产身份（见[配置文件](../deployment/config.md)），以及观察
 pending 初始化是否已经完成。普通 `reconcile` 在 `official` 与 `custom` 状态下均允许

@@ -74,7 +74,7 @@ lkit frontend status
 
 - 仅针对当前具体内容授权，**不修改 `config.toml` 中的 `[frontend]` 远端配置**，也不覆盖 `releases/<version>/static.zip` 官方基线；
 - 本地目录拒绝包含源码仓库特征（`.git/`、`.env`、`node_modules/`、`package.json`）及符号链接、设备文件等非法条目；
-- CLI 校验并打包/暂存到私有操作队列目录（`run/operations/<operation-id>.pkg`，`0600`），附整包 SHA-256 提交 daemon 原子替换；
+- CLI 将本地文件复制或打包到私有临时目录，提交用户核对的 SHA-256、大小及路径。daemon 将归档暂存到 `run/operations/<operation-id>.pkg`（`0600`），核对摘要和大小后入队，执行时再次校验并原子替换。
 - **完全离线可用**，不访问后端官方仓库或任何外网；
 - `install-state.json` 的实际前端身份记录为 `origin = "local"` 与目录树摘要；下次 `lkit repair static`、`update` 或 `switch` 可恢复为配置源或官方页面。
 

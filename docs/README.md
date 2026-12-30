@@ -24,7 +24,8 @@
 - [`uninstall`](commands/uninstall.md)：卸载已安装的 Landscape 并清理其安装根（lkit 地盘保留）。
 - [`self`](commands/self.md)：管理 lkit 自身——`self install` / `self upgrade` / `self remove`。
 - [`reinit`](commands/reinit.md)：备份并重建已安装配置,按新网络计划与凭据重新初始化。
-- [`repair`](commands/repair.md)：修复静态页面或后端二进制。
+- [`service`](commands/service.md) 用于查询和重启受管的 Landscape 服务。
+- [`repair`](commands/repair.md) 用于修复静态页面、后端二进制或服务注册。
 - [`reconcile`](commands/reconcile.md)：协调初始化完成状态、service unit 或仓库来源变化。
 - [`set-mirror`](commands/mirror.md)：切换主机软件包源到国内镜像或官方源。
 - [`software`](commands/software.md)：安装常用软件（Docker 等），可选择官方仓库或国内镜像。

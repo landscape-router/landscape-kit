@@ -1,24 +1,137 @@
-#[cfg(feature = "test-support")]
-#[cfg(feature = "test-support")]
-use std::path::PathBuf;
+use crate::daemon_operations as ops;
+use crate::deployment::{
+    plan::{InstallError, RepositoryChoice},
+    root::InstallRoot,
+    runtime::InstallRuntime,
+    state::{self, InitStatus, StateServiceManager},
+};
+use crate::workflows::install;
 use std::process::ExitCode;
 
-use clap::Args;
-
-use super::manage::{InstallRequest, RequestMode};
-
-#[derive(Debug, Args)]
+#[derive(Debug, clap::Args)]
 pub struct Reconcile {
     #[arg(long, num_args = 0..=1, value_name = "BASE_URL")]
     pub repository: Option<Option<String>>,
     #[arg(long)]
     pub accept_service_change: bool,
     #[cfg(feature = "test-support")]
-    #[arg(long, value_name = "PATH", hide = true)]
-    pub test_runtime: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    pub test_runtime: Option<std::path::PathBuf>,
 }
 
 pub async fn run(args: &Reconcile) -> ExitCode {
+    #[cfg(feature = "test-support")]
+    if args
+        .test_runtime
+        .as_deref()
+        .is_some_and(|p| matches!(InstallRuntime::test_uses_daemon(p), Ok(false)))
+    {
+        return run_fixture(args).await;
+    }
+    match submit(args).await {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("reconcile: {error}");
+            super::manage::exit_code(&error)
+        }
+    }
+}
+
+fn observe_pending(root: &InstallRoot, installed: &state::InstallState) -> bool {
+    let data = root.canonical.join("data");
+    installed.initialization.status == InitStatus::Pending
+        && data.join("landscape_init.lock").is_file()
+        && data.join("landscape.toml").is_file()
+}
+
+async fn submit(args: &Reconcile) -> Result<u8, InstallError> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(InstallError::UnsupportedPlatform(crate::tr!(
+            crate::keys::MANAGE_MUST_RUN_AS_ROOT
+        )));
+    }
+    crate::daemon::require_capability("operations-v3.pid")?;
+    let missing = || InstallError::ParameterUsage("no installed landscape found".into());
+    let root = state::discover_landscape_root()?.ok_or_else(missing)?;
+    let installed = state::load_state(&root)?.ok_or_else(missing)?;
+    let repository = super::manage::repository_override(&args.repository);
+    if let Some(choice) = &repository {
+        choice.clone().resolve()?;
+    }
+    let mut approved = None;
+    if installed.service.manager == StateServiceManager::Systemd
+        && !observe_pending(&root, &installed)
+    {
+        let content =
+            std::fs::read_to_string(root.canonical.join("service/landscape-router.service"))?;
+        let digest = install::hash_str(&content);
+        if installed.service.definition_sha256.as_ref() != Some(&digest) {
+            if !args.accept_service_change {
+                if crate::interaction::interactive::is_non_interactive() {
+                    return Err(InstallError::ParameterUsage(
+                        "service definition changed; use --accept-service-change".into(),
+                    ));
+                }
+                if !crate::interaction::interactive::confirm(&crate::tr!(
+                    crate::keys::EXISTING_KEEP_MODIFIED_UNIT
+                ))? {
+                    return Err(InstallError::UserRefused(
+                        "service definition change declined".into(),
+                    ));
+                }
+            }
+            approved = Some(digest);
+        }
+    }
+    ops::submit_reconcile(
+        root.canonical.to_string_lossy().into_owned(),
+        ops::installation_identity(&installed)?,
+        repository,
+        approved,
+    )
+    .await
+}
+
+pub(crate) async fn run_locked(
+    root: &InstallRoot,
+    installed: &state::InstallState,
+    runtime: &InstallRuntime,
+    repository: Option<RepositoryChoice>,
+    approved: Option<&str>,
+) -> Result<String, InstallError> {
+    super::manage::check_host_conflicts(
+        crate::deployment::plan::StatePresence::Installed,
+        &root.canonical,
+        &Some(installed.clone()),
+        runtime,
+        false,
+        false,
+    )?;
+    install::run_preflight(&root.canonical, Some(installed), false, runtime, false)?;
+    if observe_pending(root, installed) {
+        crate::workflows::repair::observe_initialization(root, installed)?;
+        return Ok(crate::tr!(
+            crate::keys::EXISTING_OBSERVED_INITIALIZATION_COMPLETION
+        ));
+    }
+    super::existing::same_version_install(
+        approved.is_some(),
+        super::existing::Approval::Reconcile(approved),
+        root,
+        installed,
+        repository.map(RepositoryChoice::resolve).transpose()?,
+        runtime.service_manager.as_ref(),
+    )
+    .await?;
+    Ok(crate::tr!(
+        crate::keys::EXISTING_VERSION_INSTALLED_AND_VERIFIED,
+        version = installed.active_version
+    ))
+}
+
+#[cfg(feature = "test-support")]
+async fn run_fixture(args: &Reconcile) -> ExitCode {
+    use super::manage::{InstallRequest, RequestMode};
     super::manage::run_request(&InstallRequest {
         mode: RequestMode::Reconcile,
         version: None,
@@ -36,7 +149,6 @@ pub async fn run(args: &Reconcile) -> ExitCode {
         takeover_network: false,
         network_plan: None,
         console_confirmed: false,
-        #[cfg(feature = "test-support")]
         test_runtime: args.test_runtime.clone(),
     })
     .await

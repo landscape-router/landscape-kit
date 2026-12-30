@@ -69,7 +69,7 @@ pub(super) fn submit(root: String, request: Request) -> Result<Record, InstallEr
 }
 pub(crate) async fn submit_and_wait(root: String, request: Request) -> Result<u8, InstallError> {
     crate::daemon::require_capability(CAPABILITY)?;
-    wait_for_result(submit(root, request)?, CAPABILITY, false).await
+    local::run(root, local::Action::Bootstrap(request), CAPABILITY, false).await
 }
 
 #[cfg(test)]

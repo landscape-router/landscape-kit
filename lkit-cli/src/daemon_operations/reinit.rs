@@ -137,7 +137,16 @@ pub(crate) async fn submit_reinit_and_wait(
     fullscreen: bool,
 ) -> Result<u8, InstallError> {
     crate::daemon::require_capability("reinit-v1.pid")?;
-    wait_for_result(submit(root, args, password)?, "reinit-v1.pid", fullscreen).await
+    local::run(
+        root,
+        local::Action::Reinit {
+            request: args,
+            password: password.into(),
+        },
+        "reinit-v1.pid",
+        fullscreen,
+    )
+    .await
 }
 
 pub(super) fn cleanup_orphan_inputs() -> Result<(), InstallError> {

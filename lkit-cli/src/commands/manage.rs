@@ -10,6 +10,8 @@ use crate::workflows::install as pipeline;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestMode {
+    #[cfg(feature = "test-support")]
+    Reconcile,
     Install,
     Switch {
         accept_custom_backend: bool,
@@ -19,7 +21,6 @@ pub(crate) enum RequestMode {
     RepairBinary {
         yes: bool,
     },
-    Reconcile,
 }
 
 pub(crate) struct InstallRequest {

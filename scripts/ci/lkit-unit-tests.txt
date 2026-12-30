@@ -114,6 +114,7 @@ daemon_operations::bootstrap::tests
 daemon_operations::socket::server::tests
 daemon_operations::socket::events::tests
 daemon_client::tests
+daemon_client::operations::tests
 console::tests::tasks
 daemon_operations::socket::tests
 daemon_operations::socket::protocol::tests

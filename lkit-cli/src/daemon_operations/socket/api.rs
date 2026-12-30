@@ -21,7 +21,10 @@ pub(super) fn error(code: &'static str) -> Error {
         "invalid_params" | "size_mismatch" => StatusCode::BAD_REQUEST,
         "file_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
         "timeout" => StatusCode::REQUEST_TIMEOUT,
-        "confirmation_required"
+        "archive_changed"
+        | "daemon_changed"
+        | "confirmation_required"
+        | "transaction_pending"
         | "not_awaiting_confirmation"
         | "config_changed"
         | "plan_changed"
@@ -29,7 +32,8 @@ pub(super) fn error(code: &'static str) -> Error {
         | "upload_committed"
         | "upload_conflict"
         | "quota_exceeded" => StatusCode::CONFLICT,
-        "invalid_flare"
+        "submission_rejected"
+        | "invalid_flare"
         | "invalid_frontend"
         | "invalid_repository"
         | "invalid_proxy"
@@ -76,9 +80,18 @@ fn decide(id: String, kind: ops::Kind) -> Result<Record, Error> {
     use crate::deployment::{plan::InstallError, transaction::Phase};
     use crate::network::takeover;
     ops::validate_id(&id).map_err(|_| error("invalid_params"))?;
-    ops::enqueue_network(kind, id.clone(), || {
+    ops::enqueue_decision(kind, id.clone(), || {
         let (root, tx) = takeover::current_transaction()?;
-        if tx.transaction_id != id || tx.phase != Phase::AwaitingNetworkConfirmation {
+        if tx.transaction_id != id {
+            return Err(InstallError::ParameterUsage(
+                "pending transaction changed".into(),
+            ));
+        }
+        if matches!(kind, ops::Kind::TrialConfirm | ops::Kind::TrialRollback) {
+            crate::workflows::trial::validate_decision(&tx)?;
+            return Ok(root.canonical.to_string_lossy().into_owned());
+        }
+        if tx.phase != Phase::AwaitingNetworkConfirmation {
             return Err(InstallError::ParameterUsage(
                 "not awaiting confirmation".into(),
             ));
@@ -95,17 +108,17 @@ fn decide(id: String, kind: ops::Kind) -> Result<Record, Error> {
         Ok(root.canonical.to_string_lossy().into_owned())
     })
     .map_err(|e| match e {
-        ops::NetworkError::Conflict(id) => (
+        ops::DecisionError::Conflict(id) => (
             StatusCode::CONFLICT,
             Json(json!({
                 "error": {"code":"decision_conflict","operation_id":id}
             })),
         ),
-        ops::NetworkError::Other(InstallError::ParameterUsage(_)) => (
+        ops::DecisionError::Other(InstallError::ParameterUsage(_)) => (
             StatusCode::CONFLICT,
             Json(protocol::failure("not_awaiting_confirmation")),
         ),
-        ops::NetworkError::Other(_) => error("submission_failed"),
+        ops::DecisionError::Other(_) => error("submission_failed"),
     })
 }
 
@@ -213,16 +226,17 @@ async fn cancel(
     ))
 }
 
-async fn network<const CONFIRM: bool>(
+async fn decision<const TRIAL: bool, const CONFIRM: bool>(
     State(api): State<Api>,
     Path(id): Path<String>,
     request: Request,
 ) -> Result<(StatusCode, Json<Value>), Error> {
     let Decision { language } = parse(request).await?;
-    let kind = if CONFIRM {
-        ops::Kind::NetworkConfirm
-    } else {
-        ops::Kind::NetworkRollback
+    let kind = match (TRIAL, CONFIRM) {
+        (false, true) => ops::Kind::NetworkConfirm,
+        (false, false) => ops::Kind::NetworkRollback,
+        (true, true) => ops::Kind::TrialConfirm,
+        (true, false) => ops::Kind::TrialRollback,
     };
     let record = api
         .blocking(move || crate::i18n::with_language(language, || decide(id, kind)))
@@ -291,8 +305,80 @@ async fn content(
         .await
 }
 
+async fn local_submit(
+    State(api): State<Api>,
+    request: Request,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    use crate::deployment::plan::InstallError;
+    let submission: ops::local::Submission = parse(request).await?;
+    let record = api
+        .blocking(move || {
+            let _permit = submission
+                .stages_file()
+                .then(|| protocol::HEAVY.try_acquire().map_err(|_| error("busy")))
+                .transpose()?;
+            // Expose classifications only, never local paths or credential text.
+            submission.enqueue().map_err(|e| {
+                error(match e {
+                    InstallError::QueueQuotaExceeded => "quota_exceeded",
+                    InstallError::QueueReaderChanged(_) => "daemon_changed",
+                    InstallError::ArchiveChanged => "archive_changed",
+                    InstallError::BlockedByTransaction(_) => "transaction_pending",
+                    InstallError::ParameterUsage(_)
+                    | InstallError::InvalidPassword(_)
+                    | InstallError::InvalidAdminUser => "invalid_params",
+                    InstallError::Preflight(_) => "submission_rejected",
+                    // An I/O failure can follow publication of the record (directory sync).
+                    _ => "submission_failed",
+                })
+            })
+        })
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"operation_id": record.id})),
+    ))
+}
+
+// CLI list verifies the archive body. Console list needs the full metadata for
+// its detail view. Keep both separate from the paginated Landscape summary.
+async fn local_backups(
+    State(api): State<Api>,
+    Path(mode): Path<String>,
+) -> Result<Json<Vec<ops::local::BackupRow>>, Error> {
+    use crate::commands::backup::{BackupListCheck, list_backups_with};
+    let check = match mode.as_str() {
+        "full" => BackupListCheck::Full,
+        "metadata" => BackupListCheck::Metadata,
+        _ => return Err(error("invalid_params")),
+    };
+    api.blocking(move || {
+        let _permit = protocol::HEAVY.try_acquire().map_err(|_| error("busy"))?;
+        let (root, _) = protocol::installation().map_err(error)?;
+        let rows = list_backups_with(&root, check).map_err(|_| error("backup_unavailable"))?;
+        Ok(Json(
+            rows.into_iter()
+                .map(|(metadata, path)| ops::local::BackupRow {
+                    name: path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    metadata,
+                })
+                .collect(),
+        ))
+    })
+    .await
+}
+
 fn routes() -> Router<Api> {
     Router::new()
+        .route(
+            "/local/operations",
+            post(local_submit).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route("/local/backups/{mode}", get(local_backups))
         .route(
             "/info",
             get(|State(api): State<Api>| api.run(Command::Info)),
@@ -362,8 +448,10 @@ fn routes() -> Router<Api> {
         .route("/operations/{id}/cancel", post(cancel))
         .route("/operations/{id}/confirm", post(restore_decision::<true>))
         .route("/operations/{id}/rollback", post(restore_decision::<false>))
-        .route("/network/{id}/confirm", post(network::<true>))
-        .route("/network/{id}/rollback", post(network::<false>))
+        .route("/network/{id}/confirm", post(decision::<false, true>))
+        .route("/network/{id}/rollback", post(decision::<false, false>))
+        .route("/local/trials/{id}/confirm", post(decision::<true, true>))
+        .route("/local/trials/{id}/rollback", post(decision::<true, false>))
         .route(
             "/service/restart",
             post(|State(api): State<Api>, r| async move {

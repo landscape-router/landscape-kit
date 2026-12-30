@@ -4,6 +4,10 @@ use crate::backup::lkb::{backup_id_format_ok, validate_remark};
 use crate::commands::backup;
 use crate::service::manager::ManagedService;
 
+#[cfg(target_os = "linux")]
+pub(crate) static SERVICE_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
@@ -15,9 +19,19 @@ pub(crate) struct Request {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
-    Restart { backend_sha256: String },
-    Create { remark: String },
-    Delete { backup_id: String },
+    Restart {
+        backend_sha256: String,
+    },
+    Reconcile {
+        repository: Option<crate::deployment::plan::RepositoryChoice>,
+        approved: Option<String>,
+    },
+    Create {
+        remark: String,
+    },
+    Delete {
+        backup_id: String,
+    },
 }
 
 pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
@@ -52,6 +66,23 @@ pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
     match &request.action {
         Action::Restart { backend_sha256 } if !lkit_repository::is_valid_sha256(backend_sha256) => {
             Err(error("invalid restart backend digest"))
+        }
+        Action::Reconcile {
+            repository,
+            approved,
+        } => {
+            if approved
+                .as_ref()
+                .is_some_and(|s| !lkit_repository::is_valid_sha256(s))
+            {
+                return Err(InstallError::ParameterUsage(
+                    "invalid service digest".into(),
+                ));
+            }
+            if let Some(choice) = repository {
+                choice.clone().resolve()?;
+            }
+            Ok(())
         }
         Action::Create { remark } => validate_remark(remark),
         Action::Delete { backup_id } if !backup_id_format_ok(backup_id) => {
@@ -124,6 +155,20 @@ pub(super) async fn run_locked(
         return Err(error("installation changed since submission"));
     }
     match &request.action {
+        Action::Reconcile {
+            repository,
+            approved,
+        } => {
+            let msg = crate::commands::reconcile::run_locked(
+                &root,
+                &installed,
+                runtime,
+                repository.clone(),
+                approved.as_deref(),
+            )
+            .await?;
+            set_message(&record.id, &msg)
+        }
         Action::Restart { backend_sha256 } => {
             crate::workflows::restore::validate_managed_router(runtime, &root, &installed)?;
             let backend = crate::deployment::legality::inspect_restart_backend(&root, &installed)?;
@@ -131,12 +176,17 @@ pub(super) async fn run_locked(
                 return Err(error("backend changed since restart approval"));
             }
             set_stage(&record.id, Stage::Activating)?;
-            runtime
+            let result = runtime
                 .service_manager
-                .restart(ManagedService::LandscapeRouter)
+                .restart(ManagedService::LandscapeRouter);
+            #[cfg(target_os = "linux")]
+            SERVICE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+            result
         }
         Action::Create { remark } => {
             set_stage(&record.id, Stage::Preparing)?;
+            #[cfg(feature = "test-support")]
+            crate::workflows::operation_control::checkpoint("backup-preparing")?;
             let metadata =
                 backup::create_manual_backup_locked(&root, runtime, remark, None, |_progress| {
                     #[cfg(target_os = "linux")]

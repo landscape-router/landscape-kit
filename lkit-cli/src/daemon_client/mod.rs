@@ -1,6 +1,7 @@
 //! Local HTTP client shared by the CLI and TUI.
 pub(crate) mod config;
 mod display;
+pub(crate) mod operations;
 use crate::daemon_protocol::{Snapshot, socket_path};
 use crate::deployment::plan::InstallError;
 use reqwest::{Client, Response, StatusCode};
@@ -10,6 +11,10 @@ use tokio::time::{Instant, sleep, timeout};
 
 #[derive(Debug)]
 pub(crate) enum Request {
+    Trial {
+        transaction_id: String,
+        confirm: bool,
+    },
     Cancel {
         operation_id: String,
     },
@@ -60,12 +65,16 @@ impl Feed {
 }
 
 fn client() -> Result<Client, Feed> {
+    build_client(Duration::from_secs(15))
+}
+
+fn build_client(read_timeout: Duration) -> Result<Client, Feed> {
     Client::builder()
         .unix_socket(socket_path())
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(REQUEST)
-        .read_timeout(Duration::from_secs(15))
+        .read_timeout(read_timeout)
         .build()
         .map_err(|_| Feed::Offline)
 }
@@ -110,6 +119,17 @@ pub(crate) async fn submit(request: Request) -> Result<String, InstallError> {
     let client = client().map_err(|mode| InstallError::Preflight(mode.label()))?;
     let unknown = || InstallError::Preflight(crate::tr!("tasks.unknown_receipt"));
     let (id, route, body) = match &request {
+        Request::Trial {
+            transaction_id: id,
+            confirm,
+        } => (
+            id,
+            format!(
+                "local/trials/{id}/{}",
+                if *confirm { "confirm" } else { "rollback" }
+            ),
+            serde_json::json!({"language":crate::i18n::current()}),
+        ),
         Request::Cancel { operation_id: id } => {
             (id, format!("operations/{id}/cancel"), serde_json::json!({}))
         }
@@ -131,26 +151,18 @@ pub(crate) async fn submit(request: Request) -> Result<String, InstallError> {
         ),
     };
     crate::daemon_operations::validate_id(id)?;
-    let response = client
-        .post(format!("http://localhost/v1/{route}"))
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_vec(&body).map_err(InstallError::StateWrite)?)
-        .timeout(REQUEST)
-        .send()
-        .await
-        .map_err(|_| unknown())?;
-    let status = response.status();
-    let value: serde_json::Value = decode(response).await.map_err(|_| unknown())?;
-    if status == StatusCode::ACCEPTED {
-        let id = value["operation_id"].as_str().ok_or_else(unknown)?;
-        crate::daemon_operations::validate_id(id).map_err(|_| unknown())?;
-        if let Request::Cancel { operation_id } = &request
-            && operation_id != id
-        {
-            return Err(unknown());
+    let value = match operations::write(&client, reqwest::Method::POST, &route, Some(&body)).await?
+    {
+        Ok(id) => {
+            if let Request::Cancel { operation_id } = &request
+                && operation_id != &id
+            {
+                return Err(unknown());
+            }
+            return Ok(id);
         }
-        return Ok(id.into());
-    }
+        Err(value) => value,
+    };
     let msg = match value["error"]["code"].as_str() {
         Some("decision_conflict") => crate::tr!(
             "tasks.conflict",
@@ -172,7 +184,7 @@ pub(crate) async fn submit(request: Request) -> Result<String, InstallError> {
 #[derive(Default)]
 struct Decoder(Vec<u8>);
 impl Decoder {
-    fn push(&mut self, chunk: &[u8]) -> Result<Option<Snapshot>, Feed> {
+    fn push<T: serde::de::DeserializeOwned>(&mut self, chunk: &[u8]) -> Result<Option<T>, Feed> {
         let mut latest = None;
         for part in chunk.split_inclusive(|c| *c == b'\n') {
             if self.0.len() + part.len() > LIMIT {
@@ -270,6 +282,27 @@ pub(crate) fn subscribe() -> watch::Receiver<Feed> {
     rx
 }
 
+pub(crate) async fn service_status() -> Result<String, InstallError> {
+    let offline = |mode: Feed| InstallError::Preflight(mode.label());
+    let state = once(&client().map_err(offline)?).await.map_err(offline)?;
+    describe_service(state.deployment)
+}
+fn describe_service(
+    deployment: crate::daemon_protocol::Deployment,
+) -> Result<String, InstallError> {
+    if deployment.unavailable {
+        return Err(InstallError::Preflight(Feed::Offline.label()));
+    }
+    if deployment.version.is_none() {
+        return Ok(crate::tr!("tasks.absent"));
+    }
+    match deployment.service_active {
+        Some(true) => Ok(crate::tr!("tasks.active")),
+        Some(false) => Ok(crate::tr!("tasks.stopped")),
+        None => Err(InstallError::Preflight(crate::tr!("tasks.unknown"))),
+    }
+}
+
 pub(crate) async fn run(args: Options) -> ExitCode {
     if unsafe { libc::geteuid() } != 0 {
         eprintln!(
@@ -318,6 +351,23 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn service_status_distinguishes_stopped_unknown_and_unavailable() {
+        let mut d = crate::daemon_protocol::Deployment::default();
+        assert_eq!(
+            describe_service(d.clone()).unwrap(),
+            crate::tr!("tasks.absent")
+        );
+        d.version = Some("1.2.3".into());
+        assert!(describe_service(d.clone()).is_err());
+        for (flag, label) in [(true, "tasks.active"), (false, "tasks.stopped")] {
+            d.service_active = Some(flag);
+            assert_eq!(describe_service(d.clone()).unwrap(), crate::tr!(label));
+        }
+        d.unavailable = true;
+        assert!(describe_service(d).is_err());
+    }
+
     fn sample(daemon: &str, seq: u64) -> Snapshot {
         Snapshot {
             daemon_id: daemon.into(),
@@ -332,7 +382,7 @@ mod tests {
         let mut decoder = Decoder::default();
         let mut state = None;
         for byte in format!(": heartbeat\n\nevent: state\ndata: {body}\n\n").bytes() {
-            if let Some(frame) = decoder.push(&[byte]).unwrap() {
+            if let Some(frame) = decoder.push::<Snapshot>(&[byte]).unwrap() {
                 state = Some(frame);
             }
         }
@@ -340,12 +390,12 @@ mod tests {
         let next = serde_json::to_string(&sample("实例", 2)).unwrap();
         assert_eq!(
             decoder
-                .push(format!("data: {body}\n\ndata: {next}\n\n").as_bytes())
+                .push::<Snapshot>(format!("data: {body}\n\ndata: {next}\n\n").as_bytes())
                 .unwrap()
                 .unwrap(),
             sample("实例", 2)
         );
-        assert!(decoder.push(&vec![b'x'; LIMIT + 1]).is_err());
+        assert!(decoder.push::<Snapshot>(&vec![b'x'; LIMIT + 1]).is_err());
     }
 
     #[tokio::test]

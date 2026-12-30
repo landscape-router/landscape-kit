@@ -58,11 +58,24 @@ pub(crate) fn localized_command() -> clap::Command {
         });
     let command = localize_subcommands(command);
     #[cfg(target_os = "linux")]
-    let command = command.mut_subcommand("status", |cmd| {
-        cmd.about(crate::tr_static!("tasks.about"))
-            .mut_arg("watch", |a| a.help(crate::tr_static!("tasks.watch")))
-            .mut_arg("json", |a| a.help(crate::tr_static!("tasks.json")))
-    });
+    let command = command
+        .mut_subcommand("service", |cmd| {
+            cmd.about(crate::tr_static!("tasks.service"))
+                .mut_subcommand("status", |cmd| {
+                    cmd.about(crate::tr_static!("tasks.service_status"))
+                })
+                .mut_subcommand("restart", |cmd| {
+                    cmd.about(crate::tr_static!("tasks.restart"))
+                        .mut_arg("confirm_drift", |a| {
+                            a.help(crate::tr_static!("tasks.drift_help"))
+                        })
+                })
+        })
+        .mut_subcommand("status", |cmd| {
+            cmd.about(crate::tr_static!("tasks.about"))
+                .mut_arg("watch", |a| a.help(crate::tr_static!("tasks.watch")))
+                .mut_arg("json", |a| a.help(crate::tr_static!("tasks.json")))
+        });
     if crate::i18n::current() == Language::Zh {
         localize_help(command)
     } else {

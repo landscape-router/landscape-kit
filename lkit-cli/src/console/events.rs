@@ -40,8 +40,29 @@ impl ConsoleApp {
             return Some(ConsoleAction::Quit);
         }
         #[cfg(target_os = "linux")]
-        if self.tasks.open || (key.code == KeyCode::F(4) && self.tasks.enabled()) {
+        if self.tasks.open
+            || (key.code == KeyCode::F(4) && self.tasks.enabled() && !self.tasks.restart_prompt)
+        {
             return self.tasks.key(key.code);
+        }
+        #[cfg(target_os = "linux")]
+        if self.tasks.restart_prompt {
+            match key.code {
+                KeyCode::Enter if self.tasks.can_restart() => {
+                    self.tasks.restart_prompt = false;
+                    return Some(ConsoleAction::Command {
+                        command: crate::commands::Commands::Service(
+                            crate::commands::service::Service::restart(),
+                        ),
+                    });
+                }
+                KeyCode::Esc => {
+                    self.tasks.restart_prompt = false;
+                    self.notice = Notice::Ready;
+                }
+                _ => {}
+            }
+            return None;
         }
         if self.language_switch_available() && language_toggle_key(&key) {
             self.toggle_language();
@@ -91,7 +112,7 @@ impl ConsoleApp {
         if self.network_wizard.is_some() {
             return self.handle_network_wizard_key(key);
         }
-        if self.backup.create.is_some() {
+        if self.backup.create.is_some() || self.backup.deleting.is_some() {
             return None;
         }
         if self.software.cancel_confirming {
@@ -456,6 +477,15 @@ impl ConsoleApp {
             return Some(None);
         }
         match key.code {
+            #[cfg(target_os = "linux")]
+            KeyCode::Char('r' | 'R')
+                if self.tasks.can_restart()
+                    && matches!(self.snapshot, Snapshot::Installed { .. }) =>
+            {
+                self.tasks.restart_prompt = true;
+                self.notice = Notice::Info(crate::tr!("tasks.restart_confirm"));
+                Some(None)
+            }
             KeyCode::Enter | KeyCode::Char(' ') if self.daemon_deploy_available() => {
                 self.open_deploy_dialog();
                 Some(None)

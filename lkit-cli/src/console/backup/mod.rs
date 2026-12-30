@@ -17,7 +17,6 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use super::Notice;
 use crate::backup::lkb::{BackupMetadata, BackupProgress};
-use crate::deployment::lock;
 
 pub(crate) use self::render::{
     render_backup, render_backup_corrupt_dialog, render_backup_create_dialog,
@@ -54,9 +53,10 @@ pub(crate) enum BackupVerifyState {
     Complete(Result<VerifiedBackup, String>),
 }
 
+type DeleteResult = Result<(String, Option<String>), String>;
 pub(crate) enum BackupCreateMessage {
     Progress(BackupProgress),
-    Done(Result<BackupMetadata, String>),
+    Done(Result<(BackupMetadata, Option<String>), String>),
 }
 
 /// 备份面板的后台操作接缝:列表加载、创建备份与完整性校验。
@@ -65,63 +65,66 @@ pub(crate) enum BackupCreateMessage {
 pub(crate) trait BackupOps {
     fn list(&self) -> Receiver<Result<Vec<BackupEntry>, String>>;
     fn create(&self, remark: String) -> Receiver<BackupCreateMessage>;
+    fn delete(&self, id: String) -> Receiver<DeleteResult>;
     fn verify(&self, path: PathBuf) -> Receiver<Result<VerifiedBackup, String>>;
 }
 
 /// 生产实现:worker 线程执行真实列表/创建/校验流程。
 pub(crate) struct RealBackupOps;
 
+fn worker<T: Send + 'static>(
+    name: &'static str,
+    run: impl AsyncFnOnce(mpsc::Sender<T>) -> T + Send + 'static,
+) -> Receiver<T> {
+    let (sender, receiver) = mpsc::channel();
+    let language = crate::i18n::current();
+    landscape_terrain_proto::concurrency::spawn_thread(name, move || {
+        crate::i18n::with_language(language, || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .thread_name_fn(
+                    landscape_terrain_proto::concurrency::runtime_thread_name_fn(
+                        crate::task_names::BACKUP_RUNTIME,
+                    ),
+                )
+                .build()
+            {
+                let _ = sender.send(runtime.block_on(run(sender.clone())));
+            }
+        });
+    });
+    receiver
+}
+
 impl BackupOps for RealBackupOps {
     fn list(&self) -> Receiver<Result<Vec<BackupEntry>, String>> {
-        let (sender, receiver) = mpsc::channel();
-        let language = crate::i18n::current();
-        landscape_terrain_proto::concurrency::spawn_thread(
-            crate::task_names::CONSOLE_BACKUP_LIST,
-            move || {
-                let result = crate::i18n::with_language(language, load_backups);
-                let _ = sender.send(result);
-            },
-        );
-        receiver
+        worker(crate::task_names::CONSOLE_BACKUP_LIST, async |_| {
+            load_backups().await
+        })
     }
 
     fn create(&self, remark: String) -> Receiver<BackupCreateMessage> {
-        let (sender, receiver) = mpsc::channel();
-        landscape_terrain_proto::concurrency::spawn_thread(
+        worker(
             crate::task_names::CONSOLE_BACKUP_CREATE,
-            move || {
-                let result = (|| {
-                    let root = crate::deployment::state::discover_landscape_root()
-                        .map_err(|error| error.to_string())?
-                        .ok_or_else(|| {
-                            crate::tr!(crate::keys::BACKUP_REQUIRES_EXISTING_INSTALLATION)
-                                .to_string()
-                        })?;
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .thread_name_fn(
-                            landscape_terrain_proto::concurrency::runtime_thread_name_fn(
-                                crate::task_names::BACKUP_RUNTIME,
-                            ),
-                        )
-                        .build()
-                        .map_err(|error| format!("build backup create runtime: {error}"))?;
-                    runtime
-                        .block_on(crate::commands::backup::create_manual_backup(
-                            &root,
-                            &crate::deployment::runtime::InstallRuntime::production(),
-                            &remark,
-                            None,
-                            |progress| {
-                                let _ = sender.send(BackupCreateMessage::Progress(progress));
-                            },
-                        ))
-                        .map_err(|error| error.to_string())
-                })();
-                let _ = sender.send(BackupCreateMessage::Done(result));
+            async move |sender| {
+                let result =
+                    crate::commands::backup::create_managed(&remark, None, false, |progress| {
+                        let _ = sender.send(BackupCreateMessage::Progress(progress));
+                    })
+                    .await
+                    .map_err(|error| error.to_string());
+                BackupCreateMessage::Done(result)
             },
-        );
-        receiver
+        )
+    }
+
+    fn delete(&self, id: String) -> Receiver<DeleteResult> {
+        worker(crate::task_names::CONSOLE_BACKUP_DELETE, async move |_| {
+            crate::commands::backup::delete_managed(&id, false)
+                .await
+                .map(|operation| (id, operation))
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn verify(&self, path: PathBuf) -> Receiver<Result<VerifiedBackup, String>> {
@@ -169,7 +172,7 @@ fn default_backup_ops() -> Arc<dyn BackupOps> {
     Arc::new(RealBackupOps)
 }
 
-/// 在 TUI 内执行备份创建：worker 线程跑完整创建流程并通过 channel 回传进度。
+/// TUI 只跟踪已提交的备份任务。
 pub(crate) struct BackupCreateRun {
     receiver: Receiver<BackupCreateMessage>,
     progress: BackupProgress,
@@ -180,6 +183,9 @@ pub(crate) struct BackupPanel {
     /// 后台操作接缝,默认真实现;测试注入 mock。
     pub(crate) ops: Arc<dyn BackupOps>,
     pub(crate) state: BackupListState,
+    pub(super) stale: bool,
+    pub(super) last_mutation: Option<String>,
+    restore_selection: Option<PathBuf>,
     pub(crate) selected: usize,
     pub(crate) editing: bool,
     pub(crate) remark: String,
@@ -191,6 +197,7 @@ pub(crate) struct BackupPanel {
     pub(crate) create: Option<BackupCreateRun>,
     pub(crate) restore_confirming: bool,
     pub(crate) allow_no_backup: bool,
+    pub(crate) deleting: Option<Receiver<DeleteResult>>,
     pub(crate) delete_confirming: bool,
     pub(crate) delete_target: Option<String>,
 }
@@ -200,6 +207,9 @@ impl Default for BackupPanel {
         Self {
             ops: default_backup_ops(),
             state: BackupListState::NotRun,
+            stale: false,
+            last_mutation: None,
+            restore_selection: None,
             selected: 0,
             editing: false,
             remark: String::new(),
@@ -210,6 +220,7 @@ impl Default for BackupPanel {
             create: None,
             restore_confirming: false,
             allow_no_backup: false,
+            deleting: None,
             delete_confirming: false,
             delete_target: None,
         }
@@ -221,6 +232,7 @@ impl BackupPanel {
         if matches!(self.state, BackupListState::Running(_)) {
             return;
         }
+        self.stale = false;
         self.state = BackupListState::Running(self.ops.list());
         self.selected = 0;
         self.editing = false;
@@ -236,8 +248,7 @@ impl BackupPanel {
         self.delete_target = None;
     }
 
-    /// 在后台线程执行完整创建流程（与 CLI 共用 `create_manual_backup`），
-    /// 进度经 channel 回传；结束后由 `poll` 刷新列表并显示结果。
+    /// 通过 daemon 创建备份，进度和结果经 channel 回传。
     pub(crate) fn start_create(&mut self, remark: &str) {
         if self.create.is_some() {
             return;
@@ -250,9 +261,53 @@ impl BackupPanel {
     }
 
     pub(crate) fn poll(&mut self, notice: &mut Notice) {
+        // Another terminal may finish a backup while this panel is open.
+        // Never replace the item being reviewed or clear a remark draft.
+        if self.stale
+            && !matches!(self.state, BackupListState::Running(_))
+            && !self.editing
+            && self.details.is_none()
+            && self.create.is_none()
+            && self.deleting.is_none()
+            && !self.restore_confirming
+            && !self.delete_confirming
+            && !self.corrupt_dialog
+            && !matches!(self.verify, BackupVerifyState::Running(_))
+        {
+            self.restore_selection = self.selected_entry().map(|row| row.path.clone());
+            self.state = BackupListState::NotRun;
+            self.stale = false;
+        }
+        if let Some(rx) = &self.deleting {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(crate::tr!("tasks.unknown_receipt")),
+            };
+            self.deleting = None;
+            match result {
+                Ok((id, operation)) => {
+                    self.last_mutation = operation;
+                    self.state = BackupListState::NotRun;
+                    self.details = None;
+                    self.verify = BackupVerifyState::Idle;
+                    *notice = Notice::Success(crate::tr!(
+                        crate::keys::CONSOLE_BACKUP_DELETED,
+                        backup_id = id
+                    ));
+                }
+                Err(e) => *notice = Notice::Error(e),
+            }
+        }
         if let BackupListState::Running(receiver) = &self.state {
             match receiver.try_recv() {
                 Ok(Ok(entries)) => {
+                    if let Some(path) = self.restore_selection.take() {
+                        self.selected = entries
+                            .iter()
+                            .position(|row| row.path == path)
+                            .map_or(0, |i| i + 1);
+                    }
                     self.state = BackupListState::Complete(entries);
                     self.details = None;
                     self.details_scroll = 0;
@@ -301,7 +356,8 @@ impl BackupPanel {
                 Ok(BackupCreateMessage::Done(result)) => {
                     self.create = None;
                     match result {
-                        Ok(metadata) => {
+                        Ok((metadata, operation)) => {
+                            self.last_mutation = operation;
                             self.state = BackupListState::NotRun;
                             *notice = Notice::Success(crate::tr!(
                                 crate::keys::CONSOLE_BACKUP_CREATED,
@@ -343,18 +399,17 @@ impl BackupPanel {
     }
 }
 
-/// 与 CLI `backup list` 相同的解析与完整校验。
-fn load_backups() -> Result<Vec<BackupEntry>, String> {
+/// 详情页按需完整校验。
+async fn load_backups() -> Result<Vec<BackupEntry>, String> {
     let root = crate::deployment::state::discover_landscape_root()
         .map_err(|error| error.to_string())?
         .ok_or_else(|| {
             crate::tr!(crate::keys::BACKUP_REQUIRES_EXISTING_INSTALLATION).to_string()
         })?;
-    let rows = crate::commands::backup::list_backups_with(
-        &root,
-        crate::commands::backup::BackupListCheck::Metadata,
-    )
-    .map_err(|error| error.to_string())?;
+    let rows =
+        crate::commands::backup::catalog(&root, crate::commands::backup::BackupListCheck::Metadata)
+            .await
+            .map_err(|error| error.to_string())?;
     Ok(rows
         .into_iter()
         .map(|(metadata, path)| BackupEntry {
@@ -363,15 +418,4 @@ fn load_backups() -> Result<Vec<BackupEntry>, String> {
             path,
         })
         .collect())
-}
-
-/// 与 CLI `backup delete` 相同的根目录解析、安装锁与文件删除。
-pub(super) fn delete_backup_via_console(backup_id: &str) -> Result<(), String> {
-    let root = crate::deployment::state::discover_landscape_root()
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| {
-            crate::tr!(crate::keys::BACKUP_REQUIRES_EXISTING_INSTALLATION).to_string()
-        })?;
-    let _lock = lock::acquire_install_lock().map_err(|error| error.to_string())?;
-    crate::commands::backup::delete_backup(&root, backup_id).map_err(|error| error.to_string())
 }

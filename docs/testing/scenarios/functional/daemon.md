@@ -339,3 +339,21 @@
 - 状态：`已覆盖`
 - 证据：[配置协议](../../../service/socks/config.md#版本来源)、[HTTP 路由测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[版本来源面板](../../../../lkit-cli/src/console/tests/sources.rs)、[双终端与下载](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
 - 说明：验证不同段的编辑可以合并、同段冲突保留草稿、联合提交失败时不部分写入。首次安装从保存的仓库下载，更新使用另一仓库与 `--no-probe`，操作前后配置文件内容一致。
+
+## DAE-32
+
+**本机任务提交、跨终端跟踪和断线恢复**
+
+- 测试层：Rust 单元测试、Linux 双 PTY fixture E2E
+- 状态：`已覆盖`
+- 证据：[提交与凭据](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[订阅与回执](../../../../lkit-cli/src/daemon_client/operations.rs)、[双终端备份](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、[恢复确认](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
+- 说明：终端 A 发起备份并退出，终端 B 按相同任务 ID 观察成功，核对仅一份归档。验证另一终端中备份列表的自动刷新、删除不存在的文件、额外副本校验及残留 socket 下的离线只读查询。验证服务状态、重启、无效令牌和后端变化后的显式批准。断线或订阅满额时只查询原任务，未取得可靠回执时不自动重发。恢复待确认时拒绝手工创建备份。
+
+## DAE-33
+
+**跨终端确认和回滚自定义试跑**
+
+- 测试层：Rust 单元测试、Linux daemon 与 PTY fixture E2E
+- 状态：`已覆盖`
+- 证据：[试跑接管](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、[决定去重与恢复](../../../../lkit-cli/src/daemon_operations/tests.rs)、[任务面板](../../../../lkit-cli/src/console/tests/tasks.rs)
+- 说明：CLI 发起同版本试跑，新终端通过 F4 分别验证回滚和保留。错误的事务 ID 及待确认时的 reconcile 被拒绝。按原 ID 重复提交同一决定只返回原任务，冲突决定被拒绝。

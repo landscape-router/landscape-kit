@@ -141,6 +141,16 @@ impl Snapshot {
             }
             if p.kind == Decision::Trial {
                 let _ = write!(s, "\n  lkit frontend status");
+                for (action, name) in [(Action::Confirm, "confirm"), (Action::Rollback, "rollback")]
+                {
+                    if p.allows(action) {
+                        let _ = write!(
+                            s,
+                            "\n  lkit custom {name} --transaction {}",
+                            p.transaction_id
+                        );
+                    }
+                }
             } else {
                 let _ = write!(s, "\n  {}", p.address());
                 for (action, name) in [(Action::Confirm, "confirm"), (Action::Rollback, "rollback")]

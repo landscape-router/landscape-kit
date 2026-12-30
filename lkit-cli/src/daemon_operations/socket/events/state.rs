@@ -1,7 +1,7 @@
 //! One publisher for all clients. Disk is authoritative, including changes made
 //! by other processes. No installation lock or service probe on the async runtime.
 use super::{LIVE, ops};
-use crate::daemon_operations::{Kind, Record, Status};
+use crate::daemon_operations::{Record, Status};
 use crate::daemon_protocol::{Action, Decision, Deployment, Pending, Snapshot, Task};
 use crate::deployment::{
     plan::InstallError,
@@ -27,6 +27,7 @@ pub(in crate::daemon_operations::socket) struct Hub {
 #[derive(Default)]
 struct Writer {
     refreshed: Option<Instant>,
+    service_epoch: u64,
     seq: u64,
     service: Option<(Instant, Option<bool>)>,
 }
@@ -43,6 +44,12 @@ impl Hub {
 
     pub async fn refresh(&self) -> Frame {
         let mut writer = self.writer.lock().await;
+        let epoch = ops::maintenance::SERVICE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if writer.service_epoch != epoch {
+            writer.service_epoch = epoch;
+            writer.service = None;
+            writer.refreshed = None;
+        }
         if writer
             .refreshed
             .is_some_and(|last| last.elapsed() < Duration::from_millis(100))
@@ -182,15 +189,17 @@ fn pending_for(tx: &TransactionFile, records: &[Record]) -> Result<Option<Pendin
     let id = &tx.transaction_id;
     let original = records
         .iter()
-        .find(|r| r.transaction_id.as_ref() == Some(id) && !ops::is_network(r.kind));
+        .find(|r| r.transaction_id.as_ref() == Some(id) && !ops::is_decision(r.kind));
     let deciding = records
         .iter()
         .any(|r| r.network_transaction.as_ref() == Some(id) && !r.status.terminal());
     let mut actions = vec![];
-    if tx.phase == Phase::AwaitingNetworkConfirmation
-        && !deciding
+    if !deciding
         && deadline > Utc::now()
-        && window_open(tx)
+        && match kind {
+            Decision::Network => tx.phase == Phase::AwaitingNetworkConfirmation && window_open(tx),
+            Decision::Trial => crate::workflows::trial::validate_decision(tx).is_ok(),
+        }
     {
         actions.extend([Action::Confirm, Action::Rollback]);
     }
@@ -221,12 +230,7 @@ fn assemble(
     let mut active_operation = records
         .iter()
         .filter(|r| matches!(r.status, Status::Running | Status::Recovering))
-        .max_by_key(|r| {
-            (
-                r.status == Status::Running,
-                matches!(r.kind, Kind::NetworkConfirm | Kind::NetworkRollback),
-            )
-        })
+        .max_by_key(|r| (r.status == Status::Running, ops::is_decision(r.kind)))
         .map(Task::from_record);
     if let Some(task) = &mut active_operation
         && task.status == Status::Running

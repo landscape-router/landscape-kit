@@ -160,6 +160,8 @@ async fn run_command(command: Commands, from_console: bool) -> ExitCode {
         Commands::Custom(args) => commands::custom::run(args).await,
         Commands::Operation(args) => commands::operation::run(&args).await,
         #[cfg(target_os = "linux")]
+        Commands::Service(args) => commands::service::run(args).await,
+        #[cfg(target_os = "linux")]
         Commands::Status(args) => daemon_client::run(args).await,
         Commands::Daemon(args) => daemon::run(&args).await,
     }

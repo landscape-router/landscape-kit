@@ -68,7 +68,6 @@ impl Subscription {
 
     fn snapshot(&mut self) -> Value {
         let mut body = protocol::status(&self.record);
-        body["revision"] = json!(self.record.revision);
         if let Some((id, value)) = self.live.borrow_and_update().as_ref()
             && self.record.status == Status::Running
             && *id == self.record.id
@@ -176,7 +175,7 @@ pub(super) async fn events(
             .map_err(io::Error::other)?;
         Ok(Some((event, (sub, permit, false))))
     });
-    Ok(Sse::new(updates).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(updates).keep_alive(KeepAlive::default().interval(Duration::from_secs(5))))
 }
 
 #[cfg(test)]

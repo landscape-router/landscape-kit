@@ -109,8 +109,8 @@ fn native_restore_commits_without_repository_downloads() {
     let backup_count = std::fs::read_dir(h.backups_dir()).unwrap().count();
     let rejected = h
         .command()
-        .args(["backup", "create", "--test-runtime"])
-        .arg(&h.runtime_config)
+        .args(["backup", "create", "--non-interactive", "--test-runtime"])
+        .arg(&runtime)
         .output()
         .unwrap();
     assert!(!rejected.status.success());

@@ -131,15 +131,7 @@ fn backup_menu_without_installation_shows_requirements() {
 fn backup_create_runs_in_console_with_progress_dialog() {
     let _language = LanguageGuard::set(Language::En);
     let mut app = backup_ready_app();
-    let dir = std::env::temp_dir().join(format!("lkit-console-create-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    // 钉住自己的 territory:创建 worker 的后台线程会从全局 territory 解析
-    // 安装状态并抢 install.lock。不钉住时它读到的是其他并行测试的 territory
-    // (甚至真实 /root/.lkit),与 delete 测试抢同一把锁造成偶发失败,也可能
-    // 误碰宿主机。钉住后 discover 在本目录找不到状态,worker 走快速失败路径,
-    // 测试只固化「进度弹窗随 create 状态渲染」本身。
-    let _territory = crate::deployment::layout::test_territory(&dir);
-    app.install.install_dir = dir.display().to_string();
+    app.backup.ops = std::sync::Arc::new(super::super::backup::MockBackupOps::manual());
 
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(app.backup.editing);
@@ -176,8 +168,6 @@ fn backup_create_runs_in_console_with_progress_dialog() {
         content.contains("Exporting configuration"),
         "the progress dialog must show the export stage"
     );
-
-    let _ = std::fs::remove_dir_all(&app.install.install_dir);
 }
 
 #[test]
@@ -357,67 +347,11 @@ fn restore_confirmation_wraps_the_minimal_scope_note_on_narrow_terminals() {
 }
 
 #[test]
-fn backup_delete_confirms_and_removes_the_backup() {
-    use std::os::unix::fs::PermissionsExt;
+fn backup_delete_waits_for_daemon_and_does_not_resubmit_on_enter() {
     let _language = LanguageGuard::set(Language::En);
-    let dir = std::env::temp_dir().join(format!("lkit-console-delete-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _guard = crate::deployment::layout::test_territory(&dir);
-    let install = dir.join("install");
-    std::fs::create_dir_all(&install).unwrap();
-    let state = crate::deployment::state::InstallState {
-        schema_version: 1,
-        layout_version: 2,
-        install_root: install.display().to_string(),
-        canonical_install_root: install.display().to_string(),
-        active_version: "1.2.3".into(),
-        assets: crate::deployment::state::Assets {
-            webserver: crate::deployment::state::WebserverAsset {
-                architecture: crate::deployment::state::StateArchitecture::X86_64,
-                sha256: "a".repeat(64),
-                size: 1,
-                official_verification: None,
-                build_id: None,
-                commit: None,
-            },
-            static_archive: crate::deployment::state::ArchiveAsset {
-                sha256: "b".repeat(64),
-                size: 1,
-            },
-        },
-        frontend: None,
-        initialization: crate::deployment::state::InitializationState {
-            status: crate::deployment::state::InitStatus::Complete,
-            lock_present: true,
-            initialized_at: Some(chrono::Utc::now()),
-        },
-        service: crate::deployment::state::ServiceState {
-            manager: crate::deployment::state::StateServiceManager::Systemd,
-            registered: true,
-            enabled: true,
-            verified: true,
-            definition_path: Some("service/landscape-router.service".into()),
-            definition_sha256: Some("c".repeat(64)),
-        },
-        last_transaction_id: None,
-        committed_at: Some(chrono::Utc::now()),
-    };
-    crate::deployment::state::write_state(
-        &crate::deployment::root::InstallRoot {
-            install_root: install.clone(),
-            canonical: install.clone(),
-        },
-        &state,
-    )
-    .unwrap();
-    let backups = dir.join("backups");
-    std::fs::create_dir_all(&backups).unwrap();
-    let path = backups.join("20260807-131500-ab12cd34.lkb");
-    std::fs::write(&path, b"lkb bytes").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
     let mut app = backup_ready_app();
-    app.install.install_dir = dir.display().to_string();
+    let mock = std::sync::Arc::new(super::super::backup::MockBackupOps::manual());
+    app.backup.ops = mock.clone();
     app.backup.state =
         BackupListState::Complete(vec![sample_backup_entry(), sample_backup_entry()]);
 
@@ -440,15 +374,13 @@ fn backup_delete_confirms_and_removes_the_backup() {
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(!app.backup.delete_confirming);
     assert!(app.backup.delete_target.is_none());
-    assert!(
-        !path.exists(),
-        "confirming the delete must remove the backup file"
-    );
+    assert!(app.backup.deleting.is_some());
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.backup.state, BackupListState::Complete(_)));
+    mock.finish_delete("20260807-131500-ab12cd34");
+    app.backup.poll(&mut app.notice);
     assert!(app.notice.contains("deleted"));
     assert!(matches!(app.backup.state, BackupListState::NotRun));
-
-    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -635,4 +567,20 @@ fn restore_confirmation_rejects_verification_for_another_selected_backup() {
     );
     assert!(!app.backup.restore_confirming);
     assert!(matches!(app.backup.verify, BackupVerifyState::Idle));
+}
+
+#[test]
+fn another_terminals_backup_refresh_waits_for_the_open_draft() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = crate::deployment::layout::test_territory(&work.0);
+    let mut app = backup_ready_app();
+    app.backup.stale = true;
+    app.backup.editing = true;
+    app.backup.remark = "not finished".into();
+    app.backup.poll(&mut app.notice);
+    assert_eq!(app.backup.remark, "not finished");
+    assert!(matches!(app.backup.state, BackupListState::Complete(_)));
+    app.backup.editing = false;
+    app.backup.poll(&mut app.notice);
+    assert!(matches!(app.backup.state, BackupListState::NotRun));
 }

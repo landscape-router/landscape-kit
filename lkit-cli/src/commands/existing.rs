@@ -297,7 +297,7 @@ async fn run_installed_inner(
         .transpose()?;
     same_version_install(
         args.accept_service_change,
-        true,
+        Approval::Interactive,
         &plan.root,
         &state,
         provider_override,
@@ -342,9 +342,15 @@ fn resolve_provider(
 /// 同版本检查:验证后端摘要、初始化状态与受管 unit;显式仓库覆盖必须提供
 /// 与当前安装完全相同的发布资产。
 /// 所有内容正常时不下载、不重启服务。
+pub(crate) enum Approval<'a> {
+    Interactive,
+    Switch,
+    Reconcile(Option<&'a str>),
+}
+
 pub(crate) async fn same_version_install(
     accept_service_change: bool,
-    interactive: bool,
+    approval: Approval<'_>,
     root: &crate::deployment::root::InstallRoot,
     state: &crate::deployment::state::InstallState,
     provider_override: Option<crate::deployment::plan::ProviderSpec>,
@@ -354,7 +360,9 @@ pub(crate) async fn same_version_install(
     pipeline::check_initialization(root, state)?;
     let mut updated = state.clone();
 
-    if !interactive || state.service.manager == StateServiceManager::Systemd {
+    let interactive = matches!(approval, Approval::Interactive);
+    if matches!(approval, Approval::Switch) || state.service.manager == StateServiceManager::Systemd
+    {
         let origin = root.canonical.join("service/landscape-router.service");
         let content = std::fs::read_to_string(&origin).map_err(plan::InstallError::Io)?;
         systemd.validate_definition(
@@ -364,6 +372,13 @@ pub(crate) async fn same_version_install(
         )?;
         let actual = pipeline::hash_str(&content);
         let changed = state.service.definition_sha256.as_deref() != Some(actual.as_str());
+        if let Approval::Reconcile(expected) = approval
+            && expected != changed.then_some(actual.as_str())
+        {
+            return Err(plan::InstallError::Preflight(
+                "service definition changed since submission".into(),
+            ));
+        }
         if changed {
             if !accept_service_change {
                 if !interactive {

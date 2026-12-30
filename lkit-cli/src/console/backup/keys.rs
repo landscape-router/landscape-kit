@@ -2,7 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::super::network_wizard::Snapshot;
 use super::super::{ConsoleAction, ConsoleApp, Notice};
-use super::{BackupListState, BackupVerifyState, delete_backup_via_console};
+use super::BackupVerifyState;
 use crate::commands::Commands;
 
 impl ConsoleApp {
@@ -99,7 +99,8 @@ impl ConsoleApp {
                     let backup_id = self.backup.delete_target.take();
                     self.backup.delete_confirming = false;
                     if let Some(backup_id) = backup_id {
-                        self.delete_backup(backup_id);
+                        self.backup.deleting = Some(self.backup.ops.delete(backup_id));
+                        self.notice = Notice::Info(crate::tr!("tasks.deleting"));
                     }
                 }
                 KeyCode::Esc => {
@@ -251,22 +252,6 @@ impl ConsoleApp {
 }
 
 impl ConsoleApp {
-    fn delete_backup(&mut self, backup_id: String) {
-        let result = delete_backup_via_console(&backup_id);
-        match result {
-            Ok(()) => {
-                self.backup.details = None;
-                self.backup.details_scroll = 0;
-                self.backup.state = BackupListState::NotRun;
-                self.notice = Notice::Success(crate::tr!(
-                    crate::keys::CONSOLE_BACKUP_DELETED,
-                    backup_id = backup_id
-                ));
-            }
-            Err(error) => self.notice = Notice::Error(format!("backup: {error}")),
-        }
-    }
-
     /// 最近一次校验已完成且失败:备份损坏,恢复前(R 键/恢复 Enter)弹框提示。
     fn backup_corrupt(&self) -> bool {
         matches!(&self.backup.verify, BackupVerifyState::Complete(Err(_)))

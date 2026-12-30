@@ -215,25 +215,17 @@ pub(crate) fn set_rollback_failure(
     }
 }
 
-fn rollback_outcome(tx: &TransactionFile) -> Result<Option<u8>, InstallError> {
-    if tx.phase == Phase::RolledBack {
-        return Ok(Some(0));
-    }
-    if tx.phase.is_terminal() {
-        return Ok(Some(6));
-    }
-    match std::fs::read_to_string(dir(tx).join(ROLLBACK_FAILURE)) {
-        Ok(reason) => {
-            eprintln!("lkit custom rollback: {reason}");
-            Ok(Some(6))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
 pub(super) fn verify_service(pending: &InstallState) -> Result<(), InstallError> {
-    let manager = crate::deployment::runtime::InstallRuntime::production().service_manager;
+    verify_service_with(
+        pending,
+        &crate::deployment::runtime::InstallRuntime::production(),
+    )
+}
+fn verify_service_with(
+    pending: &InstallState,
+    runtime: &crate::deployment::runtime::InstallRuntime,
+) -> Result<(), InstallError> {
+    let manager = &runtime.service_manager;
     if manager.kind() != pending.service.manager
         || !manager.is_active(ManagedService::LandscapeRouter)?
     {
@@ -246,49 +238,36 @@ pub(super) fn verify_service(pending: &InstallState) -> Result<(), InstallError>
     Ok(())
 }
 
-pub async fn decide(confirm: bool, expected_id: Option<&str>) -> Result<u8, InstallError> {
-    crate::daemon::require_capability(crate::daemon_operations::custom::CAPABILITY)?;
-    let id = {
-        let _guard = crate::deployment::lock::acquire_install_lock()?;
-        let root = state::discover_landscape_root()?.ok_or_else(|| invalid("no installation"))?;
-        let tx = transaction::find_unfinished(&root)?
-            .filter(|t| t.phase == Phase::AwaitingTrialConfirmation)
-            .ok_or_else(|| invalid("no pending custom trial"))?;
-        if expected_id.is_some_and(|expected| expected != tx.transaction_id) {
-            return Err(invalid("pending trial changed, review it again"));
-        }
-        if confirm {
-            let committed = state::read_state()?.ok_or_else(|| invalid("no installation"))?;
-            let trial = inspect(&root, &tx, &committed)?;
-            verify_frontend(&root, &trial.pending)?;
-            verify_service(&trial.pending)?;
-            if expired(&trial.boot, trial.deadline, &current_boot_id()?, Utc::now()) {
-                return Err(invalid("trial has expired"));
-            }
-            transaction::mark_phase(&root, &tx, Phase::Finalizing)?;
-            finalize(&root, &tx)?;
-            return Ok(0);
-        }
-        transaction::mark_phase(&root, &tx, Phase::RollingBack)?;
-        tx.transaction_id
-    };
-    // The daemon owns service stop/start and the rollback health check.
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let tx: TransactionFile = serde_json::from_slice(&std::fs::read(
-            layout::territory_transactions_dir().join(format!("{id}.json")),
-        )?)?;
-        if let Some(code) = rollback_outcome(&tx)? {
-            return Ok(code);
-        }
-        crate::daemon::require_capability(crate::daemon_operations::custom::CAPABILITY)?;
-        if crate::daemon_operations::list()?
-            .iter()
-            .any(|r| r.transaction_id.as_ref() == Some(&id) && r.exit_code == Some(6))
-        {
-            return Ok(6);
-        }
+pub(crate) fn validate_decision(tx: &TransactionFile) -> Result<(), InstallError> {
+    if tx.phase != Phase::AwaitingTrialConfirmation
+        || !tx.uses(Protocol::ProtectedSwitch)
+        || !active(tx, &current_boot_id()?, Utc::now())
+    {
+        return Err(InstallError::ParameterUsage(
+            "no active custom trial".into(),
+        ));
     }
+    Ok(())
+}
+
+// The worker holds install.lock. Recovery owns the actual service rollback,
+// including a restart between writing RollingBack and observing the outcome.
+pub(crate) fn decide_locked(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+    confirm: bool,
+    runtime: &crate::deployment::runtime::InstallRuntime,
+) -> Result<(), InstallError> {
+    if !confirm {
+        return transaction::mark_phase(root, tx, Phase::RollingBack);
+    }
+    let committed = state::read_state()?.ok_or_else(|| invalid("no installation"))?;
+    let trial = inspect(root, tx, &committed)?;
+    verify_frontend(root, &trial.pending)?;
+    verify_service_with(&trial.pending, runtime)?;
+    validate_decision(tx)?;
+    transaction::mark_phase(root, tx, Phase::Finalizing)?;
+    finalize(root, tx)
 }
 
 pub fn save_original(root: &InstallRoot, tx: &TransactionFile) -> Result<(), InstallError> {
@@ -338,14 +317,11 @@ mod tests {
         let mut tx = TransactionFile::new_switch(&root, &v, &v).unwrap();
         tx.schema_version = 15;
         tx.phase = Phase::RollingBack;
-        assert_eq!(rollback_outcome(&tx).unwrap(), None);
+        assert!(!dir(&tx).join(ROLLBACK_FAILURE).exists());
         set_rollback_failure(&tx, Some(&InstallError::HealthCheck("secret".into()))).unwrap();
         assert!(crate::daemon_operations::list().unwrap().is_empty());
-        assert_eq!(rollback_outcome(&tx).unwrap(), Some(6));
         let path = dir(&tx).join(ROLLBACK_FAILURE);
         assert!(!std::fs::read_to_string(&path).unwrap().contains("secret"));
-        tx.phase = Phase::RolledBack;
-        assert_eq!(rollback_outcome(&tx).unwrap(), Some(0));
         set_rollback_failure(&tx, None).unwrap();
         assert!(!path.exists());
     }

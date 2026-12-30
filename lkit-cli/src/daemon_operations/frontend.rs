@@ -256,9 +256,7 @@ pub(super) fn check_queue_pkg_quota(additional_bytes: u64) -> Result<(), Install
         }
     }
     if used.saturating_add(additional_bytes) > MAX_STAGED_QUEUE_BYTES {
-        return Err(error(format!(
-            "queued package storage exceeds {MAX_STAGED_QUEUE_BYTES} bytes"
-        )));
+        return Err(InstallError::QueueQuotaExceeded);
     }
     Ok(())
 }
@@ -338,9 +336,15 @@ pub(crate) fn submit_local_archive(
     version: String,
     state_identity: String,
     source_zip: &Path,
+    expected_sha256: &str,
+    expected_size: u64,
 ) -> Result<Record, InstallError> {
     let (staged_tmp, archive_sha256, archive_size, _lease) =
         stage_archive_unlocked(source_zip, MAX_STAGED_FRONTEND_ARCHIVE_BYTES)?;
+    if archive_sha256 != expected_sha256 || archive_size != expected_size {
+        std::fs::remove_file(&staged_tmp)?;
+        return Err(InstallError::ArchiveChanged);
+    }
     let args = FrontendOperationRequest {
         version,
         state_identity,
@@ -415,8 +419,13 @@ pub(crate) async fn submit_frontend_and_wait(
     crate::daemon::require_capability(FRONTEND_CAPABILITY)?;
     let root =
         state::discover_landscape_root()?.ok_or_else(|| error("no Landscape installation"))?;
-    let record = submit_remote_or_official(root.canonical.to_string_lossy().into_owned(), args)?;
-    wait_for_result(record, FRONTEND_CAPABILITY, fullscreen).await
+    local::run(
+        root.canonical.to_string_lossy().into_owned(),
+        local::Action::Frontend(args),
+        FRONTEND_CAPABILITY,
+        fullscreen,
+    )
+    .await
 }
 
 pub(crate) async fn submit_local_frontend_and_wait(
@@ -424,6 +433,8 @@ pub(crate) async fn submit_local_frontend_and_wait(
     version: String,
     state_identity: String,
     source_zip: &Path,
+    sha256: String,
+    size: u64,
     fullscreen: bool,
 ) -> Result<u8, InstallError> {
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
@@ -432,11 +443,17 @@ pub(crate) async fn submit_local_frontend_and_wait(
     crate::daemon::require_capability(FRONTEND_CAPABILITY)?;
     let root =
         state::discover_landscape_root()?.ok_or_else(|| error("no Landscape installation"))?;
-    let record = submit_local_archive(
+    local::run(
         root.canonical.to_string_lossy().into_owned(),
-        version,
-        state_identity,
-        source_zip,
-    )?;
-    wait_for_result(record, FRONTEND_CAPABILITY, fullscreen).await
+        local::Action::Archive {
+            version,
+            state_identity,
+            path: std::path::absolute(source_zip)?,
+            sha256,
+            size,
+        },
+        FRONTEND_CAPABILITY,
+        fullscreen,
+    )
+    .await
 }

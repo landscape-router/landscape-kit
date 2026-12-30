@@ -17,6 +17,8 @@ pub mod reconcile;
 pub mod reinit;
 pub mod repair;
 pub mod restore;
+#[cfg(target_os = "linux")]
+pub mod service;
 pub mod set_mirror;
 pub mod software;
 pub mod switch;
@@ -49,6 +51,8 @@ pub enum Commands {
     Operation(operation::OperationCommand),
     #[cfg(target_os = "linux")]
     Status(crate::daemon_client::Options),
+    #[cfg(target_os = "linux")]
+    Service(service::Service),
     Check(Check),
     Install(Install),
     Migrate(Migrate),

@@ -409,12 +409,16 @@ pub(crate) fn render_backup_create_progress(frame: &mut Frame<'_>, app: &mut Con
                 *done as f64 / *total as f64
             };
             (
-                crate::tr!(
-                    crate::keys::CONSOLE_BACKUP_CREATE_PROGRESS_ARCHIVE,
-                    done = *done,
-                    total = *total,
-                    current = current
-                ),
+                if current.is_empty() {
+                    format!("{} {done}/{total}", crate::tr!("tasks.archiving"))
+                } else {
+                    crate::tr!(
+                        crate::keys::CONSOLE_BACKUP_CREATE_PROGRESS_ARCHIVE,
+                        done = *done,
+                        total = *total,
+                        current = current
+                    )
+                },
                 ratio,
             )
         }

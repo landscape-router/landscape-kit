@@ -16,9 +16,9 @@ use self::delete::run_delete;
 use self::inspect::{run_show, run_verify};
 use self::list::run_list;
 
-pub(crate) use create::{create_manual_backup, create_manual_backup_locked};
-pub(crate) use delete::delete_backup;
-pub(crate) use list::{BackupListCheck, list_backups_with};
+pub(crate) use create::{create_managed, create_manual_backup_locked};
+pub(crate) use delete::{delete_backup, delete_managed};
+pub(crate) use list::{BackupListCheck, catalog, list_backups_with};
 
 #[derive(Debug, Args)]
 pub struct Backup {
@@ -99,10 +99,10 @@ pub struct BackupDelete {
 pub async fn run(args: &Backup) -> ExitCode {
     match &args.action {
         BackupAction::Create(args) => run_create(args).await,
-        BackupAction::List(args) => run_list(args),
+        BackupAction::List(args) => run_list(args).await,
         BackupAction::Show(args) => run_show(args),
         BackupAction::Verify(args) => run_verify(args),
-        BackupAction::Delete(args) => run_delete(args),
+        BackupAction::Delete(args) => run_delete(args).await,
     }
 }
 

@@ -906,7 +906,7 @@ pub(crate) async fn run_operation(
             )?;
             crate::commands::existing::same_version_install(
                 args.accept_service_change,
-                false,
+                crate::commands::existing::Approval::Switch,
                 &root,
                 &installed,
                 args.repository.as_ref().map(|_| spec),

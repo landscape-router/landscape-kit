@@ -225,7 +225,7 @@
 - 测试层：Rust 单元（lkb、presentation、commands）
 - 状态：`已覆盖`
 - 证据：[创建顺序与存放](../../../backup/lkb-and-rollback.md#创建顺序与存放)、`reports_file_count_progress_while_creating`（lkit-cli/src/backup/lkb.rs，断言归档事件数与总数一致：固定 3 个文件 + 目录树文件数，最后事件为落盘校验）、`renders_step_progress_with_test_backend`（lkit-cli/src/interaction/presentation.rs，断言 `N/M files` 百分比 Gauge）、`backup create` 交互终端 stderr 内联进度（lkit-cli/src/commands/backup/）
-- 说明：归档按文件数上报进度（导出配置 → 归档 N/M 与当前文件名 → 落盘校验），CLI 在交互终端用 2 行内联 Gauge 显示（如 `50% 3 / 6 files`），非终端或 `--non-interactive` 不显示；进度不影响退出码与输出。
+- 说明：归档按文件数上报进度（导出配置 → 归档 N/M，订阅不传输文件名 → 落盘校验），CLI 在交互终端用 2 行内联 Gauge 显示（如 `50% 3 / 6 files`），非终端或 `--non-interactive` 不显示；进度不影响退出码与输出。
 - 缺口：真实慢速终端上的内联渲染刷新频率未做 E2E 断言。
 
 ## BKP-11
@@ -243,8 +243,8 @@
 
 - 测试层：Rust 单元（commands、console）
 - 状态：`已覆盖`
-- 证据：[`backup delete`](../../../commands/backup.md#backup-delete)、`deletes_a_valid_backup_file`、`refuses_unsafe_or_missing_backups_on_delete`、`delete_requires_yes_in_non_interactive_mode`、`delete_rejects_malformed_ids_and_missing_files`（lkit-cli/src/commands/backup/）、`backup_delete_confirms_and_removes_the_backup`、`backup_delete_esc_cancels_confirmation`（lkit-cli/src/console/tests/backup.rs）
-- 说明：`backup delete` 只接受格式合法的备份 ID；目标必须是 root 所有、权限不宽于 `0600` 的普通文件（符号链接与权限不安全条目拒绝删除，不跟随链接）；交互模式要求输入 `yes` 确认、`--yes` 跳过、非交互缺 `--yes` 返回参数错误 `2`，删除前持安装锁。控制台列表/详情按 D 打开删除确认层（展示 ID、版本与永久删除提示），Enter 在控制台内同步删除并刷新列表，Esc 取消且不改动现场。
+- 证据：[`backup delete`](../../../commands/backup.md#backup-delete)、`deletes_a_valid_backup_file`、`refuses_unsafe_or_missing_backups_on_delete`、`delete_requires_yes_in_non_interactive_mode`、`delete_rejects_malformed_ids_before_submitting`（lkit-cli/src/commands/backup/）、`backup_delete_waits_for_daemon_and_does_not_resubmit_on_enter`、`backup_delete_esc_cancels_confirmation`（lkit-cli/src/console/tests/backup.rs）
+- 说明：`backup delete` 只接受格式合法的备份 ID；目标必须是 root 所有、权限不宽于 `0600` 的普通文件（符号链接与权限不安全条目拒绝删除，不跟随链接）；交互模式要求输入 `yes` 确认、`--yes` 跳过、非交互缺 `--yes` 返回参数错误 `2`，删除前持安装锁。控制台列表/详情按 D 打开删除确认层（展示 ID、版本与永久删除提示），按 Enter 向 daemon 提交删除任务，等待期间再次按 Enter 不会重复提交。任务成功后自动刷新列表。在确认层按 Esc 可取消。
 - 说明：单元测试验证 `rolling_back` 引用的保护备份和准备中的恢复目标均拒绝删除；事务终结后允许删除，事务损坏时保留备份。恢复周期释放安装锁不解除引用保护。
 - 缺口：交互模式经 `/dev/tty` 输入 `yes`/拒绝的路径尚未接入现有 PTY fixture。
 

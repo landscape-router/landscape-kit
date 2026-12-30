@@ -14,10 +14,9 @@
 
 - 测试层：Rust workflow/CLI E2E
 - 状态：`部分覆盖`
-- 说明：变化检测逻辑存在（`same_version_install` 的 unit 变化分支）；fixture 用
-  `--accept-service-change` 断言修改被接受、`definition_sha256` 更新、服务保持运行；
-  无 `--accept-service-change` 时的交互确认拒绝路径无测试；见
-  [`lkit reconcile`](../../../commands/reconcile.md)。
+- 证据：[服务定义核对](../../../../lkit-cli/tests/install_fixture_e2e/install.rs)、[`lkit reconcile`](../../../commands/reconcile.md)
+- 说明：非交互模式缺少授权时拒绝。排队期间服务定义再次变化时，daemon 保留原安装状态，CLI 只输出一次失败原因。重新核对并批准后，更新 `definition_sha256`，服务保持运行。
+- 缺口：交互模式下手动拒绝确认尚未覆盖。
 
 ## REC-03
 

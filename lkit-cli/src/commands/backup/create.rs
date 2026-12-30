@@ -10,7 +10,7 @@ use crate::deployment::plan;
 use crate::deployment::plan::InstallError;
 use crate::deployment::root::InstallRoot;
 use crate::deployment::runtime::InstallRuntime;
-use crate::deployment::{lock, state, transaction};
+use crate::deployment::{state, transaction};
 
 use super::BackupCreate;
 use super::discover_root;
@@ -54,7 +54,7 @@ pub(super) async fn run_create(args: &BackupCreate) -> ExitCode {
     };
     let mut step = None::<crate::interaction::presentation::StepProgress>;
     let mut total = 0u64;
-    let result = create_manual_backup(&root, &runtime, &remark, args.output.as_deref(), |p| {
+    let progress = |p| {
         let progress = step.get_or_insert_with(|| {
             crate::interaction::presentation::StepProgress::new(
                 crate::tr!(crate::keys::PRESENTATION_BACKUP_CREATING),
@@ -73,7 +73,15 @@ pub(super) async fn run_create(args: &BackupCreate) -> ExitCode {
                 current,
             } => {
                 total = t;
-                progress.set_state(current, done, t);
+                progress.set_state(
+                    if current.is_empty() {
+                        crate::tr!("tasks.archiving")
+                    } else {
+                        current
+                    },
+                    done,
+                    t,
+                );
             }
             BackupProgress::Finalizing => progress.set_state(
                 crate::tr!(crate::keys::PRESENTATION_BACKUP_PROGRESS_FINALIZING),
@@ -81,8 +89,21 @@ pub(super) async fn run_create(args: &BackupCreate) -> ExitCode {
                 total,
             ),
         }
-    })
-    .await;
+    };
+    #[cfg(feature = "test-support")]
+    let inline = args
+        .test_runtime
+        .as_deref()
+        .is_some_and(|path| matches!(InstallRuntime::test_uses_daemon(path), Ok(false)));
+    #[cfg(not(feature = "test-support"))]
+    let inline = false;
+    let result = if inline {
+        create_manual_backup(&root, &runtime, &remark, args.output.as_deref(), progress).await
+    } else {
+        create_managed(&remark, args.output.as_deref(), true, progress)
+            .await
+            .map(|(metadata, _)| metadata)
+    };
     match result {
         Ok(metadata) => {
             if let Some(progress) = step {
@@ -117,9 +138,61 @@ pub(super) async fn run_create(args: &BackupCreate) -> ExitCode {
     }
 }
 
-/// CLI 与交互控制台共用的手工备份创建流程：安装锁、未完成事务阻断、运行状态
-/// 校验、配置导出、归档创建（含文件数进度）与最终自校验。`progress` 在
-/// 导出阶段和每个归档文件后收到事件。
+pub(crate) async fn create_managed(
+    remark: &str,
+    output: Option<&Path>,
+    print_receipt: bool,
+    progress: impl FnMut(BackupProgress),
+) -> Result<(BackupMetadata, Option<String>), InstallError> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::daemon_client::operations;
+        let output = output.map(BackupOutput::prepare).transpose()?;
+        let id = operations::create(remark).await?;
+        if print_receipt {
+            crate::daemon_operations::announce(&id);
+        }
+        let backup = operations::maintenance(&id, "backup_create", progress)
+            .await?
+            .filter(|id| crate::backup::lkb::backup_id_format_ok(id))
+            .ok_or_else(|| InstallError::InvalidBackup("missing backup receipt".into()))?;
+        // Open by ID without following links. Read metadata and copy from the
+        // same handle so a concurrent delete cannot redirect the export.
+        let (mut file, len) = crate::backup::local::BackupDir::open()?.open_id(&backup)?;
+        let metadata = crate::backup::lkb::read_backup_metadata_streamed(&mut file, len)?;
+        if metadata.backup_id != backup {
+            return Err(InstallError::InvalidBackup("backup ID changed".into()));
+        }
+        if let Some(output) = output {
+            output.publish_file(file, len).map_err(|e| {
+                InstallError::Io(std::io::Error::other(format!(
+                    "backup output failed: {e}; verified local backup {backup} was created at {}",
+                    layout::territory_backups_dir()
+                        .join(format!("{backup}.lkb"))
+                        .display()
+                )))
+            })?;
+        }
+        Ok((metadata, Some(id)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = print_receipt;
+        let root = discover_root()?
+            .ok_or_else(|| InstallError::ParameterUsage("no installation".into()))?;
+        create_manual_backup(
+            &root,
+            &InstallRuntime::production(),
+            remark,
+            output,
+            progress,
+        )
+        .await
+        .map(|metadata| (metadata, None))
+    }
+}
+
+// Inline fixture execution never requires a daemon.
 pub(crate) async fn create_manual_backup(
     root: &InstallRoot,
     runtime: &InstallRuntime,
@@ -127,7 +200,7 @@ pub(crate) async fn create_manual_backup(
     output: Option<&Path>,
     progress: impl FnMut(BackupProgress),
 ) -> Result<BackupMetadata, InstallError> {
-    let _lock = lock::acquire_install_lock()?;
+    let _lock = crate::deployment::lock::acquire_install_lock()?;
     create_manual_backup_locked(root, runtime, remark, output, progress).await
 }
 
@@ -243,9 +316,18 @@ impl BackupOutput {
         })
     }
 
-    fn publish(mut self, source: &Path) -> Result<(), InstallError> {
-        let mut source = File::open(source).map_err(InstallError::Io)?;
-        std::io::copy(&mut source, &mut self.file).map_err(InstallError::Io)?;
+    fn publish(self, source: &Path) -> Result<(), InstallError> {
+        let file = File::open(source)?;
+        let len = file.metadata()?.len();
+        self.publish_file(file, len)
+    }
+
+    fn publish_file(mut self, mut source: File, len: u64) -> Result<(), InstallError> {
+        use std::io::Seek;
+        source.rewind()?;
+        if std::io::copy(&mut source, &mut self.file)? != len {
+            return Err(InstallError::InvalidBackup("backup length changed".into()));
+        }
         self.file.sync_all().map_err(InstallError::Io)?;
         crate::backup::lkb::publish_no_replace(&self.temporary, &self.target)?;
         File::open(self.target.parent().unwrap())

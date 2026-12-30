@@ -111,5 +111,14 @@ pub(crate) async fn submit_install_and_wait(
     fullscreen: bool,
 ) -> Result<u8, InstallError> {
     crate::daemon::require_capability("install-v1.pid")?;
-    wait_for_result(submit(root, args, password)?, "install-v1.pid", fullscreen).await
+    local::run(
+        root,
+        local::Action::Install {
+            request: args,
+            password: password.into(),
+        },
+        "install-v1.pid",
+        fullscreen,
+    )
+    .await
 }

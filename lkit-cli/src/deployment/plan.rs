@@ -229,6 +229,9 @@ pub(crate) enum InstallError {
     ParameterUsage(String),
     UserRefused(String),
     Preflight(String),
+    QueueQuotaExceeded,
+    ArchiveChanged,
+    QueueReaderChanged(String),
     CorruptedState(String),
     CorruptedTransaction(String),
     BlockedByTransaction(String),
@@ -285,6 +288,9 @@ impl std::fmt::Display for InstallError {
                 "{}",
                 crate::tr!(crate::keys::PLAN_REFUSED, reason = reason)
             ),
+            Self::QueueQuotaExceeded => formatter.write_str(&crate::tr!("tasks.quota")),
+            Self::ArchiveChanged => formatter.write_str(&crate::tr!("tasks.archive_changed")),
+            Self::QueueReaderChanged(reason) => formatter.write_str(reason),
             Self::Preflight(reason) => write!(
                 formatter,
                 "{}",

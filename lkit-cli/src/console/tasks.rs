@@ -16,6 +16,7 @@ use ratatui::{
 pub(super) struct Panel {
     feed: Option<Feed>,
     pub open: bool,
+    pub restart_prompt: bool,
     selected: Option<String>,
     prompt: Option<Action>,
     notice: Option<String>,
@@ -43,7 +44,7 @@ impl<'a> Row<'a> {
     }
     fn allows(self, a: Action) -> bool {
         match self {
-            Self::Decision(p) => p.kind == Decision::Network && a != Action::Cancel && p.allows(a),
+            Self::Decision(p) => a != Action::Cancel && p.allows(a),
             Self::Operation(t) => a == Action::Cancel && t.available_actions.contains(&a),
         }
     }
@@ -95,6 +96,12 @@ impl Panel {
                 }),
         }
     }
+    pub fn can_restart(&self) -> bool {
+        self.state().is_some_and(|s| {
+            !s.busy() && !s.deployment.unavailable && s.deployment.version.is_some()
+        })
+    }
+
     pub fn blocked(&self) -> bool {
         self.state()
             .is_some_and(|s| s.pending_confirmation.is_some())
@@ -121,10 +128,18 @@ impl Panel {
             match row {
                 Row::Decision(p) => {
                     return Some(ConsoleAction::Command {
-                        command: Commands::Network(Network::decision(
-                            &p.transaction_id,
-                            action == Action::Confirm,
-                        )),
+                        command: match p.kind {
+                            Decision::Network => Commands::Network(Network::decision(
+                                &p.transaction_id,
+                                action == Action::Confirm,
+                            )),
+                            Decision::Trial => {
+                                Commands::Custom(crate::commands::custom::Custom::trial_decision(
+                                    &p.transaction_id,
+                                    action == Action::Confirm,
+                                ))
+                            }
+                        },
                     });
                 }
                 Row::Operation(t) => {
@@ -179,7 +194,18 @@ impl Panel {
         None
     }
 
-    pub fn overview(&self, mut lines: Vec<Line<'static>>, area: Rect) -> Vec<Line<'static>> {
+    pub fn overview(
+        &self,
+        mut lines: Vec<Line<'static>>,
+        area: Rect,
+        focused: bool,
+    ) -> Vec<Line<'static>> {
+        if focused && self.can_restart() {
+            lines.push(Line::styled(
+                crate::tr!("tasks.restart_hint"),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
         if let Some(state) = self.state()
             && state.busy()
             && area.width >= 52
@@ -266,8 +292,11 @@ impl Panel {
                 }
                 lines.push(Line::raw(p.deadline.to_rfc3339()));
             }
+            let trial = matches!(row, Row::Decision(p) if p.kind == Decision::Trial);
             if let Some(action) = self.prompt {
                 let msg = match action {
+                    Action::Confirm if trial => crate::tr!("tasks.keep_trial"),
+                    Action::Rollback if trial => crate::tr!("tasks.undo_trial"),
                     Action::Confirm => crate::tr!("tasks.verify"),
                     Action::Rollback => crate::tr!("tasks.undo"),
                     Action::Cancel => crate::tr!("tasks.stop"),
@@ -276,7 +305,14 @@ impl Panel {
             } else {
                 let mut hints = vec![crate::tr!("tasks.select"), crate::tr!("tasks.back")];
                 for (action, label) in [
-                    (Action::Confirm, "tasks.confirm"),
+                    (
+                        Action::Confirm,
+                        if trial {
+                            "tasks.confirm_trial"
+                        } else {
+                            "tasks.confirm"
+                        },
+                    ),
                     (Action::Rollback, "tasks.revert"),
                     (Action::Cancel, "tasks.cancel"),
                 ] {
@@ -352,6 +388,47 @@ impl ConsoleApp {
                     || old.daemon_id != s.daemon_id
             })
         });
+        if self.menu() == super::widgets::Menu::Backup
+            && next.is_some_and(|state| {
+                previous.is_none_or(|old| {
+                    old.daemon_id != state.daemon_id
+                        || state.recent_operations.iter().any(|task| {
+                            matches!(
+                                task.kind.as_str(),
+                                "backup_create"
+                                    | "backup_delete"
+                                    | "switch"
+                                    | "repair_binary"
+                                    | "custom"
+                                    | "restore"
+                                    | "reinit"
+                                    | "uninstall"
+                            ) && self.backup.last_mutation.as_deref() != Some(&task.operation_id)
+                                && !old
+                                    .recent_operations
+                                    .iter()
+                                    .any(|r| r.operation_id == task.operation_id)
+                        })
+                })
+            })
+        {
+            self.backup.stale = true;
+        }
+        let invalidate_restart = self.tasks.restart_prompt
+            && previous.zip(next).is_none_or(|(old, new)| {
+                old.daemon_id != new.daemon_id
+                    || old.deployment != new.deployment
+                    || new.busy()
+                    || new.recent_operations.iter().any(|t| {
+                        !old.recent_operations
+                            .iter()
+                            .any(|r| r.operation_id == t.operation_id)
+                    })
+            });
+        if invalidate_restart {
+            self.tasks.restart_prompt = false;
+            self.notice = Notice::Error(crate::tr!("tasks.changed"));
+        }
         self.tasks.feed = Some(feed);
         if self
             .tasks
@@ -390,7 +467,8 @@ impl ConsoleApp {
             && matches!(
                 action,
                 ConsoleAction::Command {
-                    command: Commands::Install(_)
+                    command: Commands::Service(_)
+                        | Commands::Install(_)
                         | Commands::Reinit(_)
                         | Commands::Restore(_)
                         | Commands::Update(_)

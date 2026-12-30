@@ -42,7 +42,7 @@ pub(super) enum Command {
 }
 
 // Keep capacity for status/confirmation even during slow repository or archive reads.
-static HEAVY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+pub(super) static HEAVY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -282,6 +282,14 @@ pub(super) fn handle(
 
 fn submit_backup(action: Action) -> Reply {
     let (root, installed) = installation()?;
+    // Do not defer a manual snapshot until after an undecided restore.
+    if matches!(action, Action::Create { .. })
+        && transaction::find_unfinished(&root)
+            .map_err(|_| "installation_unavailable")?
+            .is_some()
+    {
+        return Err("transaction_pending");
+    }
     submitted(maintenance::submit(
         root.canonical.to_string_lossy().into_owned(),
         identity(&installed)?,
@@ -316,12 +324,12 @@ pub(in crate::daemon_operations) fn restore_decision(
     } else {
         Kind::NetworkRollback
     };
-    match enqueue_network(kind, tx.transaction_id, || Ok(op.install_root)) {
+    match enqueue_decision(kind, tx.transaction_id, || Ok(op.install_root)) {
         Ok(record) => submitted(Ok(record)),
-        Err(NetworkError::Conflict(id)) => {
+        Err(DecisionError::Conflict(id)) => {
             Ok(json!({"error":{"code":"decision_conflict","operation_id":id}}))
         }
-        Err(NetworkError::Other(_)) => Err("submission_failed"),
+        Err(DecisionError::Other(_)) => Err("submission_failed"),
     }
 }
 
@@ -372,6 +380,7 @@ pub(super) fn read_operation(id: &str) -> Result<Record, &'static str> {
 impl Record {
     pub(crate) fn public_kind(&self) -> String {
         match self.maintenance.as_ref().map(|m| &m.action) {
+            Some(Action::Reconcile { .. }) => "reconcile".into(),
             Some(Action::Restart { .. }) => "service_restart".into(),
             Some(Action::Create { .. }) => "backup_create".into(),
             Some(Action::Delete { .. }) => "backup_delete".into(),
@@ -385,7 +394,7 @@ pub(in crate::daemon_operations) fn status(op: &Record) -> Value {
     let kind = op.public_kind();
     let backup_id = match &op.maintenance {
         Some(r) => match &r.action {
-            Action::Restart { .. } => None,
+            Action::Restart { .. } | Action::Reconcile { .. } => None,
             Action::Create { .. } => r.created_backup_id.as_ref(),
             Action::Delete { backup_id } => Some(backup_id),
         },
@@ -402,6 +411,7 @@ pub(in crate::daemon_operations) fn status(op: &Record) -> Value {
     };
     json!({
         "operation_id": op.id,
+        "revision": op.revision,
         "kind": kind,
         "status": op.status,
         "stage": op.stage,

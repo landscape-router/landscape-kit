@@ -235,6 +235,12 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
     let rows = call("GET", "/backups", Value::Null);
     assert_eq!(rows["backups"][0]["backup_id"], backup_id);
     assert_eq!(rows["backups"][0]["remark"], "测试");
+    for mode in ["full", "metadata"] {
+        let local = call("GET", &format!("/local/backups/{mode}"), Value::Null);
+        assert_eq!(local[0]["name"], format!("{backup_id}.lkb"));
+        assert_eq!(local[0]["metadata"]["remark"], "测试");
+        assert_eq!(local[0]["metadata"]["backup_id"], backup_id);
+    }
     let restore = call("POST", &format!("/backups/{backup_id}/restore"), json!({}));
     assert!(restore.get("error").is_none(), "{restore}");
     let restored = ops::cancel(restore["operation_id"].as_str().unwrap()).unwrap();
@@ -897,15 +903,23 @@ async fn download_times_out_only_after_thirty_seconds_without_progress() {
     let _guard = layout::test_territory(&work.0.join("territory"));
     let (id, path) = local_backup(&work.0);
     let (_stop, stopped) = watch::channel(());
-    tokio::time::pause();
     let (mut reader, mut task) = begin_download(&id, path.metadata().unwrap().len(), stopped).await;
-    // Wait for body bytes before advancing virtual time.
+    // Start virtual time only once the first file read has actually finished.
     reader.read_u8().await.unwrap();
+    tokio::time::pause();
     for _ in 0..2 {
         tokio::time::advance(Duration::from_secs(20)).await;
-        reader.read_exact(&mut [0; 4096]).await.unwrap();
+        // Do not let Tokio jump to the idle deadline while Hyper is waiting
+        // for a real file read. Drain more than the buffered bytes and pipe
+        // capacity so each iteration requires a fresh server write.
+        tokio::time::resume();
+        timeout(Duration::from_secs(3), reader.read_exact(&mut [0; 8193]))
+            .await
+            .unwrap()
+            .unwrap();
         tokio::task::yield_now().await;
         assert!(!task.is_finished());
+        tokio::time::pause();
     }
     // A bare await would let the paused clock auto-advance to any deadline.
     assert!(timeout(Duration::from_secs(29), &mut task).await.is_err());
@@ -1469,4 +1483,90 @@ fn config_frontend_preserves_inline_sources() {
     assert_eq!(removed, view);
     let text = std::fs::read_to_string(path).unwrap();
     assert!(text.contains("extra=2") && text.contains("key=21"));
+}
+
+#[test]
+fn local_submission_is_typed_and_does_not_publish_credentials_or_paths() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let _reader = crate::daemon::test_queue_reader();
+    let route = "/local/operations";
+    let request = json!({
+        "root":work.0.join("install"),"language":"zh",
+        "action":{"install":{"request":{
+            "target":"latest","repository":{"http":"https://example.invalid/"},"admin_user":"admin","network":null
+        },"password":"Secret123"}}
+    });
+    let mut bad = request.clone();
+    bad["action"]["install"]["command"] = "unexpected".into();
+    assert_eq!(
+        call("POST", route, bad),
+        protocol::failure("invalid_params")
+    );
+    let mut bad = request.clone();
+    bad["root"] = "relative".into();
+    assert!(call("POST", route, bad)["error"].is_object());
+    assert!(ops::list().unwrap().is_empty());
+    let reply = call("POST", route, request);
+    let id = reply["operation_id"].as_str().unwrap();
+    assert_eq!(reply, json!({"operation_id":id}));
+    let record = ops::read(id).unwrap();
+    assert_eq!(record.language, Some(crate::i18n::Language::Zh));
+    assert_eq!(record.kind, ops::Kind::Install);
+    assert!(
+        !serde_json::to_string(&record)
+            .unwrap()
+            .contains("Secret123")
+    );
+    let status = call("GET", &format!("/operations/{id}"), Value::Null);
+    assert_eq!(status["revision"], 1);
+    for secret in [
+        "Secret123",
+        "example.invalid",
+        "admin",
+        work.0.to_str().unwrap(),
+    ] {
+        assert!(!status.to_string().contains(secret));
+    }
+    let input = ops::reinit::input_path(id).unwrap();
+    assert_eq!(fs::read_to_string(&input).unwrap(), "Secret123");
+    assert_eq!(
+        fs::metadata(&input).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    ops::cancel(id).unwrap();
+    assert!(!input.exists());
+}
+
+#[test]
+fn frontend_approval_binds_the_bytes_and_length_before_enqueue() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let _reader = crate::daemon::test_queue_reader();
+    let file = work.0.join("pages.zip");
+    fs::write(&file, b"preview").unwrap();
+    let (sha, size) = crate::release::artifacts::hash_file(&file).unwrap();
+    let submit = |n: u64| {
+        call(
+            "POST",
+            "/local/operations",
+            json!({
+                "root":work.0.join("install"),"language":"en",
+                "action":{"archive":{"version":"1.2.3","state_identity":"a".repeat(64),"path":file,"sha256":sha,"size":n}}
+            }),
+        )
+    };
+    assert_eq!(submit(size + 1), protocol::failure("archive_changed"));
+    fs::write(&file, b"changed").unwrap();
+    assert_eq!(submit(size), protocol::failure("archive_changed"));
+    assert!(ops::list().unwrap().is_empty());
+    assert!(
+        !fs::read_dir(ops::directory()).unwrap().any(|p| p
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".pkg"))
+    );
+    fs::write(&file, b"preview").unwrap();
+    assert!(submit(size)["operation_id"].is_string());
 }

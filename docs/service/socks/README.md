@@ -30,7 +30,7 @@ POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}
 | 范围 | 限制与行为 |
 | --- | --- |
 | 连接 | 同时处理 32 条，满额时暂停接收新连接。全局与单任务 SSE 合计最多 16 条 |
-| 请求 | 请求头、JSON 正文分别限时 5 秒。JSON 正文最大 16 KiB。响应和文件正文不受该大小限制 |
+| 请求 | 请求头、JSON 正文分别限时 5 秒。管理方法的 JSON 正文最大 16 KiB，本机专用提交接口的限制见下文。响应和文件正文不受该大小限制 |
 | 耗时操作 | 重启预检、升级、备份列表、恢复预检和上传确认共用 2 个名额 |
 | 升级解析 | 每次仓库解析限时 60 秒 |
 | 文件传输 | 上传申请、接收校验和下载共用 2 个名额。等待上传正文或响应写入连续 30 秒无进展时中断，无整文件时限 |
@@ -76,7 +76,25 @@ POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}
 | `GET /uploads/{id}`、`DELETE /uploads/{id}` | 上传 ID | 文件预览、空对象 |
 | `POST /uploads/{id}/apply` | [管理员确认](upload.md#管理员确认) | `custom` 或 `restore` |
 
-重启、升级、部署、创建、删除和恢复会绑定提交时的安装身份。接口不接受服务名、命令行、路径、下载地址或跳过保护备份的参数。
+重启、升级、部署、创建、删除和恢复会绑定提交时的安装身份。上表中的管理接口不接受服务名、命令行、路径、下载地址或跳过保护备份的参数。
+
+## lkit 主机客户端
+
+`/v1/local/` 供同机 lkit CLI 和控制台使用，与管理方法共用 root 专用 socket 和队列。
+该路径可以携带主机路径、安装凭据及用户已确认的部署选项，禁止从 Landscape API 转发。
+它与上面的管理方法依靠同一套主机权限，路径本身不提供额外的权限隔离。
+
+| HTTP 方法及路径 | 用途 |
+| --- | --- |
+| `POST /v1/local/operations` | 提交安装、安装状态核对、迁移、重新初始化、版本切换、恢复、空机导入、修复、卸载、前端应用或本地包部署。正文含绝对安装根、语言和一项类型化操作，上限 1 MiB。返回 202 和任务 ID。 |
+| `POST /v1/local/trials/{id}/confirm`、`POST /v1/local/trials/{id}/rollback` | 按试跑事务 ID 提交决定，返回 `trial_confirm` 或 `trial_rollback` 任务 ID。见[任务操作](events.md#任务操作)。 |
+| `GET /v1/local/backups/metadata` | 控制台所用的备份文件名和完整元数据列表，损坏条目的元数据为 null。 |
+| `GET /v1/local/backups/full` | CLI 列表使用相同结构，逐项完整校验归档。 |
+
+客户端按自身工作目录解析本地输入路径，daemon 在入队前暂存本地程序包和前端归档。
+恢复请求携带已核对的备份摘要和安装身份，执行时重新核对。安装密码由 daemon 写入私有输入文件，
+不出现在回执、任务 JSON 或事件中。调用端不得记录请求正文。
+本机列表和本地文件暂存共用耗时操作名额。主机客户端读取列表的响应上限为 64 MiB。
 
 ## 任务查询与断线
 
@@ -88,6 +106,7 @@ POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}
 | `operation_id` | 字符串 | 标准小写带连字符 UUID |
 | `kind` | 字符串 | 见[管理方法](#管理方法)。共享队列也包含 CLI 和 TUI 提交的其他任务类型 |
 | `status` | 字符串 | 任务状态，终态见下文 |
+| `revision` | 非负整数 | 持久化任务记录的修订号 |
 | `stage` | 字符串 | 当前执行阶段，仅用于展示 |
 | `downloaded_bytes` | 非负整数 | 已下载字节数，初始为 0 |
 | `total_bytes` | 非负整数或 null | 总字节数，未知时为 null |
@@ -193,6 +212,7 @@ daemon 按[本地备份规则](../../commands/backup.md)检查目录、文件类
 | `state_unavailable` | 暂时无法生成状态快照 |
 | `not_cancellable`、`decision_conflict` | 刷新任务状态，核对已有决定 |
 | `timeout`、`busy` | 请求读取或仓库解析超时，或操作名额已满，见[并发与超时](#并发与超时) |
+| `transaction_pending` | 创建备份或核对安装状态时有未完成事务，等待恢复或完成确认后再试 |
 | `not_installed`、`installation_unavailable` | 未安装或无法验证安装状态 |
 | `backend_unavailable` | 重启或上传预检无法使用受管后端，检查文件和权限 |
 | `confirmation_required` | 需确认后端漂移或核对[上传确认参数](upload.md#管理员确认) |
@@ -201,6 +221,8 @@ daemon 按[本地备份规则](../../commands/backup.md)检查目录、文件类
 | `upgrade_unavailable` | 无法获取稳定版本或解析升级信息 |
 | `plan_changed` | 升级计划、上传预览或漂移确认已失效，重新检查并确认 |
 | `backup_unavailable` | 列表读取、恢复预检或下载打开文件失败 |
+| `archive_changed` | 暂存文件与提交时核对的内容不一致，重新预览 |
+| `daemon_changed`、`submission_rejected` | 入队前 daemon 身份检查或请求预检未通过 |
 | `submission_failed`、`internal_error` | 提交或内部处理失败，核对任务列表及 daemon 日志 |
 
 配置和文件上传的错误分别见[配置错误](config.md#配置错误)和[上传错误](upload.md#上传错误)。

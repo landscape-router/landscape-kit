@@ -5,8 +5,8 @@
 Linux 上的本机管理客户端通过 [本机管理协议](socks/README.md) 查询能力、提交请求和读取结果。
 [备份下载](socks/README.md#备份下载)使用独立连接直接传输，不进入操作队列。
 [上传程序包和外部备份](socks/upload.md)只返回预览，确认后分别进入 `custom` 和 `restore` 队列。
-重启受管 Landscape、创建备份和删除备份在队列中统一记录为 `maintenance`。
-通过 socket 查询时，`kind` 分别为 `service_restart`、`backup_create` 和 `backup_delete`。
+重启受管 Landscape、创建备份、删除备份和核对安装状态在队列中统一记录为 `maintenance`。
+通过 socket 查询时，`kind` 分别为 `service_restart`、`backup_create`、`backup_delete` 和 `reconcile`。
 daemon 在安装锁内核对安装身份，中断后保留回执，不自动重复执行。升级和恢复分别进入 `switch` 和 `restore` 工作流。
 
 CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负责记录操作、调度工作流、
@@ -14,13 +14,16 @@ CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负
 业务操作的记录与业务事务分别管理：操作记录回答“用户的请求执行到哪里”，事务记录
 回答“安装现场如何安全提交或恢复”。daemon 存活不等于某个操作已经成功。
 
-`install`、`reinit`、`migrate`、`uninstall`、`restore`、`switch`、网络确认／手工回滚和
+`install`、`reinit`、`migrate`、`uninstall`、`restore`、`switch`、网络和试跑的确认、回滚以及
 三类 `repair` 由 daemon 直接调用工作流。`update` 在前端解析和确认后提交 `switch`。
 操作共用串行调度和安装锁，业务执行不启动另一个 lkit 进程。外部服务管理工具是
 独立进程；`self install/upgrade/remove` 直接执行。
 
-前端通过存活 PID 与对应能力标记判断 daemon 是否可接收操作，不要求 daemon 的
-可执行文件路径仍可用于启动子进程。请求不传递终端、原始参数、工作目录或会话环境。
+Linux 上，CLI 和控制台共用 `/run/lkit/daemon.sock`。安装、升级、恢复等任务在提交前核对
+daemon PID 和能力标记，通过[本机专用接口](socks/README.md#lkit-主机客户端)提交已确认的参数。
+daemon 校验参数、暂存文件并在队列锁内写入任务。请求不传递终端、原始命令行、工作目录或会话环境。
+本机的创建和删除备份、重启 Landscape、取消任务、网络确认及回滚使用同一 socket 上的管理方法。
+接口不可用时，客户端不会自行写队列或直接执行这些操作。
 
 ## 操作状态
 
@@ -30,21 +33,23 @@ CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负
 | `running` | daemon 已领取并开始处理 |
 | `awaiting_confirmation` | 等待[网络确认或自定义版本试跑决定](../commands/operation.md#判断需要确认的内容)，尚未提交 |
 | `recovering` | 关联事务未终结，继续按事务规则恢复 |
-| `succeeded` | 工作流成功；修改事务已提交，网络回滚事务已回滚 |
+| `succeeded` | 工作流成功；修改事务已提交，网络或试跑回滚已完成 |
 | `failed` | 执行失败；关联事务已经回滚或失败 |
 | `interrupted` | daemon 中断且没有足够依据确定结果，不自动重放请求 |
 | `cancelled` | 排队请求已取消，或下载取消已完成清理且没有修改活动安装 |
 
 终态不可重新领取。请求使用独立操作 ID，工作流在创建事务之前持久化操作与事务的
 关联。CLI 提交后输出操作 ID；前端断开不取消操作，结果保留供 `lkit operation status`
-与 `lkit operation list` 查询。CLI 连续 30 秒无法确认 daemon 存活时退出等待并
-提示查询操作 ID，不修改操作状态；短暂重启期间继续等待。
+与 `lkit operation list` 查询。Linux 客户端按 ID 订阅单任务 SSE，断流或订阅到达上限时按 ID 查询，
+每秒刷新，约 5 秒后重试订阅。连续约 30 秒无法取得状态就结束观察并提示查询原任务。
+观察页在修订变化时读取本机记录中的诊断信息和事务上下文，调试及全屏模式还会读取本机时间线。
+重连只恢复观察，不重发写请求。
 `repair service` 仅允许取消排队请求；static／binary 的取消边界见下文。
 
 操作记录位于 lkit 地盘 `run/operations/`，目录权限 `0700`、记录权限 `0600`，原子
 写入并同步到磁盘，可以跨主机启动保留。记录只包含受支持的操作类型、安装根、状态、事务关联和结果说明，
-repair 操作记录写入 schema v2，switch 写入 v3，restore 写入 v4，uninstall 写入 v5，网络确认／手工回滚写入 v6，reinit 写入 v7，install 写入 v8，migrate 写入 v9，frontend 写入 v10，custom 写入 v11，bootstrap 写入 v12，maintenance 写入 v13。通过 [socket 上传](socks/upload.md)确认的 `custom` 和 `restore` 使用 v14，记录上传 ID、当前后端摘要和管理员授权。不保存密码、环境变量或任意命令行。操作类型分别为 `repair_service`、
-`repair_static`、`repair_binary`、`switch`、`restore`、`uninstall`、`network_confirm`、`network_rollback`、`reinit`、`install`、`migrate`、`frontend`、`custom`、`bootstrap`、`maintenance`，请求载荷按类型校验；未知类型、字段或不支持的
+repair 操作记录写入 schema v2，switch 写入 v3，restore 写入 v4，uninstall 写入 v5，网络和试跑决定写入 v6，reinit 写入 v7，install 写入 v8，migrate 写入 v9，frontend 写入 v10，custom 写入 v11，bootstrap 写入 v12，maintenance 写入 v13。通过 [socket 上传](socks/upload.md)确认的 `custom` 和 `restore` 使用 v14，记录上传 ID、当前后端摘要和管理员授权。不保存密码、环境变量或任意命令行。操作类型分别为 `repair_service`、
+`repair_static`、`repair_binary`、`switch`、`restore`、`uninstall`、`network_confirm`、`network_rollback`、`trial_confirm`、`trial_rollback`、`reinit`、`install`、`migrate`、`frontend`、`custom`、`bootstrap`、`maintenance`，请求载荷按类型校验；未知类型、字段或不支持的
 协议版本在入队前拒绝。切换按请求检查 `switch-v2.pid` 或 `switch-v3.pid`，迁移和资产修复分别要求 `migrate-v2.pid`
 和 `asset-repair-v3.pid`（静态修复）或 `asset-repair-v4.pid`（后端修复）与运行中的 daemon PID 匹配。正常退出时删除全部能力标记。
 切换请求中的 `accept_custom_backend`、`no_probe`、`official_frontend` 和迁移请求中的
@@ -69,7 +74,7 @@ static／binary 对应 `repair` 事务，并分别校验 `static_backup`／`.lkb
 结束的事务时，排队请求等待。查询不等待安装锁；flare 与操作执行独立运行。
 daemon 空闲轮询只读事务和操作目录。发现未完成事务、待处理操作或待清理的密码文件后，
 daemon 才尝试获取安装锁，并在锁内重新读取现场。
-待确认网络事务不能被排队请求隐式确认，确认和回滚入口仍可处理该事务。
+等待网络或试跑确认时，普通任务保留在队列中。daemon 优先处理绑定该事务的确认或回滚请求。决定任务的 v6 记录使用 `network_transaction` 保存目标事务 ID，关联执行后 `transaction_id` 与其一致。
 
 下载与健康检查使用异步任务，文件操作、备份及同步服务管理调用使用阻塞执行线程，
 不能堵塞 daemon 的异步事件循环。操作记录锁只
@@ -80,7 +85,7 @@ daemon 才尝试获取安装锁，并在锁内重新读取现场。
 daemon 重启后先处理遗留 `running`／`recovering` 操作，再领取新请求：
 
 - 关联事务已提交：记录成功，不再次执行工作流；
-- 关联事务已回滚或失败：记录失败；下载取消另须满足下文的持久化取消与清理条件；
+- 关联事务已回滚或失败：回滚决定在事务已回滚时成功，原部署任务记录失败；下载取消另须满足下文的持久化取消与清理条件；
 - 关联事务未终结：记录恢复中，由事务恢复入口收尾，失败保留恢复依据；
 - 没有事务关联，或关联事务文件不存在：记录中断，不把请求重新投入执行队列；
 - 事务损坏、身份不匹配或状态不可读取：保留恢复中并报告原因，不猜测结果。

@@ -128,7 +128,7 @@ pub(super) fn package_record(
         exit_code: None,
     }
 }
-fn submit(
+pub(super) fn submit(
     root: String,
     request: CustomRequest,
     switch: Option<SwitchRequest>,
@@ -149,7 +149,7 @@ fn submit(
     let (temp, sha, _, _lease) = frontend::stage_archive_unlocked(path, MAX_INPUT)?;
     let result = (|| {
         if sha != record.custom.as_ref().unwrap().sha256 {
-            return Err(invalid("package changed since approval"));
+            return Err(InstallError::ArchiveChanged);
         }
         let _guard = submission_lock(CAPABILITY)?;
         std::fs::rename(&temp, frontend::pkg_path(&record.id)?)?;
@@ -178,8 +178,14 @@ pub async fn submit_and_wait(
     password: Option<&str>,
 ) -> Result<u8, InstallError> {
     crate::daemon::require_capability(CAPABILITY)?;
-    wait_for_result(
-        submit(root, request, switch, path, password)?,
+    local::run(
+        root,
+        local::Action::Custom {
+            request,
+            switch: switch.map(Box::new),
+            path: std::path::absolute(path)?,
+            password: password.map(str::to_owned),
+        },
         CAPABILITY,
         false,
     )

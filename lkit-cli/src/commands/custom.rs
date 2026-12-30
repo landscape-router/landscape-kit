@@ -20,8 +20,14 @@ use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Debug, clap::Subcommand)]
 enum Action {
-    Confirm,
-    Rollback,
+    Confirm {
+        #[arg(long)]
+        transaction: Option<String>,
+    },
+    Rollback {
+        #[arg(long)]
+        transaction: Option<String>,
+    },
 }
 #[derive(Debug, Default, clap::Args)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
@@ -30,8 +36,6 @@ pub struct Custom {
     file: Option<PathBuf>,
     #[command(subcommand)]
     action: Option<Action>,
-    #[arg(skip)]
-    expected_trial: Option<String>,
     #[arg(long, conflicts_with = "allow_no_backup")]
     allow_same_version: bool,
     #[arg(long,value_parser=crate::workflows::trial::duration,conflicts_with="allow_no_backup")]
@@ -65,11 +69,14 @@ impl Custom {
     pub(crate) fn trial_decision(id: &str, confirm: bool) -> Self {
         Self {
             action: Some(if confirm {
-                Action::Confirm
+                Action::Confirm {
+                    transaction: Some(id.into()),
+                }
             } else {
-                Action::Rollback
+                Action::Rollback {
+                    transaction: Some(id.into()),
+                }
             }),
-            expected_trial: Some(id.into()),
             ..Self::default()
         }
     }
@@ -90,11 +97,22 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
         ));
     }
     if let Some(action) = a.action {
-        return crate::workflows::trial::decide(
-            matches!(action, Action::Confirm),
-            a.expected_trial.as_deref(),
-        )
-        .await;
+        let (confirm, expected) = match action {
+            Action::Confirm { transaction } => (true, transaction),
+            Action::Rollback { transaction } => (false, transaction),
+        };
+        let id = match expected {
+            Some(id) => id,
+            None => {
+                let root =
+                    state::discover_landscape_root()?.ok_or_else(|| invalid("no installation"))?;
+                let tx = crate::deployment::transaction::find_unfinished(&root)?
+                    .ok_or_else(|| invalid("no pending custom trial"))?;
+                crate::workflows::trial::validate_decision(&tx)?;
+                tx.transaction_id
+            }
+        };
+        return crate::daemon_operations::submit_trial_and_wait(confirm, id).await;
     }
     let file = a
         .file
@@ -265,11 +283,11 @@ mod tests {
         };
         assert!(matches!(
             parse(vec!["custom", "confirm"]).unwrap().action,
-            Some(Action::Confirm)
+            Some(Action::Confirm { .. })
         ));
         assert!(matches!(
             parse(vec!["custom", "rollback"]).unwrap().action,
-            Some(Action::Rollback)
+            Some(Action::Rollback { .. })
         ));
         assert_eq!(
             parse(vec!["custom", "f", "--trial", "5m"]).unwrap().trial,

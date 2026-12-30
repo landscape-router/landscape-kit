@@ -154,14 +154,10 @@ fn corrupted_config_blocks_repository_commands_but_not_plain_reconcile() {
     std::fs::write(&config_path, b"not valid toml [[[").unwrap();
     let original_bytes = std::fs::read(&config_path).unwrap();
 
+    let daemon_runtime = harness.daemon_runtime();
+    let _daemon = harness.spawn_daemon(&daemon_runtime);
     // 普通 reconcile 不读取配置,损坏配置不影响它。
-    let reconcile = harness
-        .command()
-        .arg("reconcile")
-        .arg("--test-runtime")
-        .arg(&harness.runtime_config)
-        .output()
-        .unwrap();
+    let reconcile = harness.command().arg("reconcile").output().unwrap();
     assert!(
         reconcile.status.success(),
         "plain reconcile must ignore the corrupted config\nstderr:\n{}",
@@ -222,8 +218,6 @@ fn corrupted_config_blocks_repository_commands_but_not_plain_reconcile() {
         .arg("reconcile")
         .arg("--repository")
         .arg(&harness.repository.base_url)
-        .arg("--test-runtime")
-        .arg(&harness.runtime_config)
         .output()
         .unwrap();
     assert!(
@@ -237,10 +231,6 @@ fn corrupted_config_blocks_repository_commands_but_not_plain_reconcile() {
         "explicit bypass must not modify the config file"
     );
 
-    // Only the repair commands use the daemon. Inline reconcile takes the same
-    // install lock that the daemon periodically acquires to check for recovery.
-    let daemon_runtime = harness.daemon_runtime();
-    let daemon = harness.spawn_daemon(&daemon_runtime);
     assert_source_blocked(&["repair", "static"], &daemon_runtime);
     let bypass_repair = harness
         .command()
@@ -263,15 +253,8 @@ fn corrupted_config_blocks_repository_commands_but_not_plain_reconcile() {
         "explicit repair must not modify the config file"
     );
 
-    drop(daemon);
     std::fs::remove_file(&config_path).unwrap();
-    let fixed = harness
-        .command()
-        .arg("reconcile")
-        .arg("--test-runtime")
-        .arg(&harness.runtime_config)
-        .output()
-        .unwrap();
+    let fixed = harness.command().arg("reconcile").output().unwrap();
     assert!(
         fixed.status.success(),
         "command must recover after deleting the corrupted config\nstderr:\n{}",
@@ -347,14 +330,16 @@ fn explicit_repository_bypasses_preset_config_without_modifying_it() {
     let other = RepositoryServer::start(repository_files_for(VERSION));
     let harness = InstallHarness::new("config-bypass", "healthy", 10_000);
     let config_path = harness.config_path();
+    // Preconfigure Flare so daemon startup does not initialize its defaults.
     let preset = format!(
-        "schema_version = 1\n\n[repository]\nkind = \"http\"\nlocation = \"{}\"\n",
+        "schema_version = 1\n\n[repository]\nkind = \"http\"\nlocation = \"{}\"\n\n[flare]\nenabled = false\n",
         other.base_url
     );
     std::fs::write(&config_path, &preset).unwrap();
 
     assert_success(&harness.run());
 
+    let _daemon = harness.spawn_daemon(&harness.daemon_runtime());
     // 同版本诊断使用显式来源,完全绕过配置:预设的 other 服务器不应收到任何请求,
     // 配置字节保持不变;诊断基于安装记录核对显式来源的资产身份。
     let reconcile = harness
@@ -362,8 +347,6 @@ fn explicit_repository_bypasses_preset_config_without_modifying_it() {
         .arg("reconcile")
         .arg("--repository")
         .arg(&harness.repository.base_url)
-        .arg("--test-runtime")
-        .arg(&harness.runtime_config)
         .output()
         .unwrap();
     assert!(
@@ -400,8 +383,6 @@ fn explicit_repository_bypasses_preset_config_without_modifying_it() {
         .arg("reconcile")
         .arg("--repository")
         .arg(&drifted.base_url)
-        .arg("--test-runtime")
-        .arg(&harness.runtime_config)
         .output()
         .unwrap();
     assert_eq!(
@@ -524,11 +505,64 @@ fn reconcile_accepts_a_modified_service_unit() {
     let mut content = std::fs::read_to_string(&origin).unwrap();
     content.push_str("# operator modification\n");
     std::fs::write(&origin, content).unwrap();
+    let _daemon = harness.spawn_daemon(&harness.daemon_runtime());
+    let refused = harness
+        .command()
+        .args(["--non-interactive", "reconcile"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+
+    // Approval belongs to the reviewed bytes, even while queued behind another task.
+    use std::os::fd::AsRawFd;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(harness.run_dir().join("install.lock"))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let baseline = std::fs::read(harness.state_path()).unwrap();
+    let mut queued = harness
+        .command()
+        .args(["reconcile", "--accept-service-change"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if std::fs::read_dir(harness.run_dir().join("operations"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        {
+            break;
+        }
+        assert!(
+            queued.try_wait().unwrap().is_none()
+                && start.elapsed() < std::time::Duration::from_secs(20),
+            "reconcile was not queued"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let reviewed = std::fs::read_to_string(&origin).unwrap();
+    std::fs::write(&origin, format!("{reviewed}# changed after approval\n")).unwrap();
+    drop(lock);
+    let failed = queued.wait_with_output().unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(
+        stderr
+            .matches("service definition changed since submission")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(harness.state_path()).unwrap(), baseline);
+    std::fs::write(&origin, reviewed).unwrap();
 
     let output = harness
         .command()
-        .args(["reconcile", "--accept-service-change", "--test-runtime"])
-        .arg(&harness.runtime_config)
+        .args(["reconcile", "--accept-service-change"])
         .output()
         .unwrap();
     assert_success(&output);

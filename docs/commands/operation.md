@@ -3,6 +3,8 @@
 SSH 断开或关闭观察页后，已提交给 daemon 的任务仍由 daemon 处理。以 root 身份在
 另一终端查询原任务。未收到回执时先核对记录，避免重复提交。
 
+命令行等待任务时，进度和错误写入标准错误。进度只显示已知的字节数，任务结束时不会重复打印已经显示的同一条消息。
+
 | 目的 | 命令 |
 | --- | --- |
 | 找回操作 ID | `lkit operation list` |
@@ -51,7 +53,7 @@ Linux 上，CLI 和 TUI 统一通过 [任务操作接口](../service/socks/event
 若 `kind` 为 `custom` 且 `custom.trial` 有值，运行
 `lkit frontend status` 核对候选版本、摘要与截止时间。按[试跑规则](custom.md)
 验证后用 `lkit custom confirm` 保留版本，或用 `lkit custom rollback` 撤销试跑。
-也可重新打开控制台查看试跑详情。仅凭 `kind=custom` 无法判断是否在试跑，
+也可重新打开控制台查看试跑详情，在 F4 面板确认或回滚。脚本可用 `--transaction <ID>` 绑定决定。仅凭 `kind=custom` 无法判断是否在试跑，
 自定义程序包首次安装也可能需要确认网络。
 
 ### 网络确认

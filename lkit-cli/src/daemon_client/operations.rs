@@ -1,0 +1,519 @@
+//! A mutation is sent once. After its receipt only the operation ID is retried.
+use super::*;
+use crate::daemon_operations::{self as ops, Status, local};
+use crate::daemon_protocol::Progress;
+use reqwest::Method;
+use serde_json::{Value, json};
+
+fn offline(_: Feed) -> InstallError {
+    InstallError::Preflight(Feed::Offline.label())
+}
+
+fn unknown() -> InstallError {
+    InstallError::Preflight(crate::tr!("tasks.unknown_receipt"))
+}
+
+fn rejected(reply: Value) -> InstallError {
+    match reply["error"]["code"].as_str() {
+        Some("not_installed") => InstallError::ParameterUsage(crate::tr!("tasks.absent")),
+        Some("transaction_pending") => {
+            InstallError::BlockedByTransaction(crate::tr!("tasks.transaction_pending"))
+        }
+        Some("quota_exceeded") => InstallError::QueueQuotaExceeded,
+        Some("archive_changed") => InstallError::ArchiveChanged,
+        Some("daemon_changed") => InstallError::Preflight(crate::tr!("tasks.upgrade_daemon")),
+        Some("submission_rejected") => InstallError::Preflight(crate::tr!("tasks.rejected")),
+        Some("invalid_params" | "invalid_request") => {
+            InstallError::ParameterUsage(crate::tr!("tasks.invalid_params"))
+        }
+        Some("busy") => InstallError::Preflight(crate::tr!("tasks.busy")),
+        Some("not_found") => InstallError::Preflight(crate::tr!("tasks.upgrade_daemon")),
+        Some("submission_failed" | "internal_error") | None => unknown(),
+        Some(code) => InstallError::Preflight(format!("lkit daemon: {code}")),
+    }
+}
+
+// Keep application rejections separate from transport failures: only a
+// confirmed rejection (e.g. drift) can lead to a second, approved request.
+pub(super) async fn write<T: serde::Serialize>(
+    client: &Client,
+    method: Method,
+    route: &str,
+    body: Option<&T>,
+) -> Result<Result<String, Value>, InstallError> {
+    let mut request = client.request(method, format!("http://localhost/v1/{route}"));
+    if let Some(body) = body {
+        request = request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(body).map_err(InstallError::StateWrite)?);
+    }
+    let response = request.send().await.map_err(|e| {
+        if e.is_connect() {
+            offline(Feed::Offline)
+        } else {
+            unknown()
+        }
+    })?;
+    let status = response.status();
+    let value: Value = decode(response).await.map_err(|_| unknown())?;
+    if status != StatusCode::ACCEPTED {
+        if value["error"]["code"].is_string() {
+            return Ok(Err(value));
+        }
+        return Err(unknown());
+    }
+    let id = value["operation_id"].as_str().ok_or_else(unknown)?;
+    ops::validate_id(id).map_err(|_| unknown())?;
+    Ok(Ok(id.to_owned()))
+}
+
+fn work_client() -> Result<Client, InstallError> {
+    // Archive staging and verification can take longer than an SSE heartbeat.
+    build_client(Duration::from_secs(300)).map_err(offline)
+}
+
+pub(crate) async fn enqueue(submission: &local::Submission) -> Result<String, InstallError> {
+    write(
+        &work_client()?,
+        Method::POST,
+        "local/operations",
+        Some(submission),
+    )
+    .await?
+    .map_err(rejected)
+}
+
+// Only a missing or abandoned socket allows offline inspection. Never bypass
+// a live daemon's rejection, permissions error or response validation.
+fn unavailable_socket(mut err: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(io) = err.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
+        {
+            return true;
+        }
+        let Some(next) = err.source() else {
+            return false;
+        };
+        err = next;
+    }
+}
+
+pub(crate) async fn backups(full: bool) -> Result<Option<Vec<local::BackupRow>>, InstallError> {
+    let mode = if full { "full" } else { "metadata" };
+    let mut response = match work_client()?
+        .get(format!("http://localhost/v1/local/backups/{mode}"))
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(e) if e.is_connect() && unavailable_socket(&e) => return Ok(None),
+        Err(_) => return Err(offline(Feed::Offline)),
+    };
+    if !response.status().is_success() {
+        return Err(rejected(decode(response).await.map_err(offline)?));
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| offline(Feed::Offline))? {
+        if data.len() + chunk.len() > 64 * 1024 * 1024 {
+            return Err(InstallError::Preflight("backup catalog too large".into()));
+        }
+        data.extend_from_slice(&chunk);
+    }
+    decode_catalog(&data).map(Some)
+}
+
+fn decode_catalog(data: &[u8]) -> Result<Vec<local::BackupRow>, InstallError> {
+    let rows: Vec<local::BackupRow> =
+        serde_json::from_slice(data).map_err(|_| offline(Feed::Offline))?;
+    for row in &rows {
+        if row.name.contains('/')
+            || !row.name.ends_with(".lkb")
+            || row.metadata.as_ref().is_some_and(|m| {
+                !crate::backup::lkb::backup_id_format_ok(&m.backup_id)
+                    || row.name != format!("{}.lkb", m.backup_id)
+            })
+        {
+            return Err(InstallError::InvalidBackup(
+                "invalid backup list entry".into(),
+            ));
+        }
+    }
+    Ok(rows)
+}
+
+pub(crate) async fn create(remark: &str) -> Result<String, InstallError> {
+    write(
+        &client().map_err(offline)?,
+        Method::POST,
+        "backups",
+        Some(&json!({"remark":remark})),
+    )
+    .await?
+    .map_err(rejected)
+}
+
+pub(crate) async fn delete(id: &str) -> Result<String, InstallError> {
+    if !crate::backup::lkb::backup_id_format_ok(id) {
+        return Err(InstallError::ParameterUsage("invalid backup ID".into()));
+    }
+    write::<Value>(
+        &client().map_err(offline)?,
+        Method::DELETE,
+        &format!("backups/{id}"),
+        None,
+    )
+    .await?
+    .map_err(rejected)
+}
+
+fn approve_drift(
+    warning: &str,
+    token: &str,
+    confirm: impl FnOnce(&str) -> Result<bool, InstallError>,
+) -> Result<(), InstallError> {
+    let guidance = || {
+        InstallError::ParameterUsage(format!(
+            "{warning}\nlkit service restart --confirm-drift {token}"
+        ))
+    };
+    if crate::interaction::interactive::is_non_interactive() {
+        return Err(guidance());
+    }
+    match confirm(&format!("{warning} {}", crate::tr!("tasks.approve"))) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(InstallError::UserRefused(warning.into())),
+        Err(InstallError::NonInteractive(_)) => Err(guidance()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) async fn restart(confirmation: Option<&str>) -> Result<String, InstallError> {
+    let client = work_client()?;
+    let mut body = json!({});
+    if let Some(token) = confirmation {
+        body["confirm_drift"] = json!(token);
+    }
+    match write(&client, Method::POST, "service/restart", Some(&body)).await? {
+        Ok(id) => Ok(id),
+        Err(reply)
+            if confirmation.is_none() && reply["error"]["code"] == "confirmation_required" =>
+        {
+            let digest = |key: &str| {
+                reply["error"][key]
+                    .as_str()
+                    .filter(|s| lkit_repository::is_valid_sha256(s))
+                    .ok_or_else(unknown)
+            };
+            let token = digest("confirmation_id")?;
+            let warning = crate::tr!("tasks.drift", sha = digest("sha256")?);
+            approve_drift(&warning, token, crate::interaction::interactive::confirm)?;
+            write(
+                &client,
+                Method::POST,
+                "service/restart",
+                Some(&json!({"confirm_drift":token})),
+            )
+            .await?
+            .map_err(rejected)
+        }
+        Err(reply) => Err(rejected(reply)),
+    }
+}
+
+#[derive(serde::Deserialize, Clone, PartialEq, Debug)]
+pub(crate) struct Update {
+    operation_id: String,
+    kind: String,
+    backup_id: Option<String>,
+    pub revision: u64,
+    pub status: Status,
+    pub progress: Option<Progress>,
+}
+
+async fn listen(
+    client: &Client,
+    id: &str,
+    tx: &watch::Sender<Option<Update>>,
+    unavailable: &mut Option<Instant>,
+) -> Result<(), Feed> {
+    let mut response = get(client, &format!("operations/{id}/events")).await?;
+    let mut decoder = Decoder::default();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Feed::Offline)? {
+        if let Some(update) = decoder.push::<Update>(&chunk)? {
+            if update.operation_id != id {
+                return Err(Feed::Offline);
+            }
+            *unavailable = None;
+            let done = update.status.terminal();
+            tx.send_replace(Some(update));
+            if done {
+                return Ok(());
+            }
+        }
+    }
+    Err(Feed::Offline)
+}
+
+async fn follow_one(client: &Client, id: &str, tx: &watch::Sender<Option<Update>>) {
+    let route = format!("operations/{id}");
+    let mut unavailable = None;
+    while listen(client, id, tx, &mut unavailable).await.is_err() {
+        // Fetch immediately after disconnect. Retain only the latest snapshot
+        // even when archive events arrive faster than the screen can redraw.
+        for _ in 0..5 {
+            let result = async { decode::<Update>(get(client, &route).await?).await }.await;
+            match result {
+                Ok(update) if update.operation_id == id => {
+                    unavailable = None;
+                    let done = update.status.terminal();
+                    tx.send_replace(Some(update));
+                    if done {
+                        return;
+                    }
+                }
+                _ => {
+                    let since = unavailable.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_secs(30) {
+                        return;
+                    }
+                }
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+pub(crate) fn track(id: &str) -> Result<watch::Receiver<Option<Update>>, InstallError> {
+    ops::validate_id(id)?;
+    let client = client().map_err(offline)?;
+    let id = id.to_owned();
+    let (tx, rx) = watch::channel(None);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tx.closed() => {},
+            _ = follow_one(&client, &id, &tx) => {},
+        }
+    });
+    Ok(rx)
+}
+
+fn disconnected(id: &str) -> InstallError {
+    InstallError::Preflight(crate::tr!("tasks.disconnected", id = id))
+}
+
+// Private messages, transaction context and exit details stay on the host.
+// Refresh them only when the daemon announces a new durable revision.
+pub(crate) async fn refresh(
+    rx: &mut watch::Receiver<Option<Update>>,
+    record: &mut ops::Record,
+) -> Result<(), InstallError> {
+    if rx.changed().await.is_err() {
+        *record = ops::read(&record.id)?;
+        if !record.status.terminal() {
+            return Err(disconnected(&record.id));
+        }
+        return Ok(());
+    }
+    let update = rx.borrow_and_update();
+    let Some(update) = &*update else {
+        return Ok(());
+    };
+    if update.revision > record.revision || update.status != record.status {
+        *record = ops::read(&record.id)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn maintenance(
+    id: &str,
+    expected: &str,
+    mut progress: impl FnMut(crate::backup::lkb::BackupProgress),
+) -> Result<Option<String>, InstallError> {
+    use crate::backup::lkb::BackupProgress;
+    let mut updates = track(id)?;
+    while updates.changed().await.is_ok() {
+        let Some(update) = updates.borrow_and_update().clone() else {
+            continue;
+        };
+        if update.kind != expected {
+            return Err(unknown());
+        }
+        if update.status == Status::Succeeded {
+            return Ok(update.backup_id);
+        }
+        if update.status.terminal() {
+            // Private diagnostic text is intentionally absent from public events.
+            let message = ops::read(id)
+                .ok()
+                .and_then(|record| record.message)
+                .unwrap_or_else(|| format!("{:?}", update.status));
+            return Err(InstallError::Preflight(format!("{id}: {message}")));
+        }
+        if let Some(p) = update.progress {
+            match p.phase.as_str() {
+                "exporting" => progress(BackupProgress::Exporting),
+                "archiving" => progress(BackupProgress::Archiving {
+                    done: p.done.unwrap_or_default(),
+                    total: p.total.unwrap_or_default(),
+                    current: String::new(),
+                }),
+                "finalizing" => progress(BackupProgress::Finalizing),
+                _ => {}
+            }
+        }
+    }
+    Err(disconnected(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn endpoint() -> (Client, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .resolve("localhost", listener.local_addr().unwrap())
+            .build()
+            .unwrap();
+        (client, listener)
+    }
+
+    async fn respond(listener: &TcpListener, expected: &str, response: &str) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = [0; 4096];
+        let mut n = 0;
+        while !buffer[..n].windows(4).any(|s| s == b"\r\n\r\n") {
+            let read = socket.read(&mut buffer[n..]).await.unwrap();
+            assert_ne!(read, 0);
+            n += read;
+        }
+        let request = std::str::from_utf8(&buffer[..n]).unwrap();
+        assert!(request.starts_with(expected), "{request}");
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_disconnect_and_busy_fall_back_to_same_id_only() {
+        for busy in [true, false] {
+            let (client, listener) = endpoint().await;
+            let id = uuid::Uuid::now_v7().to_string();
+            let (tx, rx) = watch::channel(None);
+            let server = async {
+                let first = if busy {
+                    "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_owned()
+                } else {
+                    let frame = json!({"operation_id":id, "kind":"backup_create","revision":2, "status":"running","progress":{"phase":"archiving","done":3,"total":4}});
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {frame}\n\n"
+                    )
+                };
+                respond(
+                    &listener,
+                    &format!("GET /v1/operations/{id}/events "),
+                    &first,
+                )
+                .await;
+                let result = json!({"operation_id":id,"kind":"backup_create","revision":3,"status":"succeeded"});
+                respond(
+                    &listener,
+                    &format!("GET /v1/operations/{id} "),
+                    &format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{result}"),
+                )
+                .await;
+            };
+            timeout(REQUEST, async {
+                tokio::join!(server, follow_one(&client, &id, &tx));
+            })
+            .await
+            .unwrap();
+            assert_eq!(rx.borrow().as_ref().unwrap().status, Status::Succeeded);
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_or_malformed_receipt_never_replays_post() {
+        for reply in [
+            "",
+            "HTTP/1.1 202 Accepted\r\nConnection: close\r\n\r\n{\"operation_id\":\"invalid\"}",
+        ] {
+            let (client, listener) = endpoint().await;
+            let body = json!({});
+            let (_, result) = timeout(REQUEST, async {
+                tokio::join!(
+                    respond(&listener, "POST /v1/backups ", reply),
+                    write(&client, Method::POST, "backups", Some(&body))
+                )
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(InstallError::Preflight(_))));
+        }
+    }
+
+    #[test]
+    fn invalid_catalog_names_do_not_escape_the_local_directory() {
+        let row = |name: &str| serde_json::to_vec(&json!([{"name":name,"metadata":null}])).unwrap();
+        assert!(decode_catalog(&row("../outside.lkb")).is_err());
+        assert!(decode_catalog(&row("unexpected.txt")).is_err());
+        assert_eq!(decode_catalog(&row("damaged.lkb")).unwrap().len(), 1);
+    }
+    #[test]
+    fn rejection_is_distinct_from_uncertain_publication() {
+        let reject = |code: &str| rejected(json!({"error":{"code":code}}));
+        assert!(matches!(
+            reject("quota_exceeded"),
+            InstallError::QueueQuotaExceeded
+        ));
+        assert!(matches!(
+            reject("invalid_params"),
+            InstallError::ParameterUsage(_)
+        ));
+        assert!(matches!(
+            reject("archive_changed"),
+            InstallError::ArchiveChanged
+        ));
+        assert_ne!(
+            reject("submission_rejected").to_string(),
+            unknown().to_string()
+        );
+        assert_eq!(
+            reject("submission_failed").to_string(),
+            unknown().to_string()
+        );
+    }
+
+    #[test]
+    fn drift_needs_explicit_approval_and_guides_headless_clients() {
+        use crate::interaction::interactive;
+        let _guard = interactive::test_guard();
+        let previous = interactive::is_non_interactive();
+        interactive::configure(false);
+        let warning = "SHA-256 abc";
+        assert!(approve_drift(warning, "token", |_| Ok(true)).is_ok());
+        assert!(matches!(
+            approve_drift(warning, "token", |_| Ok(false)),
+            Err(InstallError::UserRefused(_))
+        ));
+        let missing = approve_drift(warning, "token", |_| {
+            Err(InstallError::NonInteractive("tty".into()))
+        })
+        .unwrap_err();
+        interactive::configure(true);
+        let explicit = approve_drift(warning, "token", |_| panic!()).unwrap_err();
+        interactive::configure(previous);
+        assert!(matches!(missing, InstallError::ParameterUsage(_)));
+        assert_eq!(explicit.to_string(), missing.to_string());
+        assert!(
+            missing
+                .to_string()
+                .contains("SHA-256 abc\nlkit service restart --confirm-drift token")
+        );
+    }
+}

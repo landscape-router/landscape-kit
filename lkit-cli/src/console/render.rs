@@ -410,7 +410,7 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: Rect) {
     // 左栏:Landscape 安装信息。
     let landscape_lines = overview_landscape_lines(app);
     #[cfg(target_os = "linux")]
-    let landscape_lines = app.tasks.overview(landscape_lines, area);
+    let landscape_lines = app.tasks.overview(landscape_lines, area, focused);
     // 窄面板回退为上下堆叠,保证 72 列终端(面板约 46 列)可用。
     if area.width < 52 {
         let content_width = area.width.saturating_sub(2);

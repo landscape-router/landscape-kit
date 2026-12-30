@@ -240,7 +240,10 @@ impl ConsoleApp {
         if self.menu() == Menu::Backup {
             if !self.backup_menu_active {
                 self.backup_menu_active = true;
-                if !matches!(self.backup.state, BackupListState::NotRun) {
+                if !matches!(
+                    self.backup.state,
+                    BackupListState::NotRun | BackupListState::Running(_)
+                ) {
                     self.backup.state = BackupListState::NotRun;
                 }
             }
@@ -404,6 +407,13 @@ impl ConsoleApp {
     }
 
     pub(super) fn hints(&self) -> String {
+        #[cfg(target_os = "linux")]
+        if self.tasks.restart_prompt {
+            return crate::tr!("tasks.restart_keys");
+        }
+        if self.backup.deleting.is_some() {
+            return crate::tr!("tasks.deleting");
+        }
         // 部署确认与查看/修改弹窗可跨菜单出现,优先于菜单相关提示。
         if self.deploy_daemon_confirming {
             crate::tr!(crate::keys::CONSOLE_DEPLOY_DAEMON_HINT_CONFIRM)
@@ -550,6 +560,13 @@ impl ConsoleApp {
     /// 整体暂停：它们承诺"直接输入即进入编辑"，首字符恰好是 `l` 时也必须
     /// 落入字段而不是切换语言。
     pub(super) fn language_switch_available(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.tasks.restart_prompt {
+            return false;
+        }
+        if self.backup.deleting.is_some() {
+            return false;
+        }
         self.exit_state != ExitState::Confirming
             && !matches!(
                 &self.preflight.cgroup,

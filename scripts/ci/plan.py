@@ -65,6 +65,8 @@ CLI = [
     ('frontend/* commands/frontend.rs', 'lifecycle', 'console frontend switch update repair'),
     ('workflows/migrate/* commands/migrate*.rs', 'lifecycle', 'console migrate'),
     ('workflows/repair*.rs commands/repair.rs', 'lifecycle', 'console repair repair-service'),
+    ('commands/reconcile.rs', 'lifecycle', 'daemon install'),
+    ('commands/service.rs', '', 'console daemon repair-service'),
     ('workflows/repair_service.rs', 'alpine sysvinit recovery', 'manager-backends self'),
     ('workflows/reinit* commands/reinit*.rs', 'recovery', 'console reinit network'),
     ('workflows/uninstall/* commands/uninstall.rs', 'lifecycle', 'console uninstall'),

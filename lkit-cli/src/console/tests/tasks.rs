@@ -124,3 +124,135 @@ fn f4_works_before_first_frame_but_decisions_wait_for_daemon() {
     };
     assert_eq!(network.expected_transaction(), Some("tx-1"));
 }
+
+#[test]
+fn overview_restart_requires_confirmation_and_invalidates_it_on_disconnect_or_new_work() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let mut app = ConsoleApp::new();
+    let installed = Feed::Live(Arc::new(State {
+        deployment: crate::daemon_protocol::Deployment {
+            version: Some("1.2.3".into()),
+            service_active: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    app.focus = Focus::Panel;
+    for replacement in [Feed::Offline, pending("tx")] {
+        app.apply_feed(installed.clone());
+        app.snapshot = installed_snapshot();
+        assert!(press(&mut app, KeyCode::Char('r')).is_none());
+        assert!(app.tasks.restart_prompt);
+        app.apply_feed(replacement);
+        assert!(!app.tasks.restart_prompt);
+    }
+    app.apply_feed(installed);
+    app.snapshot = installed_snapshot();
+    press(&mut app, KeyCode::Char('r'));
+    assert!(press(&mut app, KeyCode::Esc).is_none());
+    assert!(!app.tasks.restart_prompt);
+    press(&mut app, KeyCode::Char('r'));
+    assert!(matches!(
+        press(&mut app, KeyCode::Enter),
+        Some(ConsoleAction::Command {
+            command: Commands::Service(_)
+        })
+    ));
+}
+
+fn completed(id: &str, kind: &str) -> crate::daemon_protocol::Task {
+    crate::daemon_protocol::Task {
+        operation_id: id.into(),
+        kind: kind.into(),
+        status: crate::daemon_operations::Status::Succeeded,
+        stage: crate::daemon_operations::Stage::Finished,
+        started_at: None,
+        progress: None,
+        available_actions: vec![],
+        exit_code: Some(0),
+    }
+}
+
+#[test]
+fn short_finished_task_invalidates_restart_prompt() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let mut app = ConsoleApp::new();
+    let mut state = State::default();
+    state.deployment.version = Some("1.2.3".into());
+    app.apply_feed(Feed::Live(Arc::new(state.clone())));
+    app.snapshot = installed_snapshot();
+    app.focus = Focus::Panel;
+    press(&mut app, KeyCode::Char('r'));
+    assert_eq!(app.hints(), crate::tr!("tasks.restart_keys"));
+    state
+        .recent_operations
+        .push(completed("elsewhere", "service_restart"));
+    app.apply_feed(Feed::Live(Arc::new(state)));
+    assert!(!app.tasks.restart_prompt);
+}
+
+#[test]
+fn shared_backup_refresh_skips_local_receipt_and_preserves_selection() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let mut app = backup_ready_app();
+    let mock = Arc::new(super::super::backup::MockBackupOps::manual());
+    app.backup.ops = mock.clone();
+    let mut state = State::default();
+    app.apply_feed(Feed::Live(Arc::new(state.clone())));
+    app.backup.stale = false;
+    app.backup.last_mutation = Some("local".into());
+    app.backup.selected = 1;
+    state
+        .recent_operations
+        .push(completed("local", "backup_delete"));
+    app.apply_feed(Feed::Live(Arc::new(state.clone())));
+    assert!(!app.backup.stale);
+    state
+        .recent_operations
+        .push(completed("other", "repair_binary"));
+    app.apply_feed(Feed::Live(Arc::new(state)));
+    assert!(app.backup.stale);
+    app.backup.poll(&mut app.notice);
+    app.backup.start();
+    let sender = mock.list_sender();
+    app.backup.stale = true;
+    app.backup.poll(&mut app.notice);
+    let mut first = sample_backup_entry();
+    first.path = "new.lkb".into();
+    sender.send(Ok(vec![first, sample_backup_entry()])).unwrap();
+    app.backup.poll(&mut app.notice);
+    assert_eq!(app.backup.selected, 2);
+}
+
+#[test]
+fn trial_confirmation_does_not_follow_a_replacement_transaction() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let mut app = ConsoleApp::new();
+    let trial = |id| {
+        let mut s = pending(id).snapshot().unwrap().clone();
+        let p = s.pending_confirmation.as_mut().unwrap();
+        p.kind = Decision::Trial;
+        p.phase = Phase::AwaitingTrialConfirmation;
+        Feed::Live(Arc::new(s))
+    };
+    app.apply_feed(trial("trial-a"));
+    press(&mut app, KeyCode::F(4));
+    press(&mut app, KeyCode::Char('c'));
+    app.apply_feed(trial("trial-b"));
+    assert!(press(&mut app, KeyCode::Enter).is_none());
+    for key in ['c', 'r'] {
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::F(4));
+        press(&mut app, KeyCode::Char(key));
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Some(ConsoleAction::Command {
+                command: Commands::Custom(_)
+            })
+        ));
+    }
+}

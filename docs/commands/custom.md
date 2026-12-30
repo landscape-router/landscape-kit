@@ -56,8 +56,8 @@ lkit custom <PACKAGE_FILE>
             [--accept-drift] [--accept-service-change] [--allow-no-backup]
             [--yes]
 
-lkit custom confirm
-lkit custom rollback
+lkit custom confirm [--transaction <ID>]
+lkit custom rollback [--transaction <ID>]
 ```
 
 - `<PACKAGE_FILE>` 必须是单文件不可变包（`.lkp` 或标准 `.tar`/`.tar.gz`/`.tar.zst`）；**不接受散装目录**（请先通过 `lkit package create` 打包）；
@@ -76,9 +76,9 @@ lkit custom rollback
 
 ### CLI → daemon 私有输入交接
 
-预校验与确认完成后，CLI 将已校验文件独占复制到 daemon 私有操作队列目录（`/root/.lkit/run/operations/<operation-id>.pkg`，目录 `0700`、文件 `0600`，`O_NOFOLLOW`），不持 `queue.lock` 执行大文件拷贝，并受单包体积与队列总配额限制。
+预校验与确认完成后，CLI 通过本机 socket 提交私有文件路径和整包摘要。daemon 将文件独占复制到私有操作队列目录（`/root/.lkit/run/operations/<operation-id>.pkg`，目录 `0700`、文件 `0600`，`O_NOFOLLOW`），不持 `queue.lock` 执行大文件拷贝，并受单包体积与队列总配额限制。
 
-CLI 提交携带整包 SHA-256 的结构化请求；daemon 领取后在同一已打开文件描述符上复核整包 SHA-256 并执行解包与事务，彻底消除 TOCTOU 风险。操作完成、取消或复制中断后的孤儿 `.pkg` 与 `.password` 由统一队列清理机制回收。
+daemon 在入队前比对暂存文件与已确认的 SHA-256。领取任务后在同一已打开文件描述符上复核整包 SHA-256 并执行解包与事务。操作完成、取消或复制中断后的孤儿 `.pkg` 与 `.password` 由统一队列清理机制回收。
 
 ### 未安装分支（首次部署）
 
@@ -132,6 +132,10 @@ systemd 的 `[Service]` 中须有未被清空且不忽略失败的 `ExecStartPre
 2. 开发者在窗口内实测转发、DNS、Web UI 与管理连通性后执行 `lkit custom confirm`完成提交；
 3. 若新包导致断网失联、整机重启或窗口超时，daemon 自动使用保护 `.lkb` 与完整 release 恢复依据回滚到上一个稳定版本；用户也可主动运行 `lkit custom rollback` 立即回滚。
 
+用 `lkit status` 查看事务 ID。确认或回滚命令可用 `--transaction <ID>` 指定已核对的试跑。
+省略时，CLI 读取当前待确认事务的 ID。daemon 按该 ID 排队，执行时再次核对事务、启动标识和截止时间。
+重复提交已受理的同一决定会返回原任务 ID。另一终端可通过 F4 选择该事务，按 C 保留版本或按 R 回滚，再按 Enter 提交。
+
 通过 `lkit frontend status` 或打开控制台查看正式版本和试跑版本的程序摘要、
 待确认前端和截止时间。控制台的操作绑定屏幕所示试跑事务。候选程序或原安装状态
 与记录不一致时拒绝确认，可执行 `lkit custom rollback`。确认前重新核验候选 `static/`
@@ -142,7 +146,7 @@ systemd 的 `[Service]` 中须有未被清空且不忽略失败的 `ExecStartPre
 回滚期间仅在旧版本与数据均恢复、`restored-boot-id` 与本次开机匹配时才允许服务启动。
 同版本回滚按完整目录摘要恢复原目录和文件权限。daemon 回滚失败时在
 `transactions/<id>/rollback-failed.txt` 写入脱敏原因，并在关联操作记录中写入退出码 `6`。
-即使操作记录缺失或不可读，`custom rollback` 也能据此报告原因并返回 `6`。
+`custom rollback` 根据回滚任务的状态报告失败并返回 `6`。
 daemon 继续重试，回滚成功后删除该文件。
 
 ### 官方对照判定与退出码

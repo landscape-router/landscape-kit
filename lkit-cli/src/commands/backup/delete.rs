@@ -1,7 +1,6 @@
 use std::process::ExitCode;
 
 use crate::backup::lkb::backup_id_format_ok;
-use crate::deployment::lock;
 use crate::deployment::plan::InstallError;
 use crate::deployment::root::InstallRoot;
 
@@ -9,7 +8,7 @@ use super::BackupDelete;
 use super::discover_root;
 use super::exit_code;
 
-pub(super) fn run_delete(args: &BackupDelete) -> ExitCode {
+pub(super) async fn run_delete(args: &BackupDelete) -> ExitCode {
     if !backup_id_format_ok(&args.backup) {
         eprintln!(
             "backup: {}",
@@ -17,14 +16,18 @@ pub(super) fn run_delete(args: &BackupDelete) -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    if !args.yes && crate::interaction::interactive::is_non_interactive() {
+        eprintln!(
+            "backup: {}",
+            crate::tr!(crate::keys::BACKUP_DELETE_REQUIRES_YES)
+        );
+        return ExitCode::from(2);
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("{}", crate::tr!(crate::keys::MANAGE_MUST_RUN_AS_ROOT));
+        return ExitCode::FAILURE;
+    }
     if !args.yes {
-        if crate::interaction::interactive::is_non_interactive() {
-            eprintln!(
-                "backup: {}",
-                crate::tr!(crate::keys::BACKUP_DELETE_REQUIRES_YES)
-            );
-            return ExitCode::from(2);
-        }
         let accepted = match crate::interaction::interactive::confirm(&crate::tr!(
             crate::keys::BACKUP_DELETE_CONFIRM,
             backup_id = args.backup
@@ -40,29 +43,8 @@ pub(super) fn run_delete(args: &BackupDelete) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let root = match discover_root() {
-        Ok(Some(root)) => root,
-        Ok(None) => {
-            eprintln!(
-                "backup: {}",
-                crate::tr!(crate::keys::BACKUP_REQUIRES_EXISTING_INSTALLATION)
-            );
-            return ExitCode::from(2);
-        }
-        Err(error) => {
-            eprintln!("backup: {error}");
-            return exit_code(&error);
-        }
-    };
-    let _lock = match lock::acquire_install_lock() {
-        Ok(lock) => lock,
-        Err(error) => {
-            eprintln!("backup: {error}");
-            return exit_code(&error);
-        }
-    };
-    match delete_backup(&root, &args.backup) {
-        Ok(()) => {
+    match delete_managed(&args.backup, true).await {
+        Ok(_) => {
             println!(
                 "backup: {}",
                 crate::tr!(crate::keys::BACKUP_DELETED, backup_id = args.backup)
@@ -76,9 +58,34 @@ pub(super) fn run_delete(args: &BackupDelete) -> ExitCode {
     }
 }
 
-/// 删除 lkit 地盘备份目录下的备份：ID 必须已通过格式校验，目标必须是
-/// root 所有、权限不宽于 `0600` 的普通文件（不跟随符号链接）。CLI 与
-/// 交互控制台共用；调用方必须持有安装锁直到删除完成。
+pub(crate) async fn delete_managed(
+    backup_id: &str,
+    print_receipt: bool,
+) -> Result<Option<String>, InstallError> {
+    let _root = discover_root()?.ok_or_else(|| {
+        InstallError::ParameterUsage(crate::tr!(
+            crate::keys::BACKUP_REQUIRES_EXISTING_INSTALLATION
+        ))
+    })?;
+    #[cfg(target_os = "linux")]
+    {
+        use crate::daemon_client::operations;
+        let id = operations::delete(backup_id).await?;
+        if print_receipt {
+            crate::daemon_operations::announce(&id);
+        }
+        operations::maintenance(&id, "backup_delete", |_| {}).await?;
+        Ok(Some(id))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = print_receipt;
+        let _lock = crate::deployment::lock::acquire_install_lock()?;
+        delete_backup(&_root, backup_id).map(|()| None)
+    }
+}
+
+/// Caller must hold the installation lock through the reference check and unlink.
 pub(crate) fn delete_backup(_root: &InstallRoot, backup_id: &str) -> Result<(), InstallError> {
     if !backup_id_format_ok(backup_id) {
         return Err(InstallError::ParameterUsage("invalid backup ID".into()));
@@ -338,6 +345,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 
+    fn delete_result(args: &BackupDelete) -> ExitCode {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_delete(args))
+    }
+
     #[test]
     fn delete_requires_yes_in_non_interactive_mode() {
         let _interactive_guard = crate::interaction::interactive::test_guard();
@@ -354,12 +369,12 @@ mod tests {
             backup: "20260807-131500-ab12cd34".into(),
             yes: false,
         };
-        assert_eq!(run_delete(&args), ExitCode::from(2));
+        assert_eq!(delete_result(&args), ExitCode::from(2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn delete_rejects_malformed_ids_and_missing_files() {
+    fn delete_rejects_malformed_ids_before_submitting() {
         let _interactive_guard = crate::interaction::interactive::test_guard();
         crate::interaction::interactive::configure(true);
         struct Reset;
@@ -374,12 +389,7 @@ mod tests {
             backup: "../escape".into(),
             yes: true,
         };
-        assert_eq!(run_delete(&args), ExitCode::from(2));
-        let args = BackupDelete {
-            backup: "20260807-131500-ab12cd34".into(),
-            yes: true,
-        };
-        assert_eq!(run_delete(&args), ExitCode::FAILURE);
+        assert_eq!(delete_result(&args), ExitCode::from(2));
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 }

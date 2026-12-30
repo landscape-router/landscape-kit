@@ -9,12 +9,14 @@ use super::{BackupCreateMessage, BackupEntry, BackupOps, VerifiedBackup};
 use crate::backup::lkb::{BackupArchitecture, BackupContents, BackupMetadata, BackupScope};
 
 #[cfg(test)]
+type DeleteSender = (String, mpsc::Sender<super::DeleteResult>);
 type ListSender = mpsc::Sender<Result<Vec<BackupEntry>, String>>;
 
 /// 单测注入用的手动 mock:worker 停着不动,测试经 `list_sender`/
 /// `create_sender`/`verify_sender` 直接向通道注入消息。
 #[cfg(test)]
 pub(crate) struct MockBackupOps {
+    delete_tx: std::sync::Mutex<Option<DeleteSender>>,
     list_tx: std::sync::Mutex<Option<ListSender>>,
     create_tx: std::sync::Mutex<Option<mpsc::Sender<BackupCreateMessage>>>,
     verify_tx: std::sync::Mutex<Option<mpsc::Sender<Result<VerifiedBackup, String>>>>,
@@ -24,10 +26,17 @@ pub(crate) struct MockBackupOps {
 impl MockBackupOps {
     pub(crate) fn manual() -> Self {
         Self {
+            delete_tx: std::sync::Mutex::new(None),
             list_tx: std::sync::Mutex::new(None),
             create_tx: std::sync::Mutex::new(None),
             verify_tx: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn finish_delete(&self, expected: &str) {
+        let (id, tx) = self.delete_tx.lock().unwrap().take().unwrap();
+        assert_eq!(id, expected);
+        tx.send(Ok((id, Some("local-delete".into())))).unwrap();
     }
 
     pub(crate) fn list_sender(&self) -> ListSender {
@@ -67,6 +76,12 @@ impl BackupOps for MockBackupOps {
         let (sender, receiver) = mpsc::channel();
         *self.create_tx.lock().unwrap() = Some(sender);
         receiver
+    }
+
+    fn delete(&self, id: String) -> mpsc::Receiver<super::DeleteResult> {
+        let (tx, rx) = mpsc::channel();
+        assert!(self.delete_tx.lock().unwrap().replace((id, tx)).is_none());
+        rx
     }
 
     fn verify(&self, _path: PathBuf) -> mpsc::Receiver<Result<VerifiedBackup, String>> {

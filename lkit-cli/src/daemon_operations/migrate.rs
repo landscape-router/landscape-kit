@@ -109,5 +109,11 @@ pub(crate) async fn submit_migrate_and_wait(
     args: MigrateRequest,
 ) -> Result<u8, InstallError> {
     crate::daemon::require_capability(MIGRATE_CAPABILITY)?;
-    wait_for_result(submit(root, args)?, MIGRATE_CAPABILITY, false).await
+    local::run(
+        root,
+        local::Action::Migrate(args),
+        MIGRATE_CAPABILITY,
+        false,
+    )
+    .await
 }
