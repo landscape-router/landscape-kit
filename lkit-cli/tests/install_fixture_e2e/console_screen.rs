@@ -630,9 +630,7 @@ fn daemon_frontend_preferences() {
     );
     assert!(next.request_paths().is_empty());
     assert_eq!(std::fs::read_to_string(&live).unwrap(), "<h1>First UI</h1>");
-    cli(&["use", "next-ui", "--yes"]);
-    assert_eq!(std::fs::read_to_string(&live).unwrap(), "<h1>Next UI</h1>");
-    assert!(cli(&["status"]).contains("source_id=next-ui"));
+    correct_frontend_choices(&h, &first, &next, &cli);
     cli(&["remove", "first-ui"]);
     cli(&["add", "another", "demo/another", "--tag", "v1"]);
     let saved = std::fs::read(h.config_path()).unwrap();
@@ -647,6 +645,180 @@ fn daemon_frontend_preferences() {
         .unwrap();
     assert!(!failed.status.success());
     assert_eq!(std::fs::read(h.config_path()).unwrap(), saved);
+}
+
+// FE-11 / FE-10 共用已安装的 root fixture。默认源是 next-ui，现场仍是 first-ui。
+#[cfg(target_os = "linux")]
+fn correct_frontend_choices(
+    h: &InstallHarness,
+    first: &RepositoryServer,
+    next: &RepositoryServer,
+    cli: &impl Fn(&[&str]) -> String,
+) {
+    use std::fs;
+
+    let live = h.install_root.join("current/static");
+    let page = || fs::read_to_string(live.join("index.html")).unwrap();
+    let config = || fs::read(h.config_path()).unwrap();
+    let state = || fs::read(h.state_path()).unwrap();
+    let baseline = || fs::read(h.install_root.join("current/static.zip")).unwrap();
+    let official = baseline();
+    let backend_requests = h.repository.request_paths();
+    let first_requests = first.request_paths();
+    let pid = h.running_pid();
+    let saved = config();
+    let installed = state();
+
+    // 源码目录本身也有入口，拒绝原因必须指向源码标记和正确的构建目录。
+    let source = h.world.path("web-ui");
+    let dist = source.join("dist");
+    fs::create_dir_all(dist.join("assets")).unwrap();
+    fs::write(source.join("package.json"), "{}").unwrap();
+    fs::write(source.join("index.html"), "<h1>Source UI</h1>").unwrap();
+    fs::write(dist.join("index.html"), "<h1>Local UI</h1>").unwrap();
+    fs::write(dist.join("assets/main.js"), "console.log('local')").unwrap();
+    let before_apply = h.operation_records();
+    let rejected = h
+        .command()
+        .args(["frontend", "apply", "--yes"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert_eq!(rejected.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("package.json") && error.contains("dist/"),
+        "{error}"
+    );
+    assert_eq!(page(), "<h1>First UI</h1>");
+    assert_eq!(h.operation_records(), before_apply);
+    assert_eq!(state(), installed);
+    assert_eq!(config(), saved);
+    assert_eq!(baseline(), official);
+
+    cli(&["apply", dist.to_str().unwrap(), "--yes"]);
+    let local = state();
+    let deployed: serde_json::Value = serde_json::from_slice(&local).unwrap();
+    assert_eq!(deployed["frontend"]["origin"], "local");
+    assert!(deployed["frontend"]["source_id"].is_null());
+    let tree = deployed["frontend"]["tree_sha256"].as_str().unwrap();
+    assert_eq!(tree.len(), 64);
+    let status = cli(&["status"]);
+    assert!(status.contains("deployed: origin=local"), "{status}");
+    assert!(status.contains("lkit frontend use next-ui"), "{status}");
+    let check_local = |expected_config: &[u8]| {
+        assert_eq!(page(), "<h1>Local UI</h1>");
+        assert_eq!(
+            fs::read_to_string(live.join("assets/main.js")).unwrap(),
+            "console.log('local')"
+        );
+        assert!(!live.join("package.json").exists());
+        assert_eq!(state(), local);
+        assert_eq!(config(), expected_config);
+        assert_eq!(baseline(), official);
+        assert_eq!(h.running_pid(), pid);
+    };
+    check_local(&saved);
+    assert_eq!(h.repository.request_paths(), backend_requests);
+    assert_eq!(first.request_paths(), first_requests);
+    assert!(next.request_paths().is_empty());
+
+    // 粘贴了新地址却沿用旧源 ID，不能覆盖已登记的地址或提前下载。
+    let wrong = h
+        .command()
+        .args(["frontend", "use", &next.base_url])
+        .args(["--id", "first-ui", "--yes"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&wrong.stderr);
+    assert_eq!(wrong.status.code(), Some(2), "{error}");
+    assert!(
+        error.contains("first-ui") && error.contains("--id"),
+        "{error}"
+    );
+    assert!(next.request_paths().is_empty());
+    check_local(&saved);
+
+    // 等 CLI 完成预览再改变条件，确保失败发生在用户确认后的 daemon 操作中。
+    let preview = |args: &[&str], url: &str| {
+        let mut term = termlens::Terminal::builder()
+            .size(160, 32)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_LANG", "en")
+            .args(["frontend", "use"])
+            .args(args)
+            .timeout(OPERATION_COMPLETION_TIMEOUT)
+            .spawn(LKIT)
+            .unwrap();
+        term.wait_until(|s| s.contains(url) && s.contains("Type `yes` to trust and apply"))
+            .unwrap();
+        term
+    };
+    let confirm_failure = |mut term: termlens::Terminal, reason: &str| {
+        let previous = h.operation_records();
+        term.send_str("yes").unwrap();
+        term.send(Key::Enter).unwrap();
+        let code = term.wait_exit().unwrap().code();
+        assert_eq!(code, Some(1), "{}", term.screen().text());
+        assert!(term.screen().contains(reason), "{}", term.screen().text());
+        let records = h.operation_records();
+        assert_eq!(records.len(), previous.len() + 1);
+        let failed = records
+            .iter()
+            .find(|r| !previous.iter().any(|old| old["id"] == r["id"]))
+            .unwrap();
+        assert_eq!(failed["kind"], "frontend");
+        assert_eq!(failed["status"], "failed");
+        let message = failed["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+    };
+    let broken = RepositoryServer::start(frontend_files_for("2.0.0", "<h1>Other UI</h1>"));
+    let attempt = preview(&[&broken.base_url, "--id", "other-ui"], &broken.base_url);
+    let preview_requests = broken.request_paths().len();
+    let archive = "/releases/2.0.0/static.zip";
+    broken.truncate_response(Some(archive));
+    confirm_failure(attempt, "request failed");
+    assert!(
+        broken.request_paths()[preview_requests..]
+            .iter()
+            .any(|p| p == archive)
+    );
+    check_local(&saved);
+
+    let stale = preview(&["next-ui"], &next.base_url);
+    cli(&["select", "first-ui"]);
+    let concurrent = config();
+    assert_ne!(concurrent, saved);
+    confirm_failure(stale, "frontend configuration changed since preview");
+    check_local(&concurrent);
+    assert!(cli(&["list"]).contains("active: first-ui"));
+
+    cli(&["use", "next-ui", "--yes"]);
+    assert_eq!(page(), "<h1>Next UI</h1>");
+    assert!(!live.join("assets/main.js").exists());
+    let updated: serde_json::Value = serde_json::from_slice(&state()).unwrap();
+    assert_eq!(updated["frontend"]["origin"], "http");
+    assert_eq!(updated["frontend"]["source_id"], "next-ui");
+    assert_eq!(updated["frontend"]["location"], next.base_url);
+    let (digest, _) = sha256(&static_zip_for("<h1>Next UI</h1>"));
+    assert_eq!(updated["frontend"]["asset_sha256"], digest);
+    let next_tree = updated["frontend"]["tree_sha256"].as_str().unwrap();
+    assert_eq!(next_tree.len(), 64);
+    assert_ne!(next_tree, tree);
+    let status = cli(&["status"]);
+    assert!(
+        status.contains("configured: \"next-ui\"") && status.contains("source_id=next-ui"),
+        "{status}"
+    );
+    assert!(
+        !status.contains("differ from the configured source"),
+        "{status}"
+    );
+    assert_eq!(baseline(), official);
+    assert_eq!(h.repository.request_paths(), backend_requests);
+    assert_eq!(h.running_pid(), pid);
 }
 
 #[cfg(target_os = "linux")]
