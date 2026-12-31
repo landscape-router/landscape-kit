@@ -30,13 +30,18 @@
 
 ## REI-03
 
-**停止服务前创建 `reinit 前自动备份` 保护 `.lkb`**
+**停服前创建保护备份，导出失败时默认阻止重建**
 
 - 测试层：CLI fixture E2E
 - 状态：`已覆盖`
-- 证据：[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/)、[`.lkb` 备份与回滚](../../../backup/lkb-and-rollback.md)
-- 说明：接管安装确认后执行 reinit,断言 `backups/` 数量增加且新 `landscape_init.toml`
-  携带新凭据；导出 API 失败阻断与 `--allow-no-backup` 路径尚未覆盖。
+- 证据：[reinit fixture](../../../../lkit-cli/tests/install_fixture_e2e/reinit.rs)（`reinit_blocks_on_missing_export_api_and_retries_with_protection`、`reinit_without_backup_can_commit_and_recover_from_failed_initialization`）、[`.lkb` 备份与回滚](../../../backup/lkb-and-rollback.md)
+- 说明：导出接口返回 `404` 时，默认退出码为 `1`，事务标记为 `failed`，没有生成 `.lkb`。
+  原服务 PID、安装状态、初始化配置和数据库内容保持不变。恢复导出接口后直接重试，
+  经网络确认提交新事务，核对事务引用的 `.lkb` 文件和新凭据。
+- 说明：导出接口返回 `500` 时，显式指定 `--allow-no-backup` 允许继续重建。
+  内联 fixture 检查标准错误中的警告。正式 daemon 在自身标准错误中记录警告，前台回执的保护备份显示为 `-`。
+  事务记录 `no_backup: true`、`backup: null`，没有生成 `.lkb`，仍须通过
+  `lkit network confirm` 才能提交。
 
 ## REI-04
 
@@ -82,16 +87,18 @@
 
 ## REI-08
 
-**激活或健康检查失败自动回滚,退出码 `5`;回滚失败 `6`**
+**新配置激活失败时自动回滚，恢复成功退出 `5`，恢复失败退出 `6`**
 
 - 测试层：CLI fixture E2E
 - 状态：`已覆盖`
-- 证据：[reinit 工作流](../../../../lkit-cli/src/workflows/reinit.rs)、[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/reinit.rs)
-- 说明：正常安装及确认后，故障运行时将健康检查指向本地 fixture 仓库的缺失路径，
-  每次保留 1.5 秒用于初次探测和复查。核对实际收到的请求，以及激活和回滚复检的两次超时。
-  退出码为 `6`，事务停在 `rolling_back`，
+- 证据：[reinit 工作流](../../../../lkit-cli/src/workflows/reinit.rs)、[reinit fixture](../../../../lkit-cli/tests/install_fixture_e2e/reinit.rs)（`reinit_without_backup_can_commit_and_recover_from_failed_initialization`、`reinit_rolls_back_when_activation_health_check_fails`）
+- 说明：在 REI-03 已确认的无备份安装上再次允许无备份重建。fixture 启动时跳过
+  `landscape.toml` 和 `landscape_init.lock` 的生成，新数据目录无法通过启动检查。
+  自动回滚取回事务保存的旧数据目录，已有的初始化文件使原配置通过同一检查。
+  核对两次服务启动、旧配置内容和数据库 inode，服务恢复运行，事务为 `rolled_back`，退出码为 `5`。
+- 说明：健康检查指向本地 fixture 仓库的缺失路径时，激活与回滚复检均超时。
+  核对实际探测请求和两次超时诊断，退出码为 `6`，事务停在 `rolling_back`。
   原始 `landscape_init.toml` 已恢复，服务仍在运行。
-- 缺口：仅激活失败、自动回滚成功并返回 `5` 的 reinit 场景。
 
 ## REI-09
 
