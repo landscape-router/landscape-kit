@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use super::{BackupShow, BackupVerify, architecture_key, exit_code, scope_key};
-use crate::backup::lkb::{self, Inspection, LKB_METADATA_CAPACITY, backup_id_format_ok};
+use super::{BackupShow, BackupVerify, architecture_key, exit_code, scope_key, validate_id};
+use crate::backup::lkb::{self, Inspection, LKB_METADATA_CAPACITY};
 use crate::deployment::plan::InstallError;
 
 pub(super) async fn run_show(args: &BackupShow) -> ExitCode {
@@ -92,15 +92,6 @@ async fn inspect(
             "--backup and --file cannot be combined; one of them is required".into(),
         )),
     }
-}
-
-fn validate_id(id: &str) -> Result<(), InstallError> {
-    if !backup_id_format_ok(id) {
-        return Err(InstallError::ParameterUsage(format!(
-            "--backup {id} does not match the backup ID format YYYYMMDD-HHMMSS-<8 lowercase hex>"
-        )));
-    }
-    Ok(())
 }
 
 pub(crate) fn inspect_managed(id: &str, full: bool) -> Result<Inspection, InstallError> {

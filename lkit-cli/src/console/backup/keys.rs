@@ -141,6 +141,18 @@ impl ConsoleApp {
             }
             return Some(None);
         }
+        if let Some(dialog) = &mut self.backup.export {
+            if dialog.key(key, self.backup.ops.as_ref()) {
+                self.backup.export = None;
+            }
+            return Some(None);
+        }
+        if matches!(key.code, KeyCode::Char('e' | 'E'))
+            && matches!(self.snapshot, Snapshot::Installed { .. })
+        {
+            self.backup.open_export(&mut self.notice);
+            return Some(None);
+        }
         if self.backup.details.is_some() {
             match key.code {
                 KeyCode::Esc => {

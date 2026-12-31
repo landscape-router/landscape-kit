@@ -6,6 +6,7 @@ switch、后端 repair、restore、reinit 和 uninstall 创建自动保护快照
 
 ```text
 lkit backup create [--remark <TEXT>] [--output <PATH>]
+lkit backup export --backup <ID> --output <PATH>
 lkit backup list
 lkit backup show (--backup <ID> | --file <PATH>)
 lkit backup verify (--backup <ID> | --file <PATH>)
@@ -29,7 +30,7 @@ daemon 不可用或拒绝请求时，客户端报告错误，不直接读取托�
 
 控制台（裸 `lkit`）在 Backup 面板提供同样的能力：列表做快速读取（只读 32 字节 header 与
 metadata JSON，不做归档校验和与解包校验），Enter 查看 metadata 详情，R 进入恢复确认，
-V 对选中备份执行与 `backup verify` 相同的完整校验，D 打开删除确认层（Enter 删除、
+V 对选中备份执行与 `backup verify` 相同的完整校验，列表和详情页按 E 可[导出副本](#backup-export)，D 打开删除确认层（Enter 删除、
 Esc 取消，删除后自动刷新列表）；“创建备份”动作输入备注后提交任务，进度以
 文件数显示在居中弹窗（如 `归档 12/87 个文件`），完成后自动刷新列表，不退出控制台。
 恢复通过确认层后由控制台把结构化 `Restore` 请求交给共享命令分发，由 daemon 原生执行。面板在未安装或非 root 时明确提示不可用。
@@ -61,13 +62,10 @@ daemon 取得安装锁后执行，避免与 switch、repair 或 restore 同时�
 /root/.lkit/backups/<backup-id>.lkb
 ```
 
-`--output <PATH>` 在本地备份之外，将备份原子写入指定的新文件；相对路径（如
-`backup.lkb`）按当前工作目录解析。目标文件不得已存在、不得是符号链接，父目录必须
-存在且可写，最终权限为 `root:root`、`0600`。CLI 在提交前检查目标和父目录可写性，等待任务时不保留临时文件。
-副本必须保存在托管目录之外。收到成功回执后，CLI 向 daemon 取得该备份的长度和整文件 SHA-256，
-再次核对目标，并通过下载接口将数据流写入私有临时文件。长度和摘要一致时才发布副本。
-CLI 提前退出时，daemon 仍完成地盘内备份，指定路径的副本可能尚未写出。写入期间目标被其他程序创建时拒绝覆盖。后期输出失败返回非零，
-清理临时文件，同时明确报告已验证的本地备份 ID 和保留路径，用户可从该路径继续复制。
+`--output <PATH>` 额外保存一份[外部副本](#backup-export)。CLI 在提交前检查目标和父目录可写性，
+等待任务时不保留临时文件。CLI 提前退出时，已受理的创建任务仍由 daemon 执行。
+若备份已创建但副本写入失败，CLI 返回非零并报告托管备份 ID 和路径。
+可在另一个终端用 `lkit backup list` 查找 ID，再用 `backup export` 重试。
 
 `--remark` 是最多 256 个字符的单行说明，不得包含控制
 字符；手工备份写入 metadata 的 `auto: false`。
@@ -89,6 +87,20 @@ CLI 提前退出时，daemon 仍完成地盘内备份，指定路径的副本可
 在交互式终端直接运行 `lkit backup create` 时，stderr 显示内联进度条：先显示导出配置，
 然后按文件数显示归档进度（如 `50% 3 / 6 files`），落盘校验阶段显示完成。事件不包含归档文件名。
 进度条只用于展示，不改变命令的退出码与输出；非终端或 `--non-interactive` 下不显示。
+
+## `backup export`
+
+`lkit backup export --backup <ID> --output <PATH>` 从 Linux daemon 下载已有的托管备份。
+使用 `backup list` 中的备份 ID，不能传任务 ID 或 `--file`。导出要求已登记的安装和可用的 daemon。
+每次重试都从头下载同一份备份，不创建新快照或后台任务。
+
+`backup export` 和 `backup create --output` 使用相同的写入规则。
+
+- 目标必须在托管备份目录之外，相对路径按当前工作目录解析。父目录必须存在且可写。
+- CLI 通过 `show` 获取文件长度和整文件 SHA-256，下载到目标目录内的私有临时文件。
+  长度和摘要一致时才原子发布权限为 `0600` 的副本。即使同名文件在下载期间出现，也拒绝覆盖文件或符号链接。
+- 下载失败会清理临时文件。在 `backup export` 下载期间按 Ctrl+C 会清理临时文件并以退出码 `130` 结束。
+  要完整检查归档内容，可对副本执行 `lkit backup verify --file <PATH>`。
 
 ## `backup list`
 

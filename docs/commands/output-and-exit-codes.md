@@ -12,7 +12,8 @@
 8. 成功结果或回滚结果；
 9. 后续人工提醒。
 
-`backup create` 输出备份 ID、文件路径、Landscape 版本、scope 和 warning；`backup list`、
+`backup create` 输出备份 ID、文件路径、Landscape 版本、scope 和 warning。
+`backup export` 成功时输出备份 ID 和副本路径。`backup list`、
 `show`、`verify` 输出稳定的字段顺序，不输出归档中的初始化配置内容。`restore` 在破坏性
 确认前先输出当前版本、目标版本、备份 ID 和“minimal 不含数据库”warning，之后沿用事务阶段、
 健康检查和回滚结果的顺序。`uninstall` 在破坏性确认前先输出当前版本、服务状态、数据损失

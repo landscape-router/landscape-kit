@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::backup::{
     render_backup, render_backup_corrupt_dialog, render_backup_create_dialog,
-    render_backup_create_progress, render_backup_delete_confirmation,
+    render_backup_create_progress, render_backup_delete_confirmation, render_backup_export_dialog,
     render_backup_restore_confirmation,
 };
 use super::daemon_panel::{
@@ -95,6 +95,9 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
     }
     if app.menu() == Menu::Backup && app.backup.corrupt_dialog {
         render_backup_corrupt_dialog(frame, app);
+    }
+    if app.menu() == Menu::Backup && app.backup.export.is_some() {
+        render_backup_export_dialog(frame, app);
     }
     if app.menu() == Menu::Backup && app.backup.editing {
         render_backup_create_dialog(frame, app);

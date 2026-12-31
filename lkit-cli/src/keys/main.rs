@@ -46,6 +46,7 @@ pub(crate) const MAIN_BACKUP_REMARK_HELP: &str = "main.backup_remark_help";
 pub(crate) const MAIN_BACKUP_OUTPUT_HELP: &str = "main.backup_output_help";
 pub(crate) const MAIN_BACKUP_LIST_ABOUT: &str = "main.backup_list_about";
 pub(crate) const MAIN_BACKUP_SHOW_ABOUT: &str = "main.backup_show_about";
+pub(crate) const MAIN_BACKUP_EXPORT_ABOUT: &str = "main.backup_export_about";
 pub(crate) const MAIN_BACKUP_VERIFY_ABOUT: &str = "main.backup_verify_about";
 pub(crate) const MAIN_BACKUP_DELETE_ABOUT: &str = "main.backup_delete_about";
 pub(crate) const MAIN_BACKUP_DELETE_YES_HELP: &str = "main.backup_delete_yes_help";

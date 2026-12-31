@@ -581,3 +581,119 @@ fn another_terminals_backup_refresh_waits_for_the_open_draft() {
     app.backup.poll(&mut app.notice);
     assert!(matches!(app.backup.state, BackupListState::NotRun));
 }
+
+#[test]
+fn export_pins_the_id_preserves_failed_path_and_retries_without_mutation() {
+    use super::super::backup::{ExportOutcome, MockBackupOps};
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = backup_ready_app();
+    let mock = std::sync::Arc::new(MockBackupOps::manual());
+    app.backup.ops = mock.clone();
+    app.backup.state = BackupListState::Complete(backup_rows());
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+    for invalid in [0, 3] {
+        app.backup.selected = invalid;
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(app.backup.export.is_none());
+        assert!(app.notice.contains("Select a valid backup"));
+    }
+
+    app.backup.selected = 2;
+    app.handle_key(key(KeyCode::Char('E')));
+    app.handle_key(key(KeyCode::Enter));
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let screen = terminal_content(&terminal);
+    assert!(screen.contains("Export backup") && screen.contains("single-line"));
+    assert!(screen.contains("20260901-090000-feedface"));
+    app.handle_paste("bad\npath");
+    app.handle_key(key(KeyCode::Char('l')));
+    app.handle_paste("ocal backup.lkb\r\n");
+    app.backup.stale = true;
+    app.backup.poll(&mut app.notice);
+    assert!(matches!(app.backup.state, BackupListState::Complete(_)));
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Char('d')));
+    app.handle_key(key(KeyCode::Down));
+    app.handle_paste("ignored");
+    assert!(!app.backup.delete_confirming);
+    assert_eq!(app.backup.selected, 2);
+    let (id, path, _stop, tx) = mock.export_request();
+    assert_eq!(id, "20260901-090000-feedface");
+    assert_eq!(path, std::path::Path::new("local backup.lkb"));
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    assert!(terminal_content(&terminal).contains("Downloading and checking"));
+    tx.send(Err("already exists".into())).unwrap();
+    app.backup.poll(&mut app.notice);
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let screen = terminal_content(&terminal);
+    assert!(screen.contains("already exists") && screen.contains("local backup.lkb_"));
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    app.handle_paste("./副本.lkb");
+    app.handle_key(key(KeyCode::Enter));
+    let (retry_id, retry_path, _stop, tx) = mock.export_request();
+    assert_eq!(id, retry_id);
+    assert_eq!(retry_path, std::path::Path::new("./副本.lkb"));
+    tx.send(Ok(ExportOutcome::Saved)).unwrap();
+    app.backup.poll(&mut app.notice);
+    assert!(app.backup.export.is_none());
+    assert!(app.notice.contains(&id) && app.notice.contains("副本.lkb"));
+    assert!(app.backup.last_mutation.is_none());
+    app.backup.poll(&mut app.notice);
+    assert!(matches!(app.backup.state, BackupListState::NotRun));
+}
+
+#[test]
+fn export_from_details_cancels_only_the_copy_and_keeps_the_selection() {
+    use super::super::backup::{ExportOutcome, MockBackupOps};
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = backup_ready_app();
+    let mock = std::sync::Arc::new(MockBackupOps::manual());
+    app.backup.ops = mock.clone();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.backup.selected = 1;
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Char('e')));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.backup.export.is_none());
+    assert_eq!(app.backup.details, Some(0));
+    app.handle_key(key(KeyCode::Char('e')));
+    app.handle_paste(&format!("{}测试.lkb", "长目录/".repeat(32)));
+    let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let screen = terminal_content(&terminal);
+    assert!(screen.contains("测试.lkb_"), "{screen}");
+    app.handle_key(key(KeyCode::Enter));
+    let (id, _, mut stop, done) = mock.export_request();
+    assert_eq!(id, "20260807-131500-ab12cd34");
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(stop.try_recv(), Ok(()));
+    done.send(Ok(ExportOutcome::Cancelled)).unwrap();
+    app.backup.poll(&mut app.notice);
+    assert!(app.notice.contains("cancelled"));
+    assert!(app.backup.export.is_none());
+    assert_eq!(app.backup.details, Some(0));
+    assert!(matches!(app.backup.verify, BackupVerifyState::Running(_)));
+}
+
+#[test]
+fn quitting_the_tui_signals_a_running_export_to_stop() {
+    let mut app = backup_ready_app();
+    let mock = std::sync::Arc::new(super::super::backup::MockBackupOps::manual());
+    app.backup.ops = mock.clone();
+    app.backup.selected = 1;
+    app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    app.handle_paste("copy.lkb");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let (_, _, mut stop, done) = mock.export_request();
+    assert!(matches!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(ConsoleAction::Quit)
+    ));
+    drop(done);
+    drop(app);
+    assert_eq!(stop.try_recv(), Ok(()));
+}

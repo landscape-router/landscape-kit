@@ -10,6 +10,12 @@ use crate::backup::lkb::{BackupArchitecture, BackupContents, BackupMetadata, Bac
 
 #[cfg(test)]
 type DeleteSender = (String, mpsc::Sender<super::DeleteResult>);
+type ExportRequest = (
+    String,
+    PathBuf,
+    tokio::sync::oneshot::Receiver<()>,
+    mpsc::Sender<super::ExportResult>,
+);
 type ListSender = mpsc::Sender<Result<Vec<BackupEntry>, String>>;
 
 /// 单测注入用的手动 mock:worker 停着不动,测试经 `list_sender`/
@@ -17,6 +23,7 @@ type ListSender = mpsc::Sender<Result<Vec<BackupEntry>, String>>;
 #[cfg(test)]
 pub(crate) struct MockBackupOps {
     delete_tx: std::sync::Mutex<Option<DeleteSender>>,
+    export_tx: std::sync::Mutex<Option<ExportRequest>>,
     list_tx: std::sync::Mutex<Option<ListSender>>,
     create_tx: std::sync::Mutex<Option<mpsc::Sender<BackupCreateMessage>>>,
     verify_tx: std::sync::Mutex<Option<mpsc::Sender<Result<VerifiedBackup, String>>>>,
@@ -27,10 +34,15 @@ impl MockBackupOps {
     pub(crate) fn manual() -> Self {
         Self {
             delete_tx: std::sync::Mutex::new(None),
+            export_tx: std::sync::Mutex::new(None),
             list_tx: std::sync::Mutex::new(None),
             create_tx: std::sync::Mutex::new(None),
             verify_tx: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn export_request(&self) -> ExportRequest {
+        self.export_tx.lock().unwrap().take().unwrap()
     }
 
     pub(crate) fn finish_delete(&self, expected: &str) {
@@ -76,6 +88,23 @@ impl BackupOps for MockBackupOps {
         let (sender, receiver) = mpsc::channel();
         *self.create_tx.lock().unwrap() = Some(sender);
         receiver
+    }
+
+    fn export(
+        &self,
+        id: String,
+        output: PathBuf,
+        stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> mpsc::Receiver<super::ExportResult> {
+        let (tx, rx) = mpsc::channel();
+        assert!(
+            self.export_tx
+                .lock()
+                .unwrap()
+                .replace((id, output, stop, tx))
+                .is_none()
+        );
+        rx
     }
 
     fn delete(&self, id: String) -> mpsc::Receiver<super::DeleteResult> {

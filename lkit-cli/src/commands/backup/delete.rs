@@ -9,12 +9,9 @@ use super::discover_root;
 use super::exit_code;
 
 pub(super) async fn run_delete(args: &BackupDelete) -> ExitCode {
-    if !backup_id_format_ok(&args.backup) {
-        eprintln!(
-            "backup: {}",
-            crate::tr!(crate::keys::BACKUP_DELETE_INVALID_ID, id = args.backup)
-        );
-        return ExitCode::from(2);
+    if let Err(error) = super::validate_id(&args.backup) {
+        eprintln!("backup: {error}");
+        return exit_code(&error);
     }
     if !args.yes && crate::interaction::interactive::is_non_interactive() {
         eprintln!(

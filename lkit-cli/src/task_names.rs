@@ -13,6 +13,7 @@ pub const CONSOLE_CGROUP: &str = "lkit-cgroup";
 pub const CONSOLE_SOFTWARE_INSTALL: &str = "lkit-sw-install";
 pub const CONSOLE_BASE_INSTALL: &str = "lkit-base-inst";
 pub const CONSOLE_BACKUP_LIST: &str = "lkit-bak-list";
+pub const CONSOLE_BACKUP_EXPORT: &str = "lkit-bak-export";
 pub const CONSOLE_BACKUP_DELETE: &str = "lkit-bak-delete";
 pub const CONSOLE_BACKUP_CREATE: &str = "lkit-bak-create";
 pub const CONSOLE_BACKUP_VERIFY: &str = "lkit-bak-verify";

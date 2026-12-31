@@ -31,6 +31,9 @@ fn backup_keys_inert_when_root_required() {
         "Enter must not open backup details behind the root-required notice"
     );
     assert!(matches!(app.backup.verify, BackupVerifyState::Idle));
+    app.backup.selected = 1;
+    app.handle_key(key(KeyCode::Char('e')));
+    assert!(app.backup.export.is_none());
     app.handle_key(key(KeyCode::Char('r')));
     assert!(!app.backup.restore_confirming);
     app.handle_key(key(KeyCode::Char('d')));

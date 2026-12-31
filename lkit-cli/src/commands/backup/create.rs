@@ -1,6 +1,5 @@
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use super::export::BackupOutput;
+use std::path::Path;
 use std::process::ExitCode;
 
 use crate::backup::lkb::{BackupMetadata, BackupProgress, validate_remark, verify_lkb};
@@ -156,25 +155,23 @@ pub(crate) async fn create_managed(
             .await?
             .filter(|id| crate::backup::lkb::backup_id_format_ok(id))
             .ok_or_else(|| InstallError::InvalidBackup("missing backup receipt".into()))?;
-        let metadata = async {
-            let inspection = operations::inspect_backup(&backup, false).await?;
-            if let Some(output) = output {
-                let out = BackupOutput::prepare(output)?;
-                let response = operations::download_backup(&backup).await?;
-                out.publish_download(response, inspection.size, &inspection.sha256)
-                    .await?;
-            }
-            Ok::<_, InstallError>(inspection.metadata)
-        }
-        .await
-        .map_err(|e| {
-            InstallError::Io(std::io::Error::other(format!(
-                "backup output failed: {e}; verified local backup {backup} was created at {}",
-                layout::territory_backups_dir()
-                    .join(format!("{backup}.lkb"))
-                    .display()
-            )))
-        })?;
+        let metadata = super::export::inspect_and_export(&backup, output)
+            .await
+            .map_err(|error| {
+                let retry = if output.is_some() {
+                    crate::tr!(crate::keys::BACKUP_RETRY_EXPORT, backup_id = backup)
+                } else {
+                    String::new()
+                };
+                let path = layout::territory_backups_dir().join(format!("{backup}.lkb"));
+                InstallError::Io(std::io::Error::other(crate::tr!(
+                    crate::keys::BACKUP_CREATED_FOLLOWUP_FAILED,
+                    backup_id = backup,
+                    path = path.display(),
+                    error = error,
+                    retry = retry
+                )))
+            })?;
         Ok((metadata, Some(id)))
     }
     #[cfg(not(target_os = "linux"))]
@@ -272,210 +269,9 @@ fn resolve_remark(remark: &Option<String>) -> Result<String, plan::InstallError>
     Ok(remark)
 }
 
-struct BackupOutput {
-    target: PathBuf,
-    temporary: PathBuf,
-    file: File,
-}
-
-impl BackupOutput {
-    fn prepare(target: &Path) -> Result<Self, InstallError> {
-        Self::prepare_in(target, &std::env::current_dir().map_err(InstallError::Io)?)
-    }
-
-    fn prepare_in(target: &Path, working_directory: &Path) -> Result<Self, InstallError> {
-        let target = working_directory.join(target);
-        match std::fs::symlink_metadata(&target) {
-            Ok(_) => {
-                return Err(InstallError::ParameterUsage(format!(
-                    "{} already exists",
-                    target.display()
-                )));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(InstallError::Io(error)),
-        }
-        let parent = target.parent().ok_or_else(|| {
-            InstallError::ParameterUsage(format!("{} has no parent directory", target.display()))
-        })?;
-        if !parent.is_dir() {
-            return Err(InstallError::ParameterUsage(format!(
-                "{} is not a directory",
-                parent.display()
-            )));
-        }
-        let target = crate::backup::local::external_path(&target)?;
-        let parent = target.parent().unwrap();
-        let temporary = parent.join(format!(".lkit-backup-{}.tmp", uuid::Uuid::now_v7()));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(InstallError::Io)?;
-        Ok(Self {
-            target,
-            temporary,
-            file,
-        })
-    }
-
-    fn publish(self, source: &Path) -> Result<(), InstallError> {
-        let file = File::open(source)?;
-        let len = file.metadata()?.len();
-        self.publish_file(file, len)
-    }
-
-    fn publish_file(mut self, mut source: File, len: u64) -> Result<(), InstallError> {
-        use std::io::Seek;
-        source.rewind()?;
-        if std::io::copy(&mut source, &mut self.file)? != len {
-            return Err(InstallError::InvalidBackup("backup length changed".into()));
-        }
-        self.finish()
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn publish_download(
-        mut self,
-        mut response: reqwest::Response,
-        mut remaining: u64,
-        sha256: &str,
-    ) -> Result<(), InstallError> {
-        use sha2::{Digest, Sha256};
-        use std::io::Write;
-        let mut digest = Sha256::new();
-        if response.content_length() != Some(remaining) {
-            return Err(InstallError::InvalidBackup("backup length changed".into()));
-        }
-        while let Some(chunk) = response.chunk().await.map_err(std::io::Error::other)? {
-            remaining = remaining
-                .checked_sub(chunk.len() as u64)
-                .ok_or_else(|| InstallError::InvalidBackup("backup length changed".into()))?;
-            digest.update(&chunk);
-            self.file.write_all(&chunk)?;
-        }
-        if remaining != 0 || crate::release::artifacts::hex(&digest.finalize()) != sha256 {
-            return Err(InstallError::InvalidBackup(
-                "backup changed during download".into(),
-            ));
-        }
-        self.finish()
-    }
-
-    fn finish(self) -> Result<(), InstallError> {
-        self.file.sync_all().map_err(InstallError::Io)?;
-        crate::backup::lkb::publish_no_replace(&self.temporary, &self.target)?;
-        File::open(self.target.parent().unwrap())
-            .and_then(|directory| directory.sync_all())
-            .map_err(InstallError::Io)
-    }
-}
-
-impl Drop for BackupOutput {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.temporary);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "lkit-backup-cmd-test-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn download_publishes_only_the_reviewed_bytes() {
-        let dir = temp_dir("download");
-        let _guard = layout::test_territory(&dir.join("territory"));
-        std::fs::create_dir_all(layout::territory_backups_dir()).unwrap();
-        assert!(BackupOutput::prepare(&layout::territory_backups_dir().join("copy.lkb")).is_err());
-        let target = dir.join("output.lkb");
-        let expected = b"backup";
-        let (sha256, size) = crate::release::artifacts::hash_reader(&expected[..]).unwrap();
-        for bytes in [b"short".as_slice(), b"edited", expected] {
-            let response = axum::http::Response::builder()
-                .body(bytes.to_vec())
-                .unwrap();
-            let output = BackupOutput::prepare(&target).unwrap();
-            let temp = output.temporary.clone();
-            let result = output
-                .publish_download(response.into(), size, &sha256)
-                .await;
-            assert_eq!(result.is_ok(), bytes == expected);
-            assert_eq!(target.exists(), bytes == expected);
-            assert!(!temp.exists());
-        }
-        assert_eq!(std::fs::read(&target).unwrap(), expected);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn output_refuses_existing_files_and_symlinks() {
-        let dir = temp_dir("output");
-        let _guard = layout::test_territory(&dir.join("territory"));
-        let source = dir.join("source.lkb");
-        std::fs::write(&source, b"lkb bytes").unwrap();
-
-        let existing = dir.join("existing.lkb");
-        std::fs::write(&existing, b"keep").unwrap();
-        assert!(matches!(
-            BackupOutput::prepare(&existing),
-            Err(plan::InstallError::ParameterUsage(_))
-        ));
-        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
-
-        let link = dir.join("link.lkb");
-        std::os::unix::fs::symlink(&source, &link).unwrap();
-        assert!(BackupOutput::prepare(&link).is_err());
-
-        let target = dir.join("out.lkb");
-        BackupOutput::prepare(&target)
-            .unwrap()
-            .publish(&source)
-            .unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"lkb bytes");
-        use std::os::unix::fs::MetadataExt;
-        let mode = std::fs::metadata(&target).unwrap().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn output_supports_bare_relative_names_and_cleans_temporary_files_on_failure() {
-        let dir = temp_dir("relative-output");
-        let _guard = layout::test_territory(&dir.join("territory"));
-        let source = dir.join("source.lkb");
-        std::fs::write(&source, b"backup").unwrap();
-        BackupOutput::prepare_in(Path::new("backup.lkb"), &dir)
-            .unwrap()
-            .publish(&source)
-            .unwrap();
-        assert_eq!(std::fs::read(dir.join("backup.lkb")).unwrap(), b"backup");
-
-        let raced = BackupOutput::prepare_in(Path::new("raced.lkb"), &dir).unwrap();
-        let temporary = raced.temporary.clone();
-        std::fs::write(dir.join("raced.lkb"), b"keep").unwrap();
-        assert!(raced.publish(&source).is_err());
-        assert!(!temporary.exists());
-        assert_eq!(std::fs::read(dir.join("raced.lkb")).unwrap(), b"keep");
-
-        let missing = BackupOutput::prepare_in(Path::new("missing.lkb"), &dir).unwrap();
-        let temporary = missing.temporary.clone();
-        assert!(missing.publish(&dir.join("absent-source")).is_err());
-        assert!(!temporary.exists());
-        assert!(!dir.join("missing.lkb").exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
     #[test]
     fn remark_resolution_uses_flag_or_empty_default() {

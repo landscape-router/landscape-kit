@@ -9,6 +9,7 @@ use crate::deployment::root::InstallRoot;
 
 mod create;
 mod delete;
+mod export;
 pub(crate) mod inspect;
 mod list;
 
@@ -19,6 +20,7 @@ use self::list::run_list;
 
 pub(crate) use create::{create_managed, create_manual_backup_locked};
 pub(crate) use delete::{delete_backup, delete_managed};
+pub(crate) use export::export_managed;
 pub(crate) use list::{BackupListCheck, catalog, list_backups_with};
 
 #[derive(Debug, Args)]
@@ -37,6 +39,8 @@ pub enum BackupAction {
     Show(BackupShow),
     /// 完整校验备份
     Verify(BackupVerify),
+    /// 按 ID 导出已有备份的副本
+    Export(BackupExport),
     /// 删除 lkit 地盘备份目录下的备份
     Delete(BackupDelete),
 }
@@ -88,6 +92,16 @@ pub struct BackupVerify {
 }
 
 #[derive(Debug, Args)]
+pub struct BackupExport {
+    /// 托管备份 ID
+    #[arg(long, value_name = "ID")]
+    pub backup: String,
+    /// 新文件的路径
+    #[arg(long, value_name = "PATH")]
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Args)]
 pub struct BackupDelete {
     /// lkit 地盘备份目录下的备份 ID
     #[arg(long, value_name = "ID")]
@@ -103,8 +117,19 @@ pub async fn run(args: &Backup) -> ExitCode {
         BackupAction::List(args) => run_list(args).await,
         BackupAction::Show(args) => run_show(args).await,
         BackupAction::Verify(args) => run_verify(args).await,
+        BackupAction::Export(args) => export::run_export(args).await,
         BackupAction::Delete(args) => run_delete(args).await,
     }
+}
+
+fn validate_id(id: &str) -> Result<(), plan::InstallError> {
+    if !crate::backup::lkb::backup_id_format_ok(id) {
+        return Err(plan::InstallError::ParameterUsage(crate::tr!(
+            crate::keys::BACKUP_INVALID_ID,
+            id = id
+        )));
+    }
+    Ok(())
 }
 
 /// 从 lkit 地盘状态发现 landscape 根;状态缺失返回 `Ok(None)`,

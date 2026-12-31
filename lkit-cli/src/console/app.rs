@@ -349,6 +349,12 @@ impl ConsoleApp {
         if self.tasks.open {
             return;
         }
+        if self.menu() == Menu::Backup
+            && let Some(dialog) = &mut self.backup.export
+        {
+            dialog.paste(value);
+            return;
+        }
         if self.menu() == Menu::Frontend && self.frontend.editing {
             self.frontend.paste(value);
             return;
@@ -442,6 +448,13 @@ impl ConsoleApp {
         #[cfg(target_os = "linux")]
         if self.tasks.restart_prompt {
             return crate::tr!("tasks.restart_keys");
+        }
+        if let Some(dialog) = &self.backup.export {
+            return if dialog.running() {
+                crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_EXPORT_RUNNING)
+            } else {
+                crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_EXPORT)
+            };
         }
         if self.backup.deleting.is_some() {
             return crate::tr!("tasks.deleting");
@@ -619,6 +632,7 @@ impl ConsoleApp {
             || self.sources.edit.is_some()
             || self.proxy.edit.is_some()
             || self.backup.editing
+            || self.backup.export.is_some()
             || self.update.editing
             || self.reinit.editing
             || self.show_psk_editing

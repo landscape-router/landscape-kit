@@ -237,6 +237,16 @@ pub(crate) const CONSOLE_BACKUP_CORRUPT_QUESTION: &str = "console.backup_corrupt
 pub(crate) const CONSOLE_BACKUP_RESTORE_PLAN: &str = "console.backup_restore_plan";
 pub(crate) const CONSOLE_BACKUP_RESTORE_MINIMAL_SCOPE: &str =
     "console.backup_restore_minimal_scope";
+pub(crate) const CONSOLE_BACKUP_EXPORT_TITLE: &str = "console.backup_export_title";
+pub(crate) const CONSOLE_BACKUP_EXPORT_PATH: &str = "console.backup_export_path";
+pub(crate) const CONSOLE_BACKUP_EXPORT_HELP: &str = "console.backup_export_help";
+pub(crate) const CONSOLE_BACKUP_EXPORT_RUNNING: &str = "console.backup_export_running";
+pub(crate) const CONSOLE_BACKUP_EXPORT_CANCELLED: &str = "console.backup_export_cancelled";
+pub(crate) const CONSOLE_BACKUP_EXPORT_INVALID_PATH: &str = "console.backup_export_invalid_path";
+pub(crate) const CONSOLE_BACKUP_EXPORT_STOPPED: &str = "console.backup_export_stopped";
+pub(crate) const CONSOLE_BACKUP_SELECT_TO_EXPORT: &str = "console.backup_select_to_export";
+pub(crate) const CONSOLE_BACKUP_HINT_EXPORT: &str = "console.backup_hint_export";
+pub(crate) const CONSOLE_BACKUP_HINT_EXPORT_RUNNING: &str = "console.backup_hint_export_running";
 pub(crate) const CONSOLE_BACKUP_CREATE_TITLE: &str = "console.backup_create_title";
 pub(crate) const CONSOLE_BACKUP_CREATE_SCOPE: &str = "console.backup_create_scope";
 pub(crate) const CONSOLE_BACKUP_HINT_LIST: &str = "console.backup_hint_list";

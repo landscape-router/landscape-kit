@@ -351,6 +351,18 @@ fn snapshot_mirror_probe_results_en() {
 }
 
 #[test]
+fn snapshot_backup_export_dialog_zh() {
+    let _language = LanguageGuard::set(Language::Zh);
+    let _territory = DaemonTerritory::new("flow-backup-export", false);
+    assert_screen_snapshot("backup-export-dialog-zh", 80, 24, |app| {
+        *app = backup_ready_app();
+        app.backup.selected = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        app.handle_paste("./备份/路由器.lkb");
+    });
+}
+
+#[test]
 fn snapshot_backup_create_dialog_en() {
     let _language = LanguageGuard::set(Language::En);
     let _territory = DaemonTerritory::new("flow-backup-dialog", false);

@@ -32,10 +32,10 @@
 
 **备份输出原子写入且拒绝覆盖既有文件**
 
-- 测试层：Rust workflow/CLI
+- 测试层：Rust 单元测试、CLI 夹具 E2E
 - 状态：`已覆盖`
-- 证据：[创建顺序与存放](../../../backup/lkb-and-rollback.md#创建顺序与存放)、[`output_refuses_existing_files_and_symlinks`、`output_supports_bare_relative_names_and_cleans_temporary_files_on_failure`、`bad_output_is_rejected_before_export_or_local_backup`、`late_output_collision_retains_and_reports_verified_local_backup`](../../../../lkit-cli/src/commands/backup/create.rs)、`publish_no_replace_never_overwrites_an_existing_target`
-- 说明：`--output backup.lkb` 使用当前目录；已存在文件、符号链接和缺失父目录在导出前拒绝，不生成本地 `.lkb`。输出期间发生文件名冲突时保留对方文件和已验证的本地备份，错误明确报告备份 ID 与路径，临时文件清理。最终权限为 `0600`，发布不覆盖同名文件。
+- 证据：[导出规则](../../../commands/backup.md#backup-export)、[创建前检查与冲突处理](../../../../lkit-cli/src/commands/backup/create.rs)、[下载与副本写入](../../../../lkit-cli/src/commands/backup/export.rs)、[多终端导出重试](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
+- 说明：相对路径按工作目录解析，拒绝已有文件、符号链接、托管目录和缺失父目录。长度或摘要不匹配时清理临时文件，写入期间遇到同名文件时保留对方文件。中断下载后按同一备份 ID 重新导出，核对副本内容、`0600` 权限以及托管备份和任务数量。
 
 ## BKP-05
 

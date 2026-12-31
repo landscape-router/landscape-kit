@@ -259,6 +259,16 @@ fn localize_subcommands(command: clap::Command) -> clap::Command {
                             arg.help(crate::tr_static!(keys::MAIN_BACKUP_FILE_HELP))
                         })
                 })
+                .mut_subcommand("export", |command| {
+                    command
+                        .about(crate::tr_static!(keys::MAIN_BACKUP_EXPORT_ABOUT))
+                        .mut_arg("backup", |arg| {
+                            arg.help(crate::tr_static!(keys::MAIN_BACKUP_ID_HELP))
+                        })
+                        .mut_arg("output", |arg| {
+                            arg.help(crate::tr_static!(keys::MAIN_BACKUP_OUTPUT_HELP))
+                        })
+                })
                 .mut_subcommand("delete", |command| {
                     command
                         .about(crate::tr_static!(keys::MAIN_BACKUP_DELETE_ABOUT))

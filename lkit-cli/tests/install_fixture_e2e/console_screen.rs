@@ -729,6 +729,82 @@ fn daemon_backup_survives_console_exit_and_other_terminal_observes_one_result() 
     assert_eq!(records[0]["maintenance"]["created_backup_id"], backup);
     assert!(cli(&["backup", "show", "--backup", backup]).contains(&format!("backup_id: {backup}")));
     cli(&["backup", "verify", "--backup", backup]);
+
+    // Interrupt a real copy after its first chunk, then retry by ID from a new CLI.
+    let export_dir = h.host.join("exports");
+    std::fs::create_dir(&export_dir).unwrap();
+    let copy = export_dir.join("retry.lkb");
+    let export = [
+        "backup",
+        "export",
+        "--backup",
+        backup,
+        "--output",
+        copy.to_str().unwrap(),
+    ];
+    let gate = h.run_dir().join("test-repair-backup-export.gate");
+    std::fs::write(&gate, "pause").unwrap();
+    let mut interrupted = h
+        .command()
+        .env("LKIT_TEST_REPAIR_CHECKPOINT", "backup-export")
+        .args(export)
+        .spawn()
+        .unwrap();
+    wait_for_checkpoint(&h, "backup-export", "backup_export");
+    assert!(!copy.exists());
+    assert_eq!(std::fs::read_dir(&export_dir).unwrap().count(), 1);
+    assert_eq!(
+        unsafe { libc::kill(interrupted.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    // The runtime joins the blocking checkpoint worker on exit. Release it
+    // only after cancellation has dropped the output and removed the partial file.
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while std::fs::read_dir(&export_dir).unwrap().count() != 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(gate).unwrap();
+    assert_eq!(interrupted.wait().unwrap().code(), Some(130));
+    assert_eq!(std::fs::read_dir(&export_dir).unwrap().count(), 0);
+    assert!(cli(&export).contains(backup));
+    assert_eq!(
+        std::fs::read(&copy).unwrap(),
+        std::fs::read(h.backups_dir().join(format!("{backup}.lkb"))).unwrap()
+    );
+    assert_eq!(
+        h.command().args(export).output().unwrap().status.code(),
+        Some(2)
+    );
+    cli(&["backup", "verify", "--file", copy.to_str().unwrap()]);
+
+    // Export the same ID from the still-open TUI, without leaving the list.
+    let tui_copy = export_dir.join("from-tui.lkb");
+    browser.send(Key::Down).unwrap();
+    browser.send(Key::Char('e')).unwrap();
+    browser
+        .wait_until(|s| s.contains("Export backup") && s.contains(backup))
+        .unwrap();
+    for c in tui_copy.to_str().unwrap().chars() {
+        browser.send(Key::Char(c)).unwrap();
+    }
+    browser.wait_until(|s| s.contains("from-tui.lkb_")).unwrap();
+    browser.send(Key::Enter).unwrap();
+    browser
+        .wait_until(|s| s.contains("exported backup") && s.contains("shared"))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&tui_copy).unwrap(),
+        std::fs::read(&copy).unwrap()
+    );
+    cli(&["backup", "verify", "--file", tui_copy.to_str().unwrap()]);
+    assert_eq!(cli(&["backup", "list"]), list);
+    assert_eq!(
+        serde_json::from_str::<Vec<serde_json::Value>>(&cli(&["operation", "list"])).unwrap(),
+        records
+    );
+
     cli(&["backup", "delete", "--backup", backup, "--yes"]);
     assert!(!h.backups_dir().join(format!("{backup}.lkb")).exists());
 

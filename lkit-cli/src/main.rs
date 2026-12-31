@@ -125,6 +125,23 @@ fn fullscreen_command(command: &Commands) -> bool {
 }
 
 async fn run_command(command: Commands, from_console: bool) -> ExitCode {
+    // A direct SIGINT handler exits immediately, skipping the temporary file's
+    // destructor. Cancel the download future instead so an interrupted copy is removed.
+    if let Commands::Backup(args) = &command
+        && matches!(args.action, commands::backup::BackupAction::Export(_))
+    {
+        return tokio::select! {
+            biased;
+            signal = tokio::signal::ctrl_c() => match signal {
+                Ok(()) => ExitCode::from(130),
+                Err(error) => {
+                    eprintln!("lkit: {}", crate::tr!(keys::MAIN_UNABLE_INSTALL_CTRL_C_HANDLER, error = error));
+                    ExitCode::FAILURE
+                }
+            },
+            result = commands::backup::run(args) => result,
+        };
+    }
     let interrupt_result = if from_console && fullscreen_command(&command) {
         interaction::presentation::InterruptGuard::install_console()
     } else {

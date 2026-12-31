@@ -1,5 +1,9 @@
+mod export;
 mod keys;
 mod render;
+
+pub(crate) use export::ExportOutcome;
+use export::{ExportDialog, ExportResult};
 
 #[cfg(test)]
 mod mock;
@@ -20,7 +24,7 @@ use crate::backup::lkb::{BackupMetadata, BackupProgress};
 
 pub(crate) use self::render::{
     render_backup, render_backup_corrupt_dialog, render_backup_create_dialog,
-    render_backup_create_progress, render_backup_delete_confirmation,
+    render_backup_create_progress, render_backup_delete_confirmation, render_backup_export_dialog,
     render_backup_restore_confirmation,
 };
 
@@ -59,17 +63,23 @@ pub(crate) enum BackupCreateMessage {
     Done(Result<(BackupMetadata, Option<String>), String>),
 }
 
-/// 备份面板的后台操作接缝:列表加载、创建备份与完整性校验。
+/// 备份面板的后台操作接口。
 /// UI 只消费返回的 `Receiver`;生产实现走真实备份流程,单测注入
 /// 脚本化 `mock::MockBackupOps`。
 pub(crate) trait BackupOps {
     fn list(&self) -> Receiver<Result<Vec<BackupEntry>, String>>;
     fn create(&self, remark: String) -> Receiver<BackupCreateMessage>;
+    fn export(
+        &self,
+        id: String,
+        output: PathBuf,
+        stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> Receiver<ExportResult>;
     fn delete(&self, id: String) -> Receiver<DeleteResult>;
     fn verify(&self, id: String) -> Receiver<Result<VerifiedBackup, String>>;
 }
 
-/// 生产实现:worker 线程执行真实列表/创建/校验流程。
+/// 在后台线程执行备份操作。
 pub(crate) struct RealBackupOps;
 
 fn worker<T: Send + 'static>(
@@ -116,6 +126,23 @@ impl BackupOps for RealBackupOps {
                 BackupCreateMessage::Done(result)
             },
         )
+    }
+
+    fn export(
+        &self,
+        id: String,
+        output: PathBuf,
+        stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> Receiver<ExportResult> {
+        worker(crate::task_names::CONSOLE_BACKUP_EXPORT, async move |_| {
+            tokio::select! {
+                biased;
+                _ = stop => Ok(ExportOutcome::Cancelled),
+                result = crate::commands::backup::export_managed(&id, &output) => {
+                    result.map(|()| ExportOutcome::Saved).map_err(|e| e.to_string())
+                }
+            }
+        })
     }
 
     fn delete(&self, id: String) -> Receiver<DeleteResult> {
@@ -176,6 +203,7 @@ pub(crate) struct BackupPanel {
     /// 校验结果显示的损坏提示弹框（备份损坏时 R/恢复 Enter 触发）。
     pub(crate) corrupt_dialog: bool,
     pub(crate) create: Option<BackupCreateRun>,
+    pub(crate) export: Option<ExportDialog>,
     pub(crate) restore_confirming: bool,
     pub(crate) allow_no_backup: bool,
     pub(crate) deleting: Option<Receiver<DeleteResult>>,
@@ -199,6 +227,7 @@ impl Default for BackupPanel {
             verify: BackupVerifyState::Idle,
             corrupt_dialog: false,
             create: None,
+            export: None,
             restore_confirming: false,
             allow_no_backup: false,
             deleting: None,
@@ -252,6 +281,7 @@ impl BackupPanel {
                 self.state,
                 BackupListState::Running(_) | BackupListState::NotRun
             )
+            && self.export.is_none()
             && !self.editing
             && self.details.is_none()
             && self.create.is_none()
@@ -335,6 +365,7 @@ impl BackupPanel {
                 }
             }
         }
+        self.poll_export(notice);
         while let Some(run) = &self.create {
             let message = run.receiver.try_recv();
             match message {

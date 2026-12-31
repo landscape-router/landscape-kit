@@ -338,6 +338,78 @@ fn render_backup_details(frame: &mut Frame<'_>, app: &ConsoleApp, focused: bool,
     );
 }
 
+pub(crate) fn render_backup_export_dialog(frame: &mut Frame<'_>, app: &ConsoleApp) {
+    use crate::keys;
+    let Some(dialog) = &app.backup.export else {
+        return;
+    };
+    let screen = frame.area();
+    let width = 72.min(screen.width.saturating_sub(2));
+    let height = 10.min(screen.height.saturating_sub(2));
+    let area = Rect::new(
+        screen.x + screen.width.saturating_sub(width) / 2,
+        screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    let label = format!("{}: ", crate::tr!(keys::CONSOLE_BACKUP_EXPORT_PATH));
+    // Keep the editable end of long paths visible, including wide characters.
+    let limit = usize::from(width).saturating_sub(label.width() + 3);
+    let mut path = dialog.path.as_str();
+    let mut used = path.width();
+    if used > limit {
+        while used >= limit
+            && let Some(c) = path.chars().next()
+        {
+            used = used.saturating_sub(c.width().unwrap_or(0));
+            path = &path[c.len_utf8()..];
+        }
+    }
+    let prefix = if path.len() < dialog.path.len() {
+        "…"
+    } else {
+        ""
+    };
+    let cursor = if dialog.running() { "" } else { "_" };
+    let status = if let Some(error) = &dialog.error {
+        Line::styled(error.as_str(), Style::default().fg(Color::Red))
+    } else if dialog.running() {
+        Line::styled(
+            crate::tr!(keys::CONSOLE_BACKUP_EXPORT_RUNNING),
+            Style::default().fg(Color::Cyan),
+        )
+    } else {
+        Line::raw(crate::tr!(keys::CONSOLE_BACKUP_EXPORT_HELP))
+    };
+    // Clear a one-column gutter so wide glyphs underneath cannot hide the border.
+    let gutter = Rect::new(area.x.saturating_sub(1), area.y, width + 2, height);
+    super::super::render::begin_dialog(frame, gutter);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::raw(format!(
+                "{}: {}",
+                crate::tr!(keys::CONSOLE_BACKUP_ID_LABEL),
+                dialog.id
+            )),
+            Line::raw(""),
+            Line::from(vec![
+                Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{prefix}{path}{cursor}"),
+                    Style::default().add_modifier(Modifier::UNDERLINED),
+                ),
+            ]),
+            Line::raw(""),
+            status,
+            Line::raw(""),
+            dialog_hint_line(app),
+        ])
+        .wrap(Wrap { trim: false })
+        .block(Block::bordered().title(crate::tr!(keys::CONSOLE_BACKUP_EXPORT_TITLE))),
+        area,
+    );
+}
+
 pub(crate) fn render_backup_create_dialog(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
     let screen = frame.area();
     let width = 68.min(screen.width.saturating_sub(2));

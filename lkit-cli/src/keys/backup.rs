@@ -1,3 +1,6 @@
+pub(crate) const BACKUP_CREATED_FOLLOWUP_FAILED: &str = "backup.created_followup_failed";
+pub(crate) const BACKUP_RETRY_EXPORT: &str = "backup.retry_export";
+pub(crate) const BACKUP_EXPORTED: &str = "backup.exported";
 pub(crate) const BACKUP_CREATED: &str = "backup.created";
 pub(crate) const BACKUP_NONE_FOUND: &str = "backup.none_found";
 pub(crate) const BACKUP_LIST_INVALID: &str = "backup.list_invalid";
@@ -12,6 +15,9 @@ pub(crate) const BACKUP_DELETED: &str = "backup.deleted";
 pub(crate) const BACKUP_DELETE_CONFIRM: &str = "backup.delete_confirm";
 pub(crate) const BACKUP_DELETE_REFUSED: &str = "backup.delete_refused";
 pub(crate) const BACKUP_DELETE_REQUIRES_YES: &str = "backup.delete_requires_yes";
-pub(crate) const BACKUP_DELETE_INVALID_ID: &str = "backup.delete_invalid_id";
+pub(crate) const BACKUP_INVALID_ID: &str = "backup.invalid_id";
 pub(crate) const RESTORE_REQUIRES_EXISTING_INSTALLATION: &str =
     "restore.requires_existing_installation";
+pub(crate) const BACKUP_OUTPUT_EXISTS: &str = "backup.output_exists";
+pub(crate) const BACKUP_OUTPUT_PARENT: &str = "backup.output_parent";
+pub(crate) const BACKUP_DOWNLOAD_CHANGED: &str = "backup.download_changed";
