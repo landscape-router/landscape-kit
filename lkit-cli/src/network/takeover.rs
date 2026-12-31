@@ -271,7 +271,17 @@ pub(crate) fn write_pending_state(
 }
 
 pub(crate) async fn run_command(args: &Network) -> ExitCode {
-    let native = matches!(
+    if matches!(args.action, NetworkAction::StartupCheck) {
+        return local_exit(args, super::recovery::startup_check());
+    }
+    let runtime = match InstallRuntime::for_command(
+        #[cfg(feature = "test-support")]
+        args.test_runtime.as_deref(),
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => return local_exit(args, Err(error)),
+    };
+    let manual_decision = matches!(
         args.action,
         NetworkAction::Confirm { .. }
             | NetworkAction::Rollback {
@@ -279,22 +289,20 @@ pub(crate) async fn run_command(args: &Network) -> ExitCode {
                 ..
             }
     );
-    #[cfg(feature = "test-support")]
-    let native = native
-        && args
-            .test_runtime
-            .as_deref()
-            .is_none_or(|path| InstallRuntime::test_uses_daemon(path).unwrap_or(false));
-    if native {
-        match submit_native(args).await {
-            Ok(code) => return ExitCode::from(code),
+    if manual_decision && !runtime.inline_fixture() {
+        return match submit_native(args, &runtime).await {
+            Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("network: {error}");
-                return ExitCode::from(2);
+                ExitCode::from(2)
             }
-        }
+        };
     }
-    match run_command_inner(args).await {
+    local_exit(args, run_command_inner(args, runtime).await)
+}
+
+fn local_exit(args: &Network, result: Result<(), InstallError>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("network: {error}");
@@ -307,11 +315,7 @@ pub(crate) async fn run_command(args: &Network) -> ExitCode {
     }
 }
 
-async fn run_command_inner(args: &Network) -> Result<(), InstallError> {
-    if matches!(args.action, NetworkAction::StartupCheck) {
-        return super::recovery::startup_check();
-    }
-    let runtime = resolve_runtime(args)?;
+async fn run_command_inner(args: &Network, runtime: InstallRuntime) -> Result<(), InstallError> {
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(InstallError::UnsupportedPlatform(crate::tr!(
             crate::keys::TAKEOVER_NETWORK_COMMANDS_REQUIRE_ROOT
@@ -797,14 +801,6 @@ fn selinux_enabled(fs_path: &Path, config_path: &Path) -> Result<bool, InstallEr
     }))
 }
 
-fn resolve_runtime(_args: &Network) -> Result<InstallRuntime, InstallError> {
-    #[cfg(feature = "test-support")]
-    if let Some(path) = _args.test_runtime.as_deref() {
-        return InstallRuntime::from_test_file(path);
-    }
-    Ok(InstallRuntime::production())
-}
-
 fn check_target(args: &Network, id: &str, phase: transaction::Phase) -> Result<(), InstallError> {
     if let Some(expected) = args.expected_transaction()
         && (expected != id || phase != transaction::Phase::AwaitingNetworkConfirmation)
@@ -816,8 +812,7 @@ fn check_target(args: &Network, id: &str, phase: transaction::Phase) -> Result<(
     Ok(())
 }
 
-async fn submit_native(args: &Network) -> Result<u8, InstallError> {
-    let runtime = resolve_runtime(args)?;
+async fn submit_native(args: &Network, runtime: &InstallRuntime) -> Result<u8, InstallError> {
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(InstallError::UnsupportedPlatform(
             "network commands require root".into(),

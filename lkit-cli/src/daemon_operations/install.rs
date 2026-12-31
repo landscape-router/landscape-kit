@@ -99,6 +99,9 @@ pub(super) fn submit(
         0o600,
     )?;
     if let Err(e) = save(&record) {
+        if matches!(e, InstallError::SubmissionUncertain) {
+            return Err(e);
+        }
         reinit::remove_input(&record)?;
         return Err(e);
     }

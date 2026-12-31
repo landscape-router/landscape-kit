@@ -366,7 +366,10 @@ async fn execute_confirmed(
         args.accept_custom_backend,
         args.no_probe,
     )?;
-    let runtime = runtime(args)?;
+    let runtime = crate::deployment::runtime::InstallRuntime::for_command(
+        #[cfg(feature = "test-support")]
+        args.test_runtime.as_deref(),
+    )?;
     crate::daemon_operations::submit_confirmed_switch_and_wait(
         &runtime,
         resolved.install_root.clone(),
@@ -376,16 +379,6 @@ async fn execute_confirmed(
     .await
     .map(ExitCode::from)
 }
-fn runtime(
-    _args: &Update,
-) -> Result<crate::deployment::runtime::InstallRuntime, plan::InstallError> {
-    #[cfg(feature = "test-support")]
-    if let Some(path) = &_args.test_runtime {
-        return crate::deployment::runtime::InstallRuntime::from_test_file(path);
-    }
-    Ok(crate::deployment::runtime::InstallRuntime::production())
-}
-
 /// 交互选择更新渠道:配置存在且有效时默认选项是记录的最新来源,其余为官方 GitHub、
 /// 默认 HTTP 镜像和自定义 HTTP 仓库;文件不存在时选项从官方 GitHub 开始。
 fn select_repository(

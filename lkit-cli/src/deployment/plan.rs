@@ -231,6 +231,7 @@ pub(crate) enum InstallError {
     Preflight(String),
     QueueQuotaExceeded,
     ArchiveChanged,
+    SubmissionUncertain,
     QueueReaderChanged(String),
     CorruptedState(String),
     CorruptedTransaction(String),
@@ -258,6 +259,15 @@ pub(crate) enum InstallError {
     /// 自定义前端源解析或应用失败（源不可达、元数据非法或包应用失败）。
     FrontendSource(String),
     Io(std::io::Error),
+}
+
+impl InstallError {
+    pub(crate) fn management_exit_code(&self) -> u8 {
+        match self {
+            Self::ParameterUsage(_) | Self::UnsupportedPlatform(_) => 2,
+            _ => 1,
+        }
+    }
 }
 
 impl std::fmt::Display for InstallError {
@@ -290,6 +300,7 @@ impl std::fmt::Display for InstallError {
             ),
             Self::QueueQuotaExceeded => formatter.write_str(&crate::tr!("tasks.quota")),
             Self::ArchiveChanged => formatter.write_str(&crate::tr!("tasks.archive_changed")),
+            Self::SubmissionUncertain => formatter.write_str(&crate::tr!("tasks.unknown_receipt")),
             Self::QueueReaderChanged(reason) => formatter.write_str(reason),
             Self::Preflight(reason) => write!(
                 formatter,

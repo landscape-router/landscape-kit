@@ -148,17 +148,27 @@ jobs:
           test -x "$binary"
           echo "FIXTURE_BINARY=$binary" >> "$GITHUB_ENV"
       - name: Run root fixtures with only loopback networking
+        timeout-minutes: 18
         env:
           SELECTED: ${{ inputs.shards || '[]' }}
         run: |
+          world_dir=$(sudo mktemp -d /tmp/lk.XXXXXXXX)
+          echo "ROOT_WORLD_DIR=$world_dir" >> "$GITHUB_ENV"
           sudo unshare --net bash -euc '
             ip link set lo up
             export LKIT_E2E=1 RUST_TEST_THREADS=1
             # Flare requires trusted ancestors. RUNNER_TEMP belongs to the runner.
-            export LKIT_TEST_WORLD_DIR=/tmp LKIT_TEST_ARTIFACT_DIR="$1/fixture-diagnostics"
+            export LKIT_TEST_WORLD_DIR="$4" LKIT_TEST_ARTIFACT_DIR="$1/fixture-diagnostics"
             python3 scripts/ci/run-test-selection.py --fixture-root "$3" \
               --report "$LKIT_TEST_ARTIFACT_DIR/test-inventory.json" -- "$2"
-          ' bash "$RUNNER_TEMP" "$FIXTURE_BINARY" "$SELECTED"
+          ' bash "$RUNNER_TEMP" "$FIXTURE_BINARY" "$SELECTED" "$world_dir"
+      - name: Collect remaining root fixture worlds
+        if: always()
+        run: |
+          if [[ -n "${ROOT_WORLD_DIR:-}" && -x target/ci/lkit-test-systemctl ]]; then
+            sudo target/ci/lkit-test-systemctl --collect-diagnostics \
+              "$ROOT_WORLD_DIR" "$RUNNER_TEMP/fixture-diagnostics"
+          fi
       - name: Upload root fixture diagnostics
         if: always()
         uses: actions/upload-artifact@v7

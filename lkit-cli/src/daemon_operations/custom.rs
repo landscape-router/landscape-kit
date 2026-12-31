@@ -163,6 +163,9 @@ pub(super) fn submit(
         save(&record)
     })();
     if let Err(e) = result {
+        if matches!(e, InstallError::SubmissionUncertain) {
+            return Err(e);
+        }
         let _ = std::fs::remove_file(temp);
         frontend::remove_pkg(&record)?;
         reinit::remove_input(&record)?;
@@ -174,20 +177,20 @@ pub async fn submit_and_wait(
     root: String,
     request: CustomRequest,
     switch: Option<SwitchRequest>,
-    path: &Path,
+    package: VerifiedPackage,
     password: Option<&str>,
 ) -> Result<u8, InstallError> {
     crate::daemon::require_capability(CAPABILITY)?;
-    local::run(
+    local::run_staged(
         root,
         local::Action::Custom {
             request,
             switch: switch.map(Box::new),
-            path: std::path::absolute(path)?,
+            path: std::path::absolute(package.snapshot())?,
             password: password.map(str::to_owned),
         },
         CAPABILITY,
-        false,
+        package.work,
     )
     .await
 }

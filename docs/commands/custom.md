@@ -133,7 +133,8 @@ systemd 的 `[Service]` 中须有未被清空且不忽略失败的 `ExecStartPre
 3. 若新包导致断网失联、整机重启或窗口超时，daemon 自动使用保护 `.lkb` 与完整 release 恢复依据回滚到上一个稳定版本；用户也可主动运行 `lkit custom rollback` 立即回滚。
 
 用 `lkit status` 查看事务 ID。确认或回滚命令可用 `--transaction <ID>` 指定已核对的试跑。
-省略时，CLI 读取当前待确认事务的 ID。daemon 按该 ID 排队，执行时再次核对事务、启动标识和截止时间。
+省略时，CLI 读取当前试跑事务的 ID。daemon 按该 ID 排队，保留候选版本时复核启动标识和截止时间。
+试跑仍待决定或正在回滚时，可用 `custom rollback` 请求或跟踪回滚。若自动恢复先完成，已受理的回滚任务根据同一事务记录成功。
 重复提交已受理的同一决定会返回原任务 ID。另一终端可通过 F4 选择该事务，按 C 保留版本或按 R 回滚，再按 Enter 提交。
 
 通过 `lkit frontend status` 或打开控制台查看正式版本和试跑版本的程序摘要、
@@ -145,7 +146,7 @@ systemd 的 `[Service]` 中须有未被清空且不忽略失败的 `ExecStartPre
 激活前持久化启动标识。激活、验证阶段跨重启及确认窗口过期时禁止启动候选版本。
 回滚期间仅在旧版本与数据均恢复、`restored-boot-id` 与本次开机匹配时才允许服务启动。
 同版本回滚按完整目录摘要恢复原目录和文件权限。daemon 回滚失败时在
-`transactions/<id>/rollback-failed.txt` 写入脱敏原因，并在关联操作记录中写入退出码 `6`。
+`transactions/<id>/rollback-failed.txt` 写入脱敏原因，并在关联操作记录中按提交语言写入失败类别和退出码 `6`。
 `custom rollback` 根据回滚任务的状态报告失败并返回 `6`。
 daemon 继续重试，回滚成功后删除该文件。
 

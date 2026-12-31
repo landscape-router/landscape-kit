@@ -41,8 +41,29 @@ fn prepare_directory(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || (meta.uid(), meta.gid()) != owner || meta.mode() & 0o7777 != 0o700 {
+    use std::os::unix::fs::OpenOptionsExt;
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    let meta = handle.metadata()?;
+    let mode = meta.mode() & 0o7777;
+    if (meta.uid(), meta.gid()) == owner && matches!(mode, 0o750 | 0o755) {
+        // Older workers created /run/lkit/operations with create_dir_all
+        // and made only operations private. Never modify an unrelated tree.
+        let mut entries = fs::read_dir(dir)?;
+        if let Some(entry) = entries.next().transpose()?
+            && entry.file_name() == "operations"
+            && entries.next().is_none()
+            && let child = entry.metadata()?
+            && child.is_dir()
+            && (child.uid(), child.gid()) == owner
+            && child.mode() & 0o7777 == 0o700
+        {
+            return handle.set_permissions(fs::Permissions::from_mode(0o700));
+        }
+    }
+    if (meta.uid(), meta.gid()) != owner || mode != 0o700 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "expected a private root:root directory (0700)",

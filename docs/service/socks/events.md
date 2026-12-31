@@ -12,7 +12,7 @@ SSE 名额已满时新订阅返回 HTTP 503 和 `busy`，已有订阅不受影�
 | 字段 | 含义 |
 | --- | --- |
 | `daemon_id`、`seq` | 本次启动的实例 ID 和实例内递增序号。重连后以首帧为准。 |
-| `deployment` | 已提交版本、服务是否运行、未完成事务阶段和状态读取异常标记。服务状态可为 `null`，探测结果缓存 5 秒。 |
+| `deployment` | 已提交版本、服务是否运行、未完成事务阶段和状态读取异常标记。服务状态可为 `null`，探测结果最多缓存 5 秒，可能改变服务状态的任务执行或自动恢复结束后清除缓存。 |
 | `active_operation` | 执行或恢复中的操作，空闲时为 `null`。执行网络决定时指向该决定的操作。 |
 | `pending_confirmation` | 网络或试跑事务的类型、事务 ID、原操作 ID（可为空）、阶段、截止时间、管理地址提示、目标版本和可用动作。无事务时为 `null`。 |
 | `reconciling_operation_id` | 原操作仍待核对结果，但对应事务已不在待确认列表时的操作 ID。 |
@@ -39,7 +39,7 @@ TUI 和 `lkit status --watch` 立即查询 `/v1/state`，空闲时每 3 秒一�
 | `/v1/network/{id}/confirm` | 事务 ID | `language` | 当前网络事务等待确认，期限和主机启动标识有效 |
 | `/v1/network/{id}/rollback` | 事务 ID | `language` | 当前网络事务仍等待决定，未接受确认 |
 | `/v1/local/trials/{id}/confirm` | 试跑事务 ID | `language` | 确认窗口有效，执行时核对候选程序、前端和服务 |
-| `/v1/local/trials/{id}/rollback` | 试跑事务 ID | `language` | 确认窗口有效，撤销候选版本 |
+| `/v1/local/trials/{id}/rollback` | 试跑事务 ID | `language` | 试跑待决定或正在回滚。已受理的回滚以同一事务的最终结果为准 |
 
 `language` 为 `zh` 或 `en`，省略时用 daemon 的语言。daemon 按事务查找安装根。
 受理返回 HTTP 202，正文包含 `operation_id`。取消返回目标任务 ID，
@@ -51,7 +51,7 @@ daemon 在队列锁内按事务 ID 核对已有决定。排队中、执行中、
 [按原恢复任务确认或回滚](README.md#恢复与网络确认)也使用同一队列。
 
 无效参数返回 400，找不到任务返回 404 和 `operation_not_found`。不能取消时返回 409 和
-`not_cancellable`，事务失效或确认窗口关闭时返回 409 和 `not_awaiting_confirmation`。
+`not_cancellable`，事务失效或过期后请求确认时返回 409 和 `not_awaiting_confirmation`。
 没有收到有效回执时先用 [任务命令](../../commands/operation.md) 核对，避免重复提交。
 
 ## 单任务订阅与重连

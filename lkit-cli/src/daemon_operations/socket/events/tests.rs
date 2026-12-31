@@ -476,3 +476,34 @@ async fn malformed_or_stale_actions_never_enqueue() {
     }
     assert_eq!(ops::list().unwrap().len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn completed_service_repair_invalidates_both_cached_snapshot_and_service_probe() {
+    use crate::deployment::{root::normalize_install_root, runtime::InstallRuntime, state};
+    use crate::service::{
+        host_network::TestInitManager,
+        manager::{ManagedService, ServiceManagerKind},
+    };
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let _reader = crate::daemon::test_queue_reader();
+    let root = normalize_install_root(&work.0.join("install")).unwrap();
+    state::write_state(&root, &state::tests::valid_state(&root)).unwrap();
+    let manager = TestInitManager::new(ServiceManagerKind::Openrc, &work.0.join("etc"));
+    let runtime = Arc::new(InstallRuntime::with_test_manager(Box::new(manager)));
+    let hub = Hub::new(Some(runtime.clone()));
+    assert_eq!(
+        hub.refresh().await.unwrap().deployment.service_active,
+        Some(false)
+    );
+    let repair = ops::submit(root.canonical.display().to_string()).unwrap();
+    ops::execute_next(|_| {
+        runtime
+            .service_manager
+            .start(ManagedService::LandscapeRouter)
+    })
+    .unwrap();
+    let updated = hub.refresh().await.unwrap();
+    assert_eq!(updated.deployment.service_active, Some(true));
+    assert_eq!(updated.recent_operations[0].operation_id, repair.id);
+}

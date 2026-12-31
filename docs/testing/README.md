@@ -94,7 +94,7 @@ Rust 工作流选中 CLI 时，对 Linux 的 HTTP/SSE 接口、
 状态客户端与多终端交互运行[定向单元测试](scenarios/functional/daemon.md#dae-27)。
 [fixture 选测脚本](../../scripts/ci/run-test-selection.py)按编译后的完整用例名将普通测试和需要 root 的测试分开。
 普通分组不执行 root 用例。独立任务复用同一批二进制，在只启用回环网卡的网络命名空间中以 root 运行，
-并保存所选用例清单和失败诊断。清单中的名称失效、执行时未设置 `LKIT_E2E=1` 或权限不足都会使检查失败。
+并保存所选用例清单和失败诊断。root 任务使用独立的临时目录，测试步骤结束或超时后收集残留的 fixture 诊断。清单中的名称失效、执行时未设置 `LKIT_E2E=1` 或权限不足都会使检查失败。
 
 | 选中的 fixture 分组 | root 隔离任务 |
 | --- | --- |

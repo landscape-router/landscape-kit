@@ -117,6 +117,14 @@ def await_candidate_daemon(expected):
                 and pid.isdecimal() and int(pid) > 0 and executable.is_file()
                 and capability.exists() and capability.read_text().strip() == pid):
             check(digest(executable) == expected, 'resident daemon is not the candidate')
+            endpoint = Path('/run/lkit/daemon.sock')
+            for path, mode, kind in [(endpoint.parent, 0o700, stat.S_ISDIR),
+                                     (endpoint, 0o600, stat.S_ISSOCK)]:
+                info = path.lstat()
+                check(kind(info.st_mode) and (info.st_uid, info.st_gid) == (0, 0)
+                      and stat.S_IMODE(info.st_mode) == mode, f'unexpected daemon endpoint: {path}')
+            check(json.loads(run(str(CLI), 'status', '--json'))['daemon_id'],
+                  'candidate daemon did not serve a state snapshot')
             return
         check(time.monotonic() < deadline, 'candidate daemon never advertised service repair')
         time.sleep(0.2)

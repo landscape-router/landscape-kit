@@ -892,21 +892,26 @@ fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
             .timeout(Duration::from_secs(45))
             .spawn(LKIT)
             .unwrap();
-        term.wait_until(|s| s.contains("Trial") || s.contains("trial"))
-            .unwrap();
-        term.send(Key::F(4)).unwrap();
-        term.wait_until(|s| s.contains(id) && s.contains("Keep trial version"))
-            .unwrap();
-        term.send(Key::Char(if decision == "confirm" { 'c' } else { 'r' }))
-            .unwrap();
-        term.wait_until(|s| {
-            s.contains(if decision == "confirm" {
-                "Keep this trial version?"
-            } else {
-                "Restore the previous version?"
-            })
-        })
-        .unwrap();
+        if decision == "rollback" {
+            // Use the blocking screen itself. The fake manager may not
+            // verify the candidate, leaving rollback as the sole action.
+            term.wait_until(|s| s.contains("Roll back now")).unwrap();
+            if term.screen().contains("Keep trial build") {
+                term.send(Key::Down).unwrap();
+                term.wait_until(|s| s.contains("> Keep trial build"))
+                    .unwrap();
+            }
+            term.send(Key::Down).unwrap();
+            term.wait_until(|s| s.contains("> Roll back now")).unwrap();
+        } else {
+            term.wait_until(|s| s.contains("F4")).unwrap();
+            term.send(Key::F(4)).unwrap();
+            term.wait_until(|s| s.contains(id) && s.contains("Keep trial version"))
+                .unwrap();
+            term.send(Key::Char('c')).unwrap();
+            term.wait_until(|s| s.contains("Keep this trial version?"))
+                .unwrap();
+        }
         term.send(Key::Enter).unwrap();
         assert!(
             term.wait_exit().unwrap().success(),

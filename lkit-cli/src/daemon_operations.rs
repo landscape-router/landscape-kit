@@ -279,11 +279,21 @@ fn submission_lock(capability: &str) -> Result<std::fs::File, InstallError> {
 }
 
 fn save(record: &Record) -> Result<(), InstallError> {
+    let path = path(&record.id)?;
     crate::workflows::repair_service::atomic_write(
-        &path(&record.id)?,
+        &path,
         &serde_json::to_vec_pretty(record).map_err(InstallError::StateWrite)?,
         0o600,
     )
+    .map_err(|error| {
+        // Directory sync can fail after rename. Keep inputs for any visible
+        // receipt, including when its presence cannot be determined.
+        if record.status == Status::Queued && path.try_exists().unwrap_or(true) {
+            InstallError::SubmissionUncertain
+        } else {
+            error
+        }
+    })
 }
 pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
     let file = std::fs::OpenOptions::new()
@@ -865,6 +875,13 @@ fn read_transaction(record: &Record) -> Result<Option<transaction::TransactionFi
     let Some(id) = &record.transaction_id else {
         return Ok(None);
     };
+    read_transaction_by_id(record, id)
+}
+
+fn read_transaction_by_id(
+    record: &Record,
+    id: &str,
+) -> Result<Option<transaction::TransactionFile>, InstallError> {
     validate_id(id)?;
     let bytes = match std::fs::read(layout::territory_transactions_dir().join(format!("{id}.json")))
     {
@@ -875,7 +892,7 @@ fn read_transaction(record: &Record) -> Result<Option<transaction::TransactionFi
     let tx: transaction::TransactionFile = serde_json::from_slice(&bytes)
         .map_err(|e| error(format!("unreadable transaction: {e}")))?;
     transaction::validate_transaction(&tx)?;
-    if tx.transaction_id != *id || !matches_transaction(record, &tx) {
+    if tx.transaction_id != id || !matches_transaction(record, &tx) {
         return Err(error("transaction identity mismatch"));
     }
     Ok(Some(tx))
@@ -912,6 +929,7 @@ fn cleanup_cancel(
 /// Keep the transaction retryable while allowing a waiting rollback client to exit.
 pub(crate) fn record_trial_rollback_failure(
     tx: &transaction::TransactionFile,
+    failure: &InstallError,
 ) -> Result<(), InstallError> {
     let _guard = queue_lock()?;
     for mut record in list()?.into_iter().filter(|r| {
@@ -924,7 +942,10 @@ pub(crate) fn record_trial_rollback_failure(
         record.stage = Stage::RollingBack;
         record.cancellable = false;
         record.exit_code = Some(6);
-        record.message = Some("Custom rollback failed. The daemon will retry recovery.".into());
+        record.message = Some(crate::i18n::with_language(
+            record.language.unwrap_or_else(crate::i18n::current),
+            || crate::workflows::trial::rollback_reason(failure),
+        ));
         record.revision += 1;
         save(&record)?;
     }
@@ -1214,6 +1235,11 @@ fn execute_next(
     };
     execute_record(record, execute)
 }
+pub(crate) fn invalidate_service_status() {
+    #[cfg(target_os = "linux")]
+    maintenance::SERVICE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 fn execute_record(
     mut record: Record,
     mut execute: impl FnMut(&mut Record) -> Result<(), InstallError>,
@@ -1221,10 +1247,16 @@ fn execute_record(
     timeline::record(&record.id, timeline::Event::Status(Status::Running));
     let language = record.language.unwrap_or_else(crate::i18n::current);
     let result = crate::i18n::with_language(language, || execute(&mut record)).map_err(|e| {
-        record.exit_code = record.exit_code.or(Some(match e {
-            InstallError::ParameterUsage(_) | InstallError::UnsupportedPlatform(_) => 2,
-            _ => 1,
-        }));
+        record.exit_code.get_or_insert_with(|| {
+            if matches!(
+                record.maintenance.as_ref().map(|m| &m.action),
+                Some(maintenance::Action::Reconcile { .. })
+            ) {
+                crate::commands::reconcile::exit_code(&e)
+            } else {
+                e.management_exit_code()
+            }
+        });
         e.to_string()
     });
     #[cfg(feature = "test-support")]
@@ -1246,6 +1278,15 @@ fn execute_record(
         )
     {
         crate::workflows::operation_control::checkpoint("before-result")?;
+    }
+    // Invalidate before publishing the outcome, including a failed activation.
+    if record.kind != Kind::Maintenance
+        || matches!(
+            record.maintenance.as_ref().map(|m| &m.action),
+            Some(maintenance::Action::Restart { .. })
+        )
+    {
+        invalidate_service_status();
     }
     reconcile(&mut record, Some(result))?;
     Ok(true)
@@ -1845,7 +1886,7 @@ pub(crate) async fn submit_trial_and_wait(
     #[cfg(not(target_os = "linux"))]
     let record = {
         let (root, tx) = crate::network::takeover::current_transaction()?;
-        crate::workflows::trial::validate_decision(&tx)?;
+        crate::workflows::trial::validate_decision(&tx, confirm)?;
         submit_network(
             root.canonical.to_string_lossy().into_owned(),
             if confirm {
@@ -1906,6 +1947,18 @@ fn execute_decision(runtime: &InstallRuntime, record: &mut Record) -> Result<(),
     let root = crate::deployment::root::normalize_install_root(std::path::Path::new(
         &record.install_root,
     ))?;
+    // Recovery runs before the queue worker. It may already have fulfilled
+    // this accepted rollback. Never apply that receipt to a newer transaction.
+    if record.kind == Kind::TrialRollback
+        && let Some(id) = record.network_transaction.as_deref()
+        && let Some(tx) = read_transaction_by_id(record, id)?
+        && matches!(
+            tx.phase,
+            transaction::Phase::RolledBack | transaction::Phase::RollingBack
+        )
+    {
+        return associate(record, &tx);
+    }
     let tx = transaction::find_unfinished(&root)?
         .ok_or_else(|| InstallError::ParameterUsage("no pending decision".into()))?;
     if !matches_transaction(record, &tx) {
@@ -1914,9 +1967,9 @@ fn execute_decision(runtime: &InstallRuntime, record: &mut Record) -> Result<(),
         ));
     }
     if matches!(record.kind, Kind::TrialConfirm | Kind::TrialRollback) {
-        crate::workflows::trial::validate_decision(&tx)?;
-        associate(record, &tx)?;
         let confirm = record.kind == Kind::TrialConfirm;
+        crate::workflows::trial::validate_decision(&tx, confirm)?;
+        associate(record, &tx)?;
         set_stage(
             &record.id,
             if confirm {

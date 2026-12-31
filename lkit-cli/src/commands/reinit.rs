@@ -1,3 +1,4 @@
+use super::manage::exit_code;
 #[path = "reinit_native.rs"]
 mod native;
 pub(crate) use native::{ReinitConfirmation, capture_confirmation};
@@ -64,24 +65,20 @@ impl std::fmt::Debug for Reinit {
 }
 
 pub async fn run(args: &Reinit) -> ExitCode {
-    let native = true;
-    #[cfg(feature = "test-support")]
-    let native = args.test_runtime.as_deref().map_or(native, |p| {
-        InstallRuntime::test_uses_daemon(p).unwrap_or(false)
-    });
-    if native {
-        return native::run(args).await;
-    }
-    run_inline(args).await
-}
-async fn run_inline(args: &Reinit) -> ExitCode {
-    let runtime = match resolve_runtime(args) {
+    let runtime = match InstallRuntime::for_command(
+        #[cfg(feature = "test-support")]
+        args.test_runtime.as_deref(),
+    ) {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("reinit: {error}");
             return exit_code(&error);
         }
     };
+    if !runtime.inline_fixture() {
+        return native::run(args, runtime).await;
+    }
+
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         eprintln!(
             "reinit: {}",
@@ -347,28 +344,6 @@ fn collect_network_plan(runtime: &InstallRuntime) -> Result<NetworkPlan, plan::I
         }
     })?;
     crate::network::discovery::prompt_plan(&interfaces, &routes, &mut tty)
-}
-
-fn exit_code(error: &plan::InstallError) -> ExitCode {
-    match error {
-        plan::InstallError::ParameterUsage(_) | plan::InstallError::UnsupportedPlatform(_) => {
-            ExitCode::from(2)
-        }
-        _ => ExitCode::FAILURE,
-    }
-}
-
-#[cfg(feature = "test-support")]
-fn resolve_runtime(args: &Reinit) -> Result<InstallRuntime, plan::InstallError> {
-    if let Some(path) = args.test_runtime.as_deref() {
-        return InstallRuntime::from_test_file(path);
-    }
-    Ok(InstallRuntime::production())
-}
-
-#[cfg(not(feature = "test-support"))]
-fn resolve_runtime(_args: &Reinit) -> Result<InstallRuntime, plan::InstallError> {
-    Ok(InstallRuntime::production())
 }
 
 #[cfg(test)]

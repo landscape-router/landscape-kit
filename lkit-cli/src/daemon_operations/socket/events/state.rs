@@ -198,7 +198,7 @@ fn pending_for(tx: &TransactionFile, records: &[Record]) -> Result<Option<Pendin
         && deadline > Utc::now()
         && match kind {
             Decision::Network => tx.phase == Phase::AwaitingNetworkConfirmation && window_open(tx),
-            Decision::Trial => crate::workflows::trial::validate_decision(tx).is_ok(),
+            Decision::Trial => crate::workflows::trial::validate_decision(tx, true).is_ok(),
         }
     {
         actions.extend([Action::Confirm, Action::Rollback]);

@@ -9,7 +9,8 @@ Landscape 后端负责管理员授权、操作确认和参数映射。浏览器�
 
 - Linux 本机流式 socket（`AF_UNIX`、`SOCK_STREAM`）路径为 `/run/lkit/daemon.sock`，与安装路径、Flare、HTTP 代理和 TCP 端口无关。
 - daemon 持有实例锁后创建目录（`root:root 0700`）和 socket（`root:root 0600`）。服务端通过 `SO_PEERCRED` 检查对端 UID，仅接受 UID 0，其他连接直接关闭。连接认证依赖本机进程身份。代理配置写入可能包含代理凭据。
-- 正常退出时清理自己创建的 socket。异常退出后只清理同路径、root 所有且连接被拒绝的旧 socket。目录权限异常、符号链接、普通文件或活跃 socket 会保留并记录错误，daemon 继续恢复和调度。
+- 若 `/run/lkit` 属于 `root:root`、权限为 `0755` 或 `0750`，且唯一条目是 `root:root 0700` 的 `operations/` 目录，daemon 将父目录权限收紧到 `0700`，保留其中的文件。
+- 正常退出时清理自己创建的 socket。异常退出后只清理同路径、root 所有且连接被拒绝的旧 socket。其他目录权限异常、符号链接、普通文件或活跃 socket 会保留并记录错误，daemon 继续恢复和调度。
 - 连接失败时可暂时禁用管理入口，保持 Landscape 正常运行。启动或重连后先查询 `GET /v1/info`。
 
 ## 请求与响应
@@ -76,6 +77,8 @@ POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}
 | `GET /uploads/{id}`、`DELETE /uploads/{id}` | 上传 ID | 文件预览、空对象 |
 | `POST /uploads/{id}/apply` | [管理员确认](upload.md#管理员确认) | `custom` 或 `restore` |
 
+重启服务、创建和删除备份可用请求头 `Accept-Language` 指定操作记录的语言，取值为 `zh` 或 `en`。省略或不支持时使用 daemon 默认语言。
+
 重启、升级、部署、创建、删除和恢复会绑定提交时的安装身份。上表中的管理接口不接受服务名、命令行、路径、下载地址或跳过保护备份的参数。
 
 ## lkit 主机客户端
@@ -92,6 +95,7 @@ POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}
 | `GET /v1/local/backups/full` | CLI 列表使用相同结构，逐项完整校验归档。 |
 
 客户端按自身工作目录解析本地输入路径，daemon 在入队前暂存本地程序包和前端归档。
+收到受理回执后，CLI 在等待任务结果前释放自己的临时副本。
 恢复请求携带已核对的备份摘要和安装身份，执行时重新核对。安装密码由 daemon 写入私有输入文件，
 不出现在回执、任务 JSON 或事件中。调用端不得记录请求正文。
 本机列表和本地文件暂存共用耗时操作名额。主机客户端读取列表的响应上限为 64 MiB。
@@ -221,7 +225,8 @@ daemon 按[本地备份规则](../../commands/backup.md)检查目录、文件类
 | `upgrade_unavailable` | 无法获取稳定版本或解析升级信息 |
 | `plan_changed` | 升级计划、上传预览或漂移确认已失效，重新检查并确认 |
 | `backup_unavailable` | 列表读取、恢复预检或下载打开文件失败 |
-| `archive_changed` | 暂存文件与提交时核对的内容不一致，重新预览 |
+| `archive_changed` | 暂存源文件不可读或与确认时内容不一致，检查路径并重新预览 |
+| `corrupted_state`、`corrupted_transaction` | 本机提交前发现安装状态或事务损坏，`reconcile` 退出码为 `6` |
 | `daemon_changed`、`submission_rejected` | 入队前 daemon 身份检查或请求预检未通过 |
 | `submission_failed`、`internal_error` | 提交或内部处理失败，核对任务列表及 daemon 日志 |
 

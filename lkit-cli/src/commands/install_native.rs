@@ -1,8 +1,8 @@
 use super::*;
 use crate::deployment::{plan, root, runtime::InstallRuntime, state, transaction};
 
-pub(super) async fn run(args: &Install) -> ExitCode {
-    match submit(args).await {
+pub(super) async fn run(args: &Install, runtime: InstallRuntime) -> ExitCode {
+    match submit(args, runtime).await {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("install: {e}");
@@ -10,7 +10,7 @@ pub(super) async fn run(args: &Install) -> ExitCode {
         }
     }
 }
-async fn submit(args: &Install) -> Result<u8, plan::InstallError> {
+async fn submit(args: &Install, runtime: InstallRuntime) -> Result<u8, plan::InstallError> {
     if state::read_state()?.is_some() {
         return Err(plan::InstallError::ParameterUsage(
             "Landscape is already installed; uninstall it before installing again".into(),
@@ -22,7 +22,6 @@ async fn submit(args: &Install) -> Result<u8, plan::InstallError> {
                 .into(),
         ));
     }
-    let runtime = runtime(args)?;
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(plan::InstallError::UnsupportedPlatform(
             "install requires root".into(),
@@ -86,11 +85,4 @@ async fn submit(args: &Install) -> Result<u8, plan::InstallError> {
         args.from_console,
     )
     .await
-}
-fn runtime(_args: &Install) -> Result<InstallRuntime, plan::InstallError> {
-    #[cfg(feature = "test-support")]
-    if let Some(path) = &_args.test_runtime {
-        return InstallRuntime::from_test_file(path);
-    }
-    Ok(InstallRuntime::production())
 }

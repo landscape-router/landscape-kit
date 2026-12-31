@@ -1,3 +1,4 @@
+use crate::deployment::runtime::InstallRuntime;
 #[cfg(feature = "test-support")]
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,64 +31,53 @@ pub struct Switch {
 }
 
 pub async fn run(args: &Switch) -> ExitCode {
-    match native_runtime(args) {
-        Ok(Some(runtime)) => {
-            return match submit(args, &runtime).await {
-                Ok(code) => ExitCode::from(code),
-                Err(error) => {
-                    eprintln!("lkit switch: {error}");
-                    super::manage::exit_code(&error)
-                }
-            };
-        }
-        Ok(None) => {}
+    let runtime = match InstallRuntime::for_command(
+        #[cfg(feature = "test-support")]
+        args.test_runtime.as_deref(),
+    ) {
+        Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("lkit switch: {error}");
             return super::manage::exit_code(&error);
         }
+    };
+    if !runtime.inline_fixture() {
+        return match submit(args, &runtime).await {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("lkit switch: {error}");
+                super::manage::exit_code(&error)
+            }
+        };
     }
 
-    super::manage::run_request(&InstallRequest {
-        mode: RequestMode::Switch {
-            accept_custom_backend: args.accept_custom_backend,
-            no_probe: args.no_probe,
+    super::manage::run_local_request(
+        &InstallRequest {
+            mode: RequestMode::Switch {
+                accept_custom_backend: args.accept_custom_backend,
+                no_probe: args.no_probe,
+            },
+            version: Some(args.version.clone()),
+            repository: super::manage::repository_override(&args.repository),
+            install_dir: None,
+            admin_user: None,
+            password_file: None,
+            interactive_password: None,
+            repair_static: false,
+            repair_official: false,
+            repair_binary: false,
+            allow_no_backup: args.allow_no_backup,
+            accept_service_change: args.accept_service_change,
+            force: false,
+            takeover_network: false,
+            network_plan: None,
+            console_confirmed: false,
         },
-        version: Some(args.version.clone()),
-        repository: super::manage::repository_override(&args.repository),
-        install_dir: None,
-        admin_user: None,
-        password_file: None,
-        interactive_password: None,
-        repair_static: false,
-        repair_official: false,
-        repair_binary: false,
-        allow_no_backup: args.allow_no_backup,
-        accept_service_change: args.accept_service_change,
-        force: false,
-        takeover_network: false,
-        network_plan: None,
-        console_confirmed: false,
-        #[cfg(feature = "test-support")]
-        test_runtime: args.test_runtime.clone(),
-    })
+        runtime,
+    )
     .await
 }
 
-fn native_runtime(
-    _args: &Switch,
-) -> Result<Option<crate::deployment::runtime::InstallRuntime>, crate::deployment::plan::InstallError>
-{
-    #[cfg(feature = "test-support")]
-    if let Some(path) = &_args.test_runtime {
-        if !crate::deployment::runtime::InstallRuntime::test_uses_daemon(path)? {
-            return Ok(None);
-        }
-        return crate::deployment::runtime::InstallRuntime::from_test_file(path).map(Some);
-    }
-    Ok(Some(
-        crate::deployment::runtime::InstallRuntime::production(),
-    ))
-}
 async fn submit(
     args: &Switch,
     runtime: &crate::deployment::runtime::InstallRuntime,

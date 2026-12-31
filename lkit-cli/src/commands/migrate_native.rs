@@ -1,11 +1,10 @@
 use super::*;
-async fn submit(args: &Migrate) -> Result<u8, plan::InstallError> {
+async fn submit(args: &Migrate, runtime: InstallRuntime) -> Result<u8, plan::InstallError> {
     if state::read_state()?.is_some() {
         return Err(plan::InstallError::ParameterUsage(
             "migration requires an uninstalled Landscape".into(),
         ));
     }
-    let runtime = resolve_runtime(args)?;
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(plan::InstallError::UnsupportedPlatform(
             "migration requires root".into(),
@@ -64,8 +63,8 @@ async fn submit(args: &Migrate) -> Result<u8, plan::InstallError> {
     )
     .await
 }
-pub(super) async fn run(args: &Migrate) -> ExitCode {
-    match submit(args).await {
+pub(super) async fn run(args: &Migrate, runtime: InstallRuntime) -> ExitCode {
+    match submit(args, runtime).await {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("migrate: {error}");

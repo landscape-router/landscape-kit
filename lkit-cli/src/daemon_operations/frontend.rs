@@ -169,20 +169,10 @@ pub(super) fn stage_archive_unlocked(
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(source)
-        .map_err(InstallError::Io)?;
-    let meta = input.metadata().map_err(InstallError::Io)?;
-    if !meta.file_type().is_file() {
-        return Err(InstallError::ParameterUsage(format!(
-            "{} must be a regular file",
-            source.display()
-        )));
-    }
-    if meta.len() == 0 || meta.len() > limit {
-        return Err(InstallError::ParameterUsage(format!(
-            "archive size {} exceeds limit {}",
-            meta.len(),
-            limit
-        )));
+        .map_err(|_| InstallError::ArchiveChanged)?;
+    let meta = input.metadata().map_err(|_| InstallError::ArchiveChanged)?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > limit {
+        return Err(InstallError::ArchiveChanged);
     }
 
     let tmp = dir.join(format!(".staging-{}.pkg.tmp", uuid::Uuid::now_v7()));
@@ -207,23 +197,21 @@ pub(super) fn stage_archive_unlocked(
         let mut total: u64 = 0;
         let mut buf = [0u8; 64 * 1024];
         loop {
-            let n = input.read(&mut buf).map_err(InstallError::Io)?;
+            let n = input
+                .read(&mut buf)
+                .map_err(|_| InstallError::ArchiveChanged)?;
             if n == 0 {
                 break;
             }
             total = total.saturating_add(n as u64);
             if total > meta.len() {
-                return Err(InstallError::ParameterUsage(
-                    "archive grew during staging".into(),
-                ));
+                return Err(InstallError::ArchiveChanged);
             }
             hasher.update(&buf[..n]);
             std::io::Write::write_all(&mut output, &buf[..n]).map_err(InstallError::Io)?;
         }
         if total != meta.len() {
-            return Err(InstallError::ParameterUsage(
-                "archive shrank during staging".into(),
-            ));
+            return Err(InstallError::ArchiveChanged);
         }
         output.sync_all().map_err(InstallError::Io)?;
         Ok((crate::release::artifacts::hex(&hasher.finalize()), total))
@@ -367,6 +355,9 @@ pub(crate) fn submit_local_archive(
         return Err(InstallError::Io(err));
     }
     if let Err(err) = save(&record) {
+        if matches!(err, InstallError::SubmissionUncertain) {
+            return Err(err);
+        }
         let _ = remove_pkg(&record);
         return Err(err);
     }
@@ -435,7 +426,7 @@ pub(crate) async fn submit_local_frontend_and_wait(
     source_zip: &Path,
     sha256: String,
     size: u64,
-    fullscreen: bool,
+    workspace: crate::package::Work,
 ) -> Result<u8, InstallError> {
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(error("frontend apply requires root"));
@@ -443,7 +434,7 @@ pub(crate) async fn submit_local_frontend_and_wait(
     crate::daemon::require_capability(FRONTEND_CAPABILITY)?;
     let root =
         state::discover_landscape_root()?.ok_or_else(|| error("no Landscape installation"))?;
-    local::run(
+    local::run_staged(
         root.canonical.to_string_lossy().into_owned(),
         local::Action::Archive {
             version,
@@ -453,7 +444,7 @@ pub(crate) async fn submit_local_frontend_and_wait(
             size,
         },
         FRONTEND_CAPABILITY,
-        fullscreen,
+        workspace,
     )
     .await
 }

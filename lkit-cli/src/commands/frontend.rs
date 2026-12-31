@@ -4,7 +4,6 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use url::Url;
-use uuid::Uuid;
 
 use crate::daemon_operations::{
     FrontendOperationMode, FrontendOperationRequest, installation_identity,
@@ -682,22 +681,8 @@ async fn apply_local_frontend(args: &FrontendApply) -> Result<u8, InstallError> 
         .ok_or_else(|| InstallError::Preflight("missing installation state".into()))?;
     let state_identity = installation_identity(&installed)?;
 
-    let temp_dir = std::env::temp_dir().join(format!(
-        "lkit-frontend-apply-{}-{}",
-        std::process::id(),
-        Uuid::now_v7()
-    ));
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().mode(0o700).create(&temp_dir)?;
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(temp_dir.clone());
-
-    let zip_path = prepare_local_frontend_zip(&args.path, &temp_dir)?;
+    let workspace = crate::package::Work::new()?;
+    let zip_path = prepare_local_frontend_zip(&args.path, &workspace.0)?;
     let (sha256, size) = crate::release::artifacts::hash_file(&zip_path)?;
     let meta = crate::frontend::archive::inspect(&zip_path)?;
     show_preview(&meta, Some(&installed.active_version));
@@ -710,7 +695,7 @@ async fn apply_local_frontend(args: &FrontendApply) -> Result<u8, InstallError> 
         &zip_path,
         sha256,
         size,
-        false,
+        workspace,
     )
     .await
 }

@@ -135,6 +135,24 @@ pub(super) async fn run(
     capability: &str,
     fullscreen: bool,
 ) -> Result<u8, InstallError> {
+    let record = enqueue(root, action).await?;
+    wait_for_result(record, capability, fullscreen).await
+}
+
+// The daemon has its own copy once it acknowledges the submission. Release the
+// CLI workspace before waiting, since detaching via SIGINT skips destructors.
+pub(super) async fn run_staged(
+    root: String,
+    action: Action,
+    capability: &str,
+    workspace: crate::package::Work,
+) -> Result<u8, InstallError> {
+    let record = enqueue(root, action).await?;
+    drop(workspace);
+    wait_for_result(record, capability, false).await
+}
+
+async fn enqueue(root: String, action: Action) -> Result<Record, InstallError> {
     let submission = Submission {
         root,
         language: crate::i18n::current(),
@@ -147,7 +165,7 @@ pub(super) async fn run(
     };
     #[cfg(not(target_os = "linux"))]
     let record = submission.enqueue()?;
-    wait_for_result(record, capability, fullscreen).await
+    Ok(record)
 }
 
 #[cfg(target_os = "linux")]

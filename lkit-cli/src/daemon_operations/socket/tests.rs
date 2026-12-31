@@ -225,8 +225,18 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
     fs::set_permissions(&token, fs::Permissions::from_mode(0o400)).unwrap();
     let server = export_ok_server("1.2.3");
     let runtime = InstallRuntime::from_test_file(&runtime_file(&work.0, &server.base)).unwrap();
-    let queued = call("POST", "/backups", json!({"remark":"测试"}));
+    let request = http("POST", "/backups", r#"{"remark":"测试"}"#)
+        .replace("Host: localhost", "Host: localhost\r\nAccept-Language: zh");
+    let queued = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(exchange(request.as_bytes()));
     let id = queued["operation_id"].as_str().unwrap();
+    assert_eq!(
+        ops::read(id).unwrap().language,
+        Some(crate::i18n::Language::Zh)
+    );
     assert!(ops::process_one(&runtime).unwrap());
     let receipt = ops::read(id).unwrap();
     assert_eq!(receipt.status, Status::Succeeded, "{:?}", receipt.message);
@@ -1557,6 +1567,11 @@ fn frontend_approval_binds_the_bytes_and_length_before_enqueue() {
         )
     };
     assert_eq!(submit(size + 1), protocol::failure("archive_changed"));
+    fs::remove_file(&file).unwrap();
+    assert_eq!(submit(size), protocol::failure("archive_changed"));
+    std::os::unix::fs::symlink(work.0.join("absent"), &file).unwrap();
+    assert_eq!(submit(size), protocol::failure("archive_changed"));
+    fs::remove_file(&file).unwrap();
     fs::write(&file, b"changed").unwrap();
     assert_eq!(submit(size), protocol::failure("archive_changed"));
     assert!(ops::list().unwrap().is_empty());
@@ -1569,4 +1584,57 @@ fn frontend_approval_binds_the_bytes_and_length_before_enqueue() {
     );
     fs::write(&file, b"preview").unwrap();
     assert!(submit(size)["operation_id"].is_string());
+}
+
+#[test]
+fn reconcile_rejects_corrupt_state_without_a_receipt_or_raw_details() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let state = layout::territory_state_path();
+    fs::create_dir_all(state.parent().unwrap()).unwrap();
+    fs::write(state, "invalid").unwrap();
+    let reply = call(
+        "POST",
+        "/local/operations",
+        json!({
+            "root": work.0, "language":"en",
+            "action":{"reconcile":{"state_identity":"a".repeat(64)}}
+        }),
+    );
+    assert_eq!(reply, protocol::failure("corrupted_state"));
+    assert!(ops::list().unwrap().is_empty());
+}
+
+#[test]
+fn only_the_private_legacy_operations_layout_is_migrated() {
+    let work = crate::package::Work::new().unwrap();
+    let dir = work.0.join("run");
+    fs::create_dir(&dir).unwrap();
+    let meta = fs::metadata(&dir).unwrap();
+    let owner = (meta.uid(), meta.gid());
+    let chmod =
+        |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let child = dir.join("operations");
+    chmod(&dir, 0o755);
+    assert!(prepare_directory(&dir, owner).is_err());
+    std::os::unix::fs::symlink(&work.0, &child).unwrap();
+    assert!(prepare_directory(&dir, owner).is_err());
+    fs::remove_file(&child).unwrap();
+    fs::create_dir(&child).unwrap();
+    chmod(&child, 0o755);
+    assert!(prepare_directory(&dir, owner).is_err());
+    chmod(&child, 0o700);
+    fs::write(child.join("keep"), b"unchanged").unwrap();
+    fs::write(dir.join("unrelated"), b"keep").unwrap();
+    assert!(prepare_directory(&dir, owner).is_err());
+    fs::remove_file(dir.join("unrelated")).unwrap();
+    assert!(prepare_directory(&dir, (owner.0.wrapping_add(1), owner.1)).is_err());
+    chmod(&dir, 0o775);
+    assert!(prepare_directory(&dir, owner).is_err());
+    for mode in [0o755, 0o750, 0o700] {
+        chmod(&dir, mode);
+        prepare_directory(&dir, owner).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(fs::read(child.join("keep")).unwrap(), b"unchanged");
+    }
 }

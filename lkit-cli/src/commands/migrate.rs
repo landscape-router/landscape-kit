@@ -1,3 +1,4 @@
+use super::manage::exit_code;
 #[path = "migrate_native.rs"]
 mod native;
 use std::path::{Path, PathBuf};
@@ -32,17 +33,19 @@ pub struct Migrate {
 }
 
 pub async fn run(args: &Migrate, interrupt: &InterruptGuard) -> ExitCode {
-    let native = true;
-    #[cfg(feature = "test-support")]
-    let native = args.test_runtime.as_deref().map_or(native, |p| {
-        InstallRuntime::test_uses_daemon(p).unwrap_or(false)
-    });
-    if native {
-        return native::run(args).await;
+    let runtime = match InstallRuntime::for_command(
+        #[cfg(feature = "test-support")]
+        args.test_runtime.as_deref(),
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("migrate: {error}");
+            return exit_code(&error);
+        }
+    };
+    if !runtime.inline_fixture() {
+        return native::run(args, runtime).await;
     }
-    run_inline(args, interrupt).await
-}
-async fn run_inline(args: &Migrate, interrupt: &InterruptGuard) -> ExitCode {
     // 单实例守卫:lkit 地盘已有有效安装状态时拒绝迁移(无论 --install-dir),
     // 必须先卸载;损坏状态直接报错。
     match state::read_state() {
@@ -59,13 +62,7 @@ async fn run_inline(args: &Migrate, interrupt: &InterruptGuard) -> ExitCode {
             return exit_code(&error);
         }
     }
-    let runtime = match resolve_runtime(args) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("migrate: {error}");
-            return exit_code(&error);
-        }
-    };
+
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         eprintln!(
             "migrate: {}",
@@ -244,28 +241,6 @@ fn reject_leftover_content(normalized: &root::InstallRoot) -> Result<(), plan::I
         ));
     }
     Ok(())
-}
-
-fn exit_code(error: &plan::InstallError) -> ExitCode {
-    match error {
-        plan::InstallError::ParameterUsage(_) | plan::InstallError::UnsupportedPlatform(_) => {
-            ExitCode::from(2)
-        }
-        _ => ExitCode::FAILURE,
-    }
-}
-
-#[cfg(feature = "test-support")]
-fn resolve_runtime(args: &Migrate) -> Result<InstallRuntime, plan::InstallError> {
-    if let Some(path) = args.test_runtime.as_deref() {
-        return InstallRuntime::from_test_file(path);
-    }
-    Ok(InstallRuntime::production())
-}
-
-#[cfg(not(feature = "test-support"))]
-fn resolve_runtime(_args: &Migrate) -> Result<InstallRuntime, plan::InstallError> {
-    Ok(InstallRuntime::production())
 }
 
 #[cfg(test)]

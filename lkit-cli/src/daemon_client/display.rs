@@ -63,8 +63,8 @@ impl Pending {
             return crate::tr!("tasks.expired");
         }
         let title = match self.kind {
+            _ if self.available_actions.is_empty() => crate::tr!("tasks.waiting"),
             Decision::Trial => crate::tr!("tasks.trial"),
-            Decision::Network if self.available_actions.is_empty() => crate::tr!("tasks.waiting"),
             Decision::Network => crate::tr!("tasks.pending"),
         };
         format!("{title} · {:02}:{:02}", left / 60, left % 60)

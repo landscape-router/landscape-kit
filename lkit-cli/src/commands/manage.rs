@@ -72,9 +72,6 @@ pub(crate) struct InstallRequest {
 
     /// Network plan captured by the full-screen console.
     pub(crate) network_plan: Option<NetworkPlan>,
-
-    #[cfg(feature = "test-support")]
-    pub(crate) test_runtime: Option<PathBuf>,
 }
 
 pub(crate) fn repository_override(
@@ -90,7 +87,7 @@ pub(crate) fn repository_override(
     }
 }
 
-pub(crate) async fn run_request(args: &InstallRequest) -> ExitCode {
+pub(super) async fn run_local_request(args: &InstallRequest, runtime: InstallRuntime) -> ExitCode {
     // 单实例守卫:install 是唯一允许在已有状态前解析根的安装命令,但任何有效安装
     // 状态都会拒绝再安装(无论 --install-dir),必须先卸载。损坏状态直接报错。
     if args.mode == RequestMode::Install {
@@ -109,13 +106,6 @@ pub(crate) async fn run_request(args: &InstallRequest) -> ExitCode {
             }
         }
     }
-    let runtime = match resolve_runtime(args) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("install: {error}");
-            return exit_code(&error);
-        }
-    };
     if args.force {
         return run_force(args);
     }
@@ -151,12 +141,7 @@ pub(crate) async fn run_request(args: &InstallRequest) -> ExitCode {
 /// 按错误类型映射退出码:`ParameterUsage` 与 `UnsupportedPlatform` 属于参数或
 /// 环境不匹配错误,返回 `2`;其余普通失败返回 `1`。
 pub(super) fn exit_code(error: &plan::InstallError) -> ExitCode {
-    match error {
-        plan::InstallError::ParameterUsage(_) | plan::InstallError::UnsupportedPlatform(_) => {
-            ExitCode::from(2)
-        }
-        _ => ExitCode::FAILURE,
-    }
+    ExitCode::from(error.management_exit_code())
 }
 
 /// v1 `--force` 语义:不删除、不移动、不覆盖、不隔离任何文件。
@@ -963,14 +948,6 @@ fn check_environment(runtime: &InstallRuntime) -> Result<(), plan::InstallError>
     Ok(())
 }
 
-fn resolve_runtime(_args: &InstallRequest) -> Result<InstallRuntime, plan::InstallError> {
-    #[cfg(feature = "test-support")]
-    if let Some(path) = _args.test_runtime.as_deref() {
-        return InstallRuntime::from_test_file(path);
-    }
-    Ok(InstallRuntime::production())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,8 +970,6 @@ mod tests {
             takeover_network: false,
             network_plan: None,
             console_confirmed: false,
-            #[cfg(feature = "test-support")]
-            test_runtime: None,
         }
     }
 

@@ -1,3 +1,4 @@
+use crate::deployment::runtime::InstallRuntime;
 #[path = "install_native.rs"]
 mod native;
 use std::path::PathBuf;
@@ -67,19 +68,23 @@ impl std::fmt::Debug for Install {
 }
 
 pub async fn run(args: &Install) -> ExitCode {
-    let native = true;
-    #[cfg(feature = "test-support")]
-    let native = args.test_runtime.as_deref().map_or(native, |p| {
-        crate::deployment::runtime::InstallRuntime::test_uses_daemon(p).unwrap_or(false)
-    });
-    if native && !args.force {
-        return native::run(args).await;
+    let runtime = match InstallRuntime::for_command(
+        #[cfg(feature = "test-support")]
+        args.test_runtime.as_deref(),
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("install: {error}");
+            return super::manage::exit_code(&error);
+        }
+    };
+    if args.force || runtime.inline_fixture() {
+        return super::manage::run_local_request(&args.request(args.network_plan.clone()), runtime)
+            .await;
     }
-    run_inline(args).await
+    native::run(args, runtime).await
 }
-async fn run_inline(args: &Install) -> ExitCode {
-    super::manage::run_request(&args.request(args.network_plan.clone())).await
-}
+
 impl Install {
     pub(crate) fn request(&self, network_plan: Option<NetworkPlan>) -> InstallRequest {
         InstallRequest {
@@ -99,8 +104,6 @@ impl Install {
             takeover_network: self.takeover_network,
             network_plan,
             console_confirmed: false,
-            #[cfg(feature = "test-support")]
-            test_runtime: self.test_runtime.clone(),
         }
     }
 }

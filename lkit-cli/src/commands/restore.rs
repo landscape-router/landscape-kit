@@ -1,3 +1,4 @@
+use super::manage::exit_code;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -72,24 +73,25 @@ pub async fn run(args: &Restore) -> ExitCode {
         eprintln!("restore: missing restore confirmation context");
         return ExitCode::from(2);
     }
-    #[cfg(feature = "test-support")]
-    if let Some(path) = args.test_runtime.as_ref() {
-        match InstallRuntime::test_uses_daemon(path) {
-            Ok(false)
-                if args.install_dir.is_none()
-                    && !args.accept_network_config
-                    && (args.file.is_none() || matches!(state::read_state(), Ok(Some(_)))) =>
-            {
-                return run_inline(args).await;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!("restore: {error}");
-                return exit_code(&error);
-            }
+    let runtime = match InstallRuntime::for_command(
+        #[cfg(feature = "test-support")]
+        args.test_runtime.as_deref(),
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("restore: {error}");
+            return exit_code(&error);
         }
+    };
+    #[cfg(feature = "test-support")]
+    if runtime.inline_fixture()
+        && args.install_dir.is_none()
+        && !args.accept_network_config
+        && (args.file.is_none() || matches!(state::read_state(), Ok(Some(_))))
+    {
+        return run_inline(args, runtime).await;
     }
-    match submit(args).await {
+    match submit(args, runtime).await {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("restore: {error}");
@@ -97,9 +99,7 @@ pub async fn run(args: &Restore) -> ExitCode {
         }
     }
 }
-
-async fn submit(args: &Restore) -> Result<u8, plan::InstallError> {
-    let runtime = resolve_runtime(args)?;
+async fn submit(args: &Restore, runtime: InstallRuntime) -> Result<u8, plan::InstallError> {
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(plan::InstallError::ParameterUsage(
             "restore requires root".into(),
@@ -178,14 +178,7 @@ async fn submit(args: &Restore) -> Result<u8, plan::InstallError> {
 }
 
 #[cfg(feature = "test-support")]
-async fn run_inline(args: &Restore) -> ExitCode {
-    let runtime = match resolve_runtime(args) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("restore: {error}");
-            return exit_code(&error);
-        }
-    };
+async fn run_inline(args: &Restore, runtime: InstallRuntime) -> ExitCode {
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         eprintln!(
             "restore: {}",
@@ -323,28 +316,6 @@ async fn run_inline(args: &Restore) -> ExitCode {
             exit_code(&error)
         }
     }
-}
-
-fn exit_code(error: &plan::InstallError) -> ExitCode {
-    match error {
-        plan::InstallError::ParameterUsage(_) | plan::InstallError::UnsupportedPlatform(_) => {
-            ExitCode::from(2)
-        }
-        _ => ExitCode::FAILURE,
-    }
-}
-
-#[cfg(feature = "test-support")]
-fn resolve_runtime(args: &Restore) -> Result<InstallRuntime, plan::InstallError> {
-    if let Some(path) = args.test_runtime.as_deref() {
-        return InstallRuntime::from_test_file(path);
-    }
-    Ok(InstallRuntime::production())
-}
-
-#[cfg(not(feature = "test-support"))]
-fn resolve_runtime(_args: &Restore) -> Result<InstallRuntime, plan::InstallError> {
-    Ok(InstallRuntime::production())
 }
 
 async fn submit_bootstrap(

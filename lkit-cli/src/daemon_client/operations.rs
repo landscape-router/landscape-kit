@@ -21,6 +21,20 @@ fn rejected(reply: Value) -> InstallError {
         }
         Some("quota_exceeded") => InstallError::QueueQuotaExceeded,
         Some("archive_changed") => InstallError::ArchiveChanged,
+        Some("corrupted_state") => InstallError::CorruptedState(crate::tr!("tasks.check_state")),
+        Some("corrupted_transaction") => {
+            InstallError::CorruptedTransaction(crate::tr!("tasks.check_state"))
+        }
+        Some("plan_changed") => InstallError::Preflight(crate::tr!("tasks.plan_changed")),
+        Some("backend_unavailable") => {
+            InstallError::Preflight(crate::tr!("tasks.backend_unavailable"))
+        }
+        Some("backup_unavailable") => {
+            InstallError::Preflight(crate::tr!("tasks.backup_unavailable"))
+        }
+        Some("installation_unavailable") => {
+            InstallError::Preflight(crate::tr!("tasks.installation_unavailable"))
+        }
         Some("daemon_changed") => InstallError::Preflight(crate::tr!("tasks.upgrade_daemon")),
         Some("submission_rejected") => InstallError::Preflight(crate::tr!("tasks.rejected")),
         Some("invalid_params" | "invalid_request") => {
@@ -41,7 +55,12 @@ pub(super) async fn write<T: serde::Serialize>(
     route: &str,
     body: Option<&T>,
 ) -> Result<Result<String, Value>, InstallError> {
-    let mut request = client.request(method, format!("http://localhost/v1/{route}"));
+    let mut request = client
+        .request(method, format!("http://localhost/v1/{route}"))
+        .header(
+            reqwest::header::ACCEPT_LANGUAGE,
+            crate::i18n::current().code(),
+        );
     if let Some(body) = body {
         request = request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -366,7 +385,26 @@ pub(crate) async fn maintenance(
             }
         }
     }
-    Err(disconnected(id))
+    // The worker may have committed just before the socket closed. Never
+    // replay a mutation or infer success from a partially written result.
+    final_maintenance_result(id, expected)
+}
+
+fn final_maintenance_result(id: &str, expected: &str) -> Result<Option<String>, InstallError> {
+    let record = ops::read(id).map_err(|_| disconnected(id))?;
+    if record.public_kind() != expected {
+        return Err(unknown());
+    }
+    if !record.status.terminal() {
+        return Err(disconnected(id));
+    }
+    if record.status == Status::Succeeded {
+        return Ok(record.public_backup_id().map(str::to_owned));
+    }
+    let message = record
+        .message
+        .unwrap_or_else(|| format!("{:?}", record.status));
+    Err(InstallError::Preflight(format!("{id}: {message}")))
 }
 
 #[cfg(test)]
@@ -374,6 +412,41 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn disconnected_maintenance_only_accepts_a_matching_final_receipt() {
+        let work = crate::package::Work::new().unwrap();
+        let _guard = crate::deployment::layout::test_territory(&work.0);
+        let id = uuid::Uuid::now_v7().to_string();
+        let backup = "20260101-000000-1234abcd";
+        std::fs::create_dir_all(ops::directory()).unwrap();
+        let path = ops::directory().join(format!("{id}.json"));
+        let write = |status: &str| {
+            let record = json!({
+                "id": id, "schema_version": 13, "kind": "maintenance", "status": status,
+                "install_root": work.0, "message": "worker diagnostic",
+                "maintenance": {
+                    "state_identity": "a".repeat(64), "action": {"kind":"create","remark":""},
+                    "created_backup_id": backup
+                }
+            });
+            std::fs::write(&path, record.to_string()).unwrap();
+        };
+        let result = || final_maintenance_result(&id, "backup_create");
+        assert!(result().is_err());
+        write("running");
+        assert!(result().unwrap_err().to_string().contains(&id));
+        write("failed");
+        assert!(
+            result()
+                .unwrap_err()
+                .to_string()
+                .contains("worker diagnostic")
+        );
+        write("succeeded");
+        assert!(final_maintenance_result(&id, "backup_delete").is_err());
+        assert_eq!(result().unwrap().as_deref(), Some(backup));
+    }
 
     async fn endpoint() -> (Client, TcpListener) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -479,6 +552,19 @@ mod tests {
             reject("archive_changed"),
             InstallError::ArchiveChanged
         ));
+        for code in ["corrupted_state", "corrupted_transaction"] {
+            assert_eq!(crate::commands::reconcile::exit_code(&reject(code)), 6);
+        }
+        for code in [
+            "plan_changed",
+            "backend_unavailable",
+            "backup_unavailable",
+            "installation_unavailable",
+        ] {
+            let message = reject(code).to_string();
+            assert!(!message.contains(code));
+            assert_ne!(message, unknown().to_string());
+        }
         assert_ne!(
             reject("submission_rejected").to_string(),
             unknown().to_string()

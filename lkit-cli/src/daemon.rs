@@ -126,6 +126,15 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
     )
     .map_err(InstallError::Io)?;
     write_pidfile(&pidfile)?;
+    // self install waits for capability markers before the next CLI
+    // submission. Bind the control endpoint before publishing them.
+    #[cfg(target_os = "linux")]
+    let control = crate::daemon_operations::socket::start(runtime.clone())
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("lkit daemon: local control socket unavailable: {error}");
+            None
+        });
     publish_capabilities()?;
     #[cfg(feature = "test-support")]
     crate::workflows::operation_control::checkpoint("daemon-starting")?;
@@ -142,13 +151,6 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
     #[cfg(target_os = "linux")]
     crate::network::ifup::bring_up_physical_interfaces(&runtime.sys_class_net, &runtime.ip_command);
 
-    #[cfg(target_os = "linux")]
-    let control = crate::daemon_operations::socket::start(runtime.clone())
-        .await
-        .unwrap_or_else(|error| {
-            eprintln!("lkit daemon: local control socket unavailable: {error}");
-            None
-        });
     // daemon 恒常托管 Landscape Terrain 服务端(L2 防失联通道)。daemon 退出时
     // drop shutdown 发送端,task 收到关闭通知后优雅退出。
     let mut flare = initial_flare();
@@ -490,6 +492,7 @@ async fn recovery_cycle(runtime: &InstallRuntime) {
 }
 
 fn record_recovery_result(tx: &transaction::TransactionFile, failure: Option<&InstallError>) {
+    crate::daemon_operations::invalidate_service_status();
     if !tx.uses(Protocol::ProtectedSwitch)
         || !matches!(
             tx.phase,
@@ -504,8 +507,8 @@ fn record_recovery_result(tx: &transaction::TransactionFile, failure: Option<&In
     if let Err(err) = crate::workflows::trial::set_rollback_failure(tx, failure) {
         eprintln!("lkit daemon: could not update trial rollback evidence: {err}");
     }
-    if failure.is_some()
-        && let Err(err) = crate::daemon_operations::record_trial_rollback_failure(tx)
+    if let Some(error) = failure
+        && let Err(err) = crate::daemon_operations::record_trial_rollback_failure(tx, error)
     {
         eprintln!("lkit daemon: could not record trial rollback failure: {err}");
     }

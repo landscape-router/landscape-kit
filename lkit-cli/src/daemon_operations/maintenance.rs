@@ -176,12 +176,9 @@ pub(super) async fn run_locked(
                 return Err(error("backend changed since restart approval"));
             }
             set_stage(&record.id, Stage::Activating)?;
-            let result = runtime
+            runtime
                 .service_manager
-                .restart(ManagedService::LandscapeRouter);
-            #[cfg(target_os = "linux")]
-            SERVICE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-            result
+                .restart(ManagedService::LandscapeRouter)
         }
         Action::Create { remark } => {
             set_stage(&record.id, Stage::Preparing)?;

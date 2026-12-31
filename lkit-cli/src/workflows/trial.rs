@@ -191,19 +191,24 @@ pub(super) fn cleanup_original(
 }
 const ROLLBACK_FAILURE: &str = "rollback-failed.txt";
 
+// Keep raw service output and configuration out of both evidence and receipts.
+pub(crate) fn rollback_reason(error: &InstallError) -> String {
+    match error {
+        InstallError::HealthCheck(_) => crate::tr!("tasks.rollback_health"),
+        InstallError::Systemd(_) => crate::tr!("tasks.rollback_service"),
+        InstallError::InvalidBackup(_) => crate::tr!("tasks.rollback_backup"),
+        InstallError::Io(_) => crate::tr!("tasks.rollback_io"),
+        _ => crate::tr!("tasks.rollback_failed"),
+    }
+}
+
 pub(crate) fn set_rollback_failure(
     tx: &TransactionFile,
     failure: Option<&InstallError>,
 ) -> Result<(), InstallError> {
     if let Some(error) = failure {
-        // Never copy raw service output or configuration into observer diagnostics.
-        let reason = match error {
-            InstallError::HealthCheck(_) => "Restored service failed its health check.",
-            InstallError::Systemd(_) => "Service management failed during rollback.",
-            InstallError::InvalidBackup(_) => "Protection backup validation failed.",
-            InstallError::Io(_) => "Filesystem operation failed during rollback.",
-            _ => "Trial rollback failed. The daemon will retry recovery.",
-        };
+        let reason =
+            crate::i18n::with_language(crate::i18n::Language::En, || rollback_reason(error));
         let dir = rollback::ensure_transaction_dir(&tx.transaction_id)?;
         return rollback::write_file_atomic(&dir.join(ROLLBACK_FAILURE), reason.as_bytes(), 0o600);
     }
@@ -238,11 +243,15 @@ fn verify_service_with(
     Ok(())
 }
 
-pub(crate) fn validate_decision(tx: &TransactionFile) -> Result<(), InstallError> {
-    if tx.phase != Phase::AwaitingTrialConfirmation
-        || !tx.uses(Protocol::ProtectedSwitch)
-        || !active(tx, &current_boot_id()?, Utc::now())
-    {
+pub(crate) fn validate_decision(tx: &TransactionFile, confirm: bool) -> Result<(), InstallError> {
+    // A protected switch may also be a non-trial deployment. Only attach
+    // a new observer to an ongoing rollback with evidence of a trial.
+    let eligible = match tx.phase {
+        Phase::AwaitingTrialConfirmation => !confirm || active(tx, &current_boot_id()?, Utc::now()),
+        Phase::RollingBack if !confirm => dir(tx).join("trial.json").is_file(),
+        _ => false,
+    };
+    if !tx.uses(Protocol::ProtectedSwitch) || !eligible {
         return Err(InstallError::ParameterUsage(
             "no active custom trial".into(),
         ));
@@ -265,7 +274,7 @@ pub(crate) fn decide_locked(
     let trial = inspect(root, tx, &committed)?;
     verify_frontend(root, &trial.pending)?;
     verify_service_with(&trial.pending, runtime)?;
-    validate_decision(tx)?;
+    validate_decision(tx, true)?;
     transaction::mark_phase(root, tx, Phase::Finalizing)?;
     finalize(root, tx)
 }

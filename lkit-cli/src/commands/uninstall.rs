@@ -1,3 +1,4 @@
+use super::manage::exit_code;
 #[cfg(feature = "test-support")]
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -77,34 +78,28 @@ impl UninstallConfirmation {
 }
 
 pub async fn run(args: &Uninstall) -> ExitCode {
-    let native = native_execution(args);
-    match native {
-        Ok(true) => {
-            return match submit(args).await {
-                Ok(code) => ExitCode::from(code),
-                Err(error) => {
-                    eprintln!("uninstall: {error}");
-                    exit_code(&error)
-                }
-            };
-        }
-        Ok(false) => {}
+    let runtime = match InstallRuntime::for_command(
+        #[cfg(feature = "test-support")]
+        args.test_runtime.as_deref(),
+    ) {
+        Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("uninstall: {error}");
             return exit_code(&error);
         }
+    };
+    if runtime.inline_fixture() {
+        return run_inline(args, runtime).await;
     }
-    run_inline(args).await
-}
-fn native_execution(_args: &Uninstall) -> Result<bool, plan::InstallError> {
-    #[cfg(feature = "test-support")]
-    if let Some(path) = &_args.test_runtime {
-        return InstallRuntime::test_uses_daemon(path);
+    match submit(args, runtime).await {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("uninstall: {error}");
+            exit_code(&error)
+        }
     }
-    Ok(true)
 }
-async fn submit(args: &Uninstall) -> Result<u8, plan::InstallError> {
-    let runtime = resolve_runtime(args)?;
+async fn submit(args: &Uninstall, runtime: InstallRuntime) -> Result<u8, plan::InstallError> {
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(plan::InstallError::ParameterUsage(
             "uninstall requires root".into(),
@@ -144,14 +139,7 @@ async fn submit(args: &Uninstall) -> Result<u8, plan::InstallError> {
     )
     .await
 }
-async fn run_inline(args: &Uninstall) -> ExitCode {
-    let runtime = match resolve_runtime(args) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("uninstall: {error}");
-            return exit_code(&error);
-        }
-    };
+async fn run_inline(args: &Uninstall, runtime: InstallRuntime) -> ExitCode {
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         eprintln!(
             "uninstall: {}",
@@ -288,28 +276,6 @@ async fn run_inline(args: &Uninstall) -> ExitCode {
             exit_code(&error)
         }
     }
-}
-
-fn exit_code(error: &plan::InstallError) -> ExitCode {
-    match error {
-        plan::InstallError::ParameterUsage(_) | plan::InstallError::UnsupportedPlatform(_) => {
-            ExitCode::from(2)
-        }
-        _ => ExitCode::FAILURE,
-    }
-}
-
-#[cfg(feature = "test-support")]
-fn resolve_runtime(args: &Uninstall) -> Result<InstallRuntime, plan::InstallError> {
-    if let Some(path) = args.test_runtime.as_deref() {
-        return InstallRuntime::from_test_file(path);
-    }
-    Ok(InstallRuntime::production())
-}
-
-#[cfg(not(feature = "test-support"))]
-fn resolve_runtime(_args: &Uninstall) -> Result<InstallRuntime, plan::InstallError> {
-    Ok(InstallRuntime::production())
 }
 
 #[cfg(test)]

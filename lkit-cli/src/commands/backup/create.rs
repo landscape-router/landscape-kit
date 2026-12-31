@@ -17,7 +17,10 @@ use super::discover_root;
 use super::exit_code;
 
 pub(super) async fn run_create(args: &BackupCreate) -> ExitCode {
-    let runtime = match resolve_runtime(args) {
+    let runtime = match InstallRuntime::for_command(
+        #[cfg(feature = "test-support")]
+        args.test_runtime.as_deref(),
+    ) {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("backup: {error}");
@@ -90,14 +93,7 @@ pub(super) async fn run_create(args: &BackupCreate) -> ExitCode {
             ),
         }
     };
-    #[cfg(feature = "test-support")]
-    let inline = args
-        .test_runtime
-        .as_deref()
-        .is_some_and(|path| matches!(InstallRuntime::test_uses_daemon(path), Ok(false)));
-    #[cfg(not(feature = "test-support"))]
-    let inline = false;
-    let result = if inline {
+    let result = if runtime.inline_fixture() {
         create_manual_backup(&root, &runtime, &remark, args.output.as_deref(), progress).await
     } else {
         create_managed(&remark, args.output.as_deref(), true, progress)
@@ -147,7 +143,11 @@ pub(crate) async fn create_managed(
     #[cfg(target_os = "linux")]
     {
         use crate::daemon_client::operations;
-        let output = output.map(BackupOutput::prepare).transpose()?;
+        // Probe writability before submission without keeping a named file
+        // alive during the (possibly detached) wait for a daemon receipt.
+        if let Some(target) = output {
+            drop(BackupOutput::prepare(target)?);
+        }
         let id = operations::create(remark).await?;
         if print_receipt {
             crate::daemon_operations::announce(&id);
@@ -164,7 +164,7 @@ pub(crate) async fn create_managed(
             return Err(InstallError::InvalidBackup("backup ID changed".into()));
         }
         if let Some(output) = output {
-            output.publish_file(file, len).map_err(|e| {
+            BackupOutput::prepare(output).and_then(|out| out.publish_file(file, len)).map_err(|e| {
                 InstallError::Io(std::io::Error::other(format!(
                     "backup output failed: {e}; verified local backup {backup} was created at {}",
                     layout::territory_backups_dir()
@@ -340,19 +340,6 @@ impl Drop for BackupOutput {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.temporary);
     }
-}
-
-#[cfg(feature = "test-support")]
-fn resolve_runtime(args: &BackupCreate) -> Result<InstallRuntime, plan::InstallError> {
-    if let Some(path) = args.test_runtime.as_deref() {
-        return InstallRuntime::from_test_file(path);
-    }
-    Ok(InstallRuntime::production())
-}
-
-#[cfg(not(feature = "test-support"))]
-fn resolve_runtime(_args: &BackupCreate) -> Result<InstallRuntime, plan::InstallError> {
-    Ok(InstallRuntime::production())
 }
 
 #[cfg(test)]

@@ -387,19 +387,22 @@ impl Record {
             None => json!(self.kind).as_str().expect("unit variant").into(),
         }
     }
+    pub(crate) fn public_backup_id(&self) -> Option<&str> {
+        match &self.maintenance {
+            Some(r) => match &r.action {
+                Action::Restart { .. } | Action::Reconcile { .. } => None,
+                Action::Create { .. } => r.created_backup_id.as_deref(),
+                Action::Delete { backup_id } => Some(backup_id),
+            },
+            None => self.restore.as_ref().map(|r| r.backup_id.as_str()),
+        }
+    }
 }
 
 pub(in crate::daemon_operations) fn status(op: &Record) -> Value {
     // Never send raw errors, paths, repository URLs or persisted request payloads.
     let kind = op.public_kind();
-    let backup_id = match &op.maintenance {
-        Some(r) => match &r.action {
-            Action::Restart { .. } | Action::Reconcile { .. } => None,
-            Action::Create { .. } => r.created_backup_id.as_ref(),
-            Action::Delete { backup_id } => Some(backup_id),
-        },
-        None => op.restore.as_ref().map(|r| &r.backup_id),
-    };
+    let backup_id = op.public_backup_id();
     let deadline = if op.kind == Kind::Restore && op.status == Status::AwaitingConfirmation {
         read_transaction(op)
             .ok()

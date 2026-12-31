@@ -102,7 +102,7 @@ CI 的只读 GitHub token 通过虚拟机内 `0600` 的临时环境文件供 lki
   `data/unix_link/register.sock`；持久文件逐项校验。未知 socket、重定向路径或同名普通
   文件均阻止迁移，不作为临时文件删除。
 - 说明：未发布的候选由单独标明的原子替换步骤部署，执行 `self install` 刷新 daemon，
-  再运行 `repair service`。检查实际 daemon 与候选摘要一致、Landscape PID 与启动时间
+  校验 socket 和父目录权限，通过 `status --json` 读取状态，再运行 `repair service`。检查实际 daemon 与候选摘要一致、Landscape PID 与启动时间
   不变、启用及运行状态不变，旧定义迁移为系统盘启动副本。显式停止且禁用后再次修复
   仍保持停止和禁用。重新启用后整机重启，复核挂载、启动检查及真实业务配置。
 - 缺口：候选发布前不覆盖旧 CLI 直接下载该候选的升级路径；OpenRC／SysVinit 的同等升级链。

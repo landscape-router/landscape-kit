@@ -686,7 +686,9 @@ pub(super) fn render_deployment(frame: &mut Frame<'_>, app: &ConsoleApp) {
                 tr("Deadline", "确认截止时间"),
                 trial.deadline.to_rfc3339()
             )));
-            if trial.window_open() {
+            if trial.window_open() && app.trial_actions().next().is_none() {
+                lines.push(Line::raw(crate::tr!("tasks.unavailable")));
+            } else if trial.window_open() {
                 lines.push(Line::raw(if !trial.frontend_verified {
                     tr(
                         "Cannot verify trial pages or static.zip. Roll back.",
@@ -704,17 +706,16 @@ pub(super) fn render_deployment(frame: &mut Frame<'_>, app: &ConsoleApp) {
                     )
                 }));
                 lines.push(Line::raw(""));
-                for (i, choice) in [
-                    Some(tr("Decide later", "稍后决定")),
-                    trial
-                        .can_confirm()
-                        .then(|| tr("Keep trial build", "保留试跑版本")),
-                    Some(tr("Roll back now", "立即回滚")),
-                ]
-                .into_iter()
-                .flatten()
-                .enumerate()
-                {
+                let choices = std::iter::once(tr("Decide later", "稍后决定")).chain(
+                    app.trial_actions().map(|confirm| {
+                        if confirm {
+                            tr("Keep trial build", "保留试跑版本")
+                        } else {
+                            tr("Roll back now", "立即回滚")
+                        }
+                    }),
+                );
+                for (i, choice) in choices.enumerate() {
                     lines.push(if app.takeover_choice == i {
                         Line::styled(format!("> {choice}"), Style::default().fg(Color::Yellow))
                     } else {
@@ -747,7 +748,15 @@ pub(super) fn render_deployment(frame: &mut Frame<'_>, app: &ConsoleApp) {
         }
         _ => return,
     };
-    lines.push(Line::raw(tr("F5 Refresh   Esc Exit", "F5 刷新   Esc 退出")));
+    let mut footer = tr("F5 Refresh   Esc Exit", "F5 刷新   Esc 退出");
+    #[cfg(target_os = "linux")]
+    if app.tasks.enabled() {
+        footer = tr(
+            "F4 Tasks   F5 Refresh   Esc Exit",
+            "F4 任务   F5 刷新   Esc 退出",
+        );
+    }
+    lines.push(Line::raw(footer));
     frame.render_widget(
         Paragraph::new(lines)
             .block(Block::bordered().title(title))

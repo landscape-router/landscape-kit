@@ -396,7 +396,9 @@ collect_guest_diagnostics() {
   # shellcheck disable=SC2016
   local diagnostic_command='set +e
 echo "== recovery journal =="
-journalctl -b --no-pager -o short-precise -u lkit.service -u NetworkManager.service -u lkit-qemu-recovery-check.service -u "custom-*.service" -u bootstrap.service
+journalctl -b --no-pager -o short-precise -u lkit.service -u NetworkManager.service -u lkit-qemu-recovery-check.service -u "custom-*.service" -u bootstrap.service | sed "/generated flare recovery psk/d"
+echo "== daemon control endpoint =="
+stat -c "%n %F %u:%g %a" /run/lkit /run/lkit/operations /run/lkit/daemon.sock
 echo "== systemd-resolved journal =="
 journalctl -b --no-pager -o short-precise -u systemd-resolved.service
 echo "== resolver state =="

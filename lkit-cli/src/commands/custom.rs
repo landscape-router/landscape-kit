@@ -108,7 +108,7 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
                     state::discover_landscape_root()?.ok_or_else(|| invalid("no installation"))?;
                 let tx = crate::deployment::transaction::find_unfinished(&root)?
                     .ok_or_else(|| invalid("no pending custom trial"))?;
-                crate::workflows::trial::validate_decision(&tx)?;
+                crate::workflows::trial::validate_decision(&tx, confirm)?;
                 tx.transaction_id
             }
         };
@@ -264,7 +264,7 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
         root.canonical.to_string_lossy().into_owned(),
         request,
         switch,
-        &p.snapshot(),
+        p,
         password.as_deref(),
     )
     .await

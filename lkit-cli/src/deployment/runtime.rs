@@ -53,6 +53,8 @@ pub(crate) struct InstallRuntime {
     pub selinux_config_path: PathBuf,
     pub network_confirm_timeout: Duration,
     pub test_runtime_path: Option<PathBuf>,
+    #[cfg(feature = "test-support")]
+    execution: TestExecutionPolicy,
     pub service_manager: Box<dyn ServiceManager + Send + Sync>,
     pub export_base_url: String,
     pub health_base_url: String,
@@ -75,6 +77,8 @@ impl InstallRuntime {
             selinux_config_path: PathBuf::from("/etc/selinux/config"),
             network_confirm_timeout: Duration::from_secs(600),
             test_runtime_path: None,
+            #[cfg(feature = "test-support")]
+            execution: TestExecutionPolicy::Daemon,
             service_manager: host_manager(),
             export_base_url: "https://127.0.0.1:6443".into(),
             health_base_url: "https://127.0.0.1:6443".into(),
@@ -100,6 +104,8 @@ impl InstallRuntime {
             selinux_config_path: PathBuf::from("/nonexistent/selinux-config"),
             network_confirm_timeout: Duration::from_secs(600),
             test_runtime_path: None,
+            #[cfg(feature = "test-support")]
+            execution: TestExecutionPolicy::Daemon,
             service_manager,
             export_base_url: "https://127.0.0.1:6443".into(),
             health_base_url: "https://127.0.0.1:6443".into(),
@@ -118,28 +124,28 @@ impl InstallRuntime {
         })
     }
 
-    #[cfg(feature = "test-support")]
-    pub(crate) fn from_test_file(path: &Path) -> Result<Self, InstallError> {
-        let content = std::fs::read(path).map_err(InstallError::Io)?;
-        let config: TestRuntimeConfig = serde_json::from_slice(&content).map_err(|error| {
-            InstallError::ParameterUsage(format!(
-                "invalid test runtime config {}: {error}",
-                path.display()
-            ))
-        })?;
-        config.build(path)
+    /// Production commands always submit to the daemon. Only a fixture can
+    /// opt into inline execution, using the same config as its fake manager.
+    pub(crate) fn for_command(
+        #[cfg(feature = "test-support")] path: Option<&Path>,
+    ) -> Result<Self, InstallError> {
+        #[cfg(feature = "test-support")]
+        if let Some(path) = path {
+            return Self::from_test_file(path);
+        }
+        Ok(Self::production())
+    }
+
+    pub(crate) fn inline_fixture(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        return matches!(self.execution, TestExecutionPolicy::Inline);
+        #[cfg(not(feature = "test-support"))]
+        false
     }
 
     #[cfg(feature = "test-support")]
-    pub(crate) fn test_uses_daemon(path: &Path) -> Result<bool, InstallError> {
-        let content = std::fs::read(path).map_err(InstallError::Io)?;
-        let config: TestRuntimeConfig = serde_json::from_slice(&content).map_err(|error| {
-            InstallError::ParameterUsage(format!(
-                "invalid test runtime config {}: {error}",
-                path.display()
-            ))
-        })?;
-        Ok(matches!(config.execution, TestExecutionPolicy::Daemon))
+    pub(crate) fn from_test_file(path: &Path) -> Result<Self, InstallError> {
+        TestRuntimeConfig::read(path)?.build(path)
     }
 }
 
@@ -178,6 +184,16 @@ struct TestRuntimeConfig {
 
 #[cfg(feature = "test-support")]
 impl TestRuntimeConfig {
+    fn read(path: &Path) -> Result<Self, InstallError> {
+        let content = std::fs::read(path).map_err(InstallError::Io)?;
+        serde_json::from_slice(&content).map_err(|error| {
+            InstallError::ParameterUsage(format!(
+                "invalid test runtime config {}: {error}",
+                path.display()
+            ))
+        })
+    }
+
     fn build(self, source_path: &Path) -> Result<InstallRuntime, InstallError> {
         if self.schema_version != 1 {
             return Err(InstallError::ParameterUsage(format!(
@@ -300,6 +316,7 @@ impl TestRuntimeConfig {
             selinux_config_path: self.selinux_config_path,
             network_confirm_timeout: Duration::from_millis(self.network_confirm_timeout_ms),
             test_runtime_path: Some(source_path.to_path_buf()),
+            execution: self.execution,
             service_manager,
             export_base_url: self.export_base_url,
             health_base_url: self.health.base_url,
@@ -464,11 +481,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fixture_runtime_never_prepares_host_bpffs() {
-        let temp =
-            std::env::temp_dir().join(format!("lkit-runtime-bpffs-{}", uuid::Uuid::now_v7()));
-        let path = temp.as_path();
-        let config: TestRuntimeConfig = serde_json::from_value(serde_json::json!({
+    fn fixture_runtime_uses_its_own_execution_policy_and_never_prepares_host_bpffs() {
+        let work = crate::package::Work::new().unwrap();
+        let path = &work.0;
+        let mut config = serde_json::json!({
             "schema_version": 1,
             "allow_non_root": true,
             "managed_uid": 0,
@@ -487,10 +503,26 @@ mod tests {
                 "startup_timeout_ms": 1000, "stable_duration_ms": 1000
             },
             "export_base_url": "https://127.0.0.1:16443"
-        }))
-        .unwrap();
-        let runtime = config.build(&path.join("runtime.json")).unwrap();
-        assert!(!runtime.prepare_bpffs);
+        });
+        let file = path.join("runtime.json");
+        let load = |config: &serde_json::Value| {
+            std::fs::write(&file, config.to_string()).unwrap();
+            InstallRuntime::for_command(Some(&file))
+        };
+        let inline = load(&config).unwrap();
+        assert!(inline.inline_fixture());
+        assert!(!inline.prepare_bpffs);
+        config["execution"] = "daemon".into();
+        let daemon = load(&config).unwrap();
+        assert!(!daemon.inline_fixture());
+        assert!(!daemon.prepare_bpffs);
+        config["execution"] = "invalid".into();
+        assert!(matches!(
+            load(&config),
+            Err(InstallError::ParameterUsage(_))
+        ));
+        assert!(inline.inline_fixture());
+        assert!(!daemon.inline_fixture());
     }
 
     #[test]

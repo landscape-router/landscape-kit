@@ -83,17 +83,13 @@ impl Panel {
             .into_iter()
             .find(|r| Some(r.id()) == self.selected.as_deref())
     }
-    pub fn permits_network(&self, id: &str) -> bool {
+    pub fn permits(&self, id: &str, kind: Decision, action: Action) -> bool {
         match &self.feed {
             None => true,
             _ => self
                 .state()
                 .and_then(|s| s.pending_confirmation.as_ref())
-                .is_some_and(|p| {
-                    p.transaction_id == id
-                        && p.kind == Decision::Network
-                        && p.allows(Action::Confirm)
-                }),
+                .is_some_and(|p| p.transaction_id == id && p.kind == kind && p.allows(action)),
         }
     }
     pub fn can_restart(&self) -> bool {
@@ -393,17 +389,16 @@ impl ConsoleApp {
                 previous.is_none_or(|old| {
                     old.daemon_id != state.daemon_id
                         || state.recent_operations.iter().any(|task| {
-                            matches!(
-                                task.kind.as_str(),
-                                "backup_create"
-                                    | "backup_delete"
-                                    | "switch"
-                                    | "repair_binary"
-                                    | "custom"
-                                    | "restore"
-                                    | "reinit"
-                                    | "uninstall"
-                            ) && self.backup.last_mutation.as_deref() != Some(&task.operation_id)
+                            let changed = match task.kind.as_str() {
+                                "backup_create" | "backup_delete" => {
+                                    task.status == crate::daemon_operations::Status::Succeeded
+                                }
+                                "switch" | "repair_binary" | "custom" | "restore" | "reinit"
+                                | "uninstall" => true,
+                                _ => false,
+                            };
+                            changed
+                                && self.backup.last_mutation.as_deref() != Some(&task.operation_id)
                                 && !old
                                     .recent_operations
                                     .iter()
@@ -457,7 +452,9 @@ impl ConsoleApp {
                 }
             }
         }
-        if !self.takeover_confirm_allowed() && self.takeover_pending() {
+        if (self.takeover_pending() && !self.takeover_confirm_allowed())
+            || (matches!(self.snapshot, Local::Trial(_)) && self.trial_actions().next().is_none())
+        {
             self.takeover_choice = 0;
         }
     }

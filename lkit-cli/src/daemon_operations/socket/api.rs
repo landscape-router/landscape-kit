@@ -50,6 +50,15 @@ pub(super) fn error(code: &'static str) -> Error {
     (status, Json(protocol::failure(code)))
 }
 
+fn language(request: &Request) -> crate::i18n::Language {
+    request
+        .headers()
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::i18n::Language::from_code)
+        .unwrap_or_else(crate::i18n::current)
+}
+
 async fn parse<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Error> {
     let Json(raw) = tokio::time::timeout(
         IO_TIMEOUT,
@@ -88,7 +97,7 @@ fn decide(id: String, kind: ops::Kind) -> Result<Record, Error> {
             ));
         }
         if matches!(kind, ops::Kind::TrialConfirm | ops::Kind::TrialRollback) {
-            crate::workflows::trial::validate_decision(&tx)?;
+            crate::workflows::trial::validate_decision(&tx, kind == ops::Kind::TrialConfirm)?;
             return Ok(root.canonical.to_string_lossy().into_owned());
         }
         if tx.phase != Phase::AwaitingNetworkConfirmation {
@@ -157,6 +166,14 @@ impl Api {
     }
 
     async fn run(self, command: Command) -> Result<(StatusCode, Json<Value>), Error> {
+        self.run_in(command, crate::i18n::current()).await
+    }
+
+    async fn run_in(
+        self,
+        command: Command,
+        language: crate::i18n::Language,
+    ) -> Result<(StatusCode, Json<Value>), Error> {
         let files = self.files.clone();
         let stopped = self.stopped.clone();
         let status = match command {
@@ -181,7 +198,11 @@ impl Api {
             _ => StatusCode::ACCEPTED,
         };
         let reply = self
-            .blocking(move || protocol::handle(command, stopped, &files).map_err(error))
+            .blocking(move || {
+                crate::i18n::with_language(language, || {
+                    protocol::handle(command, stopped, &files).map_err(error)
+                })
+            })
             .await?;
         if reply.get("error").is_some() {
             return Err((StatusCode::CONFLICT, Json(reply)));
@@ -327,9 +348,10 @@ async fn local_submit(
                     InstallError::ParameterUsage(_)
                     | InstallError::InvalidPassword(_)
                     | InstallError::InvalidAdminUser => "invalid_params",
-                    InstallError::Preflight(_) => "submission_rejected",
-                    // An I/O failure can follow publication of the record (directory sync).
-                    _ => "submission_failed",
+                    InstallError::CorruptedState(_) => "corrupted_state",
+                    InstallError::CorruptedTransaction(_) => "corrupted_transaction",
+                    InstallError::SubmissionUncertain => "submission_failed",
+                    _ => "submission_rejected",
                 })
             })
         })
@@ -455,7 +477,8 @@ fn routes() -> Router<Api> {
         .route(
             "/service/restart",
             post(|State(api): State<Api>, r| async move {
-                api.run(Command::Restart(parse(r).await?)).await
+                let lang = language(&r);
+                api.run_in(Command::Restart(parse(r).await?), lang).await
             }),
         )
         .route(
@@ -471,12 +494,15 @@ fn routes() -> Router<Api> {
         .route(
             "/backups",
             get(backups).post(|State(api): State<Api>, r| async move {
-                api.run(Command::Create(parse(r).await?)).await
+                let lang = language(&r);
+                api.run_in(Command::Create(parse(r).await?), lang).await
             }),
         )
         .route(
             "/backups/{id}",
-            delete(|State(api): State<Api>, Path(id)| api.run(Command::Delete(id))),
+            delete(|State(api): State<Api>, Path(id), r: Request| {
+                api.run_in(Command::Delete(id), language(&r))
+            }),
         )
         .route("/backups/{id}/download", get(download))
         .route(

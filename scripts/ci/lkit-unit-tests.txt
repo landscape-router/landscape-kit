@@ -61,6 +61,7 @@ service::preflight::tests
 service::process::tests
 service::health::tests
 commands::manage::tests
+deployment::runtime::tests
 commands::lkit_self::upgrade_tests
 network::discovery::tests
 network::recovery::tests

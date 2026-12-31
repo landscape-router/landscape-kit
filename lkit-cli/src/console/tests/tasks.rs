@@ -210,6 +210,16 @@ fn shared_backup_refresh_skips_local_receipt_and_preserves_selection() {
         .push(completed("local", "backup_delete"));
     app.apply_feed(Feed::Live(Arc::new(state.clone())));
     assert!(!app.backup.stale);
+    for (id, status) in [
+        ("failed", crate::daemon_operations::Status::Failed),
+        ("cancelled", crate::daemon_operations::Status::Cancelled),
+    ] {
+        let mut task = completed(id, "backup_create");
+        task.status = status;
+        state.recent_operations.push(task);
+        app.apply_feed(Feed::Live(Arc::new(state.clone())));
+        assert!(!app.backup.stale);
+    }
     state
         .recent_operations
         .push(completed("other", "repair_binary"));
@@ -225,6 +235,26 @@ fn shared_backup_refresh_skips_local_receipt_and_preserves_selection() {
     sender.send(Ok(vec![first, sample_backup_entry()])).unwrap();
     app.backup.poll(&mut app.notice);
     assert_eq!(app.backup.selected, 2);
+    app.backup_menu_active = true;
+    app.update();
+    app.update();
+    assert!(!app.backup.stale);
+    mock.list_sender()
+        .send(Ok(vec![sample_backup_entry()]))
+        .unwrap();
+    app.update();
+    assert_eq!(app.backup.selected, 1);
+    app.backup.stale = true;
+    app.update();
+    app.update();
+    mock.list_sender().send(Err("busy".into())).unwrap();
+    app.update();
+    app.backup.start();
+    mock.list_sender()
+        .send(Ok(vec![sample_backup_entry()]))
+        .unwrap();
+    app.update();
+    assert_eq!(app.backup.selected, 0);
 }
 
 #[test]
@@ -254,5 +284,60 @@ fn trial_confirmation_does_not_follow_a_replacement_transaction() {
                 command: Commands::Custom(_)
             })
         ));
+    }
+}
+
+#[test]
+fn trial_screen_requires_a_live_matching_decision_and_resets_on_disconnect() {
+    use crate::deployment::{root, state};
+    use crate::workflows::status::TrialStatus;
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let _language = LanguageGuard::set(Language::En);
+    let root = root::normalize_install_root(&work.0).unwrap();
+    let mut app = ConsoleApp::new();
+    let local = || {
+        Snapshot::Trial(Box::new(TrialStatus {
+            id: "trial-a".into(),
+            committed: state::tests::valid_state(&root),
+            candidate: state::tests::valid_state(&root),
+            deadline: chrono::Utc::now() + chrono::Duration::minutes(5),
+            same_boot: true,
+            service_verified: true,
+            frontend_verified: true,
+        }))
+    };
+    let mut s = pending("trial-a").snapshot().unwrap().clone();
+    let p = s.pending_confirmation.as_mut().unwrap();
+    p.kind = Decision::Trial;
+    p.phase = Phase::AwaitingTrialConfirmation;
+    app.apply_feed(Feed::Live(Arc::new(s.clone())));
+    app.snapshot = local();
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.takeover_choice, 1);
+    let p = s.pending_confirmation.as_mut().unwrap();
+    p.available_actions.clear();
+    assert!(p.summary().contains("Waiting"));
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    for feed in [
+        Feed::Offline,
+        Feed::Connecting,
+        pending("trial-a"),
+        Feed::Live(Arc::new(s)),
+    ] {
+        app.apply_feed(feed);
+        app.snapshot = local();
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.takeover_choice, 0);
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let view = terminal_content(&terminal);
+        assert!(
+            view.contains("F4") && view.contains("Decision unavailable"),
+            "{view}"
+        );
+        assert!(!view.contains("Keep trial build") && !view.contains("Roll back now"));
+        app.takeover_choice = 1;
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        app.takeover_choice = 0;
     }
 }

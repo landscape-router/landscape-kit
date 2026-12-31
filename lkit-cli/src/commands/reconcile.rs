@@ -19,20 +19,32 @@ pub struct Reconcile {
     pub test_runtime: Option<std::path::PathBuf>,
 }
 
+// CorruptedState also represents user configuration errors elsewhere. Only
+// reconciliation treats it as evidence that the deployment needs recovery.
+pub(crate) fn exit_code(error: &InstallError) -> u8 {
+    match error {
+        InstallError::CorruptedState(_) | InstallError::CorruptedTransaction(_) => 6,
+        _ => error.management_exit_code(),
+    }
+}
+
 pub async fn run(args: &Reconcile) -> ExitCode {
     #[cfg(feature = "test-support")]
-    if args
-        .test_runtime
-        .as_deref()
-        .is_some_and(|p| matches!(InstallRuntime::test_uses_daemon(p), Ok(false)))
-    {
-        return run_fixture(args).await;
+    if let Some(path) = args.test_runtime.as_deref() {
+        match InstallRuntime::from_test_file(path) {
+            Ok(runtime) if runtime.inline_fixture() => return run_fixture(args, runtime).await,
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("reconcile: {error}");
+                return super::manage::exit_code(&error);
+            }
+        }
     }
     match submit(args).await {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("reconcile: {error}");
-            super::manage::exit_code(&error)
+            ExitCode::from(exit_code(&error))
         }
     }
 }
@@ -64,6 +76,7 @@ async fn submit(args: &Reconcile) -> Result<u8, InstallError> {
     {
         let content =
             std::fs::read_to_string(root.canonical.join("service/landscape-router.service"))?;
+        crate::service::systemd::validate_unit(&content, &root.canonical)?;
         let digest = install::hash_str(&content);
         if installed.service.definition_sha256.as_ref() != Some(&digest) {
             if !args.accept_service_change {
@@ -81,7 +94,19 @@ async fn submit(args: &Reconcile) -> Result<u8, InstallError> {
                 }
             }
             approved = Some(digest);
+        } else if args.accept_service_change {
+            eprintln!(
+                "reconcile: {}",
+                crate::tr!(crate::keys::EXISTING_ACCEPT_SERVICE_CHANGE_IGNORED_UNIT)
+            );
         }
+    } else if args.accept_service_change
+        && installed.service.manager != StateServiceManager::Systemd
+    {
+        eprintln!(
+            "reconcile: {}",
+            crate::tr!(crate::keys::EXISTING_ACCEPT_SERVICE_CHANGE_IGNORED_NO_UNIT)
+        );
     }
     ops::submit_reconcile(
         root.canonical.to_string_lossy().into_owned(),
@@ -130,26 +155,28 @@ pub(crate) async fn run_locked(
 }
 
 #[cfg(feature = "test-support")]
-async fn run_fixture(args: &Reconcile) -> ExitCode {
+async fn run_fixture(args: &Reconcile, runtime: InstallRuntime) -> ExitCode {
     use super::manage::{InstallRequest, RequestMode};
-    super::manage::run_request(&InstallRequest {
-        mode: RequestMode::Reconcile,
-        version: None,
-        repository: super::manage::repository_override(&args.repository),
-        install_dir: None,
-        admin_user: None,
-        password_file: None,
-        interactive_password: None,
-        repair_static: false,
-        repair_official: false,
-        repair_binary: false,
-        allow_no_backup: false,
-        accept_service_change: args.accept_service_change,
-        force: false,
-        takeover_network: false,
-        network_plan: None,
-        console_confirmed: false,
-        test_runtime: args.test_runtime.clone(),
-    })
+    super::manage::run_local_request(
+        &InstallRequest {
+            mode: RequestMode::Reconcile,
+            version: None,
+            repository: super::manage::repository_override(&args.repository),
+            install_dir: None,
+            admin_user: None,
+            password_file: None,
+            interactive_password: None,
+            repair_static: false,
+            repair_official: false,
+            repair_binary: false,
+            allow_no_backup: false,
+            accept_service_change: args.accept_service_change,
+            force: false,
+            takeover_network: false,
+            network_plan: None,
+            console_confirmed: false,
+        },
+        runtime,
+    )
     .await
 }

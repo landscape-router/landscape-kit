@@ -232,6 +232,9 @@ impl BackupPanel {
         if matches!(self.state, BackupListState::Running(_)) {
             return;
         }
+        if !self.stale {
+            self.restore_selection = None;
+        }
         self.stale = false;
         self.state = BackupListState::Running(self.ops.list());
         self.selected = 0;
@@ -264,7 +267,10 @@ impl BackupPanel {
         // Another terminal may finish a backup while this panel is open.
         // Never replace the item being reviewed or clear a remark draft.
         if self.stale
-            && !matches!(self.state, BackupListState::Running(_))
+            && !matches!(
+                self.state,
+                BackupListState::Running(_) | BackupListState::NotRun
+            )
             && !self.editing
             && self.details.is_none()
             && self.create.is_none()
@@ -276,7 +282,6 @@ impl BackupPanel {
         {
             self.restore_selection = self.selected_entry().map(|row| row.path.clone());
             self.state = BackupListState::NotRun;
-            self.stale = false;
         }
         if let Some(rx) = &self.deleting {
             let result = match rx.try_recv() {
@@ -312,9 +317,13 @@ impl BackupPanel {
                     self.details = None;
                     self.details_scroll = 0;
                 }
-                Ok(Err(error)) => self.state = BackupListState::Failed(error),
+                Ok(Err(error)) => {
+                    self.restore_selection = None;
+                    self.state = BackupListState::Failed(error);
+                }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
+                    self.restore_selection = None;
                     self.state = BackupListState::Failed(crate::tr!(
                         crate::keys::CONSOLE_CHECK_WORKER_STOPPED
                     ));

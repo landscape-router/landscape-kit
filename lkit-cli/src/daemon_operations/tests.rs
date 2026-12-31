@@ -138,6 +138,41 @@ fn crash_before_transaction_is_interrupted_without_replay() {
     assert_eq!(record.status, Status::Interrupted);
     assert!(!execute_next(|_| panic!("must not replay")).unwrap());
 }
+
+#[test]
+fn restart_keeps_a_partial_backup_receipt_without_replaying_the_create() {
+    use crate::service::{host_network::TestInitManager, manager::ServiceManagerKind};
+
+    let f = Fixture::new();
+    let manager = TestInitManager::new(ServiceManagerKind::Openrc, &f.dir.join("etc"));
+    let runtime = InstallRuntime::with_test_manager(Box::new(manager));
+    let queued = maintenance::submit(
+        f.dir.join("landscape").to_string_lossy().into_owned(),
+        "a".repeat(64),
+        maintenance::Action::Create {
+            remark: String::new(),
+        },
+    )
+    .unwrap();
+    let mut claimed = claim().unwrap().unwrap();
+    let backup = "20260101-000000-1234abcd";
+    claimed.maintenance.as_mut().unwrap().created_backup_id = Some(backup.into());
+    claimed.revision += 1;
+    save(&claimed).unwrap();
+
+    // Simulate restart between publishing the archive ID and recording success.
+    assert!(!process_one(&runtime).unwrap());
+    let receipt = read(&queued.id).unwrap();
+    assert_eq!(receipt.status, Status::Interrupted);
+    assert_eq!(
+        receipt.maintenance.unwrap().created_backup_id.as_deref(),
+        Some(backup)
+    );
+    assert!(!process_one(&runtime).unwrap());
+    assert_eq!(read(&queued.id).unwrap().revision, receipt.revision);
+    assert_eq!(list().unwrap().len(), 1);
+}
+
 #[test]
 fn association_is_durable_before_transaction_exists_and_missing_transaction_is_interrupted() {
     let f = Fixture::new();
@@ -518,12 +553,16 @@ fn old_cli_confirmation_finishes_publication_before_the_daemon_receipt() {
 #[test]
 fn trial_rollback_failure_persists_exit_six_without_ending_recovery() {
     let f = Fixture::new();
-    let (r, tx) = trial_record(&f);
-    record_trial_rollback_failure(&tx).unwrap();
+    let (mut r, tx) = trial_record(&f);
+    r.language = Some(crate::i18n::Language::Zh);
+    save(&r).unwrap();
+    record_trial_rollback_failure(&tx, &InstallError::HealthCheck("private".into())).unwrap();
     let failed = read(&r.id).unwrap();
     assert_eq!(failed.status, Status::Recovering);
     assert_eq!(failed.exit_code, Some(6));
-    assert!(failed.message.unwrap().contains("retry"));
+    let message = failed.message.unwrap();
+    assert!(message.contains("健康检查"));
+    assert!(!message.contains("private"));
     assert_eq!(failed.transaction_id, r.transaction_id);
 }
 
@@ -1820,7 +1859,7 @@ fn trial_decisions_share_receipts_reject_conflicts_and_recover_rollback() {
     f.write_tx(&tx);
     reconcile(&mut decision, None).unwrap();
     assert_eq!(decision.status, Status::Recovering);
-    record_trial_rollback_failure(&tx).unwrap();
+    record_trial_rollback_failure(&tx, &InstallError::HealthCheck("private".into())).unwrap();
     assert_eq!(
         observed_outcome(&read(&first.id).unwrap()),
         Some((6, false))
@@ -1830,4 +1869,35 @@ fn trial_decisions_share_receipts_reject_conflicts_and_recover_rollback() {
     reconcile(&mut decision, None).unwrap();
     assert_eq!(decision.status, Status::Succeeded);
     assert_eq!(submit(Kind::TrialRollback).ok().unwrap().id, first.id);
+}
+
+#[test]
+fn accepted_trial_rollback_observes_recovery_before_claim() {
+    use crate::service::{host_network::TestInitManager, manager::ServiceManagerKind};
+    use crate::workflows::trial::validate_decision;
+    let f = Fixture::new();
+    let (r, mut tx) = trial_record(&f);
+    let manager = TestInitManager::new(ServiceManagerKind::Openrc, &f.dir.join("etc"));
+    let runtime = InstallRuntime::with_test_manager(Box::new(manager));
+    tx.backup = Some(transaction::BackupRef {
+        backup_id: "saved".into(),
+        path: "backups/saved.lkb".into(),
+        sha256: "d".repeat(64),
+    });
+    assert!(validate_decision(&tx, false).is_err());
+    tx.phase = transaction::Phase::AwaitingTrialConfirmation;
+    // A missing trial window prevents confirmation, never recovery.
+    validate_decision(&tx, false).unwrap();
+    let receipt = enqueue_decision(Kind::TrialRollback, tx.transaction_id.clone(), || {
+        Ok(r.install_root)
+    })
+    .ok()
+    .unwrap();
+    tx.phase = transaction::Phase::RolledBack;
+    f.write_tx(&tx);
+    process_one(&runtime).unwrap();
+    let done = read(&receipt.id).unwrap();
+    assert_eq!(done.transaction_id.as_ref(), Some(&tx.transaction_id));
+    assert_eq!(done.status, Status::Succeeded);
+    assert_eq!(done.exit_code, Some(0));
 }

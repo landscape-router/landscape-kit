@@ -82,22 +82,17 @@ impl ConsoleApp {
                     self.takeover_choice = self.takeover_choice.saturating_sub(1)
                 }
                 KeyCode::Down | KeyCode::Tab => {
-                    if let Snapshot::Trial(trial) = &self.snapshot {
-                        let last = if trial.can_confirm() { 2 } else { 1 };
-                        self.takeover_choice = (self.takeover_choice + 1).min(last);
-                    }
+                    self.takeover_choice =
+                        (self.takeover_choice + 1).min(self.trial_actions().count());
                 }
                 KeyCode::Enter if self.takeover_choice == 0 => return Some(ConsoleAction::Quit),
                 KeyCode::Enter => {
                     if let Snapshot::Trial(trial) = &self.snapshot
-                        && trial.window_open()
+                        && let Some(confirm) = self.trial_actions().nth(self.takeover_choice - 1)
                     {
                         return Some(ConsoleAction::Command {
                             command: crate::commands::Commands::Custom(
-                                crate::commands::custom::Custom::trial_decision(
-                                    &trial.id,
-                                    trial.can_confirm() && self.takeover_choice == 1,
-                                ),
+                                crate::commands::custom::Custom::trial_decision(&trial.id, confirm),
                             ),
                         });
                     }

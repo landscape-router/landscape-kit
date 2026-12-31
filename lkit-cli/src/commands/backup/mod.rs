@@ -1,3 +1,4 @@
+use super::manage::exit_code;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -126,15 +127,6 @@ pub(crate) fn architecture_key(
 pub(crate) fn scope_key(scope: crate::backup::lkb::BackupScope) -> &'static str {
     match scope {
         crate::backup::lkb::BackupScope::Minimal => "minimal",
-    }
-}
-
-fn exit_code(error: &plan::InstallError) -> ExitCode {
-    match error {
-        plan::InstallError::ParameterUsage(_) | plan::InstallError::UnsupportedPlatform(_) => {
-            ExitCode::from(2)
-        }
-        _ => ExitCode::FAILURE,
     }
 }
 

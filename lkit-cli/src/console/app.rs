@@ -141,12 +141,44 @@ impl ConsoleApp {
             return false;
         };
         #[cfg(target_os = "linux")]
-        if !self.tasks.permits_network(id) {
+        if !self.tasks.permits(
+            id,
+            crate::daemon_protocol::Decision::Network,
+            crate::daemon_protocol::Action::Confirm,
+        ) {
             return false;
         }
         !id.is_empty()
             && *phase == "awaiting_network_confirmation"
             && *deadline > chrono::Utc::now()
+    }
+
+    // Rendering and Enter must use the same ordered choices. The local
+    // checks may disallow keeping a build even when the daemon can accept it.
+    pub(super) fn trial_actions(&self) -> impl Iterator<Item = bool> + '_ {
+        [true, false].into_iter().filter(|&confirm| {
+            let Snapshot::Trial(trial) = &self.snapshot else {
+                return false;
+            };
+            if !trial.window_open() || (confirm && !trial.can_confirm()) {
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use crate::daemon_protocol::{Action, Decision};
+                self.tasks.permits(
+                    &trial.id,
+                    Decision::Trial,
+                    if confirm {
+                        Action::Confirm
+                    } else {
+                        Action::Rollback
+                    },
+                )
+            }
+            #[cfg(not(target_os = "linux"))]
+            true
+        })
     }
 
     pub(super) fn takeover_action(&self, confirm: bool) -> Option<ConsoleAction> {

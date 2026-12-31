@@ -18,8 +18,8 @@ pub(crate) fn capture_confirmation() -> Result<ReinitConfirmation, plan::Install
         state_identity: installation_identity(&installed)?,
     })
 }
-pub(super) async fn run(args: &Reinit) -> ExitCode {
-    match submit(args).await {
+pub(super) async fn run(args: &Reinit, runtime: InstallRuntime) -> ExitCode {
+    match submit(args, runtime).await {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("reinit: {e}");
@@ -27,14 +27,13 @@ pub(super) async fn run(args: &Reinit) -> ExitCode {
         }
     }
 }
-async fn submit(args: &Reinit) -> Result<u8, plan::InstallError> {
+async fn submit(args: &Reinit, runtime: InstallRuntime) -> Result<u8, plan::InstallError> {
     if args.console_confirmed && args.confirmed.is_none() {
         return Err(plan::InstallError::ParameterUsage(
             "reinit requires a bound console confirmation; internal plan files are unsupported"
                 .into(),
         ));
     }
-    let runtime = resolve_runtime(args)?;
     if !runtime.allow_non_root && unsafe { libc::geteuid() } != 0 {
         return Err(plan::InstallError::UnsupportedPlatform(
             "reinit requires root".into(),
@@ -101,6 +100,11 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn bare_console_confirmation_is_rejected_before_accessing_installation() {
+        use crate::service::{host_network::TestInitManager, manager::ServiceManagerKind};
+        let work = crate::package::Work::new().unwrap();
+        let _guard = crate::deployment::layout::test_territory(&work.0);
+        let manager = TestInitManager::new(ServiceManagerKind::Openrc, &work.0.join("etc"));
+        let runtime = InstallRuntime::with_test_manager(Box::new(manager));
         let args = Reinit {
             admin_user: None,
             password_file: None,
@@ -114,7 +118,7 @@ mod tests {
             test_runtime: None,
         };
         assert!(matches!(
-            submit(&args).await,
+            submit(&args, runtime).await,
             Err(plan::InstallError::ParameterUsage(_))
         ));
     }

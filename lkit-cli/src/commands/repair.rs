@@ -1,3 +1,4 @@
+use crate::deployment::runtime::InstallRuntime;
 #[cfg(feature = "test-support")]
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -39,21 +40,17 @@ pub async fn run(args: &Repair) -> ExitCode {
         eprintln!("lkit: invalid options for repair target");
         return ExitCode::from(2);
     }
-    let runtime = match resolve_runtime(args) {
+    let runtime = match InstallRuntime::for_command(
+        #[cfg(feature = "test-support")]
+        args.test_runtime.as_deref(),
+    ) {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("lkit: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let inline = match inline_runtime(args) {
-        Ok(inline) => inline,
-        Err(error) => {
-            eprintln!("lkit: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if !inline {
+    if !runtime.inline_fixture() {
         use crate::daemon_operations::Kind;
         let kind = match args.target {
             RepairTarget::Service => Kind::Service,
@@ -81,34 +78,31 @@ pub async fn run(args: &Repair) -> ExitCode {
         return service_result(crate::workflows::repair_service::run(&runtime));
     }
     let binary = args.target == RepairTarget::Binary;
-    if binary && args.official {
-        eprintln!("lkit: --official is only valid for `lkit repair static`");
-        return ExitCode::from(2);
-    }
-    super::manage::run_request(&InstallRequest {
-        mode: if binary {
-            RequestMode::RepairBinary { yes: args.yes }
-        } else {
-            RequestMode::RepairStatic
+    super::manage::run_local_request(
+        &InstallRequest {
+            mode: if binary {
+                RequestMode::RepairBinary { yes: args.yes }
+            } else {
+                RequestMode::RepairStatic
+            },
+            version: None,
+            repository: super::manage::repository_override(&args.repository),
+            install_dir: None,
+            admin_user: None,
+            password_file: None,
+            interactive_password: None,
+            repair_static: !binary,
+            repair_binary: binary,
+            repair_official: !binary && args.official,
+            allow_no_backup: false,
+            accept_service_change: false,
+            force: false,
+            takeover_network: false,
+            network_plan: None,
+            console_confirmed: false,
         },
-        version: None,
-        repository: super::manage::repository_override(&args.repository),
-        install_dir: None,
-        admin_user: None,
-        password_file: None,
-        interactive_password: None,
-        repair_static: !binary,
-        repair_binary: binary,
-        repair_official: !binary && args.official,
-        allow_no_backup: false,
-        accept_service_change: false,
-        force: false,
-        takeover_network: false,
-        network_plan: None,
-        console_confirmed: false,
-        #[cfg(feature = "test-support")]
-        test_runtime: args.test_runtime.clone(),
-    })
+        runtime,
+    )
     .await
 }
 
@@ -121,22 +115,4 @@ fn service_result(result: Result<(), crate::deployment::plan::InstallError>) -> 
             ExitCode::FAILURE
         }
     }
-}
-
-fn resolve_runtime(
-    _args: &Repair,
-) -> Result<crate::deployment::runtime::InstallRuntime, crate::deployment::plan::InstallError> {
-    #[cfg(feature = "test-support")]
-    if let Some(path) = &_args.test_runtime {
-        return crate::deployment::runtime::InstallRuntime::from_test_file(path);
-    }
-    Ok(crate::deployment::runtime::InstallRuntime::production())
-}
-fn inline_runtime(_args: &Repair) -> Result<bool, crate::deployment::plan::InstallError> {
-    #[cfg(feature = "test-support")]
-    if let Some(path) = &_args.test_runtime {
-        return crate::deployment::runtime::InstallRuntime::test_uses_daemon(path)
-            .map(|uses| !uses);
-    }
-    Ok(false)
 }

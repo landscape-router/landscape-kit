@@ -40,11 +40,11 @@ pub(crate) async fn recover(
     tx: &TransactionFile,
     runtime: &InstallRuntime,
 ) -> Result<(), InstallError> {
-    match action(tx, Utc::now(), &super::takeover::current_boot_id()?) {
+    let result = match action(tx, Utc::now(), &super::takeover::current_boot_id()?) {
         Action::Wait => {
             #[cfg(feature = "test-support")]
             crate::workflows::operation_control::checkpoint("recovery-awaiting-confirmation")?;
-            Ok(())
+            return Ok(());
         }
         Action::Confirm => super::takeover::confirm(root, runtime).await,
         Action::Rollback => {
@@ -59,7 +59,9 @@ pub(crate) async fn recover(
             }
             super::takeover::rollback(root, runtime, true).await
         }
-    }
+    };
+    crate::daemon_operations::invalidate_service_status();
+    result
 }
 
 pub(crate) fn startup_check() -> Result<(), InstallError> {
