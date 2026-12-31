@@ -16,6 +16,8 @@ lkit uninstall [--yes] [--allow-no-backup] [--keep-data]
 daemon 持锁后复核；现场变化时拒绝，要求重新确认。daemon 不可用或不支持卸载协议时
 报错，不在前台执行卸载。
 
+CLI 在任务成功结束后向标准输出写入一次卸载结果，包括已卸载的版本和保护备份信息。进度与失败原因写入标准错误。
+
 ## 清理选项
 
 默认删除安装根的 `current`、`releases/`、`service/`、`data/` 及 lkit 地盘的安装状态。

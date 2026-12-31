@@ -29,11 +29,11 @@ fn uninstalls_an_existing_installation_through_full_cli() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("uninstalled Landscape version"),
-        "uninstall output must report the removed version\nstdout:\n{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let receipt = "uninstalled Landscape version";
+    assert_eq!(stdout.matches(receipt).count(), 1, "{stdout}\n{stderr}");
+    assert!(!stderr.contains(receipt), "{stderr}");
     assert!(
         !harness.state_path().exists(),
         "install-state.json must be removed"

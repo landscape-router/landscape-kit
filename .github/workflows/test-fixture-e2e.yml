@@ -154,7 +154,8 @@ jobs:
           sudo unshare --net bash -euc '
             ip link set lo up
             export LKIT_E2E=1 RUST_TEST_THREADS=1
-            export LKIT_TEST_WORLD_DIR="$1/fw" LKIT_TEST_ARTIFACT_DIR="$1/fixture-diagnostics"
+            # Flare requires trusted ancestors. RUNNER_TEMP belongs to the runner.
+            export LKIT_TEST_WORLD_DIR=/tmp LKIT_TEST_ARTIFACT_DIR="$1/fixture-diagnostics"
             python3 scripts/ci/run-test-selection.py --fixture-root "$3" \
               --report "$LKIT_TEST_ARTIFACT_DIR/test-inventory.json" -- "$2"
           ' bash "$RUNNER_TEMP" "$FIXTURE_BINARY" "$SELECTED"

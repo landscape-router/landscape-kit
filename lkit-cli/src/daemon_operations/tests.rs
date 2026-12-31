@@ -2,6 +2,23 @@ use super::*;
 use crate::deployment::root::normalize_install_root;
 
 #[test]
+fn cli_message_waits_for_the_uninstall_outcome_even_when_the_receipt_arrives_first() {
+    let fixture = Fixture::new();
+    let mut record = fixture.submit();
+    record.status = Status::Running;
+    record.message = Some("progress".into());
+    assert_eq!(cli_message(&record), Some("progress"));
+    record.kind = Kind::Uninstall;
+    record.message = Some("removed version".into());
+    assert_eq!(cli_message(&record), None);
+    record.status = Status::Succeeded;
+    assert_eq!(cli_message(&record), Some("removed version"));
+    record.status = Status::Failed;
+    record.message = Some("uninstall failed".into());
+    assert_eq!(cli_message(&record), Some("uninstall failed"));
+}
+
+#[test]
 fn cli_progress_only_shows_available_byte_counts() {
     let fixture = Fixture::new();
     let mut record = fixture.submit();

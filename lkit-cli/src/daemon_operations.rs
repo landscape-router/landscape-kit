@@ -1525,6 +1525,15 @@ fn cli_progress(record: &Record) -> String {
     }
 }
 
+fn cli_message(record: &Record) -> Option<&str> {
+    // Uninstall saves its receipt while still running. Wait for the result
+    // before choosing stdout (success) or stderr (failure).
+    if record.kind == Kind::Uninstall && observed_outcome(record).is_none() {
+        return None;
+    }
+    record.message.as_deref()
+}
+
 async fn wait_for_result(
     record: Record,
     _capability: &str,
@@ -1652,15 +1661,16 @@ async fn wait_for_result(
                 eprintln!("lkit: {}", cli_progress(&current));
                 displayed = Some(progress);
             }
-            if displayed_message != current.message {
-                if let Some(message) = &current.message {
+            let message = cli_message(&current);
+            if displayed_message.as_deref() != message {
+                if let Some(message) = message {
                     if current.kind == Kind::Uninstall && matches!(outcome, Some((0, _))) {
                         println!("uninstall: {message}");
                     } else {
                         eprintln!("lkit: {message}");
                     }
                 }
-                displayed_message = current.message.clone();
+                displayed_message = message.map(str::to_owned);
             }
             if let Some((code, _)) = outcome {
                 return Ok(code);
