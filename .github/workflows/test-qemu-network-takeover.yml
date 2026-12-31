@@ -1,4 +1,5 @@
 name: QEMU network takeover
+run-name: ${{ inputs.compatibility && inputs.compatibility != 'standard' && format('Release compatibility {0}', inputs.compatibility) || 'QEMU network takeover' }}
 
 on:
   schedule:
@@ -12,13 +13,19 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
+    inputs:
+      compatibility:
+        description: Real release compatibility scenario (standard keeps the full network suite)
+        type: choice
+        default: standard
+        options: [standard, '17']
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: qemu-network-takeover-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: qemu-network-takeover-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.compatibility || 'standard' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -28,7 +35,8 @@ jobs:
       fail-fast: false
       matrix:
         group: >-
-          ${{ fromJSON(inputs.mode == 'custom' && '["custom-faults","custom-bootstrap","custom-offline"]'
+          ${{ fromJSON(inputs.compatibility && inputs.compatibility != 'standard' && format('["compat-{0}"]', inputs.compatibility)
+              || inputs.mode == 'custom' && '["custom-faults","custom-bootstrap","custom-offline"]'
               || github.event_name == 'pull_request' && inputs.mode == 'recovery' && '["restore","rollback-upgrade"]'
               || !inputs.prebuilt && (inputs.mode || 'full') == 'full' && '["combined","custom-bootstrap"]'
               || '["combined"]') }}
@@ -37,16 +45,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ./.github/actions/prepare-vm
-        with:
-          prebuilt: ${{ inputs.prebuilt || false }}
-          network-rootfs: 'true'
-
       - name: Check VM scripts
         run: |
           shellcheck scripts/test-qemu-network-takeover.sh scripts/qemu/network/*.sh
           python3 -c 'import ast,pathlib; [ast.parse(p.read_text(), filename=str(p)) for p in pathlib.Path("scripts/qemu/network").glob("*.py")]'
           python3 -m unittest discover -s scripts/qemu/network -p 'test_*.py'
+
+      - uses: ./.github/actions/prepare-vm
+        with:
+          prebuilt: ${{ inputs.prebuilt || false }}
+          network-rootfs: 'true'
 
       - name: Run selected network acceptance scenarios
         env:
@@ -59,6 +67,7 @@ jobs:
           LKIT_QEMU_TIMEOUT_SECS: ${{ github.event_name == 'schedule' && '600' || '20' }}
         run: |
           case "$MODE/$GROUP" in
+            full/compat-1[4-9]) args=("--$GROUP") ;;
             custom/custom-faults|custom/custom-bootstrap|custom/custom-offline|full/custom-bootstrap) args=("--$GROUP") ;;
             takeover/combined) args=(--takeover-only) ;;
             recovery/restore) args=(--pr-restore) ;;
@@ -81,7 +90,7 @@ jobs:
 
   promotion-readiness:
     name: Report 20-run promotion readiness
-    if: always() && !inputs.prebuilt && github.event_name != 'pull_request'
+    if: always() && !inputs.prebuilt && github.event_name != 'pull_request' && (!inputs.compatibility || inputs.compatibility == 'standard')
     needs: qemu-network
     runs-on: ubuntu-24.04
     env:
@@ -90,8 +99,8 @@ jobs:
       - name: Check prior completed runs
         run: |
           conclusions=$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/test-qemu-network-takeover.yml/runs?status=completed&per_page=20" \
-            --jq '[.workflow_runs[].conclusion]')
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/test-qemu-network-takeover.yml/runs?status=completed&per_page=100" \
+            --jq '[.workflow_runs[] | select(.display_title | startswith("Release compatibility ") | not) | .conclusion][:20]')
           count=$(jq 'length' <<<"$conclusions")
           successes=$(jq '[.[] | select(. == "success")] | length' <<<"$conclusions")
           if [[ $count -eq 20 && $successes -eq 20 ]]; then
