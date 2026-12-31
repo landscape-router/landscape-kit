@@ -72,6 +72,12 @@ systemd smoke 只验证 fake systemctl 无法证明的真实 manager 契约，�
 | 领域 | 场景 ID | 文档 |
 | --- | --- | --- |
 | 真实安装、业务配置与离线恢复 | `JNY-01` 至 `JNY-05` | [real-install-recovery.md](functional/real-install-recovery.md) |
+| 从 lkit v0.6.2 直接升级 | `JNY-14` | [compat-14.md](functional/compat-14.md) |
+| 旧版 Landscape 0.25.0 重新初始化 | `JNY-15` | [compat-15.md](functional/compat-15.md) |
+| 跨越 0.25.1 配置生成分界 | `JNY-16` | [compat-16.md](functional/compat-16.md) |
+| Landscape 连续两次升级 | `JNY-17` | [compat-17.md](functional/compat-17.md) |
+| 拒绝直接降级与保护备份恢复 | `JNY-18` | [compat-18.md](functional/compat-18.md) |
+| 升级断电、自动回滚与重试 | `JNY-19` | [compat-19.md](functional/compat-19.md) |
 
 ## 当前优先缺口
 

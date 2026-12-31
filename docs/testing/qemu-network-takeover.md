@@ -68,10 +68,13 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 `recovery`，由 `main` 和 `dev` 的相关推送验证真实超时。PR 的 `recovery` 使用两个
 独立运行机，分别执行第二台虚拟机的确认及离线恢复、第一和第三台虚拟机的重启回滚与升级。
 两组独立创建系统盘，复用本轮生产二进制，分别归档且都必须通过。无参数、每日完整 CI、
-网络工作流的每周计划和手动验收均使用 `full`。独立触发网络工作流时，另一个 runner
+网络工作流的每周计划和手动默认验收均使用 `full`。独立运行常规网络验收时，另一个 runner
 并行执行 `custom-bootstrap`，验证空机导入的确认和超时回滚。
+手动选择 [正式版本升级与恢复](README.md#正式版本升级与恢复) 时只运行指定的兼容性场景，
+不会启动常规网络验收。每个场景使用独立的虚拟机和磁盘，保留对应的断言与诊断文件。
 工作流只授予 `contents: read` 与 `actions: read`。网络接管单独报告观察结果。
-独立工作流通过只读 API 统计最近 20 次已完成的运行，按影响范围选测的 CI 不计入该窗口。
+独立工作流通过只读 API 从最近 100 次已完成的运行中选取最近 20 次常规网络验收，
+按影响范围选测的 CI 和手动选择的正式版本兼容性场景不计入该窗口。
 连续 20 次成功后才由管理员考虑提升为 required check。
 
 ## 验证边界
@@ -79,7 +82,9 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 该脚本使用 NetworkManager，systemd-networkd 在基线中禁用；networkd 的真实 manager
 保存和恢复由 [nspawn smoke](nspawn-systemd.md) 验证，但其接口发现和 Landscape 为 fixture。
 因此 networkd 管理真实网卡时的接管、SSH 重连与重启恢复仍缺少 QEMU 验收。
-本脚本的实际超时和突然终止验证针对 restore 待确认阶段；首次安装接管的实际超时、
+常规验收在 restore 待确认阶段验证实际超时与突然终止。手动选择
+[JNY-19](scenarios/functional/compat-19.md) 可验证 switch 在新版本启动期间突然终止后的恢复。
+首次安装接管的实际超时、
 所有持久化写入边界，以及 OpenRC／SysVinit 完整网络接管仍需对应验收。
 强杀 QEMU 模拟 guest 丢失内核内存，宿主缓存及物理磁盘仍正常，不等同于存储设备断电。
 Alpine QEMU 覆盖 OpenRC 的 daemon 拉起、崩溃恢复和启动顺序，Debian/SysVinit QEMU
