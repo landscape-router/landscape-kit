@@ -79,6 +79,7 @@ pub(super) fn inspect_flare(target: &Version) -> Result<(), InstallError> {
     #[derive(serde::Deserialize)]
     struct LegacyConfig {
         flare: Option<LegacyFlare>,
+        frontend: Option<LegacyFrontend>,
     }
     #[derive(serde::Deserialize)]
     struct LegacyFlare {
@@ -87,6 +88,18 @@ pub(super) fn inspect_flare(target: &Version) -> Result<(), InstallError> {
         _devices: Option<String>,
         #[serde(rename = "forward_ports")]
         _forward_ports: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyFrontend {
+        #[serde(default)]
+        sources: Vec<LegacyFrontendSource>,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyFrontendSource {
+        tag: Option<String>,
+        prerelease: Option<bool>,
+        asset: Option<String>,
+        pin_sha256: Option<String>,
     }
     let parsed = toml::from_str::<LegacyConfig>(&text).map_err(|_| {
         unverifiable(
@@ -103,6 +116,21 @@ pub(super) fn inspect_flare(target: &Version) -> Result<(), InstallError> {
         return Err(unverifiable(
             &path,
             format!("lkit {target} does not support [flare] enabled = false"),
+        ));
+    }
+    if parsed.frontend.is_some_and(|frontend| {
+        frontend.sources.iter().any(|source| {
+            source.pin_sha256.is_some()
+                || source.tag.is_some()
+                || source.asset.is_some()
+                || source.prerelease == Some(true)
+        })
+    }) {
+        return Err(unverifiable(
+            &path,
+            format!(
+                "lkit {target} cannot preserve pinned [frontend.sources] fields (pin_sha256/tag/asset/prerelease)"
+            ),
         ));
     }
     Ok(())
@@ -708,5 +736,34 @@ mod tests {
         std::fs::remove_file(layout::territory_config_file()).unwrap();
         std::fs::create_dir(layout::territory_config_file()).unwrap();
         assert!(inspect_flare(&target).is_err());
+    }
+
+    #[test]
+    fn pinned_frontend_source_fields_block_downgrade() {
+        let fixture = Fixture::new();
+        let _guard = layout::test_territory(&fixture.0);
+        let target = Version::parse("0.8.0-rc2").unwrap();
+        for extra in [
+            format!("pin_sha256 = \"{}\"", "a".repeat(64)),
+            "tag = \"v1.0.0\"".into(),
+            "asset = \"custom.zip\"".into(),
+            "prerelease = true".into(),
+        ] {
+            std::fs::write(
+                layout::territory_config_file(),
+                format!(
+                    "schema_version = 1\n[[frontend.sources]]\nid = \"ui\"\nkind = \"github\"\nlocation = \"owner/repo\"\n{extra}\n"
+                ),
+            )
+            .unwrap();
+            let err = inspect_flare(&target).unwrap_err().to_string();
+            assert!(err.contains("pinned [frontend.sources]"), "{err}");
+        }
+        std::fs::write(
+            layout::territory_config_file(),
+            "schema_version = 1\n[[frontend.sources]]\nid = \"ui\"\nkind = \"github\"\nlocation = \"owner/repo\"\nprerelease = false\n",
+        )
+        .unwrap();
+        assert!(inspect_flare(&target).is_ok());
     }
 }

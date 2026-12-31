@@ -31,6 +31,11 @@ impl ConsoleApp {
             return Some(None);
         }
         if self.backup.restore_confirming {
+            if !self.backup_panel_available() {
+                self.backup.restore_confirming = false;
+                self.backup.allow_no_backup = false;
+                return Some(None);
+            }
             match key.code {
                 KeyCode::Enter => {
                     let entry = match self.backup.active_entry(installed) {
@@ -186,6 +191,13 @@ impl ConsoleApp {
             return Some(None);
         }
         if self.backup.details.is_some() {
+            if !self.backup_panel_available() {
+                self.backup.details = None;
+                self.backup.details_scroll = 0;
+                self.backup.clear_verify();
+                self.backup.corrupt_dialog = false;
+                return Some(None);
+            }
             match key.code {
                 KeyCode::Esc => {
                     self.backup.details = None;

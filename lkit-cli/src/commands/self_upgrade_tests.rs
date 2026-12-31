@@ -56,6 +56,27 @@ fn automatic_upgrades_require_strictly_higher_precedence() {
     ));
 }
 
+#[test]
+fn downgrade_detection_normalizes_rc_precedence() {
+    for (current, target, expected) in [
+        ("0.8.0-rc.3", "0.8.0-rc2", true),
+        ("0.8.0-rc10", "0.8.0-rc2", true),
+        ("0.8.0", "0.8.0-rc2", true),
+        ("0.8.0-rc2", "0.8.0-rc.3", false),
+        ("0.8.0-rc2", "0.8.0-rc10", false),
+        ("0.8.0-rc.2", "0.8.0-rc2", false),
+    ] {
+        assert_eq!(
+            is_downgrade(
+                &Version::parse(target).unwrap(),
+                &Version::parse(current).unwrap()
+            ),
+            expected,
+            "{current} -> {target}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn older_stable_channel_stops_after_release_metadata_without_assets() {
     let server = TestServer::start(|path| {

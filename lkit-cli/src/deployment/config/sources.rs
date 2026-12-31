@@ -57,9 +57,16 @@ fn section<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
 }
 
 pub(super) fn from_text(text: Option<&str>) -> Result<View, &'static str> {
+    #[derive(Deserialize)]
+    struct SourcesConfigFile {
+        schema_version: u64,
+        repository: RepositorySource,
+        #[serde(default)]
+        verification: Option<super::VerificationSection>,
+    }
     let (source, verification) = match text {
         Some(text) => {
-            let config: super::ConfigFile =
+            let config: SourcesConfigFile =
                 toml::from_str(text).map_err(|_| "config_unavailable")?;
             if config.schema_version != CONFIG_SCHEMA_VERSION {
                 return Err("config_unavailable");

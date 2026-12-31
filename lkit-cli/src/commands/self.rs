@@ -589,7 +589,7 @@ async fn upgrade(runtime: &InstallRuntime, args: &UpgradeArgs) -> Result<(), Ins
     else {
         return Ok(());
     };
-    let downgrade = version.cmp_precedence(&current_version()?).is_lt();
+    let downgrade = is_downgrade(&version, &current_version()?);
     if downgrade {
         upgrade_compat::ensure_downgrade_compatible(&version)?;
     }
@@ -953,6 +953,12 @@ fn upgrade_version_precedence(mut version: Version) -> Version {
             .expect("numeric RC suffix is a valid prerelease");
     }
     version
+}
+
+fn is_downgrade(target: &Version, current: &Version) -> bool {
+    upgrade_version_precedence(target.clone())
+        .cmp_precedence(&upgrade_version_precedence(current.clone()))
+        .is_lt()
 }
 
 fn github_headers() -> Result<HeaderMap, InstallError> {

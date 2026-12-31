@@ -80,7 +80,12 @@ impl ConsoleApp {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => return Some(ConsoleAction::Quit),
                 KeyCode::F(5) => {
-                    self.snapshot = Snapshot::load();
+                    self.replace_snapshot(Snapshot::load());
+                    self.clear_workflow_modals();
+                    if matches!(self.snapshot, Snapshot::Installed { .. }) {
+                        self.identity = super::frontend::identity();
+                    }
+                    self.reset_disabled_menu_focus();
                     self.takeover_choice = 0;
                 }
                 KeyCode::Up | KeyCode::BackTab => {

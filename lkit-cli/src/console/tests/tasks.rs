@@ -486,3 +486,26 @@ fn dropped_feed_sender_transitions_live_to_offline_once() {
     poll_feed(&mut app, &mut feed);
     assert_eq!(app.tasks.feed, Some(Feed::Offline));
 }
+
+#[test]
+fn apply_feed_menu_bounce_clears_update_and_reinit_confirmation_modals() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = ConsoleApp::new();
+    app.snapshot = Snapshot::Installed {
+        version: "1.0.0".into(),
+        manager: "systemd",
+        initialized: true,
+    };
+    app.menu_index = Menu::ALL.iter().position(|m| *m == Menu::Reinit).unwrap();
+    app.focus = Focus::Panel;
+    app.reinit.confirming = true;
+
+    // Pending confirmation disables Reinit; apply_feed must bounce back to
+    // Overview/Navigation AND clear stale confirmation state.
+    app.apply_feed(pending("network-a"));
+    assert_eq!(app.menu(), Menu::Overview);
+    assert_eq!(app.focus, Focus::Navigation);
+    assert!(!app.reinit.confirming);
+}

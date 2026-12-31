@@ -326,7 +326,13 @@ async fn content(
     let input = api
         .blocking(move || files.take(&id, size).map_err(error))
         .await?;
-    let hash = input.receive(request.into_body()).await.map_err(error)?;
+    let hash = match input.receive(request.into_body()).await {
+        Ok(hash) => hash,
+        Err(code) => {
+            let _ = tokio::task::spawn_blocking(move || drop(input)).await;
+            return Err(error(code));
+        }
+    };
     api.blocking(move || input.verify(hash).map(Json).map_err(error))
         .await
 }

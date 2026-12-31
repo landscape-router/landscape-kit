@@ -958,3 +958,60 @@ fn paste_is_ignored_when_fullscreen_blocking_or_exit_confirm_is_active() {
     app.handle_paste("blocked-by-switching");
     assert!(app.backup.remark.is_empty());
 }
+
+#[test]
+fn not_installed_to_unavailable_dismisses_redeploy_modal_and_details() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = ConsoleApp::new();
+    app.menu_index = Menu::ALL.iter().position(|m| *m == Menu::Backup).unwrap();
+    app.focus = Focus::Panel;
+    app.snapshot = Snapshot::NotInstalled;
+    app.backup.state = BackupListState::Complete(vec![sample_backup_entry()]);
+    app.backup.details = Some(0);
+    app.backup.restore_confirming = true;
+    app.backup.verify =
+        BackupVerifyState::Complete(Ok(crate::console::backup::sample_verified_bootstrap()));
+
+    app.replace_snapshot(Snapshot::Unavailable("corrupt state".into()));
+    assert!(!app.backup.restore_confirming);
+    assert!(app.backup.details.is_none());
+    assert!(matches!(app.backup.verify, BackupVerifyState::Idle));
+    assert!(app.notice.contains("Installation state changed"));
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_none()
+    );
+}
+
+#[test]
+fn installed_unavailable_installed_roundtrip_preserves_backup_selection() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut second = sample_backup_entry();
+    second.path = PathBuf::from("/root/.lkit/backups/20260808-100000-ef56ab78.lkb");
+    second.metadata.as_mut().unwrap().backup_id = "20260808-100000-ef56ab78".into();
+
+    let mut app = backup_ready_app();
+    app.backup.state = BackupListState::Complete(vec![sample_backup_entry(), second]);
+    app.backup.selected = 1; // Backup A
+
+    app.replace_snapshot(Snapshot::Unavailable("transient error".into()));
+    assert_eq!(app.backup.selected, 0);
+    assert_eq!(
+        app.backup.restore_selection.as_deref(),
+        Some(sample_backup_entry().path.as_path())
+    );
+
+    app.replace_snapshot(Snapshot::Installed {
+        version: "1.2.3".into(),
+        manager: "systemd",
+        initialized: true,
+    });
+    assert_eq!(app.backup.selected, 1);
+    assert_eq!(
+        app.backup
+            .selected_entry(true)
+            .and_then(|e| e.metadata.as_ref())
+            .map(|m| m.backup_id.as_str()),
+        Some("20260807-131500-ab12cd34")
+    );
+}

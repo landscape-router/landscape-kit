@@ -232,6 +232,7 @@ impl FlareSection {
 }
 
 /// 安装根目录顶层的用户可编辑配置文件。
+#[cfg(test)]
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct ConfigFile {
     pub schema_version: u64,
@@ -262,7 +263,12 @@ pub(crate) fn load_repository() -> Result<Option<RepositorySource>, InstallError
             )));
         }
     };
-    let config: ConfigFile = match toml::from_str(&text) {
+    #[derive(Deserialize)]
+    struct RepositoryConfigFile {
+        schema_version: u64,
+        repository: RepositorySource,
+    }
+    let config: RepositoryConfigFile = match toml::from_str(&text) {
         Ok(config) => config,
         Err(_) => {
             return Err(InstallError::CorruptedState(format!(
@@ -318,7 +324,13 @@ pub(crate) fn load_frontend() -> Result<Option<FrontendSection>, InstallError> {
 }
 
 fn frontend_from_text(text: &str, path: &Path) -> Result<Option<FrontendSection>, InstallError> {
-    let config: ConfigFile = match toml::from_str(text) {
+    #[derive(Deserialize)]
+    struct FrontendConfigFile {
+        schema_version: u64,
+        #[serde(default)]
+        frontend: Option<FrontendSection>,
+    }
+    let config: FrontendConfigFile = match toml::from_str(text) {
         Ok(config) => config,
         Err(_) => {
             return Err(InstallError::CorruptedState(format!(
@@ -2236,6 +2248,37 @@ token = "old-token"
         for err in [repo_err, fe_err, save_err] {
             assert!(!err.contains(secret), "secret leaked in error: {err}");
         }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn malformed_flare_or_ui_section_does_not_break_repository_frontend_or_sources() {
+        let (_guard, dir) = setup("section-isolation");
+        std::fs::write(
+            layout::territory_config_file(),
+            r#"schema_version = 1
+ui = 42
+[repository]
+kind = "github"
+location = "owner/landscape"
+[flare]
+devices = ""
+forward_ports = "not-a-port"
+[frontend]
+active = "ui"
+[[frontend.sources]]
+id = "ui"
+kind = "github"
+location = "owner/ui"
+"#,
+        )
+        .unwrap();
+        let repo = load_repository().unwrap().unwrap();
+        assert_eq!(repo.location, "owner/landscape");
+        let fe = load_frontend().unwrap().unwrap();
+        assert_eq!(fe.active.as_deref(), Some("ui"));
+        let view = sources::read().unwrap();
+        assert_eq!(view.repository.location, "owner/landscape");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

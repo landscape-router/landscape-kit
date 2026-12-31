@@ -105,7 +105,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
     if app.menu() == Menu::Backup && app.backup.create.is_some() {
         render_backup_create_progress(frame, app);
     }
-    if app.menu() == Menu::Update && app.update.confirming.is_some() {
+    if app.menu() == Menu::Update && app.focus == Focus::Panel && app.update.confirming.is_some() {
         render_update_confirmation(frame, app);
     }
     if app.menu() == Menu::Mirror && app.mirror.confirming.is_some() {
@@ -131,7 +131,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
     if app.menu() == Menu::Uninstall && app.uninstall.confirming {
         render_uninstall_confirmation(frame, app);
     }
-    if app.menu() == Menu::Reinit && app.reinit.confirming {
+    if app.menu() == Menu::Reinit && app.focus == Focus::Panel && app.reinit.confirming {
         render_reinit_confirmation(frame, app);
     }
     // 部署确认弹窗可从 Overview 动作行或安装阻断弹框发起,不限定菜单。

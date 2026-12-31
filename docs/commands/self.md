@@ -104,7 +104,7 @@ lkit self upgrade --version v0.7.1-rc2          # 精确指定候选版
 存在未完成事务或排队中的操作、精确 systemd 启用快照、旧版本不支持的事务或操作格式，或会丢失后端验证与前端来源信息时，
 拒绝降级。检查包括已终结的记录，遇到损坏或无法确认兼容的记录时保留原文件并停止。
 已发布的 0.8.0-rc1 和 rc2 最多读取 v14 事务与 v9 操作，0.5 至 0.7 系列最多读取 v4 事务且不支持操作队列。
-旧版无法识别试跑确认和回滚记录，也无法读取表格式的 `flare.devices` 或数组格式的 `flare.forward_ports`。
+旧版无法识别试跑确认和回滚记录、右开区间 `dhcp_end`、表格式的 `flare.devices`、数组格式的 `flare.forward_ports`、`[flare] enabled = false` 以及 `[frontend.sources]` 的固定字段（`pin_sha256`、`tag`、`asset`、`prerelease = true`）。
 遇到这些内容时保留现有配置和程序。替换程序前在队列锁和配置锁内复查操作记录及 Flare 配置。CLI 和控制台提交请求时，在同一把锁内复核
 运行中 daemon 的能力和已安装程序的身份。降级前打开的客户端若遇到 daemon 换版或尚未重启，
 会在请求落盘前停止，清理本次暂存输入，提示用户用当前版本重新提交。

@@ -295,10 +295,12 @@ impl ConsoleApp {
                 self.update_menu_active = true;
                 self.update.load_config();
             }
+            self.update.poll(&mut self.notice);
         } else {
             self.update_menu_active = false;
+            self.update.confirming = None;
+            self.update.resolving = None;
         }
-        self.update.poll(&mut self.notice);
         if self.menu() == Menu::Sources && !matches!(self.snapshot, Snapshot::RootRequired) {
             self.sources.load();
         } else {
@@ -320,6 +322,21 @@ impl ConsoleApp {
         self.software.poll(&mut self.notice);
     }
 
+    pub(super) fn clear_workflow_modals(&mut self) {
+        self.update.confirming = None;
+        self.update.resolving = None;
+        self.reinit.confirming = false;
+        self.reinit.confirmation = None;
+    }
+
+    pub(super) fn reset_disabled_menu_focus(&mut self) {
+        if !self.menu_available(self.menu()) && !self.editing_any_field() {
+            self.menu_index = 0;
+            self.focus = Focus::Navigation;
+            self.clear_workflow_modals();
+        }
+    }
+
     pub(super) fn replace_snapshot(&mut self, fresh: Snapshot) {
         let was_installed = self.backup_installed();
         let selected_path = self
@@ -328,6 +345,39 @@ impl ConsoleApp {
             .map(|row| row.path.clone());
         self.snapshot = fresh;
         let now_installed = self.backup_installed();
+        let now_available = self.backup_panel_available();
+        if !now_available {
+            if self.backup.restore_selection.is_none() {
+                self.backup.restore_selection = selected_path;
+            }
+            if was_installed {
+                self.backup.selected = self
+                    .backup
+                    .selected
+                    .saturating_sub(1)
+                    .min(self.backup.rows().len().saturating_sub(1));
+            }
+            self.backup.stale = true;
+            let invalidated_modal = self.backup.restore_confirming
+                || self.backup.delete_confirming
+                || self.backup.editing;
+            self.backup.clear_verify();
+            self.backup.details = None;
+            self.backup.details_scroll = 0;
+            self.backup.corrupt_dialog = false;
+            self.backup.restore_confirming = false;
+            self.backup.allow_no_backup = false;
+            self.backup.delete_confirming = false;
+            self.backup.delete_target = None;
+            self.backup.editing = false;
+            self.backup.remark.clear();
+            if invalidated_modal {
+                self.notice = Notice::Error(crate::tr!(
+                    crate::keys::CONSOLE_BACKUP_INSTALL_STATE_CHANGED
+                ));
+            }
+            return;
+        }
         if now_installed != was_installed {
             let rows = self.backup.rows().len();
             self.backup.selected = if now_installed {

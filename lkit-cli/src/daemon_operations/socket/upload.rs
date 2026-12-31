@@ -290,8 +290,12 @@ impl Registry {
     }
     pub(super) fn lookup(&self, id: String, delete: bool) -> Result<Value> {
         self.expire();
-        if delete && self.reservations.lock().unwrap().remove(&id).is_some() {
-            return Ok(json!({}));
+        if delete {
+            let removed = self.reservations.lock().unwrap().remove(&id);
+            if removed.is_some() {
+                drop(removed);
+                return Ok(json!({}));
+            }
         }
         self.uploads.lookup(id, delete)
     }

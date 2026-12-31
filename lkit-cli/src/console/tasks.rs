@@ -458,15 +458,13 @@ impl ConsoleApp {
                     self.takeover_choice = 0;
                 }
                 self.replace_snapshot(fresh);
+                self.clear_workflow_modals();
                 if matches!(self.snapshot, Local::Installed { .. }) {
                     self.identity = super::frontend::identity();
                 }
             }
         }
-        if !self.menu_available(self.menu()) && !self.editing_any_field() {
-            self.menu_index = 0;
-            self.focus = super::widgets::Focus::Navigation;
-        }
+        self.reset_disabled_menu_focus();
         if (self.takeover_pending() && !self.takeover_confirm_allowed())
             || (matches!(self.snapshot, Local::Trial(_)) && self.trial_actions().next().is_none())
         {

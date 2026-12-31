@@ -307,7 +307,9 @@ fn listens_all(devices: &FlareDevices) -> bool {
 
 // Never pass an empty list to Link::open: that API chooses a default interface.
 // Keep the index too so replacing a device under the same name triggers a rebind.
-fn bindings(devices: &FlareDevices) -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
+fn matching_bindings(
+    devices: &FlareDevices,
+) -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
     if listens_all(devices) {
         return Ok(vec![("any".into(), 0)]);
     }
@@ -318,21 +320,44 @@ fn bindings(devices: &FlareDevices) -> Result<Vec<(String, u32)>, Box<dyn std::e
             let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
             Some((name, index))
         });
-    select_bindings(devices, interfaces)
+    Ok(filter_bindings(devices, interfaces))
 }
 
-fn select_bindings(
-    devices: &FlareDevices,
-    interfaces: impl IntoIterator<Item = (String, u32)>,
-) -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
-    let selected: Vec<_> = interfaces
-        .into_iter()
-        .filter(|(name, index)| *index != 0 && name != "any" && devices.matches(name))
-        .collect();
+fn bindings(devices: &FlareDevices) -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
+    let selected = matching_bindings(devices)?;
     if selected.is_empty() {
         return Err("no Ethernet interface matches the Flare device selection".into());
     }
     Ok(selected)
+}
+
+fn filter_bindings(
+    devices: &FlareDevices,
+    interfaces: impl IntoIterator<Item = (String, u32)>,
+) -> Vec<(String, u32)> {
+    interfaces
+        .into_iter()
+        .filter(|(name, index)| *index != 0 && name != "any" && devices.matches(name))
+        .collect()
+}
+
+#[cfg(test)]
+fn select_bindings(
+    devices: &FlareDevices,
+    interfaces: impl IntoIterator<Item = (String, u32)>,
+) -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
+    let selected = filter_bindings(devices, interfaces);
+    if selected.is_empty() {
+        return Err("no Ethernet interface matches the Flare device selection".into());
+    }
+    Ok(selected)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RescanOutcome {
+    Unchanged,
+    Rebound,
+    Stop,
 }
 
 fn apply_rescan<L, E: std::fmt::Display>(
@@ -340,25 +365,61 @@ fn apply_rescan<L, E: std::fmt::Display>(
     bound: &mut Vec<(String, u32)>,
     tx: &mut L,
     open: impl FnOnce(&[(String, u32)]) -> Result<L, E>,
-) -> bool {
+) -> RescanOutcome {
     match next {
+        Ok(next) if next.is_empty() => {
+            eprintln!(
+                "  [server] no Ethernet interface matches the Flare device selection; stopping listener"
+            );
+            RescanOutcome::Stop
+        }
         Ok(next) if next != *bound => match open(&next) {
             Ok(link) => {
                 *tx = link;
                 *bound = next;
-                true
+                RescanOutcome::Rebound
             }
             Err(err) => {
-                eprintln!("  [server] interface rescan failed, keeping current sockets: {err}");
-                false
+                if bound.iter().all(|entry| next.contains(entry)) {
+                    eprintln!("  [server] interface rescan failed, keeping current sockets: {err}");
+                    RescanOutcome::Unchanged
+                } else {
+                    eprintln!(
+                        "  [server] interface rescan failed after bound device left policy; stopping listener: {err}"
+                    );
+                    RescanOutcome::Stop
+                }
             }
         },
-        Ok(_) => false,
+        Ok(_) => RescanOutcome::Unchanged,
         Err(err) => {
             eprintln!("  [server] interface rescan failed, keeping current sockets: {err}");
-            false
+            RescanOutcome::Unchanged
         }
     }
+}
+
+fn reconcile_peers_after_rebind(
+    peers: &mut HashMap<[u8; 6], Peer>,
+    bound: &[(String, u32)],
+    pending_tx_bytes: &mut usize,
+) {
+    let active: std::collections::HashSet<i32> =
+        bound.iter().map(|(_, index)| *index as i32).collect();
+    peers.retain(|_, peer| {
+        if peer.sid.is_some() && !active.contains(&peer.ifindex) {
+            teardown_peer(peer, pending_tx_bytes);
+        }
+        if peer
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !active.contains(&pending.interface))
+        {
+            peer.pending = None;
+            peer.pending_since = None;
+        }
+        peer.sid.is_some() || peer.pending.is_some()
+    });
 }
 
 fn confirm_open(
@@ -453,18 +514,27 @@ pub async fn run(
             },
         ),
     };
+    let mut rescan_stopped = false;
     loop {
         let deadline = peers.values().filter_map(|peer| peer.poll_at).min();
         tokio::select! {
             _ = &mut shutdown_rx => break,
             _ = rescan.tick(), if !listens_all(cfg.devices) => {
-                if apply_rescan(bindings(cfg.devices), &mut bound, &mut tx, |next| {
+                match apply_rescan(matching_bindings(cfg.devices), &mut bound, &mut tx, |next| {
                     open_link(cfg, next)
                 }) {
-                    if let Some(tx_status) = &report {
-                        tx_status.send_replace(tx.names().to_vec());
+                    RescanOutcome::Unchanged => {}
+                    RescanOutcome::Rebound => {
+                        reconcile_peers_after_rebind(&mut peers, &bound, &mut pending_tx_bytes);
+                        if let Some(tx_status) = &report {
+                            tx_status.send_replace(tx.names().to_vec());
+                        }
+                        println!("  [server] listening on {}", devs_display(tx.names()));
                     }
-                    println!("  [server] listening on {}", devs_display(tx.names()));
+                    RescanOutcome::Stop => {
+                        rescan_stopped = true;
+                        break;
+                    }
                 }
             }
             r = tx.recv_with_meta(cfg.ethertype) => {
@@ -800,6 +870,9 @@ pub async fn run(
     .await
     .unwrap_or(0);
     println!("server shutdown, {notified}/{peers_left} peer(s) notified");
+    if rescan_stopped {
+        return Err("Flare listener stopped after bound interface left device policy".into());
+    }
     Ok(())
 }
 
@@ -1553,37 +1626,102 @@ mod tests {
         let mut bound = vec![("eth0".to_string(), 2)];
         let mut active = "link-eth0";
 
-        // Transient bindings() error keeps active link untouched.
-        assert!(!apply_rescan(
-            Err::<_, &str>("no matching Ethernet devices"),
-            &mut bound,
-            &mut active,
-            |_| Ok("should-not-open"),
-        ));
+        // Transient OS enumeration error keeps active link untouched.
+        assert_eq!(
+            apply_rescan(
+                Err::<_, &str>("transient sysfs error"),
+                &mut bound,
+                &mut active,
+                |_| Ok("should-not-open"),
+            ),
+            RescanOutcome::Unchanged
+        );
         assert_eq!(bound, vec![("eth0".to_string(), 2)]);
         assert_eq!(active, "link-eth0");
 
-        // Transient open_link() error (e.g. veth vanished mid-rescan) keeps active link untouched.
-        assert!(!apply_rescan(
-            Ok(vec![("eth0".to_string(), 2), ("veth9".to_string(), 9)]),
-            &mut bound,
-            &mut active,
-            |_| Err("ENODEV"),
-        ));
+        // Transient open_link() error when existing bound devices are still allowed
+        // (e.g. a new veth9 vanished mid-rescan) keeps active link untouched.
+        assert_eq!(
+            apply_rescan(
+                Ok(vec![("eth0".to_string(), 2), ("veth9".to_string(), 9)]),
+                &mut bound,
+                &mut active,
+                |_| Err("ENODEV"),
+            ),
+            RescanOutcome::Unchanged
+        );
         assert_eq!(bound, vec![("eth0".to_string(), 2)]);
         assert_eq!(active, "link-eth0");
+
+        // Zero matching interfaces (e.g. eth0 renamed to excluded wan0) must stop
+        // the listener rather than keeping the old socket bound to the excluded NIC.
+        assert_eq!(
+            apply_rescan(Ok::<_, &str>(vec![]), &mut bound, &mut active, |_| Ok(
+                "should-not-open"
+            ),),
+            RescanOutcome::Stop
+        );
+
+        // If a currently bound device left policy and rebinding to the remaining
+        // allowed devices fails, stop rather than staying bound to the excluded NIC.
+        assert_eq!(
+            apply_rescan(
+                Ok(vec![("eth1".to_string(), 3)]),
+                &mut bound,
+                &mut active,
+                |_| Err("ENODEV"),
+            ),
+            RescanOutcome::Stop
+        );
 
         // Subsequent clean rescan updates both link and bindings.
-        assert!(apply_rescan(
-            Ok::<_, &str>(vec![("eth0".to_string(), 2), ("eth1".to_string(), 3)]),
-            &mut bound,
-            &mut active,
-            |_| Ok("link-eth0-eth1"),
-        ));
+        assert_eq!(
+            apply_rescan(
+                Ok::<_, &str>(vec![("eth0".to_string(), 2), ("eth1".to_string(), 3)]),
+                &mut bound,
+                &mut active,
+                |_| Ok("link-eth0-eth1"),
+            ),
+            RescanOutcome::Rebound
+        );
         assert_eq!(
             bound,
             vec![("eth0".to_string(), 2), ("eth1".to_string(), 3)]
         );
         assert_eq!(active, "link-eth0-eth1");
+    }
+
+    #[test]
+    fn reconcile_peers_after_rebind_cleans_removed_ifindex_sessions_and_handshakes() {
+        let (tx, _) = mpsc::channel(1);
+        let mut removed_session = new_peer(tx.clone(), Arc::from([22]));
+        removed_session.sid = Some(10);
+        removed_session.ifindex = 3;
+        removed_session.pending = Some(make_pending(11)); // interface = 1 (not in bound)
+        removed_session.pending_since = Some(Instant::now());
+
+        let mut kept_session = new_peer(tx.clone(), Arc::from([22]));
+        kept_session.sid = Some(20);
+        kept_session.ifindex = 2;
+        kept_session.pending = Some(make_pending(21)); // interface = 1 (removed)
+        kept_session.pending_since = Some(Instant::now());
+
+        let mut peers = HashMap::from([([1; 6], removed_session), ([2; 6], kept_session)]);
+        let mut pending_tx_bytes = 0;
+        reconcile_peers_after_rebind(
+            &mut peers,
+            &[("eth0".to_string(), 2)],
+            &mut pending_tx_bytes,
+        );
+
+        assert!(!peers.contains_key(&[1; 6]));
+        let kept = peers
+            .get(&[2; 6])
+            .expect("session on still-bound eth0 must remain");
+        assert_eq!(kept.sid, Some(20));
+        assert!(
+            kept.pending.is_none(),
+            "pending handshake on removed ifindex must be cleared"
+        );
     }
 }
