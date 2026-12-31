@@ -19,6 +19,15 @@ run_and_record() {
 }
 
 case "${1:-}" in
+  compat-upgrade)
+    if [[ -f $base/github.env ]]; then
+      set -a
+      # shellcheck disable=SC1091
+      source "$base/github.env"
+      set +a
+    fi
+    run_and_record "switch-$2" lkit --non-interactive switch --version "$2"
+    ;;
   watch-network-timeout)
     systemd-run --unit=watch-network-timeout python3 "$base/custom_guest.py" watch-network
     ;;
@@ -61,26 +70,41 @@ case "${1:-}" in
     done
     cat "$result"
     ;;
-  identity)
+  identity|compat-identity)
     systemctl is-active --quiet lkit.service
     systemctl is-active --quiet landscape-router.service
-    python3 - <<'PY'
+    python3 - "$@" <<'PY'
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 root = Path('/srv/landscape')
 pin = json.loads(Path('/var/lib/lkit-qemu/landscape-release.json').read_text())
 state = json.loads(Path('/root/.lkit/state/install-state.json').read_text())
-assert state['active_version'] == pin['version']
-assert root.stat().st_dev != Path('/root/.lkit').stat().st_dev, 'installation and territory must use different filesystems'
+if sys.argv[1] == 'identity':
+    version = pin['version']
+    assert root.stat().st_dev != Path('/root/.lkit').stat().st_dev, 'installation and territory must use different filesystems'
+else:
+    version = sys.argv[2]
+    if version != pin['version']:
+        pin = json.loads(Path('/var/lib/lkit-qemu/compat-releases.json').read_text())[version]
+    pid = int(subprocess.check_output(['systemctl', 'show', '-p', 'MainPID', '--value', 'landscape-router.service']))
+    assert (root / 'current').resolve(strict=True) == root / 'releases' / version, 'incorrect current release'
+    assert (root / 'current/landscape-webserver').samefile(f'/proc/{pid}/exe'), 'running binary differs from current'
+assert state['active_version'] == version
 with (root / 'data/landscape_db.sqlite').open('rb') as database:
     assert database.read(16) == b'SQLite format 3\0', 'real Landscape must create a SQLite database'
 with (root / 'current/landscape-webserver').open('rb') as binary:
     assert hashlib.file_digest(binary, 'sha256').hexdigest() == pin['webserver_sha256']
 # The original release archive is checked before restore repacks static.zip.
-with (root / 'current/static.zip').open('rb') as archive:
-    assert hashlib.file_digest(archive, 'sha256').hexdigest() == pin['static_sha256']
-print('PASS: pinned official Landscape binary/static, real SQLite and separate installation filesystem')
+if sys.argv[1] == 'compat-identity' and sys.argv[3:] == ['restored']:
+    assert (root / 'current/static/index.html').stat().st_size > 0
+    print(f'PASS: restored Landscape {version} binary, frontend entry and SQLite')
+else:
+    with (root / 'current/static.zip').open('rb') as archive:
+        assert hashlib.file_digest(archive, 'sha256').hexdigest() == pin['static_sha256']
+    print(f'PASS: pinned official Landscape {version} binary/static and real SQLite')
 PY
     ;;
   backup)
