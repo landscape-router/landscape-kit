@@ -52,14 +52,15 @@ def normalized(value):
     return value
 
 
-def export_projection(content):
+def export_projection(content, version=VERSION):
     value = tomllib.loads(content)
-    check(value.get("version") == VERSION, "exported configuration version differs from the pinned release")
+    check(value.get("version") == version, "exported configuration version differs from the pinned release")
     return normalized({key: value.get(key, []) for key in EXPORT_SECTIONS})
 
 
 class Api:
-    def __init__(self, address, password_file):
+    def __init__(self, address, password_file, version=VERSION):
+        self.version = version
         self.address = address.rstrip("/")
         self.token = None
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -98,11 +99,11 @@ class Api:
 
     def snapshot(self):
         exported = self.call("GET", "/api/v1/system/config/export")
-        check(exported["version"] == VERSION, "export API returned an unexpected version")
+        check(exported["version"] == self.version, "export API returned an unexpected version")
         return {
             "redirects": normalized(self.call("GET", "/api/v1/dns/redirects")),
             "dhcp": normalized(self.call("GET", "/api/v1/services/dhcp_v4/br_lan")),
-            "export": export_projection(exported["content"]),
+            "export": export_projection(exported["content"], self.version),
         }
 
 
@@ -185,12 +186,15 @@ def seed(api, directory, server):
         check(created["id"] == identity, "DNS create did not retain the submitted identity")
     dhcp = api.call("GET", "/api/v1/services/dhcp_v4/br_lan")
     check(dhcp["enable"] is True, "installation did not enable the real DHCP service")
-    dhcp["config"].update({
+    pool = {
         "ip_range_start": "192.168.10.140", "ip_range_end": "192.168.10.160",
         "address_lease_time": 1800, "custom_options": [{"TFTPServerName": "boot.lkit-journey.test"}],
-    })
+    }
+    dhcp["config"].update(pool)
     api.call("PUT", "/api/v1/services/dhcp_v4", dhcp)
     saved = api.snapshot()
+    check(all(saved["dhcp"]["config"].get(key) == value for key, value in pool.items()),
+          "DHCP pool, lease or custom options did not persist")
     check(saved["export"].get("dns_redirects") and saved["export"].get("dhcpv4_services"),
           "real export omitted configured DNS or DHCP entities")
     save(directory / "expected.json", saved)
@@ -216,23 +220,29 @@ def mutate(api, directory, server):
     check(RULE_B not in identities and RULE_LATER in identities, "delete/add mutation did not reach the real database")
     check(current["dhcp"] != saved["dhcp"] and current["dhcp"]["config"]["address_lease_time"] == 600,
           "DHCP mutation did not persist")
-    check(current["export"] != saved["export"], "real export did not observe configuration mutations")
+    for section in ("dns_redirects", "dhcpv4_services"):
+        check(current["export"][section] != saved["export"][section],
+              f"real export did not observe changes to {section}")
     assert_dns(server, DOMAIN_A, "198.51.100.99")
     assert_dns(server, DOMAIN_LATER, "198.51.100.88")
     save(directory / "mutated.json", current)
     print("PASS: pre-restore state has changed, deleted and newly added real configuration", flush=True)
 
 
-def assert_restored(api, directory, server):
+def assert_restored(api, directory, server, *, upgrade=False):
     saved = json.loads((directory / "expected.json").read_text())
     current = api.snapshot()
+    if upgrade:
+        # snapshot() has checked both the API and exported TOML versions.
+        # Only the release number may differ from the original configuration.
+        saved["export"]["version"] = api.version
     for section in saved:
         check(current[section] == saved[section], f"restored {section} differs semantically from the backup-time configuration")
     check(RULE_LATER not in {item["id"] for item in current["redirects"]}, "post-backup DNS record survived restore")
     api.assert_web()
     assert_dns(server, DOMAIN_A, "198.51.100.41")
     assert_dns(server, DOMAIN_B, "198.51.100.42")
-    print("PASS: real login, frontend, exported network/DNS/DHCP configuration and LAN DNS restored", flush=True)
+    print("PASS: real login, frontend, exported network/DNS/DHCP configuration and LAN DNS verified", flush=True)
 
 
 def assert_mutated(api, directory, server):
@@ -447,6 +457,7 @@ def main():
     parser.add_argument("--password-file", type=Path)
     parser.add_argument("--address", default="https://192.168.10.1:6443")
     parser.add_argument("--dns-server", default="192.168.10.1")
+    parser.add_argument("--compat-version", choices=("0.28.0", "0.28.2", "0.28.3"))
     parser.add_argument("--qmp", type=Path)
     parser.add_argument("--scenario", choices=FAULT_SCENARIOS)
     parser.add_argument("--window", type=int, choices=(20, 600), default=600)
@@ -475,13 +486,16 @@ def main():
         deadline = time.monotonic() + 90
         while True:
             try:
-                api = Api(args.address, args.password_file)
+                api = Api(args.address, args.password_file, args.compat_version or VERSION)
                 break
             except (OSError, urllib.error.URLError):
                 if time.monotonic() >= deadline:
                     raise AssertionError("real Landscape login endpoint did not become reachable") from None
                 time.sleep(2)
-        {"seed": seed, "mutate": mutate, "assert": assert_restored, "assert-mutated": assert_mutated}[args.action](api, args.directory, args.dns_server)
+        if args.action == "assert":
+            assert_restored(api, args.directory, args.dns_server, upgrade=bool(args.compat_version))
+        else:
+            {"seed": seed, "mutate": mutate, "assert-mutated": assert_mutated}[args.action](api, args.directory, args.dns_server)
 
 
 if __name__ == "__main__":
