@@ -44,6 +44,7 @@ pub(in crate::daemon_operations) fn progress(id: &str, update: BackupProgress) {
 
 struct Subscription {
     record: Record,
+    current_step: Option<ops::timeline::Step>,
     changes: AsyncFd<OwnedFd>,
     live: watch::Receiver<Progress>,
 }
@@ -58,16 +59,17 @@ impl Subscription {
             _ => error("internal_error"),
         })?;
         let live = LIVE.subscribe();
-        let record = load(id).await.map_err(error)?;
+        let (record, current_step) = load(id).await.map_err(error)?;
         Ok(Self {
             record,
+            current_step,
             changes,
             live,
         })
     }
 
     fn snapshot(&mut self) -> Value {
-        let mut body = protocol::status(&self.record);
+        let mut body = protocol::status_with_step(&self.record, self.current_step);
         if let Some((id, value)) = self.live.borrow_and_update().as_ref()
             && self.record.status == Status::Running
             && *id == self.record.id
@@ -85,9 +87,10 @@ impl Subscription {
                     rustix::io::read(fd, &mut [0u8; 4096][..]).map_err(io::Error::from)
                 }) => {
                     result?;
-                    let next = load(self.record.id.clone()).await.map_err(io::Error::other)?;
-                    if next.revision != self.record.revision {
+                    let (next, next_step) = load(self.record.id.clone()).await.map_err(io::Error::other)?;
+                    if next.revision != self.record.revision || next_step != self.current_step {
                         self.record = next;
+                        self.current_step = next_step;
                         return Ok(());
                     }
                 }
@@ -114,10 +117,16 @@ fn watch_queue() -> io::Result<AsyncFd<OwnedFd>> {
     AsyncFd::new(fd)
 }
 
-async fn load(id: String) -> Result<Record, &'static str> {
-    tokio::task::spawn_blocking(move || protocol::read_operation(&id))
-        .await
-        .map_err(|_| "internal_error")?
+async fn load(id: String) -> Result<(Record, Option<ops::timeline::Step>), &'static str> {
+    tokio::task::spawn_blocking(move || {
+        let record = protocol::read_operation(&id)?;
+        let step = (record.status != Status::Queued)
+            .then(|| ops::timeline::read_current_step(&record.id))
+            .flatten();
+        Ok((record, step))
+    })
+    .await
+    .map_err(|_| "internal_error")?
 }
 
 pub(super) async fn snapshot(

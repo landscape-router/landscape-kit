@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::deployment::config::{self, FrontendSource, RepositorySourceKind};
@@ -271,7 +271,15 @@ fn try_rename_exchange(a: &Path, b: &Path) -> Result<bool, InstallError> {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FrontendCompatibility {
+    Compatible,
+    BackendTooOld,
+    BackendTooNew,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub(crate) struct FrontendMetadata {
     pub(crate) description: Option<String>,
     pub(crate) author: Option<String>,
@@ -301,6 +309,26 @@ pub(crate) fn compatibility_warning(
     metadata.warning(display_name, backend)
 }
 impl FrontendMetadata {
+    pub(crate) fn compatibility(&self, backend: &Version) -> FrontendCompatibility {
+        if let Some(minimum) = self
+            .api_min_version
+            .as_deref()
+            .and_then(|value| lkit_repository::parse_deploy_version(value).ok())
+            && minimum > *backend
+        {
+            return FrontendCompatibility::BackendTooOld;
+        }
+        if let Some(maximum) = self
+            .api_max_version
+            .as_deref()
+            .and_then(|value| lkit_repository::parse_deploy_version(value).ok())
+            && *backend > maximum
+        {
+            return FrontendCompatibility::BackendTooNew;
+        }
+        FrontendCompatibility::Compatible
+    }
+
     pub fn warning(&self, display_name: &str, backend: &Version) -> Option<String> {
         let metadata = self;
         let version_label = metadata.version.as_deref().unwrap_or("(no version)");

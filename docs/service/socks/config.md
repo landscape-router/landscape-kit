@@ -58,7 +58,7 @@ daemon 重启后须重新读取。单次命令参数遵循[来源解析优先级
 
 `location` 接受 GitHub 仓库名、GitHub 地址或 HTTP 仓库地址，按
 [位置解析规则](../../commands/frontend.md#位置解析与归一化)确定类型。配置操作不访问仓库，也不替换运行中的页面。
-立即应用走 [`frontend use`](../../commands/frontend.md) 的预览与确认流程，使用同一份配置快照的版本号。
+立即应用可通过管理接口 [`POST /v1/frontend/check` 与 `POST /v1/frontend/apply`](README.md#前端应用) 或本机命令 [`frontend use`](../../commands/frontend.md) 走预览与确认流程，使用同一份配置快照的版本号。
 
 ## 下载代理
 

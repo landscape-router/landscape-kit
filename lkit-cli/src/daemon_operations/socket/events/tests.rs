@@ -524,3 +524,115 @@ async fn completed_service_repair_invalidates_both_cached_snapshot_and_service_p
     assert_eq!(updated.deployment.service_active, Some(true));
     assert_eq!(updated.recent_operations[0].operation_id, repair.id);
 }
+
+#[tokio::test]
+async fn step_timeline_updates_push_current_step_over_sse_and_timeline_endpoint() {
+    use ops::timeline::{Event as TimelineEvent, Step};
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let _reader = crate::daemon::test_queue_reader();
+    let id = queued();
+
+    // Invalid and nonexistent IDs are rejected by the timeline endpoint.
+    assert!(
+        response(request("GET", "/operations/bad-id/timeline", "").await)
+            .await
+            .starts_with("HTTP/1.1 400 ")
+    );
+    assert!(
+        response(
+            request(
+                "GET",
+                &format!("/operations/{}/timeline", uuid::Uuid::now_v7()),
+                ""
+            )
+            .await
+        )
+        .await
+        .starts_with("HTTP/1.1 404 ")
+    );
+
+    let mut client = subscribe(&id).await;
+    let first = event(&mut client).await;
+    assert_eq!(first["status"], "queued");
+    assert_eq!(first["current_step"], Value::Null);
+    assert_eq!(first["failure_code"], Value::Null);
+
+    let raw = response(request("GET", &format!("/operations/{id}/timeline"), "").await).await;
+    assert!(raw.starts_with("HTTP/1.1 200 "), "{raw}");
+    let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["operation_id"], id);
+    assert_eq!(body["entries"], json!([]));
+
+    let mut record = ops::claim().unwrap().unwrap();
+    let running = event(&mut client).await;
+    assert_eq!(running["status"], "running");
+    assert_eq!(running["current_step"], Value::Null);
+    let revision_before = running["revision"].as_u64().unwrap();
+
+    // Recording typed steps updates SSE current_step even when record.revision is unchanged.
+    ops::timeline::record(&id, TimelineEvent::Step(Step::DownloadingBinary));
+    let step1 = event(&mut client).await;
+    assert_eq!(step1["revision"], revision_before);
+    assert_eq!(step1["current_step"], "downloading_binary");
+
+    ops::timeline::record(&id, TimelineEvent::Step(Step::ActivatingRelease));
+    let step2 = event(&mut client).await;
+    assert_eq!(step2["revision"], revision_before);
+    assert_eq!(step2["current_step"], "activating_release");
+
+    // Global state snapshot also surfaces active_operation.current_step.
+    let hub = Hub::new(None);
+    let snap = hub.refresh().await.unwrap();
+    assert_eq!(
+        snap.active_operation.as_ref().and_then(|t| t.current_step),
+        Some(Step::ActivatingRelease)
+    );
+
+    // REST status & timeline endpoints match the recorded sequence.
+    let status_raw = response(request("GET", &format!("/operations/{id}"), "").await).await;
+    let status_body: Value =
+        serde_json::from_str(status_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(status_body["current_step"], "activating_release");
+
+    let tl_raw = response(request("GET", &format!("/operations/{id}/timeline"), "").await).await;
+    let tl_body: Value = serde_json::from_str(tl_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let steps: Vec<&str> = tl_body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["event"]["step"].as_str())
+        .collect();
+    assert_eq!(steps, vec!["downloading_binary", "activating_release"]);
+
+    // Failing with exit code 5 exposes failure_code = "rolled_back" on SSE, REST, and /v1/state.
+    record.status = Status::Failed;
+    record.stage = ops::Stage::Finished;
+    record.exit_code = Some(5);
+    record.revision += 1;
+    ops::save(&record).unwrap();
+    let final_ev = event(&mut client).await;
+    assert_eq!(final_ev["status"], "failed");
+    assert_eq!(final_ev["exit_code"], 5);
+    assert_eq!(final_ev["failure_code"], "rolled_back");
+    assert_eq!(final_ev["current_step"], "activating_release");
+    let snap_after = Hub::new(None).refresh().await.unwrap();
+    assert_eq!(
+        snap_after.recent_operations[0].failure_code,
+        Some(crate::daemon_protocol::FailureCode::RolledBack)
+    );
+    assert_eq!(
+        snap_after.recent_operations[0].current_step,
+        Some(Step::ActivatingRelease)
+    );
+
+    // Corrupted .events file returns 500 internal_error on /timeline while /operations/{id} degrades cleanly.
+    std::fs::write(ops::directory().join(format!("{id}.events")), b"not-json").unwrap();
+    let bad_tl = response(request("GET", &format!("/operations/{id}/timeline"), "").await).await;
+    assert!(bad_tl.starts_with("HTTP/1.1 500 "), "{bad_tl}");
+    let status_after = response(request("GET", &format!("/operations/{id}"), "").await).await;
+    assert!(status_after.starts_with("HTTP/1.1 200 "), "{status_after}");
+    let status_json: Value =
+        serde_json::from_str(status_after.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(status_json["current_step"], Value::Null);
+}

@@ -28,16 +28,43 @@ pub(crate) struct Deployment {
     pub unavailable: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FailureCode {
+    Failed,
+    InvalidUsage,
+    RolledBack,
+    RecoveryIncomplete,
+}
+
+impl FailureCode {
+    pub(crate) fn from_record(status: Status, exit_code: Option<u8>) -> Option<Self> {
+        if status != Status::Failed {
+            return None;
+        }
+        Some(match exit_code {
+            Some(2) => Self::InvalidUsage,
+            Some(5) => Self::RolledBack,
+            Some(6) => Self::RecoveryIncomplete,
+            _ => Self::Failed,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Task {
     pub operation_id: String,
     pub kind: String,
     pub status: Status,
     pub stage: Stage,
+    #[serde(default)]
+    pub current_step: Option<timeline::Step>,
     pub started_at: Option<DateTime<Utc>>,
     pub progress: Option<Progress>,
     pub available_actions: Vec<Action>,
     pub exit_code: Option<u8>,
+    #[serde(default)]
+    pub failure_code: Option<FailureCode>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,21 +135,28 @@ impl Task {
                 && op.cancellable
                 && !op.cancel_requested
                 && op.kind != crate::daemon_operations::Kind::Service);
-        let started_at = if op.status == Status::Running {
-            timeline::read_events(&op.id).ok().and_then(|entries| {
-                entries
-                    .into_iter()
-                    .find(|e| e.event == timeline::Event::Status(Status::Running))
-                    .map(|e| e.at)
-            })
+        let (started_at, current_step) = if op.status == Status::Queued {
+            (None, None)
         } else {
-            None
+            match timeline::read_events(&op.id) {
+                Ok(entries) => {
+                    let started_at = (op.status == Status::Running).then(|| {
+                        entries
+                            .iter()
+                            .find(|e| e.event == timeline::Event::Status(Status::Running))
+                            .map(|e| e.at)
+                    });
+                    (started_at.flatten(), timeline::latest_step(&entries))
+                }
+                Err(_) => (None, None),
+            }
         };
         Self {
             operation_id: op.id.clone(),
             kind: op.public_kind(),
             status: op.status,
             stage: op.stage,
+            current_step,
             started_at,
             progress: (op.status == Status::Running && op.stage == Stage::Downloading).then(|| {
                 Progress {
@@ -137,6 +171,7 @@ impl Task {
                 vec![]
             },
             exit_code: op.exit_code,
+            failure_code: FailureCode::from_record(op.status, op.exit_code),
         }
     }
 }

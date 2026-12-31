@@ -28,10 +28,13 @@ pub(super) enum Command {
     Flare,
     PatchFlare(Box<flare_settings::Patch>),
     Status(String),
+    Timeline(String),
     List,
     RestoreDecision(String, bool),
     Backups(usize),
     Upgrade(Option<Apply>),
+    FrontendCheck(FrontendCheck),
+    FrontendApply(FrontendApply),
     Restore(String, Restart),
     Restart(Restart),
     Create(Create),
@@ -71,6 +74,21 @@ pub(super) struct Apply {
     plan_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FrontendCheck {
+    target: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FrontendApply {
+    target: String,
+    plan_id: String,
+    #[serde(default)]
+    confirm_same_origin: bool,
+}
+
 type Reply = Result<Value, &'static str>;
 
 pub(super) fn failure(code: &str) -> Value {
@@ -95,7 +113,7 @@ pub(super) fn handle(
     match command {
         Command::Info => Ok(json!({
             "protocol_version":1, "lkit_version":env!("CARGO_PKG_VERSION"),
-            "capabilities":["state","events","operations","network","config","config.frontend","config.sources","config.flare","service","upgrade","backups","uploads"],
+            "capabilities":["state","events","operations","network","config","config.frontend","config.sources","config.flare","service","upgrade","frontend","backups","uploads"],
             "max_upload_bytes":upload::MAX_SIZE,"upload_ttl_seconds":upload::TTL.as_secs(),
             "reservation_ttl_seconds":super::download::IDLE_TIMEOUT.as_secs()
         })),
@@ -132,6 +150,14 @@ pub(super) fn handle(
             Ok(json!({"operation_id":id}))
         }
         Command::Status(id) => Ok(status(&read_operation(&id)?)),
+        Command::Timeline(id) => {
+            let op = read_operation(&id)?;
+            let entries = timeline::read_events(&op.id).map_err(|_| "internal_error")?;
+            Ok(json!({
+                "operation_id": op.id,
+                "entries": entries,
+            }))
+        }
         Command::List => {
             let ops = list()
                 .map_err(|_| "internal_error")?
@@ -163,6 +189,7 @@ pub(super) fn handle(
                     match row.metadata {
                         Some(m) => json!({
                             "backup_id": m.backup_id,
+                            "size": row.size,
                             "created_at": m.created_at,
                             "landscape_version": m.landscape_version,
                             "remark": m.remark,
@@ -170,7 +197,11 @@ pub(super) fn handle(
                             "drifted_at_backup": m.backend.as_ref().map(|b| b.drifted_at_backup),
                             "metadata_available": true
                         }),
-                        None => json!({"backup_id": id, "metadata_available": false}),
+                        None => json!({
+                            "backup_id": id,
+                            "size": row.size,
+                            "metadata_available": false
+                        }),
                     }
                 })
                 .collect::<Vec<_>>();
@@ -202,6 +233,11 @@ pub(super) fn handle(
                 }
             })?;
             upgrade(resolved, apply)
+        }
+        Command::FrontendCheck(check) => frontend_plan(check.target, None, stopped),
+        Command::FrontendApply(apply) => {
+            let target = apply.target.clone();
+            frontend_plan(target, Some(apply), stopped)
         }
         Command::Restore(id, Restart { confirm_drift }) => {
             if !backup_id_format_ok(&id) {
@@ -426,9 +462,20 @@ impl Record {
 }
 
 pub(in crate::daemon_operations) fn status(op: &Record) -> Value {
+    let current_step = (op.status != Status::Queued)
+        .then(|| timeline::read_current_step(&op.id))
+        .flatten();
+    status_with_step(op, current_step)
+}
+
+pub(in crate::daemon_operations) fn status_with_step(
+    op: &Record,
+    current_step: Option<timeline::Step>,
+) -> Value {
     // Never send raw errors, paths, repository URLs or persisted request payloads.
     let kind = op.public_kind();
     let backup_id = op.public_backup_id();
+    let failure_code = crate::daemon_protocol::FailureCode::from_record(op.status, op.exit_code);
     let deadline = if op.kind == Kind::Restore && op.status == Status::AwaitingConfirmation {
         read_transaction(op)
             .ok()
@@ -444,9 +491,11 @@ pub(in crate::daemon_operations) fn status(op: &Record) -> Value {
         "kind": kind,
         "status": op.status,
         "stage": op.stage,
+        "current_step": current_step,
         "downloaded_bytes": op.downloaded_bytes,
         "total_bytes": op.total_bytes,
         "exit_code": op.exit_code,
+        "failure_code": failure_code,
         "backup_id": backup_id,
         "target_version": op.switch.as_ref().map(|s| &s.target)
             .or_else(|| op.restore.as_ref().map(|r| &r.target_version))
@@ -456,9 +505,27 @@ pub(in crate::daemon_operations) fn status(op: &Record) -> Value {
     })
 }
 
+fn upgrade_cli_reasons(resolved: &update::ResolvedUpdate) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if resolved.backend_warning.is_some() {
+        reasons.push("backend_warning");
+    }
+    if resolved.frontend_preview_unavailable {
+        reasons.push("frontend_preview_unavailable");
+    } else if resolved.frontend_warning.is_some() {
+        reasons.push("frontend_incompatible");
+    }
+    reasons
+}
+
 fn upgrade(resolved: update::ResolvedUpdate, apply: Option<Apply>) -> Reply {
     let available = resolved.target > resolved.current;
-    let needs_cli = resolved.backend_warning.is_some() || resolved.frontend_warning().is_some();
+    let cli_reasons = if available {
+        upgrade_cli_reasons(&resolved)
+    } else {
+        Vec::new()
+    };
+    let needs_cli = !cli_reasons.is_empty();
     let plan = if available && !needs_cli {
         let switch = resolved
             .switch_request(false, false, false, false)
@@ -487,8 +554,136 @@ fn upgrade(resolved: update::ResolvedUpdate, apply: Option<Apply>) -> Reply {
         "target_version": resolved.target.to_string(),
         "available": available,
         "requires_cli": needs_cli,
+        "cli_reasons": cli_reasons,
         "plan_id": plan.map(|(id, _)| id)
     }))
+}
+
+fn ensure_no_unfinished_transaction(root: &InstallRoot) -> Result<(), &'static str> {
+    if transaction::find_unfinished(root)
+        .map_err(|_| "installation_unavailable")?
+        .is_some()
+    {
+        return Err("transaction_pending");
+    }
+    Ok(())
+}
+
+fn frontend_plan(
+    target: String,
+    apply: Option<FrontendApply>,
+    mut stopped: tokio::sync::watch::Receiver<()>,
+) -> Reply {
+    if target.is_empty() {
+        return Err("invalid_params");
+    }
+    if apply
+        .as_ref()
+        .is_some_and(|a| !lkit_repository::is_valid_sha256(&a.plan_id))
+    {
+        return Err("invalid_params");
+    }
+    let _permit = HEAVY.try_acquire().map_err(|_| "busy")?;
+    let (root, installed) = installation()?;
+    let view = frontend_settings::read()?;
+    let state_identity = identity(&installed)?;
+    let (request, preview) = if target == config::FRONTEND_OFFICIAL {
+        if apply.is_some() {
+            ensure_no_unfinished_transaction(&root)?;
+        }
+        frontend::official_repository(None).map_err(|_| "frontend_unavailable")?;
+        let request = FrontendOperationRequest {
+            version: installed.active_version.clone(),
+            state_identity,
+            mode: FrontendOperationMode::Official {
+                repository: None,
+                expected_config_fingerprint: view.revision.clone(),
+            },
+        };
+        let plan_id = crate::release::artifacts::hash_str(
+            &serde_json::to_string(&request).map_err(|_| "internal_error")?,
+        );
+        let preview = json!({
+            "target": config::FRONTEND_OFFICIAL,
+            "origin": "official",
+            "source_name": null,
+            "backend_version": installed.active_version,
+            "config_revision": view.revision,
+            "sha256": null,
+            "same_origin_warning": false,
+            "compatible": true,
+            "compatibility": crate::frontend::FrontendCompatibility::Compatible,
+            "metadata": null,
+            "plan_id": plan_id,
+        });
+        (request, preview)
+    } else {
+        let source = view
+            .section
+            .sources
+            .iter()
+            .find(|s| s.id == target)
+            .cloned()
+            .ok_or("invalid_frontend")?;
+        if let Some(apply) = &apply {
+            if !apply.confirm_same_origin {
+                return Err("confirmation_required");
+            }
+            ensure_no_unfinished_transaction(&root)?;
+        }
+        let backend = lkit_repository::parse_deploy_version(&installed.active_version)
+            .map_err(|_| "installation_unavailable")?;
+        let (metadata, preview_sha256) = tokio::runtime::Handle::current().block_on(async {
+            let preview = crate::frontend::archive::preview_source(&source);
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => Err("frontend_unavailable"),
+                result = tokio::time::timeout(Duration::from_secs(60), preview) =>
+                    result.map_err(|_| "timeout")?.map_err(|_| "frontend_unavailable"),
+            }
+        })?;
+        let compatibility = metadata.compatibility(&backend);
+        let origin = source.kind.key();
+        let source_name = source.name.clone();
+        let request = FrontendOperationRequest {
+            version: installed.active_version.clone(),
+            state_identity,
+            mode: FrontendOperationMode::RemoteSource {
+                source,
+                preview_sha256: preview_sha256.clone(),
+                expected_config_fingerprint: view.revision.clone(),
+            },
+        };
+        let plan_id = crate::release::artifacts::hash_str(
+            &serde_json::to_string(&request).map_err(|_| "internal_error")?,
+        );
+        let preview = json!({
+            "target": target,
+            "origin": origin,
+            "source_name": source_name,
+            "backend_version": installed.active_version,
+            "config_revision": view.revision,
+            "sha256": preview_sha256,
+            "same_origin_warning": true,
+            "compatible": compatibility == crate::frontend::FrontendCompatibility::Compatible,
+            "compatibility": compatibility,
+            "metadata": metadata,
+            "plan_id": plan_id,
+        });
+        (request, preview)
+    };
+    if let Some(apply) = apply {
+        let expected_plan_id = preview["plan_id"].as_str().ok_or("internal_error")?;
+        if apply.plan_id != expected_plan_id {
+            return Err("plan_changed");
+        }
+        ensure_no_unfinished_transaction(&root)?;
+        return submitted(frontend::submit_remote_or_official(
+            root.canonical.to_string_lossy().into_owned(),
+            request,
+        ));
+    }
+    Ok(preview)
 }
 
 #[cfg(test)]
@@ -515,15 +710,40 @@ mod tests {
             ),
         };
         let plan = upgrade(resolved.clone(), None).unwrap();
+        assert_eq!(plan["requires_cli"], false);
+        assert_eq!(plan["cli_reasons"], json!([]));
         let id = plan["plan_id"].as_str().unwrap();
         let apply = || Some(Apply { plan_id: id.into() });
         let mut changed = resolved.clone();
         changed.approval.as_mut().unwrap().webserver.sha256 = "0".repeat(64);
         assert_eq!(upgrade(changed, apply()), Err("plan_changed"));
         resolved.backend_warning = Some("drifted".into());
-        assert!(upgrade(resolved.clone(), None).unwrap()["plan_id"].is_null());
+        let with_backend_warn = upgrade(resolved.clone(), None).unwrap();
+        assert!(with_backend_warn["plan_id"].is_null());
+        assert_eq!(with_backend_warn["requires_cli"], true);
+        assert_eq!(with_backend_warn["cli_reasons"], json!(["backend_warning"]));
         assert_eq!(upgrade(resolved.clone(), apply()), Err("plan_changed"));
+        resolved.frontend_warning = Some("api mismatch".into());
+        let with_both = upgrade(resolved.clone(), None).unwrap();
+        assert_eq!(
+            with_both["cli_reasons"],
+            json!(["backend_warning", "frontend_incompatible"])
+        );
+        resolved.frontend_preview_unavailable = true;
+        let with_unavail = upgrade(resolved.clone(), None).unwrap();
+        assert_eq!(
+            with_unavail["cli_reasons"],
+            json!(["backend_warning", "frontend_preview_unavailable"])
+        );
         resolved.backend_warning = None;
+        resolved.frontend_warning = None;
+        resolved.frontend_preview_unavailable = false;
+        let mut up_to_date = resolved.clone();
+        up_to_date.target = up_to_date.current.clone();
+        let no_upgrade = upgrade(up_to_date, None).unwrap();
+        assert_eq!(no_upgrade["available"], false);
+        assert_eq!(no_upgrade["requires_cli"], false);
+        assert_eq!(no_upgrade["cli_reasons"], json!([]));
         assert!(list().unwrap().is_empty());
         let reply = upgrade(resolved, apply()).unwrap();
         let op = read(reply["operation_id"].as_str().unwrap()).unwrap();
@@ -535,5 +755,38 @@ mod tests {
                 && !switch.no_probe
                 && !switch.accept_service_change
         );
+    }
+
+    #[test]
+    fn failure_code_maps_failed_exit_codes_and_stays_null_for_other_statuses() {
+        let work = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&work.0.join("territory"));
+        let _reader = crate::daemon::test_queue_reader();
+        let mut record = submit(work.0.display().to_string()).unwrap();
+
+        assert_eq!(status_with_step(&record, None)["failure_code"], Value::Null);
+        for (st, code, expected) in [
+            (Status::Succeeded, Some(0), Value::Null),
+            (Status::Cancelled, Some(130), Value::Null),
+            (Status::Interrupted, Some(1), Value::Null),
+            (Status::Recovering, Some(6), Value::Null),
+            (Status::Failed, None, json!("failed")),
+            (Status::Failed, Some(1), json!("failed")),
+            (Status::Failed, Some(2), json!("invalid_usage")),
+            (Status::Failed, Some(5), json!("rolled_back")),
+            (Status::Failed, Some(6), json!("recovery_incomplete")),
+        ] {
+            record.status = st;
+            record.exit_code = code;
+            assert_eq!(
+                status_with_step(&record, Some(timeline::Step::WaitingForHealth))["failure_code"],
+                expected,
+                "status={st:?} code={code:?}"
+            );
+            assert_eq!(
+                status_with_step(&record, Some(timeline::Step::WaitingForHealth))["current_step"],
+                json!("waiting_for_health")
+            );
+        }
     }
 }

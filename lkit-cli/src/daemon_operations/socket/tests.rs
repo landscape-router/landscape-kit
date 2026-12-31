@@ -76,6 +76,12 @@ async fn only_versioned_http_routes_and_bounded_named_parameters_are_accepted() 
             .unwrap()
             .contains(&json!("uploads"))
     );
+    assert!(
+        info["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("frontend"))
+    );
     for (req, status) in [
         (http("GET", "/info", "").replace("/v1/", "/v2/"), 404),
         (http("GET", "/state", "").replace("/v1/", "/"), 404),
@@ -247,6 +253,7 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
     assert_eq!(rows["backups"][0]["remark"], "测试");
     let path = layout::territory_backups_dir().join(format!("{backup_id}.lkb"));
     let (digest, size) = crate::release::artifacts::hash_file(&path).unwrap();
+    assert_eq!(rows["backups"][0]["size"], size);
     for mode in ["show", "verify"] {
         let detail = call(
             "GET",
@@ -770,15 +777,14 @@ fn metadata_is_validated_before_pagination_and_large_responses_are_not_truncated
     assert!(page.to_string().len() > MAX_REQUEST as usize);
     let rows = page["backups"].as_array().unwrap();
     assert_eq!(rows.len(), 50);
-    assert!(
-        rows.iter()
-            .all(|r| r["metadata_available"] == true && r["drifted_at_backup"].is_null())
-    );
+    assert!(rows.iter().all(|r| {
+        r["metadata_available"] == true && r["drifted_at_backup"].is_null() && r["size"].is_u64()
+    }));
     let next = call("GET", "/backups?offset=50", Value::Null);
     assert_eq!(next["backups"][0]["backup_id"], meta.backup_id);
     assert_eq!(
         next["backups"][1],
-        json!({"metadata_available":false,"backup_id":null})
+        json!({"metadata_available":false,"backup_id":null,"size":null})
     );
 }
 
@@ -1831,4 +1837,370 @@ async fn upload_registry_drain_expired_removes_only_expired_reservations() {
 
     assert_eq!(registry.take(&first, 16).err(), Some("upload_unavailable"));
     assert!(registry.take(&second, 16).is_ok());
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn frontend_check_and_apply_enforce_registered_targets_confirmation_and_plan_binding() {
+    use crate::commands::backup::tests::fake_install;
+    use crate::deployment::{root::normalize_install_root, state};
+    use crate::release::repository::test_server::{TestResponse, TestServer};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let _reader = crate::daemon::test_queue_reader();
+
+    // Without an installation, frontend check fails with 404 not_installed.
+    let (code, body) = send_request(
+        Default::default(),
+        http("POST", "/frontend/check", r#"{"target":"official"}"#).as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 404, "{body}");
+    assert_eq!(body, protocol::failure("not_installed"));
+
+    let root = normalize_install_root(&work.0.join("install")).unwrap();
+    let installed = fake_install(&root.canonical);
+    state::write_state(&root, &installed).unwrap();
+
+    // Serve an HTTP v1 custom frontend archive declaring api_min_version 2.0.0 (> 1.2.3).
+    let make_zip = |metadata: &[u8]| {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("static/frontend.json", opts).unwrap();
+        zip.write_all(metadata).unwrap();
+        zip.start_file("static/index.html", opts).unwrap();
+        zip.write_all(b"<h1>custom</h1>").unwrap();
+        let zip_bytes = zip.finish().unwrap().into_inner();
+        let mut hasher = Sha256::new();
+        hasher.update(&zip_bytes);
+        let zip_sha = crate::release::artifacts::hex(&hasher.finalize());
+        let zip_size = zip_bytes.len() as u64;
+        (zip_bytes, zip_sha, zip_size)
+    };
+    let (zip_bytes, zip_sha, zip_size) = make_zip(
+        br#"{"name":"Custom UI","version":"2.0.0","author":"Ada","description":"Test UI","api_min_version":"2.0.0"}"#,
+    );
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let files = HashMap::from([
+        (
+            "/repository.json".to_string(),
+            br#"{"protocol_version":1}"#.to_vec(),
+        ),
+        (
+            "/channels/stable.json".to_string(),
+            br#"{"protocol_version":1,"version":"1.0.0"}"#.to_vec(),
+        ),
+        (
+            "/releases/1.0.0/manifest.json".to_string(),
+            format!(
+                r#"{{"protocol_version":1,"version":"1.0.0","assets":{{"webserver":{{}},"static":{{"url":"static.zip","sha256":"{zip_sha}","size":{zip_size}}}}}}}"#
+            )
+            .into_bytes(),
+        ),
+        ("/releases/1.0.0/static.zip".to_string(), zip_bytes),
+    ]);
+    let server = TestServer::start(move |path| {
+        server_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match files.get(path) {
+            Some(body) => TestResponse::ok(body.clone()),
+            None => TestResponse::status(404, "Not Found", Vec::new()),
+        }
+    });
+
+    // Also serve an older frontend declaring api_max_version 1.0.0 (< 1.2.3) and an empty failing server.
+    let (old_bytes, old_sha, old_size) =
+        make_zip(br#"{"name":"Legacy UI","version":"0.9.0","api_max_version":"1.0.0"}"#);
+    let old_files = HashMap::from([
+        (
+            "/repository.json".to_string(),
+            br#"{"protocol_version":1}"#.to_vec(),
+        ),
+        (
+            "/channels/stable.json".to_string(),
+            br#"{"protocol_version":1,"version":"0.9.0"}"#.to_vec(),
+        ),
+        (
+            "/releases/0.9.0/manifest.json".to_string(),
+            format!(
+                r#"{{"protocol_version":1,"version":"0.9.0","assets":{{"webserver":{{}},"static":{{"url":"static.zip","sha256":"{old_sha}","size":{old_size}}}}}}}"#
+            )
+            .into_bytes(),
+        ),
+        ("/releases/0.9.0/static.zip".to_string(), old_bytes),
+    ]);
+    let old_server = TestServer::start(move |path| match old_files.get(path) {
+        Some(body) => TestResponse::ok(body.clone()),
+        None => TestResponse::status(404, "Not Found", Vec::new()),
+    });
+    let broken_server = TestServer::start(|_| TestResponse::status(500, "Error", Vec::new()));
+
+    // Register custom, legacy, and broken sources via /v1/config/frontend.
+    let mut revision = exchange(http("GET", "/config/frontend", "").as_bytes()).await["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut added = Value::Null;
+    for (id, location, name) in [
+        ("custom", server.base.as_str(), "Custom Display"),
+        ("legacy", old_server.base.as_str(), "Legacy Display"),
+        ("broken", broken_server.base.as_str(), "Broken Display"),
+    ] {
+        let add_body = json!({
+            "revision": revision,
+            "action": "add",
+            "id": id,
+            "location": location,
+            "name": name
+        });
+        let (code, view) = send_request(
+            Default::default(),
+            http("PATCH", "/config/frontend", &add_body.to_string()).as_bytes(),
+        )
+        .await;
+        assert_eq!(code, 200, "{view}");
+        revision = view["revision"].as_str().unwrap().to_string();
+        added = view;
+    }
+
+    // Empty target -> 400; unregistered or URL target -> 422.
+    let (code, body) = send_request(
+        Default::default(),
+        http("POST", "/frontend/check", r#"{"target":""}"#).as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 400, "{body}");
+    assert_eq!(body, protocol::failure("invalid_params"));
+
+    for bad_target in ["missing", &server.base, "owner/repo"] {
+        let (code, body) = send_request(
+            Default::default(),
+            http(
+                "POST",
+                "/frontend/check",
+                &json!({"target": bad_target}).to_string(),
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(code, 422, "{body}");
+        assert_eq!(body, protocol::failure("invalid_frontend"));
+    }
+
+    // Malformed plan_id -> 400 invalid_params; unregistered target on apply -> 422 even when confirm_same_origin is false.
+    let (code, body) = send_request(
+        Default::default(),
+        http(
+            "POST",
+            "/frontend/apply",
+            r#"{"target":"custom","plan_id":"not-a-sha256","confirm_same_origin":true}"#,
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 400, "{body}");
+    assert_eq!(body, protocol::failure("invalid_params"));
+
+    let (code, body) = send_request(
+        Default::default(),
+        http(
+            "POST",
+            "/frontend/apply",
+            &json!({"target": "missing", "plan_id": "0".repeat(64)}).to_string(),
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 422, "{body}");
+    assert_eq!(body, protocol::failure("invalid_frontend"));
+
+    // Legacy source reports backend_too_new; unreachable source reports frontend_unavailable.
+    let (code, legacy_check) = send_request(
+        Default::default(),
+        http("POST", "/frontend/check", r#"{"target":"legacy"}"#).as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 200, "{legacy_check}");
+    assert_eq!(legacy_check["compatible"], false);
+    assert_eq!(legacy_check["compatibility"], "backend_too_new");
+
+    let (code, broken_check) = send_request(
+        Default::default(),
+        http("POST", "/frontend/check", r#"{"target":"broken"}"#).as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 500, "{broken_check}");
+    assert_eq!(broken_check, protocol::failure("frontend_unavailable"));
+
+    // Preview registered custom source.
+    let (code, check) = send_request(
+        Default::default(),
+        http("POST", "/frontend/check", r#"{"target":"custom"}"#).as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 200, "{check}");
+    assert_eq!(check["target"], "custom");
+    assert_eq!(check["origin"], "http");
+    assert_eq!(check["source_name"], "Custom Display");
+    assert_eq!(check["backend_version"], "1.2.3");
+    assert_eq!(check["config_revision"], added["revision"]);
+    assert_eq!(check["sha256"], zip_sha);
+    assert_eq!(check["same_origin_warning"], true);
+    assert_eq!(check["compatible"], false);
+    assert_eq!(check["compatibility"], "backend_too_old");
+    assert_eq!(check["metadata"]["name"], "Custom UI");
+    assert_eq!(check["metadata"]["api_min_version"], "2.0.0");
+    let custom_plan = check["plan_id"].as_str().unwrap().to_string();
+
+    // Missing same-origin confirmation -> 409 confirmation_required.
+    let (code, body) = send_request(
+        Default::default(),
+        http(
+            "POST",
+            "/frontend/apply",
+            &json!({"target": "custom", "plan_id": custom_plan}).to_string(),
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body, protocol::failure("confirmation_required"));
+
+    // Wrong plan_id -> 409 plan_changed.
+    let (code, body) = send_request(
+        Default::default(),
+        http(
+            "POST",
+            "/frontend/apply",
+            &json!({
+                "target": "custom",
+                "plan_id": "0".repeat(64),
+                "confirm_same_origin": true
+            })
+            .to_string(),
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body, protocol::failure("plan_changed"));
+
+    // Confirmed apply enqueues a Kind::Frontend RemoteSource operation with Accept-Language.
+    let apply_req = http(
+        "POST",
+        "/frontend/apply",
+        &json!({
+            "target": "custom",
+            "plan_id": custom_plan,
+            "confirm_same_origin": true
+        })
+        .to_string(),
+    )
+    .replace("Host: localhost", "Host: localhost\r\nAccept-Language: zh");
+    let (code, applied) = send_request(Default::default(), apply_req.as_bytes()).await;
+    assert_eq!(code, 202, "{applied}");
+    let op_id = applied["operation_id"].as_str().unwrap();
+    let op = ops::read(op_id).unwrap();
+    assert_eq!(op.kind, ops::Kind::Frontend);
+    assert_eq!(op.language, Some(crate::i18n::Language::Zh));
+    match op.frontend.unwrap().mode {
+        ops::FrontendOperationMode::RemoteSource {
+            source,
+            preview_sha256,
+            expected_config_fingerprint,
+        } => {
+            assert_eq!(source.id, "custom");
+            assert_eq!(preview_sha256, zip_sha);
+            assert_eq!(expected_config_fingerprint, added["revision"]);
+        }
+        other => panic!("expected RemoteSource, got {other:?}"),
+    }
+
+    // Official target previews without same-origin warning and applies without confirm_same_origin.
+    let (code, official_check) = send_request(
+        Default::default(),
+        http("POST", "/frontend/check", r#"{"target":"official"}"#).as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 200, "{official_check}");
+    assert_eq!(official_check["origin"], "official");
+    assert_eq!(official_check["same_origin_warning"], false);
+    assert_eq!(official_check["compatible"], true);
+    assert_eq!(official_check["compatibility"], "compatible");
+    assert_eq!(official_check["sha256"], Value::Null);
+    assert_eq!(official_check["metadata"], Value::Null);
+    let official_plan = official_check["plan_id"].as_str().unwrap().to_string();
+
+    let (code, applied_official) = send_request(
+        Default::default(),
+        http(
+            "POST",
+            "/frontend/apply",
+            &json!({"target": "official", "plan_id": official_plan}).to_string(),
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 202, "{applied_official}");
+    let off_op = ops::read(applied_official["operation_id"].as_str().unwrap()).unwrap();
+    assert!(matches!(
+        off_op.frontend.unwrap().mode,
+        ops::FrontendOperationMode::Official { .. }
+    ));
+
+    // Mutating [frontend] config invalidates previously checked plan_ids.
+    let (code, _) = send_request(
+        Default::default(),
+        http(
+            "PATCH",
+            "/config/frontend",
+            &json!({"revision": added["revision"], "action": "select", "id": "custom"}).to_string(),
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let (code, stale) = send_request(
+        Default::default(),
+        http(
+            "POST",
+            "/frontend/apply",
+            &json!({"target": "official", "plan_id": official_plan}).to_string(),
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 409, "{stale}");
+    assert_eq!(stale, protocol::failure("plan_changed"));
+
+    // Unfinished transaction blocks apply with 409 transaction_pending before any remote download.
+    let tx = crate::deployment::transaction::TransactionFile::new_repair_static(&root).unwrap();
+    crate::deployment::transaction::begin(&root, &tx).unwrap();
+    let hits_before = hits.load(std::sync::atomic::Ordering::SeqCst);
+    let (code, pending) = send_request(
+        Default::default(),
+        http(
+            "POST",
+            "/frontend/apply",
+            &json!({
+                "target": "custom",
+                "plan_id": custom_plan,
+                "confirm_same_origin": true
+            })
+            .to_string(),
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 409, "{pending}");
+    assert_eq!(pending, protocol::failure("transaction_pending"));
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        hits_before,
+        "transaction_pending must reject before downloading remote frontend archive"
+    );
 }

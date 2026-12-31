@@ -7,7 +7,7 @@ Linux 上的本机管理客户端通过 [本机管理协议](socks/README.md) �
 [上传程序包和外部备份](socks/upload.md)只返回预览，确认后分别进入 `custom` 和 `restore` 队列。
 重启受管 Landscape、创建备份、删除备份和核对安装状态在队列中统一记录为 `maintenance`。
 通过 socket 查询时，`kind` 分别为 `service_restart`、`backup_create`、`backup_delete` 和 `reconcile`。
-daemon 在安装锁内核对安装身份，中断后保留回执，不自动重复执行。升级和恢复分别进入 `switch` 和 `restore` 工作流。
+daemon 在安装锁内核对安装身份，中断后保留回执，不自动重复执行。升级、前端应用和恢复分别进入 `switch`、`frontend` 和 `restore` 工作流。
 
 CLI／TUI 负责收集输入、提交结构化请求和显示状态；daemon 负责记录操作、调度工作流、
 保存结果和恢复未完成操作。监管进程仅负责 daemon 的退避拉起，不解释业务事务。

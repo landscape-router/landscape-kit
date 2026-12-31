@@ -105,11 +105,19 @@ fn event_path(id: &str) -> Result<PathBuf, InstallError> {
 }
 pub(crate) fn read_events(id: &str) -> Result<Vec<Entry>, InstallError> {
     use std::io::Read;
-    let file = match std::fs::File::open(event_path(id)?) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(event_path(id)?)
+    {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(InstallError::Io(e)),
     };
+    if !file.metadata().map_err(InstallError::Io)?.is_file() {
+        return Err(error("operation timeline is not a regular file"));
+    }
     let mut bytes = vec![];
     file.take(131073)
         .read_to_end(&mut bytes)
@@ -126,6 +134,15 @@ pub(crate) fn read_events(id: &str) -> Result<Vec<Entry>, InstallError> {
         return Err(error("invalid operation timeline sequence"));
     }
     Ok(entries)
+}
+pub(crate) fn latest_step(entries: &[Entry]) -> Option<Step> {
+    entries.iter().rev().find_map(|entry| match entry.event {
+        Event::Step(step) => Some(step),
+        _ => None,
+    })
+}
+pub(crate) fn read_current_step(id: &str) -> Option<Step> {
+    read_events(id).ok().as_deref().and_then(latest_step)
 }
 fn append(id: &str, event: Event) -> Result<(), InstallError> {
     let _guard = queue_lock()?;

@@ -432,11 +432,9 @@ impl ConsoleApp {
             ));
         }
         self.takeover_choice = 0;
+        #[cfg(not(test))]
         self.replace_snapshot(Snapshot::load());
-        if !self.menu_available(self.menu()) {
-            self.menu_index = 0;
-            self.focus = Focus::Navigation;
-        }
+        self.reset_disabled_menu_focus();
         if self.install_available() && !matches!(&self.preflight.state, PreflightState::NotRun) {
             self.preflight.restart();
         }

@@ -25,7 +25,7 @@ TUI 断线重连或切换 daemon 实例后会关闭未提交的确认、回滚�
 | `queued_count`、`queued_operations` | 排队总数和队列中前 16 条摘要。 |
 | `recent_operations` | 按操作 ID 降序排列的最近 10 条终态摘要。 |
 
-操作摘要含操作 ID、类型、状态、阶段、退出码和 `available_actions`。执行中的操作可带
+操作摘要含操作 ID、类型、状态、阶段、当前步骤 `current_step`、退出码、`failure_code` 和 `available_actions`。执行中的操作可带
 `started_at`（时间线中的开始时间）与 `progress`。下载进度按字节计，归档进度按文件数计。
 任务级动作是 `cancel`。网络事务与自定义版本试跑可提供 `confirm` 和 `rollback`，决定入队后暂时隐藏。
 [试跑决定](../../commands/custom.md)仅供本机客户端提交。
@@ -71,7 +71,7 @@ daemon 在队列锁内按事务 ID 核对已有决定。排队中、执行中、
 | `progress.phase` | 备份执行期间可选，取值为 `exporting`、`archiving` 或 `finalizing` |
 | `progress.done`、`progress.total` | 归档阶段已处理和预计处理的文件数 |
 
-连接建立后立即推送当前快照，空闲时每 5 秒发送保活注释。同一 `revision` 下可能有多次进度更新。daemon 通过 inotify 观察任务记录的原子替换，
+连接建立后立即推送当前快照，空闲时每 5 秒发送保活注释。同一 `revision` 下可能有多次进度或 `current_step` 更新。daemon 通过 inotify 观察任务记录与时间线的原子替换，
 包括其他进程提交的取消操作。备份回调只保留最新进度，不保存文件名。
 连续变化可能合并，客户端应整体替换快照，不依赖逐条回放，也不能仅按修订号去重。
 

@@ -204,10 +204,12 @@ fn completed(id: &str, kind: &str) -> crate::daemon_protocol::Task {
         kind: kind.into(),
         status: crate::daemon_operations::Status::Succeeded,
         stage: crate::daemon_operations::Stage::Finished,
+        current_step: None,
         started_at: None,
         progress: None,
         available_actions: vec![],
         exit_code: Some(0),
+        failure_code: None,
     }
 }
 

@@ -194,9 +194,11 @@ impl Api {
             | Command::PatchProxy(_)
             | Command::List
             | Command::Status(_)
+            | Command::Timeline(_)
             | Command::Backups(_)
             | Command::Lookup(..)
-            | Command::Upgrade(None) => StatusCode::OK,
+            | Command::Upgrade(None)
+            | Command::FrontendCheck(_) => StatusCode::OK,
             _ => StatusCode::ACCEPTED,
         };
         let reply = self
@@ -493,6 +495,10 @@ fn routes() -> Router<Api> {
             "/operations/{id}",
             get(|State(api): State<Api>, Path(id)| api.run(Command::Status(id))),
         )
+        .route(
+            "/operations/{id}/timeline",
+            get(|State(api): State<Api>, Path(id)| api.run(Command::Timeline(id))),
+        )
         .route("/operations/{id}/cancel", post(cancel))
         .route("/operations/{id}/confirm", post(restore_decision::<true>))
         .route("/operations/{id}/rollback", post(restore_decision::<false>))
@@ -515,6 +521,20 @@ fn routes() -> Router<Api> {
             "/upgrade/apply",
             post(|State(api): State<Api>, r| async move {
                 api.run(Command::Upgrade(Some(parse(r).await?))).await
+            }),
+        )
+        .route(
+            "/frontend/check",
+            post(|State(api): State<Api>, r| async move {
+                api.run(Command::FrontendCheck(parse(r).await?)).await
+            }),
+        )
+        .route(
+            "/frontend/apply",
+            post(|State(api): State<Api>, r| async move {
+                let lang = language(&r);
+                api.run_in(Command::FrontendApply(parse(r).await?), lang)
+                    .await
             }),
         )
         .route(
