@@ -84,8 +84,8 @@
 - 说明：覆盖手工 rollback、daemon 超时回滚 和确认前主机重启回滚；三条入口
   都必须恢复宿主网络、删除未提交首次安装的整个 `data/`，并允许随后带新凭据重新执行
   `lkit install`。
-- 缺口：fixture 直接覆盖自动回滚入口和重装，QEMU 覆盖 boot rollback；真实确认期限到达和
-  真实主机启动恢复仍需按 QEMU 场景验证；原生手工回滚见 NET-13。
+- 证据：[网络接管 fixture](../../../../lkit-cli/tests/install_fixture_e2e/network.rs) 在 daemon 使用 20 秒窗口时安装，待确认后改用 3600 秒重启 daemon。核对 CLI 显示及事务中的原期限，等待自然到期，再验证宿主服务恢复和未提交安装清理。
+- 说明：QEMU 验证真实主机重启与空机部署超时回滚，原生手工回滚见 NET-13。
 
 ## NET-11
 

@@ -13,7 +13,7 @@ reinit.protection_backup_id = "protection backup: %{backup_id}"
 reinit.no_protection_backup = "no protection backup was created (--allow-no-backup)"
 reinit.awaiting_confirmation = "reconnect to the new management address %{address} and run `lkit network confirm` to commit"
 reinit.awaiting_confirmation_dhcp = "the new WAN uses DHCP; run `lkit network confirm` from a reachable session to commit"
-reinit.confirm_before_rollback = "confirm before %{minutes} minutes or an unconfirmed reboot rolls the reinit back"
+reinit.confirm_before_rollback = "confirm within %{seconds} seconds or an unconfirmed reboot rolls the reinit back"
 reinit.failed_rolled_back = "reinit %{version} failed; the previous installation was restored automatically"
 reinit.failed_rollback_failed = "reinit %{version} failed and the previous installation could not be restored: %{reason}"
 

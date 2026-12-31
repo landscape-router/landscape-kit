@@ -27,7 +27,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON(inputs.mode == 'custom' && '["custom-faults","custom-bootstrap","custom-offline"]' || github.event_name == 'pull_request' && inputs.mode == 'recovery' && '["restore","rollback-upgrade"]' || '["combined"]') }}
+        group: >-
+          ${{ fromJSON(inputs.mode == 'custom' && '["custom-faults","custom-bootstrap","custom-offline"]'
+              || github.event_name == 'pull_request' && inputs.mode == 'recovery' && '["restore","rollback-upgrade"]'
+              || !inputs.prebuilt && (inputs.mode || 'full') == 'full' && '["combined","custom-bootstrap"]'
+              || '["combined"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -52,9 +56,10 @@ jobs:
           LKIT_QEMU_PREBUILT: ${{ github.workspace }}/target/release/lkit
           LKIT_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/qemu-network-artifacts
           LKIT_QEMU_USE_HOST_RESOLVED: '1'
+          LKIT_QEMU_TIMEOUT_SECS: ${{ github.event_name == 'schedule' && '600' || '20' }}
         run: |
           case "$MODE/$GROUP" in
-            custom/custom-faults|custom/custom-bootstrap|custom/custom-offline) args=("--$GROUP") ;;
+            custom/custom-faults|custom/custom-bootstrap|custom/custom-offline|full/custom-bootstrap) args=("--$GROUP") ;;
             takeover/combined) args=(--takeover-only) ;;
             recovery/restore) args=(--pr-restore) ;;
             recovery/rollback-upgrade) args=(--pr-rollback-upgrade) ;;
@@ -62,7 +67,7 @@ jobs:
             full/combined) args=() ;;
             *) echo "Unknown network mode or group" >&2; exit 2 ;;
           esac
-          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ROOTFS,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED \
+          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ROOTFS,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED,LKIT_QEMU_TIMEOUT_SECS \
             scripts/test-qemu-network-takeover.sh "${args[@]}"
 
       - name: Upload VM assertions and diagnostics

@@ -70,7 +70,7 @@
 
 使用 `--takeover-network` 时，健康检查通过后先写入 pending install state 并进入
 `awaiting_network_confirmation`；此时安装尚未提交。只有运行 `lkit network
-confirm`（不限制 SSH 会话来源）通过复检才能提交状态。daemon 按 10 分钟确认期限和
+confirm`（不限制 SSH 会话来源）通过复检才能提交状态。daemon 按[确认期限](../network/takeover.md#确认窗口)和
 主机启动标识执行自动回滚，手工
 `lkit network rollback` 都进入同一回滚路径；回滚成功后删除整个未提交 `data/`，恢复宿主
 网络，并回到可重新首次安装的状态。

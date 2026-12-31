@@ -261,6 +261,66 @@ fn console_blocks_on_pending_network_takeover() {
 }
 
 #[test]
+fn takeover_timeout_survives_daemon_restart_with_a_longer_window() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("network-deadline", "healthy", 30_000);
+    h.seed_host_services();
+    let runtime = h.daemon_runtime();
+    let daemon = h.spawn_daemon_with_timeout(&runtime, 20, None);
+    let installed = h.run_takeover_with_runtime(&runtime);
+    assert_success(&installed);
+    let tx = read_only_transaction(&h.territory);
+    assert_eq!(tx["phase"], "awaiting_network_confirmation");
+    let deadline = tx["network_takeover"]["confirmation_deadline"]
+        .as_str()
+        .unwrap();
+    let deadline = chrono::DateTime::parse_from_rfc3339(deadline).unwrap();
+    let published =
+        chrono::DateTime::parse_from_rfc3339(tx["updated_at"].as_str().unwrap()).unwrap();
+    assert!((19_000..=20_000).contains(&(deadline - published).num_milliseconds()));
+    assert!(String::from_utf8_lossy(&installed.stderr).contains(&deadline.to_rfc3339()));
+    let pending = h.operation_records().pop().unwrap();
+    assert_eq!(pending["status"], "awaiting_confirmation");
+    drop(daemon);
+    let point = "network-rolling-back";
+    let gate = h.run_dir().join(format!("test-repair-{point}.gate"));
+    std::fs::write(&gate, b"pause").unwrap();
+    let _replacement = h.spawn_daemon_with_timeout(&runtime, 3600, Some(point));
+    assert_eq!(read_only_transaction(&h.territory), tx);
+    wait_for_checkpoint(&h, point, "install");
+    let rolling = read_only_transaction(&h.territory);
+    std::fs::remove_file(gate).unwrap();
+    assert_eq!(rolling["transaction_id"], tx["transaction_id"]);
+    assert_eq!(rolling["phase"], "rolling_back");
+    let started =
+        chrono::DateTime::parse_from_rfc3339(rolling["updated_at"].as_str().unwrap()).unwrap();
+    assert!((0..=30_000).contains(&(started - deadline).num_milliseconds()));
+    h.wait_for_status(&pending, "failed", Duration::from_secs(60));
+    let rolled_back = read_only_transaction(&h.territory);
+    assert_eq!(rolled_back["phase"], "rolled_back");
+    assert_eq!(
+        rolled_back["network_takeover"]["confirmation_deadline"],
+        tx["network_takeover"]["confirmation_deadline"]
+    );
+    let finished =
+        chrono::DateTime::parse_from_rfc3339(rolled_back["updated_at"].as_str().unwrap()).unwrap();
+    assert!(finished >= deadline);
+    assert!(!h.state_path().exists());
+    assert!(!h.install_root.join("current").exists());
+    assert_host_services_restored(
+        &h,
+        &[
+            "NetworkManager.service",
+            "firewalld.service",
+            "systemd-resolved.service",
+        ],
+    );
+}
+
+#[test]
 fn automatic_network_rollback_restores_host_services() {
     if !e2e_enabled() {
         return;

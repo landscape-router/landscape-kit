@@ -88,6 +88,14 @@ class ApiMutationTests(unittest.TestCase):
 
 
 class FaultEvidenceTests(unittest.TestCase):
+    def test_short_and_default_confirmation_windows_are_not_interchangeable(self):
+        tx = {"updated_at": "2026-11-17T12:00:00Z"}
+        short, default = "2026-11-17T12:00:20Z", "2026-11-17T12:10:00Z"
+        journey.check_confirmation_window(tx, short, 20)
+        for deadline, expected in [(short, 600), (default, 20), ("2026-11-17T12:00:10Z", 20)]:
+            with self.subTest(deadline=deadline, expected=expected), self.assertRaises(AssertionError):
+                journey.check_confirmation_window(tx, deadline, expected)
+
     def fixture(self, scenario):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

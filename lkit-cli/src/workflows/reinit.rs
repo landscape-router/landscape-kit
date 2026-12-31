@@ -225,11 +225,12 @@ pub(crate) async fn reinit_installation<P: DocsProbe>(
         super::health::observe_stable(&startup).await?;
 
         let new_state = build_reinit_state(root, state, &transaction, &version, Some(&unit_sha))?;
-        let takeover = transaction.network_takeover.as_ref().ok_or_else(|| {
+        let takeover = transaction.network_takeover.as_mut().ok_or_else(|| {
             InstallError::CorruptedTransaction("reinit network takeover state disappeared".into())
         })?;
         crate::network::takeover::write_pending_state(root, takeover, &new_state)?;
         crate::network::takeover::arm_recovery(root, takeover, runtime)?;
+        crate::network::takeover::refresh_confirmation_deadline(takeover, runtime)?;
         super::transaction::mark_phase(root, &transaction, Phase::AwaitingNetworkConfirmation)?;
         #[cfg(feature = "test-support")]
         super::operation_control::checkpoint("reinit-awaiting")?;

@@ -252,25 +252,38 @@ esac
 
     /// 启动常驻 daemon 子进程，等待本次进程发布全部操作能力。drop 时终止并回收进程。
     pub(crate) fn spawn_daemon(&self, runtime: &Path) -> DaemonGuard {
-        self.spawn_daemon_with_hooks(runtime, None, None)
+        self.spawn_daemon_with_hooks(runtime, None, None, None)
+    }
+    pub(crate) fn spawn_daemon_with_timeout(
+        &self,
+        runtime: &Path,
+        seconds: u64,
+        checkpoint: Option<&str>,
+    ) -> DaemonGuard {
+        self.spawn_daemon_with_hooks(runtime, checkpoint, None, Some(seconds))
     }
     pub(crate) fn spawn_daemon_at_checkpoint(
         &self,
         runtime: &Path,
         checkpoint: &str,
     ) -> DaemonGuard {
-        self.spawn_daemon_with_hooks(runtime, Some(checkpoint), None)
+        self.spawn_daemon_with_hooks(runtime, Some(checkpoint), None, None)
     }
     pub(crate) fn spawn_daemon_with_fault(&self, runtime: &Path, point: &str) -> DaemonGuard {
-        self.spawn_daemon_with_hooks(runtime, None, Some(point))
+        self.spawn_daemon_with_hooks(runtime, None, Some(point), None)
     }
     fn spawn_daemon_with_hooks(
         &self,
         runtime: &Path,
         checkpoint: Option<&str>,
         fault: Option<&str>,
+        timeout: Option<u64>,
     ) -> DaemonGuard {
         let mut child = self.command();
+        child.env_remove("LKIT_NETWORK_CONFIRM_TIMEOUT_SECS");
+        if let Some(seconds) = timeout {
+            child.env("LKIT_NETWORK_CONFIRM_TIMEOUT_SECS", seconds.to_string());
+        }
         if let Some(point) = fault {
             child.env("LKIT_TEST_FAIL_CHECKPOINT", point);
         }
@@ -414,6 +427,10 @@ esac
     }
 
     pub(crate) fn run_takeover(&self) -> Output {
+        self.run_takeover_with_runtime(&self.runtime_config)
+    }
+
+    pub(crate) fn run_takeover_with_runtime(&self, runtime: &Path) -> Output {
         let mut pty = Pty::open();
         pty.master.write_all(b"1\n1\n\n\n\n").unwrap();
         self.command()
@@ -431,7 +448,7 @@ esac
             .args(["--admin-user", "admin", "--password-file"])
             .arg(&self.password)
             .args(["--test-runtime"])
-            .arg(&self.runtime_config)
+            .arg(runtime)
             .output()
             .unwrap()
     }

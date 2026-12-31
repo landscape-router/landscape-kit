@@ -1749,6 +1749,20 @@ fn cli_message(record: &Record) -> Option<&str> {
     record.message.as_deref()
 }
 
+// The observer may have a different environment than the daemon, or have
+// reconnected to a transaction created before the daemon was restarted.
+fn confirmation_notice(record: &Record) -> Option<String> {
+    if record.status != Status::AwaitingConfirmation {
+        return None;
+    }
+    let tx = read_transaction(record).ok()??;
+    let (deadline, _) = tx.confirmation_window()?;
+    Some(crate::tr!(
+        crate::keys::CONSOLE_TAKEOVER_PENDING_DEADLINE,
+        deadline = deadline.to_rfc3339()
+    ))
+}
+
 async fn wait_for_result(
     record: Record,
     _capability: &str,
@@ -1830,6 +1844,9 @@ async fn wait_for_result(
             );
             if last_observed != Some(observed) {
                 screen.observe_operation(&current);
+                if let Some(notice) = confirmation_notice(&current) {
+                    screen.capture_log(&notice);
+                }
                 last_observed = Some(observed);
             }
             match screen.poll_action().map_err(error)? {
@@ -1893,6 +1910,9 @@ async fn wait_for_result(
                 displayed_message = message.map(str::to_owned);
             }
             if let Some((code, _)) = outcome {
+                if let Some(notice) = confirmation_notice(&current) {
+                    eprintln!("lkit: {notice}");
+                }
                 return Ok(code);
             }
         }

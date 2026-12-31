@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from journey import Api, PIN, VERSION, check, durable_save, timestamp
+from journey import Api, PIN, VERSION, check, check_confirmation_window, durable_save, timestamp
 
 BASE = Path('/var/lib/lkit-qemu')
 ROOT = Path('/srv/landscape')
@@ -207,6 +207,31 @@ def validate_timeout_start(evidence, tx):
           and 0 <= delay <= 30, 'wrong or mistimed rollback start')
 
 
+def watch_network():
+    # Run inside the guest so losing LAN during rollback cannot hide an early start.
+    pending_tx, = (tx for tx in map(read, TX.glob('*.json'))
+                   if tx['phase'] == 'awaiting_network_confirmation')
+    identifier = pending_tx['transaction_id']
+    guard = pending_tx.get('restore_confirmation') or pending_tx['network_takeover']
+    deadline = timestamp(guard['confirmation_deadline'])
+    while True:
+        tx = read(TX / f'{identifier}.json')
+        if tx['phase'] != 'awaiting_network_confirmation':
+            check(tx['phase'] == 'rolling_back', 'missed network rollback start')
+            durable_save(BASE / 'network-rollback-start.json',
+                         {key: tx[key] for key in ('transaction_id', 'phase', 'updated_at')})
+            return
+        check((datetime.now(timezone.utc) - deadline).total_seconds() < 30,
+              'network confirmation expired without rollback')
+        time.sleep(0.05)
+
+
+def check_network_timeout(tx, deadline):
+    start = read(BASE / 'network-rollback-start.json')
+    validate_timeout_start(dict(transaction=tx['transaction_id'], deadline=deadline), start)
+    print(f"PASS: network rollback started at {start['updated_at']} for deadline {deadline}")
+
+
 def watch():
     # Stay in the guest while LAN is disconnected. The terminal timestamp
     # alone cannot distinguish an early rollback from a slow one.
@@ -278,14 +303,13 @@ def recovered(fault):
     print(f'PASS: {fault} restored the original running binary, archive, pages and state')
 
 
-def bootstrap_pending():
+def bootstrap_pending(expected_window):
     tx, = (read(path) for path in TX.glob('*.json'))
     check(tx['operation'] == 'install' and tx['phase'] == 'awaiting_network_confirmation'
           and not STATE.exists(), 'expected uncommitted first installation')
     guard = tx['network_takeover']
     deadline = guard['confirmation_deadline']
-    window = (timestamp(deadline) - timestamp(tx['updated_at'])).total_seconds()
-    check(590 <= window <= 605, 'not using the production network window')
+    check_confirmation_window(tx, deadline, int(expected_window))
     running(PIN['webserver_sha256'])
     durable_save(EVIDENCE, dict(transaction=tx['transaction_id'], boot=BOOT.read_text(),
                                 fault='timeout', deadline=deadline))
@@ -340,6 +364,8 @@ def bootstrap_committed(stage):
 def bootstrap_recovered():
     evidence = read(EVIDENCE)
     tx = read(TX / (evidence['transaction'] + '.json'))
+    check(tx['network_takeover']['confirmation_deadline'] == evidence['deadline'], 'bootstrap deadline changed')
+    check_network_timeout(tx, evidence['deadline'])
     validate_rollback(evidence, tx, BOOT.read_text())
     check(not any(os.path.lexists(path) for path in (STATE, LIVE, ROOT / 'data',
               Path('/etc/systemd/system') / ROUTER)), 'bootstrap left installation or service behind')
@@ -419,7 +445,7 @@ def main():
     action, *args = sys.argv[1:]
     actions = {'bootstrap-pending': bootstrap_pending, 'bootstrap-recovered': bootstrap_recovered,
                'bootstrap-committed': bootstrap_committed,
-               'pending': pending, 'watch': watch, 'interrupt': interrupt,
+               'pending': pending, 'watch': watch, 'watch-network': watch_network, 'interrupt': interrupt,
                'prepare': prepare_candidate, 'start': start_fault, 'recovered': recovered,
                'fetch': fetch, 'offline': offline, 'official': official}
     actions[action](*args)

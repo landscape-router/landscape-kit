@@ -62,12 +62,40 @@ extern "C" fn handle_termination(_signal: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+const CONFIRM_TIMEOUT_ENV: &str = "LKIT_NETWORK_CONFIRM_TIMEOUT_SECS";
+
+fn confirmation_timeout(value: &std::ffi::OsStr) -> Result<std::time::Duration, &'static str> {
+    value
+        .to_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|seconds| (20..=3600).contains(seconds))
+        .map(std::time::Duration::from_secs)
+        .ok_or("expected an integer from 20 to 3600 seconds")
+}
+
 /// 运行 lkit 常驻服务直到收到 SIGTERM/SIGINT。
 pub(crate) async fn run(args: &Daemon) -> ExitCode {
+    // Validate before spawning a supervised child to avoid a restart loop.
+    let timeout = match std::env::var_os(CONFIRM_TIMEOUT_ENV)
+        .as_deref()
+        .map(confirmation_timeout)
+        .transpose()
+    {
+        Ok(timeout) => timeout,
+        Err(reason) => {
+            eprintln!("lkit daemon: {CONFIRM_TIMEOUT_ENV}: {reason}");
+            return ExitCode::from(2);
+        }
+    };
     if args.supervise {
         return crate::daemon_supervisor::run(args).await;
     }
-    run_with_runtime(resolve_runtime(args)).await
+    let mut runtime = resolve_runtime(args);
+    if let Some(timeout) = timeout {
+        runtime.network_confirm_timeout = timeout;
+    }
+    run_with_runtime(runtime).await
 }
 
 pub(crate) async fn run_with_runtime(runtime: InstallRuntime) -> ExitCode {
@@ -802,6 +830,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(binary).unwrap().trim(), pid);
         assert_eq!(std::fs::read_to_string(signal).unwrap().trim(), pid);
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn confirmation_timeout_accepts_only_seconds_in_range() {
+        for (value, expected) in [("20", 20), ("600", 600), ("3600", 3600)] {
+            assert_eq!(
+                confirmation_timeout(value.as_ref()).unwrap().as_secs(),
+                expected
+            );
+        }
+        for value in [
+            "",
+            "19",
+            "3601",
+            "20s",
+            "-20",
+            "1.5",
+            "18446744073709551616",
+        ] {
+            assert!(confirmation_timeout(value.as_ref()).is_err(), "{value}");
+        }
     }
 
     #[test]

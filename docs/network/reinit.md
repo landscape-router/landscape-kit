@@ -59,7 +59,7 @@ LAN 物理接口上的 IPv4 和 IPv6 地址，不修改其他接口的地址。
 - 停止服务前保存网络计划和恢复依据，检查 daemon 可用。启动并通过健康检查后保存待提交状态，进入 `awaiting_network_confirmation`。
 - `lkit network status` 显示事务阶段、新管理地址与确认截止时间。
 - `lkit network confirm` 复核网络、进程和健康状态，确认仍在有效期内且主机未重启后，持久化 `finalizing` 并提交安装状态。
-- 10 分钟内未确认、确认前主机重启或用户执行 `lkit network rollback` 时，lkit 停止 Landscape，
+- [确认窗口](takeover.md#确认窗口)内未确认、确认前主机重启或用户执行 `lkit network rollback` 时，lkit 停止 Landscape，
   恢复旧 `data/` 和原服务状态。原本运行的服务按旧配置启动并接受健康检查，网桥由 Landscape 接管。
   原本停止的服务保持停止，此时不保证网络可达。开机启动设置保持不变。
 - 回滚成功后事务标记为 `rolled_back`。中断时，daemon 继续完成 `rolling_back` 或 `finalizing`，

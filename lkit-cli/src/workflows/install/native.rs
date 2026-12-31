@@ -633,11 +633,9 @@ pub(crate) async fn run_operation(
             .await?;
         installed.last_transaction_id = Some(tx.transaction_id.clone());
         if let Some(network) = &mut tx.network_takeover {
-            if record.bootstrap.is_some() {
-                crate::network::takeover::refresh_confirmation_deadline(network, runtime)?;
-            }
             control::step(Step::SavingPendingState);
             crate::network::takeover::write_pending_state(&root, network, &installed)?;
+            crate::network::takeover::refresh_confirmation_deadline(network, runtime)?;
             transaction::mark_phase(&root, &tx, Phase::AwaitingNetworkConfirmation)?;
             #[cfg(feature = "test-support")]
             control::checkpoint("install-awaiting")?;

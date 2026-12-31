@@ -14,6 +14,12 @@ if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   exit 2
 fi
 
+# Only the scenarios deliberately waiting for expiration use a shorter window.
+case "${LKIT_QEMU_TIMEOUT_SECS:=600}" in
+  20|600) ;;
+  *) echo 'LKIT_QEMU_TIMEOUT_SECS must be 20 or 600' >&2; exit 2 ;;
+esac
+
 qemu_use_host_resolved=false
 case "${LKIT_QEMU_USE_HOST_RESOLVED:-0}" in
   0) ;;

@@ -79,12 +79,13 @@ run_custom_bootstrap() {
   journey_api assert
   cleanup_vm
 
-  restore_blank_vm bootstrap-timeout
-  echo 'Waiting for the unmodified 600-second bootstrap deadline'
-  local limit=$((SECONDS + 840))
+  local window=${LKIT_QEMU_TIMEOUT_SECS:-600}
+  restore_blank_vm bootstrap-timeout "$window"
+  echo "Waiting for the $window-second bootstrap deadline"
+  local limit=$((SECONDS + window + 240))
   until wan_ssh "jq -e '.phase == \"rolled_back\"' /root/.lkit/transactions/*.json" >/dev/null 2>&1; do
     (( SECONDS < limit )) || return 1
-    sleep 10
+    sleep 2
   done
   wan_ssh 'python3 /var/lib/lkit-qemu/custom_guest.py bootstrap-recovered'
 }
@@ -92,14 +93,22 @@ run_custom_bootstrap() {
 restore_blank_vm() {
   # Fresh system and installation disks, same virtual NIC identities.
   boot_vm "$1"
+  if [[ ${2:-600} == 20 ]]; then
+    wan_ssh 'bash /var/lib/lkit-qemu/journey-guest.sh timeout-window 20'
+  fi
   wan_ssh 'test ! -e /root/.lkit/state/install-state.json && test ! -e /srv/landscape/current && lkit self install'
   # shellcheck disable=SC2154
   scp "${ssh_common[@]}" -P "$active_ssh_port" "$test_root/journey/original.lkb" root@127.0.0.1:/var/lib/lkit-qemu/import.lkb
   wan_ssh 'systemd-run --unit=bootstrap bash /var/lib/lkit-qemu/journey-guest.sh bootstrap'
   wait_for_ssh lan
   wait_for_restore_cli bootstrap
-  custom_guest bootstrap-pending
-  journey_api assert
+  custom_guest bootstrap-pending "${2:-600}"
+  if [[ $1 == bootstrap-timeout ]]; then
+    journey_guest watch-network-timeout
+  fi
+  if [[ ${2:-600} == 600 ]]; then
+    journey_api assert
+  fi
 }
 
 run_custom_offline() {

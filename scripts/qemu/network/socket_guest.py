@@ -12,7 +12,7 @@ import sys
 import time
 from uuid import UUID
 
-from custom_guest import (BASE, DAEMON, LIVE, MARKER, STATE, TX, api, cli, daemon_pid,
+from custom_guest import (BASE, DAEMON, LIVE, MARKER, STATE, TX, api, check_network_timeout, cli, daemon_pid,
                           digest, pid, prepare_candidate, read, running, validate_rejection)
 from journey import PIN, VERSION, check, durable_save
 
@@ -279,7 +279,9 @@ def finish(action):
     op = (JOURNEY / 'socket-restore-id').read_text()
     if action == 'timeout':
         wait(op, 'restore', 'failed', 5)
-        check(transaction(op)['phase'] == 'rolled_back', 'wrong expired restore')
+        tx = transaction(op)
+        check(tx['phase'] == 'rolled_back', 'wrong expired restore')
+        check_network_timeout(tx, tx['restore_confirmation']['confirmation_deadline'])
         return
     decision = request('POST', f'/operations/{op}/confirm', {}, expected=202)['operation_id']
     wait(decision, 'network_confirm', 'succeeded')

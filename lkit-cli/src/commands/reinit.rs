@@ -262,12 +262,11 @@ pub async fn run(args: &Reinit) -> ExitCode {
                     );
                 }
             }
-            let minutes = runtime.network_confirm_timeout.as_secs().div_ceil(60);
             println!(
                 "reinit: {}",
                 crate::tr!(
                     crate::keys::REINIT_CONFIRM_BEFORE_ROLLBACK,
-                    minutes = minutes
+                    seconds = runtime.network_confirm_timeout.as_secs()
                 )
             );
             ExitCode::SUCCESS

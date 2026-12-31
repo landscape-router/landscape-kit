@@ -551,12 +551,11 @@ async fn run_first_install(
                 );
             }
             if outcome.pending_network_confirmation {
-                let minutes = runtime.network_confirm_timeout.as_secs().div_ceil(60);
                 println!(
                     "install: {}",
                     crate::tr!(
                         crate::keys::MANAGE_CONFIRM_BEFORE_ROLLBACK,
-                        minutes = minutes
+                        seconds = runtime.network_confirm_timeout.as_secs()
                     )
                 );
             }

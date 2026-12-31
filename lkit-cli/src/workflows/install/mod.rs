@@ -160,12 +160,6 @@ async fn first_install_impl<P: DocsProbe>(
             "backups/{}/host/resolv.conf",
             transaction.transaction_id
         ));
-        if let Some(takeover) = transaction.network_takeover.as_mut() {
-            let runtime = runtime.ok_or_else(|| {
-                InstallError::CorruptedTransaction("network takeover runtime disappeared".into())
-            })?;
-            crate::network::takeover::refresh_confirmation_deadline(takeover, runtime)?;
-        }
         super::transaction::persist(root, &transaction)?;
         super::transaction::mark_phase(root, &transaction, Phase::Prepared)?;
         if let Some(takeover) = transaction.network_takeover.as_ref() {
@@ -242,8 +236,12 @@ async fn first_install_impl<P: DocsProbe>(
                 built.decompressed_verified,
             ),
         );
-        if let Some(takeover) = transaction.network_takeover.as_ref() {
+        if let Some(takeover) = transaction.network_takeover.as_mut() {
             crate::network::takeover::write_pending_state(root, takeover, &state)?;
+            let runtime = runtime.ok_or_else(|| {
+                InstallError::CorruptedTransaction("network takeover runtime disappeared".into())
+            })?;
+            crate::network::takeover::refresh_confirmation_deadline(takeover, runtime)?;
             super::transaction::mark_phase(root, &transaction, Phase::AwaitingNetworkConfirmation)?;
             Ok((release, true))
         } else {

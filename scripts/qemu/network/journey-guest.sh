@@ -19,6 +19,28 @@ run_and_record() {
 }
 
 case "${1:-}" in
+  watch-network-timeout)
+    systemd-run --unit=watch-network-timeout python3 "$base/custom_guest.py" watch-network
+    ;;
+  timeout-window)
+    # Only the disposable guest's lkit service gets this override.
+    dropin=/run/systemd/system/lkit.service.d
+    case "$2" in
+      20)
+        mkdir -p "$dropin"
+        printf '[Service]\nEnvironment=LKIT_NETWORK_CONFIRM_TIMEOUT_SECS=20\n' >"$dropin/timeout.conf"
+        ;;
+      default) rm -f "$dropin/timeout.conf" ;;
+      *) exit 2 ;;
+    esac
+    systemctl daemon-reload
+    # The bootstrap guest does not have lkit installed yet.
+    if systemctl is-active --quiet lkit.service; then
+      systemctl restart lkit.service
+      curl --silent --show-error --fail --retry 20 --retry-all-errors --retry-delay 1 --max-time 2 \
+        --unix-socket /run/lkit/daemon.sock http://localhost/v1/info >/dev/null
+    fi
+    ;;
   custom-watch|custom-interrupt)
     run_and_record "$1" python3 "$base/custom_guest.py" "${1#custom-}"
     ;;
@@ -95,7 +117,7 @@ PY
     bash "$0" "restore-${3:?restore source required}"
     ;;
   fault-pending|fault-deadline|fault-rolled-back)
-    python3 "$base/journey.py" fault-state --directory "$journey" --scenario "${2:?scenario required}" --stage "${1#fault-}"
+    python3 "$base/journey.py" fault-state --directory "$journey" --scenario "${2:?scenario required}" --stage "${1#fault-}" --window "${3:-600}"
     ;;
   fault-rollback)
     rm -f "$journey/rollback.exit"

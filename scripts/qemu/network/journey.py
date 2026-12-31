@@ -337,7 +337,17 @@ class RollbackPending(Exception):
     """Only a known in-progress transition may be polled again."""
 
 
-def fault_evidence(territory, directory, scenario, stage, boot_id):
+def check_confirmation_window(tx, deadline, expected):
+    window = (timestamp(deadline) - timestamp(tx["updated_at"])).total_seconds()
+    # Phase publication follows deadline calculation. A short run must leave
+    # nearly its entire window for the external client.
+    tolerance = 2 if expected == 20 else 10
+    check(expected - tolerance <= window <= expected + 1,
+          f"expected a {expected}-second confirmation window, got {window:.2f}s")
+    print(f"PASS: verified {expected}-second confirmation window", flush=True)
+
+
+def fault_evidence(territory, directory, scenario, stage, boot_id, expected_window=600):
     check(scenario in FAULT_SCENARIOS, "unknown restore fault scenario")
     context_path = directory / f"fault-{scenario}.json"
     state_path = territory / "state/install-state.json"
@@ -370,8 +380,7 @@ def fault_evidence(territory, directory, scenario, stage, boot_id):
         check(hashlib.sha256(state_path.read_bytes()).hexdigest() == context["state_sha256"], "provisional restore changed committed installation state")
         guard = transaction["restore_confirmation"]
         check(guard["boot_id"] == boot_id == context["boot_id"], "host restarted before fault injection")
-        window = (timestamp(guard["confirmation_deadline"]) - timestamp(transaction["updated_at"])).total_seconds()
-        check(590 <= window <= 605, "restore is not using the production 600-second confirmation window")
+        check_confirmation_window(transaction, guard["confirmation_deadline"], expected_window)
         check((territory / guard["pending_state"]).is_file(), "pending restore state is missing")
         operations = [json.loads(path.read_text()) for path in (territory / "run/operations").glob("*.json")]
         matching = [operation for operation in operations if operation["kind"] == "restore" and operation.get("transaction_id") == transaction["transaction_id"]]
@@ -440,6 +449,7 @@ def main():
     parser.add_argument("--dns-server", default="192.168.10.1")
     parser.add_argument("--qmp", type=Path)
     parser.add_argument("--scenario", choices=FAULT_SCENARIOS)
+    parser.add_argument("--window", type=int, choices=(20, 600), default=600)
     parser.add_argument("--stage", choices=["prepare", "pending", "deadline", "rolled-back", "runtime-save", "runtime-check"])
     args = parser.parse_args()
     if args.action.startswith(("link-", "lan-")):
@@ -455,7 +465,7 @@ def main():
         else:
             try:
                 fault_evidence(Path("/root/.lkit"), args.directory, args.scenario, args.stage,
-                               Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+                               Path("/proc/sys/kernel/random/boot_id").read_text().strip(), args.window)
             except RollbackPending as pending:
                 print(pending, file=sys.stderr)
                 raise SystemExit(os.EX_TEMPFAIL) from None

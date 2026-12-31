@@ -100,7 +100,25 @@ lkit 从本次事务的 `network_takeover.plan` 读取预期值，通过 sysfs �
 仅当计划含 LAN 且未配置 WAN IPv4 时，lkit 在上述检查通过后清理 WAN 继承的 IPv4 地址。
 随后再次检查期限与主机启动标识，持久化 `finalizing` 后提交。提交后 lkit 不再按该计划持续检查或调整网桥。
 
-daemon 监测 10 分钟确认窗口。到期未确认或确认前主机重启会触发自动回滚，daemon 自身重启沿用原期限。
+## 确认窗口
+
+首次网络接管、重新初始化、从备份部署到空机和已有安装的备份恢复共用确认窗口。
+服务启动和健康检查通过、事务进入待确认阶段时开始计时。默认 600 秒。
+在 **daemon 的服务环境**中设置 `LKIT_NETWORK_CONFIRM_TIMEOUT_SECS` 可指定 20 至 3600
+之间的整数秒数，包含两个端点。空值、带单位或超出范围会使 daemon 报错并以状态码 2 退出。
+仅给发起安装或恢复的 CLI 设置变量不会改变 daemon 的配置。
+
+例如，在 systemd 上用 `systemctl edit lkit.service` 配置以下内容，保存后重启
+`lkit.service`。20 秒适合自动化测试，远程操作应为重连、核对业务和确认留出时间。
+
+```ini
+[Service]
+Environment=LKIT_NETWORK_CONFIRM_TIMEOUT_SECS=20
+```
+
+新配置只影响新事务。以 `lkit network status` 或控制台显示的截止时间为准。
+到期未确认或确认前主机重启会触发自动回滚，daemon 自身重启沿用原期限。
+截止时间决定何时停止接受确认，回滚由 daemon 检查到期后执行，恢复服务还需要额外时间。
 首次接管前若没有 `br_lan`，同次开机内回滚时 lkit 会尝试移除该桥上本次配置的管理 IPv4 地址，并恢复宿主网络服务。
 回滚失败时保留 `rolling_back` 并重试。已进入 `finalizing` 的事务继续提交。
 新事务不创建专属恢复 unit，旧事务的 systemd 恢复 unit 在处理完成时清理。

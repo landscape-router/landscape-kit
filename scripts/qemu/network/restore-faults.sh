@@ -65,7 +65,7 @@ wait_for_rollback() {
 }
 
 run_restore_fault_journey() {
-  local scenario remaining restore_mode
+  local scenario remaining restore_mode window
   # Each rollback returns to this same edited state; do not reapply deletes.
   journey_api mutate
   journey_api assert-mutated
@@ -76,13 +76,26 @@ run_restore_fault_journey() {
     fi
     [[ $scenario != explicit ]] || journey_guest runtime-enable
     restore_mode="file"
-    [[ $scenario != timeout ]] || restore_mode="socket"
+    window=600
+    if [[ $scenario == timeout ]]; then
+      restore_mode=socket
+      window=${LKIT_QEMU_TIMEOUT_SECS:-600}
+      if [[ $window == 20 ]]; then
+        journey_guest "timeout-window 20"
+      fi
+    fi
     journey_guest "fault-start $scenario $restore_mode"
     wait_for_restore_cli "restore-$restore_mode"
-    journey_guest "fault-pending $scenario"
-    journey_guest offline
-    # Prove the backup was actually applied before rejecting it.
-    journey_api assert
+    journey_guest "fault-pending $scenario $window"
+    if [[ $scenario == timeout ]]; then
+      journey_guest watch-network-timeout
+    fi
+    # The full offline and LAN probes can outlive the short timeout. The
+    # socket receipt and pending transaction already identify the applied backup.
+    if [[ $window == 600 ]]; then
+      journey_guest offline
+      journey_api assert
+    fi
     remaining=0
     case "$scenario" in
       explicit)
@@ -92,7 +105,7 @@ run_restore_fault_journey() {
       timeout)
         remaining=$(lan_ssh 'bash /var/lib/lkit-qemu/journey-guest.sh fault-deadline timeout')
         [[ $remaining =~ ^[0-9]+$ ]] || { echo 'Invalid restore confirmation time remaining' >&2; return 1; }
-        echo 'Waiting for the production 600-second confirmation window; transaction deadlines are not modified'
+        echo "Waiting for the $window-second confirmation window with the original deadline"
         ;;
       reboot)
         reboot_restored_vm present
@@ -104,6 +117,9 @@ run_restore_fault_journey() {
     esac
     wait_for_rollback "$scenario" "$remaining"
     [[ $scenario != timeout ]] || journey_guest socket-timeout
+    if [[ $window == 20 ]]; then
+      journey_guest "timeout-window default"
+    fi
     [[ $scenario != explicit ]] || journey_guest runtime-restored
     journey_guest offline
     journey_api assert-mutated

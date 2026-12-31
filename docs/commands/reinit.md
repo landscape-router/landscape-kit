@@ -63,7 +63,7 @@ reinit 不隐式改写服务定义。
 
 服务健康检查通过后,reinit 不直接提交,而是进入 `awaiting_network_confirmation`:
 
-- 事务记录主机启动标识与 10 分钟确认期限，由 daemon 监测和自动回滚；
+- 事务记录主机启动标识与[确认期限](../network/takeover.md#确认窗口)，由 daemon 监测和自动回滚；
 - 提交 pending 安装状态,输出保护备份 ID、新管理地址与确认命令;
 - 用户从任意可达主机(推荐重新连接到新管理地址)运行 `lkit network confirm` 复核接口
   MAC、管理地址、`br_lan` 成员、Landscape PID 与健康后提交;

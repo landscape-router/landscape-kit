@@ -112,7 +112,7 @@ HTTP/SSE 接口、状态客户端与[多终端交互](scenarios/functional/daemo
 | 场景 | 相关 PR | 相关主分支推送、完整验收 |
 | --- | --- | --- |
 | [Flare](../flare/testing.md#传输完整性) | 当前两端在 2% 丢包下发送后半关闭，保留 v5 互通、并发、断连重连 | 当前与 v5 两条链路分别验证 10% 丢包，另测 20 MiB 限速传输与两种 50 秒保活 |
-| [网络接管](qemu-network-takeover.md) | `takeover` 或 `recovery`，恢复场景保留主动回滚、重启和断电 | 选中 `full` 时再验证生产环境 600 秒自然到期 |
+| [网络接管](qemu-network-takeover.md) | `takeover` 或 `recovery`，恢复场景保留主动回滚、重启和断电 | `full` 验证自然到期，推送和手动任务用 20 秒，定时任务用默认 600 秒 |
 
 Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需要的静态程序与原生程序
 并行构建，两者就绪后单独运行该场景。其余各组只等原生构建，组内顺序运行，复用可执行文件

@@ -162,7 +162,7 @@
 - 测试层：QEMU / systemd
 - 状态：`已覆盖`
 - 证据：[run_custom_bootstrap](../../../../scripts/qemu/network/custom.sh)、[客户机断言](../../../../scripts/qemu/network/custom_guest.py)
-- 说明：通过另一台相同网卡身份的全新虚拟机导入备份，验证 LAN 业务，等待 600 秒确认过期后检查原 WAN 和宿主服务。
+- 说明：通过另一台相同网卡身份的全新虚拟机导入备份，核对待确认状态和运行中的构建。默认窗口内验证 LAN 业务。[确认窗口](../../qemu-network-takeover.md)自然到期后检查回滚开始时间、原 WAN 和宿主服务。
 
 ## CUS-19
 

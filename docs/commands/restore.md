@@ -22,7 +22,7 @@ lkit restore (--backup <ID> | --file <PATH>) [--install-dir <PATH>]
 不代替应用配置后的连通性确认。本机健康检查通过后，操作进入 `awaiting_confirmation`，
 CLI 返回 `0` 表示正在等待确认；用备份中的管理地址重新连接并检查业务后执行
 `lkit network confirm`，或在控制台确认。`lkit network rollback` 主动恢复原现场。
-超时或确认前整机重启由 daemon 自动回滚；仅重启 daemon 不延长期限。
+[确认窗口](../network/takeover.md#确认窗口)默认 600 秒。超时或确认前整机重启由 daemon 自动回滚，仅重启 daemon 不延长期限。
 
 已有安装的根从 `install-state.json` 发现，命令不接收 `--install-dir` 和 `--accept-network-config`；`--backup <ID>`
 由 daemon 按 ID 打开托管备份并执行恢复预检，CLI 和控制台使用同一份预检结果。
