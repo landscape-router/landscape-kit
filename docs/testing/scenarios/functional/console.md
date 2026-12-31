@@ -178,16 +178,12 @@
 
 ## UI-14
 
-**daemon 运行状态在 check、进入控制台与 Overview 面板提前展示并可部署**
+**daemon 进程与管理接口诊断、部署入口和断线恢复**
 
-- 测试层：Rust 单元、Ratatui TestBackend
+- 测试层：Rust 单元、Ratatui TestBackend、隔离 root 终端 E2E
 - 状态：`部分覆盖`
-- 证据：[`lkit check` 规格](../../../check.md)、[控制台规格](../../../interaction/console.md)、[控制台测试](../../../../lkit-cli/src/console/)、[daemon 能力测试](../../../../lkit-cli/src/daemon.rs)
-- 说明：`lkit check` 与 Install 面板部署前检查包含 `service.lkit_daemon` 项：daemon
-  运行中为 `pass`；root 下未运行为 `error` 并建议 `lkit self install`（控制台未部署
-  daemon 前无法进入安装表单）；非 root 未运行只报 `warning`。进入控制台时 root 下
-  daemon 未运行，底栏提示行直接显示警告；Overview 面板右栏常驻显示 daemon 运行状态行（小节标题下带一行服务简介，
-  说明常驻服务以 systemd 常驻并代控制台执行特权操作）。未运行时按 Enter 打开部署确认层，确认后执行 `lkit self install` 并刷新状态。daemon 运行时 Enter 可管理私有发现密钥，`f` 可查看设备指纹与公开发现开关。安装被 daemon 检查阻断时可按 D 或 Enter 打开同一部署确认层。
+- 证据：[检查逻辑](../../../../lkit-cli/src/check/daemon.rs)、[协议探测](../../../../lkit-cli/src/daemon_client/readiness.rs)、[概览和任务面板](../../../../lkit-cli/src/console/tests/tasks.rs)、[终端重连](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
+- 说明：进程未运行时提供部署入口。进程存活但接口不可用、协议或能力不兼容时显示排障提示。终端在 socket 路径恢复、daemon 退出与重新启动后自动更新状态。
 - 缺口：`delegation_blocked` 的 root 分支依赖真实 euid，标准单测环境（非 root）只
   覆盖 `daemon_is_running` 的 pidfile 语义、检查函数分支与部署后台线程的失败路径
   （非 root 得到 root 权限错误）；root 环境的真实 systemd 部署与 TUI 现场（含部署

@@ -939,3 +939,47 @@ fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_readiness_recovers_in_the_same_terminal() {
+    if !e2e_enabled() {
+        return;
+    }
+    require_fixture_root();
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("tui-ready", "healthy", 10_000);
+    let runtime = h.daemon_runtime();
+    let mut daemon = h.spawn_daemon(&runtime);
+    let socket = h.run_dir().join("control/daemon.sock");
+    let away = socket.with_extension("away");
+    std::fs::rename(&socket, &away).unwrap();
+    let mut term = termlens::Terminal::builder()
+        .size(120, 32)
+        .env_clear()
+        .env("LKIT_TERRITORY", &h.territory)
+        .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+        .env("LC_ALL", "C")
+        .timeout(Duration::from_secs(20))
+        .spawn(LKIT)
+        .unwrap();
+    term.wait_until(|s| {
+        s.contains("Daemon control socket unavailable") && !s.contains("[ Deploy the lkit daemon ]")
+    })
+    .unwrap();
+    std::fs::rename(&away, &socket).unwrap();
+    term.wait_until(|s| s.contains("daemon: running") && s.contains("Live"))
+        .unwrap();
+    daemon.crash();
+    term.wait_until(|s| s.contains("[ Deploy the lkit daemon ]") && !s.contains("daemon: running"))
+        .unwrap();
+    let _replacement = h.spawn_daemon(&runtime);
+    term.wait_until(|s| {
+        s.contains("daemon: running")
+            && s.contains("Live")
+            && !s.contains("[ Deploy the lkit daemon ]")
+    })
+    .unwrap();
+    term.send(Key::Ctrl('c')).unwrap();
+    assert!(term.wait_exit().unwrap().success());
+}

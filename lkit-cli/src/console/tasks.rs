@@ -14,7 +14,7 @@ use ratatui::{
 
 #[derive(Default)]
 pub(super) struct Panel {
-    feed: Option<Feed>,
+    pub(super) feed: Option<Feed>,
     pub open: bool,
     pub restart_prompt: bool,
     selected: Option<String>,
@@ -229,7 +229,7 @@ impl Panel {
     pub fn banner(&self, frame: &mut Frame<'_>, area: Rect) {
         let Some(feed) = &self.feed else { return };
         let summary = self.state().map(Snapshot::summary).unwrap_or_default();
-        let color = if self.blocked() || matches!(feed, Feed::Offline) {
+        let color = if self.blocked() || matches!(feed, Feed::Offline | Feed::Fault(_)) {
             Color::Yellow
         } else {
             Color::Cyan
@@ -259,6 +259,12 @@ impl Panel {
         let rows = self.rows();
         let selected = self.current();
         let mut lines = vec![];
+        if let Some(Feed::Fault(issue)) = &self.feed {
+            lines.push(Line::styled(
+                issue.hint(),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
         if let Some(row) = selected {
             lines.push(Line::styled(
                 row.label(),

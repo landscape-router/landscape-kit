@@ -44,6 +44,11 @@ POST 和配置写入的正文是 `application/json` 对象，无参数时传 `{}
 `capabilities`（`state`、`events`、`operations`、`network`、`config`、`config.sources`、`config.frontend`、`config.flare`、`service`、`upgrade`、`backups`、`uploads`）
 以及上传限制 `max_upload_bytes`、`reservation_ttl_seconds`、`upload_ttl_seconds`。
 
+lkit 在检查管理接口、启动或重启服务、读取状态和建立订阅时，用 `GET /v1/info` 核验基础能力。
+单次探测限时 1 秒，包含连接和读取响应。要求协议版本为 1，且同时支持 `state`、`events` 和 `operations`。
+允许额外能力和不同的构建版本。路由不存在、方法不支持、协议版本不符或缺少基础能力时提示不兼容。
+连接失败、超时、服务繁忙或响应损坏时提示接口不可用。具体操作仍须通过各自的能力和参数检查。
+
 ## 管理方法
 
 任务 ID、网络事务 ID 和上传 ID 分别标识不同对象，均使用小写带连字符的 UUID。

@@ -295,16 +295,18 @@ pub(crate) fn begin_dialog(frame: &mut Frame<'_>, area: Rect) {
 
 fn render_header(frame: &mut Frame<'_>, app: &ConsoleApp, area: Rect) {
     let (badge, color) = app.snapshot.badge();
-    let (daemon_badge, daemon_color) = if crate::daemon::is_running() {
-        (
+    use super::daemon_panel::DaemonState;
+    let (daemon_badge, daemon_color) = match app.daemon_state() {
+        DaemonState::Ready => (
             crate::tr!(crate::keys::CONSOLE_HEADER_DAEMON_RUNNING),
             Color::Green,
-        )
-    } else {
-        (
+        ),
+        DaemonState::Stopped => (
             crate::tr!(crate::keys::CONSOLE_HEADER_DAEMON_NOT_RUNNING),
             Color::Red,
-        )
+        ),
+        DaemonState::Pending => (crate::tr!("tasks.connecting"), Color::Yellow),
+        DaemonState::Fault(label, _) => (label, Color::Red),
     };
     // 窄终端放不下两个徽标时全部隐藏,只保留品牌标题。
     let title_width = UnicodeWidthStr::width("Landscape Kit");
@@ -417,7 +419,7 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: Rect) {
         let mut lines = landscape_lines;
         lines.push(Line::raw(""));
         // 小节标题由 `overview_lkit_lines` 自带,这里不再重复追加。
-        lines.extend(overview_lkit_lines(focused, content_width));
+        lines.extend(overview_lkit_lines(app, focused, content_width));
         frame.render_widget(
             Paragraph::new(lines)
                 .block(panel_block(
@@ -442,7 +444,8 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: Rect) {
         landscape_area,
     );
     frame.render_widget(
-        Paragraph::new(overview_lkit_lines(focused, lkit_area.width)).wrap(Wrap { trim: false }),
+        Paragraph::new(overview_lkit_lines(app, focused, lkit_area.width))
+            .wrap(Wrap { trim: false }),
         lkit_area,
     );
 }
@@ -566,9 +569,9 @@ impl Drop for VersionPin {
 /// 服务与急救恢复码是什么,避免只有状态没有语义。所有可能超宽的动态行(简介、
 /// 版本号、daemon 状态)均按 `wrap_width` 预折行(见 `wrap_to_width`),避免交给
 /// ratatui 词级换行后行数与预留高度不一致导致内容被截断。
-fn overview_lkit_lines(focused: bool, wrap_width: u16) -> Vec<Line<'static>> {
+fn overview_lkit_lines(app: &ConsoleApp, focused: bool, wrap_width: u16) -> Vec<Line<'static>> {
     let version = lkit_version();
-    let running = crate::daemon::is_running();
+    use super::daemon_panel::DaemonState;
     let muted = Style::default().fg(Color::DarkGray);
     let wrapped = |text: String, style: Style| -> Vec<Line<'static>> {
         super::widgets::wrap_to_width(wrap_width, &text)
@@ -594,6 +597,19 @@ fn overview_lkit_lines(focused: bool, wrap_width: u16) -> Vec<Line<'static>> {
         Style::default(),
     ));
     lines.push(Line::raw(""));
+    let running = match app.daemon_state() {
+        DaemonState::Ready => true,
+        DaemonState::Stopped => false,
+        DaemonState::Pending => {
+            lines.extend(wrapped(crate::tr!("tasks.connecting"), muted));
+            return lines;
+        }
+        DaemonState::Fault(label, hint) => {
+            lines.extend(wrapped(label, Style::default().fg(Color::Red)));
+            lines.extend(wrapped(hint, Style::default().fg(Color::Yellow)));
+            return lines;
+        }
+    };
     let (daemon_status, daemon_style) = if running {
         (
             crate::tr!(crate::keys::CONSOLE_OVERVIEW_LKIT_DAEMON_RUNNING),

@@ -341,3 +341,43 @@ fn trial_screen_requires_a_live_matching_decision_and_resets_on_disconnect() {
         app.takeover_choice = 0;
     }
 }
+
+#[test]
+fn overview_distinguishes_service_and_api_failures_and_recovers_in_place() {
+    use crate::daemon_client::readiness::Problem;
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = ConsoleApp::new();
+    app.focus = Focus::Panel;
+    let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    for fault in [
+        Problem::Stopped,
+        Problem::Unavailable,
+        Problem::Incompatible,
+    ] {
+        app.apply_feed(Feed::Fault(fault));
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let view = terminal_content(&terminal);
+        assert!(view.contains(&fault.label()), "{view}");
+        assert_eq!(
+            view.contains("[ Deploy the lkit daemon ]"),
+            fault == Problem::Stopped,
+            "{view}"
+        );
+        assert!(!view.contains("daemon: running"));
+        if fault != Problem::Stopped {
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.deploy_daemon_confirming && !app.show_psk);
+            press(&mut app, KeyCode::F(4));
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            assert!(terminal_content(&terminal).contains("lkit self restart"));
+            press(&mut app, KeyCode::Esc);
+        }
+    }
+    app.apply_feed(Feed::Live(Arc::new(State::default())));
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let view = terminal_content(&terminal);
+    assert!(view.contains("daemon: running"), "{view}");
+    assert!(!view.contains("lkit self restart"));
+}

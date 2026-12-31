@@ -110,11 +110,30 @@ impl PskDialogField {
     }
 }
 
+pub(super) enum DaemonState {
+    Ready,
+    Stopped,
+    Pending,
+    Fault(String, String),
+}
+
 impl ConsoleApp {
-    /// Overview 是否可执行 daemon 部署:daemon 未运行时显示「部署」动作行。
-    /// 非 root 会话也能看到动作行,确认后得到与 CLI 相同的 root 权限错误提示。
-    pub(super) fn daemon_deploy_available(&self) -> bool {
-        !crate::daemon::is_running()
+    pub(super) fn daemon_state(&self) -> DaemonState {
+        #[cfg(target_os = "linux")]
+        if let Some(feed) = &self.tasks.feed {
+            use crate::daemon_client::{Feed, readiness::Problem};
+            return match feed {
+                Feed::Live(_) | Feed::Polling(_) => DaemonState::Ready,
+                Feed::Connecting | Feed::Offline => DaemonState::Pending,
+                Feed::Fault(Problem::Stopped) => DaemonState::Stopped,
+                Feed::Fault(issue) => DaemonState::Fault(issue.label(), issue.hint()),
+            };
+        }
+        if crate::daemon::is_running() {
+            DaemonState::Ready
+        } else {
+            DaemonState::Stopped
+        }
     }
 
     /// 打开「部署 daemon」确认弹窗:清空可选发现密钥和确认输入，复位导航。Overview 动作行与安装阻断弹框共用。

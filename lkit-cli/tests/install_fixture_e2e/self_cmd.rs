@@ -885,3 +885,51 @@ fn self_upgrade_execution_failure_preserves_binary_and_cleans_staging() {
     assert_eq!(std::fs::read_link(&binary).unwrap(), before);
     assert!(!has_upgrade_temp_file(&harness));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn self_install_and_restart_require_a_responsive_control_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("self-ready", "healthy", 30_000);
+    h.seed_global_lkit_binary();
+    let run = |verb: &str| {
+        h.command()
+            .env("LKIT_LANG", "en")
+            .env("LC_ALL", "C")
+            .args(["self", verb, "--test-runtime"])
+            .arg(&h.runtime_config)
+            .output()
+            .unwrap()
+    };
+    let control = h.run_dir().join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = control.join("daemon.sock");
+    let registration = h.host.join("units/lkit.service");
+    for verb in ["install", "restart"] {
+        if verb == "restart" {
+            // The old process must not unlink a replacement path on shutdown.
+            std::fs::rename(&socket, control.join("old.sock")).unwrap();
+        }
+        std::fs::write(&socket, b"unrelated file").unwrap();
+        let failed = run(verb);
+        assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("Daemon control socket unavailable"),
+            "{failed:?}"
+        );
+        assert_eq!(std::fs::read(&socket).unwrap(), b"unrelated file");
+        assert_eq!(registration.is_symlink(), verb == "restart");
+        if verb == "install" {
+            assert!(!h.host.join("usr/local/lib/lkit/lkit.service").exists());
+        }
+        std::fs::remove_file(&socket).unwrap();
+        assert_success(&run(verb));
+        assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
+    }
+    assert_success(&run("remove"));
+}

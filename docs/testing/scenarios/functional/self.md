@@ -8,7 +8,8 @@
 
 - 测试层：Fixture E2E（`install_fixture_e2e::self_cmd`）
 - 状态：`已覆盖`
-- 证据：[`lkit self`](../../../commands/self.md)
+- 证据：[`lkit self`](../../../commands/self.md)、[启动与重启测试](../../../../lkit-cli/tests/install_fixture_e2e/self_cmd.rs)
+- 说明：Linux 下普通文件占据控制 socket 路径时，首次安装回退注册，重启报错并保留注册。两者均保留冲突文件，移除冲突后重试成功。
 - 说明：断言全局 unit 原件 `/usr/local/lib/lkit/lkit.service` 的 `ExecStart` 指向
   `/usr/local/bin/lkit daemon --supervise`、fake systemctl 真实拉起监管进程与 daemon（`is-active`/
   `is-enabled`/`main.pid` 存活、daemon 写入自身 pidfile 到 `/root/.lkit/run/lkit.pid`）。

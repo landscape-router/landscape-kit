@@ -2,12 +2,34 @@
 pub(crate) mod config;
 mod display;
 pub(crate) mod operations;
+pub(crate) mod readiness;
 use crate::daemon_protocol::{Snapshot, socket_path};
 use crate::deployment::plan::InstallError;
+use readiness::Problem;
 use reqwest::{Client, Response, StatusCode};
 use std::{process::ExitCode, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
+
+// Synchronous callers include both terminal workers and threads already running Tokio.
+fn blocking<T: Send, E: Copy + Send>(
+    future: impl Future<Output = Result<T, E>> + Send,
+    unavailable: E,
+) -> Result<T, E> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| unavailable)?
+                    .block_on(future)
+            })
+            .map_err(|_| unavailable)?
+            .join()
+            .map_err(|_| unavailable)?
+    })
+}
 
 #[derive(Debug)]
 pub(crate) enum Request {
@@ -43,6 +65,7 @@ pub(crate) struct Options {
 pub(crate) enum Feed {
     Connecting,
     Offline,
+    Fault(Problem),
     Live(Arc<Snapshot>),
     Polling(Arc<Snapshot>),
 }
@@ -59,6 +82,7 @@ impl Feed {
             Self::Live(_) => crate::tr!("tasks.live"),
             Self::Polling(_) => crate::tr!("tasks.polling"),
             Self::Offline => crate::tr!("tasks.offline"),
+            Self::Fault(issue) => issue.label(),
             Self::Connecting => crate::tr!("tasks.connecting"),
         }
     }
@@ -237,33 +261,42 @@ async fn follow(tx: &watch::Sender<Feed>) {
 
 async fn watch_endpoint(tx: &watch::Sender<Feed>, client: &Client) {
     let mut backoff = 5u64;
+    let mut retry = Instant::now();
     loop {
-        let _ = stream(client, tx).await;
-        if matches!(&*tx.borrow(), Feed::Live(_)) {
-            publish(tx, Feed::Offline);
-            backoff = 5;
+        // Negotiate on connection and reconnection. Never accept a snapshot
+        // from an incompatible endpoint, even when /state still responds.
+        if let Err(issue) = readiness::probe(client).await {
+            publish(tx, Feed::Fault(issue));
+            sleep(Duration::from_secs(2)).await;
+            retry = Instant::now();
+            continue;
         }
-        let retry = Instant::now()
-            + Duration::from_millis(rand::random_range(5000..=backoff * 1000 + 500).min(30000));
-        backoff = (backoff * 2).min(30);
+        if Instant::now() >= retry {
+            let _ = stream(client, tx).await;
+            if matches!(&*tx.borrow(), Feed::Live(_)) {
+                publish(tx, Feed::Offline);
+                backoff = 5;
+                retry = Instant::now() + Duration::from_secs(backoff);
+                continue;
+            }
+            retry = Instant::now()
+                + Duration::from_millis(rand::random_range(5000..=backoff * 1000 + 500).min(30000));
+            backoff = (backoff * 2).min(30);
+        }
         loop {
-            let mut seconds = 3;
-            match once(client).await {
-                Ok(state) => {
-                    if state.busy() {
-                        seconds = 1;
-                    }
-                    publish(tx, Feed::Polling(Arc::new(state)));
+            let state = match once(client).await {
+                Ok(state) => state,
+                Err(_) => {
+                    publish(tx, Feed::Fault(Problem::unreachable()));
+                    sleep(Duration::from_secs(2)).await;
+                    retry = Instant::now();
+                    break;
                 }
-                Err(_) => publish(tx, Feed::Offline),
-            }
-            if Instant::now() >= retry {
-                break;
-            }
-            sleep(
-                Duration::from_secs(seconds).min(retry.saturating_duration_since(Instant::now())),
-            )
-            .await;
+            };
+            let seconds = if state.busy() { 1 } else { 3 };
+            publish(tx, Feed::Polling(Arc::new(state)));
+            tokio::time::sleep_until(retry.min(Instant::now() + Duration::from_secs(seconds)))
+                .await;
             if Instant::now() >= retry {
                 break;
             }
@@ -282,9 +315,17 @@ pub(crate) fn subscribe() -> watch::Receiver<Feed> {
     rx
 }
 
+async fn checked_snapshot() -> Result<Snapshot, Feed> {
+    let client = client()?;
+    readiness::probe(&client).await.map_err(Feed::Fault)?;
+    once(&client)
+        .await
+        .map_err(|_| Feed::Fault(Problem::unreachable()))
+}
+
 pub(crate) async fn service_status() -> Result<String, InstallError> {
     let offline = |mode: Feed| InstallError::Preflight(mode.label());
-    let state = once(&client().map_err(offline)?).await.map_err(offline)?;
+    let state = checked_snapshot().await.map_err(offline)?;
     describe_service(state.deployment)
 }
 fn describe_service(
@@ -323,11 +364,7 @@ pub(crate) async fn run(args: Options) -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
-    let result = match client() {
-        Ok(c) => once(&c).await,
-        Err(e) => Err(e),
-    };
-    match result {
+    match checked_snapshot().await {
         Ok(state) => {
             if args.json {
                 println!(
@@ -410,11 +447,24 @@ mod tests {
         let follow = tokio::spawn(async move { watch_endpoint(&tx, &client).await });
         let exercise = async {
             let mut count = 0;
+            let mut incompatible = true;
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = [0u8; 2048];
                 let n = socket.read(&mut bytes).await.unwrap();
                 let request = std::str::from_utf8(&bytes[..n]).unwrap();
+                if incompatible {
+                    assert!(request.starts_with("GET /v1/info "));
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    rx.changed().await.unwrap();
+                    assert_eq!(*rx.borrow_and_update(), Feed::Fault(Problem::Incompatible));
+                    incompatible = false;
+                    continue;
+                }
+                if request.starts_with("GET /v1/info ") {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"protocol_version\":1,\"capabilities\":[\"state\",\"events\",\"operations\"]}").await.unwrap();
+                    continue;
+                }
                 if request.starts_with("GET /v1/events ") {
                     if count == 0 {
                         socket.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -446,7 +496,7 @@ mod tests {
                 count += 1;
             }
         };
-        timeout(Duration::from_secs(10), exercise).await.unwrap();
+        timeout(Duration::from_secs(15), exercise).await.unwrap();
         follow.abort();
     }
 }

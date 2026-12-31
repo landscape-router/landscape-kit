@@ -209,13 +209,13 @@ SysVinit 使用 `/etc/init.d/` 脚本存在性、LSB `status` 退出码（`0` �
 
 | 标识符 | 检查内容 | 结果规则 |
 | --- | --- | --- |
-| `service.lkit_daemon` | 全局常驻 daemon（`lkit daemon`）是否运行中（实例锁被持有，且地盘 pidfile 对应有效正 PID 的进程存活） | root 且未运行为 `error`；非 root 未运行为 `warning`；运行为 `pass` |
+| `service.lkit_daemon` | 实例锁被持有，且地盘 pidfile 中的正 PID 对应存活进程 | root 下运行时为 `pass`，未运行为 `error`。非 root 报告 `warning`，提示以 root 核验 |
+| `service.lkit_control` | Linux 上 root 确认进程存活后，通过 Unix socket 查询 [管理接口能力](service/socks/README.md#能力发现) | 接口响应正常且具备基础能力时为 `pass`，不可用或协议不兼容时为 `error` |
 
-root 会话的安装与生命周期命令（install/switch/update/repair/restore/reinit/uninstall 等）都委托
-给常驻 daemon 执行，daemon 未运行时这些命令必然失败；该检查在部署前就暴露问题，
-建议动作是 `lkit self install`（注册并启动 daemon）。非 root 会话内联执行命令，不要求
-daemon，只报告 `warning`。控制台 Install 面板的部署前检查复用本检查：root 下 daemon
-未运行时，检查汇总为阻断状态，未部署 daemon 前无法进入安装表单。
+控制台部署前检查复用这两项。进程未运行时可用 `lkit self install` 注册并启动服务。
+进程存活但接口不可用时，检查 `/run/lkit/daemon.sock` 的路径、权限和服务日志。
+协议或能力不兼容时，核对当前 CLI 和服务加载的 lkit 版本。排除故障后执行 `lkit self restart` 并重新检查。
+探测不提交任务，也不检查每项操作的业务条件。
 
 ### 9. 初始化系统与开机启动
 

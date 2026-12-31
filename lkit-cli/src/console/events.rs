@@ -481,13 +481,13 @@ impl ConsoleApp {
                 self.notice = Notice::Info(crate::tr!("tasks.restart_confirm"));
                 Some(None)
             }
-            KeyCode::Enter | KeyCode::Char(' ') if self.daemon_deploy_available() => {
-                self.open_deploy_dialog();
-                Some(None)
-            }
-            // daemon 运行时 Enter/空格打开「查看/修改急救恢复码」弹窗。
             KeyCode::Enter | KeyCode::Char(' ') => {
-                self.open_show_psk();
+                use super::daemon_panel::DaemonState;
+                match self.daemon_state() {
+                    DaemonState::Stopped => self.open_deploy_dialog(),
+                    DaemonState::Ready => self.open_show_psk(),
+                    DaemonState::Pending | DaemonState::Fault(..) => {}
+                }
                 Some(None)
             }
             KeyCode::Char('f' | 'F') => {

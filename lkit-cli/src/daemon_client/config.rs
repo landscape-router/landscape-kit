@@ -58,19 +58,7 @@ fn run<T: DeserializeOwned + Send>(
     section: &str,
     body: Option<Vec<u8>>,
 ) -> Result<T, &'static str> {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .spawn_scoped(scope, move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|_| UNAVAILABLE)?
-                    .block_on(request(method, section, body))
-            })
-            .map_err(|_| UNAVAILABLE)?
-            .join()
-            .map_err(|_| UNAVAILABLE)?
-    })
+    super::blocking(request(method, section, body), UNAVAILABLE)
 }
 
 #[cfg(not(test))]

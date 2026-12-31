@@ -33,6 +33,7 @@ ROOT_FIXTURES = {
     'network::terminals::disconnected_confirmation_is_observed_and_reuses_its_receipt',
     'network::terminals::another_terminal_can_cancel_a_queued_confirmation_then_roll_back',
     'console_screen::daemon_preferences',
+    'console_screen::daemon_readiness_recovers_in_the_same_terminal',
     'console_screen::daemon_flare_preferences',
     'console_screen::daemon_source_preferences',
     'console_screen::daemon_frontend_preferences',

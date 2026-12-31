@@ -32,7 +32,7 @@
   按字符硬切,见 `widgets::wrap_to_width`),保证动作行命中区行号与渲染一致;
 - lkit 版本行:白字,值为当前二进制版本(`env!("CARGO_PKG_VERSION")`),
   daemon 未运行时也显示;
-- daemon 状态行:运行中绿字、未运行红字(文案同 `console.overview_lkit_*`);
+- daemon 状态行在收到快照后显示绿色运行状态。未运行、管理接口不可用或协议不兼容显示红字，接口故障时下方展示排障建议。
 - 部署动作行(仅 daemon 未运行时):
   - 聚焦时:`FOCUS_SELECTED` 反色(黑底青字 + 加粗)+ `> ` 标记;
   - 未聚焦时:`ACTION_HINT` 绿字 + 加粗,`> ` 为等宽空格;
@@ -42,7 +42,7 @@
 
 - `Landscape Kit` 白字加粗 + 两个状态徽标(见 [总样式](README.md#header));
 - Landscape 徽标带主语(如 `Landscape: installed` / `Landscape: not installed`),
-  语义 = 左栏快照;daemon 徽标 = `daemon_is_running()`;
+  语义 = 左栏快照;daemon 徽标与右栏共用连接状态；
 - 窄终端放不下时徽标全部隐藏。
 
 ## 证据

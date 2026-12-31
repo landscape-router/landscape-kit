@@ -63,9 +63,6 @@ pub(crate) fn run() -> Result<ConsoleAction, String> {
     }
     let mut terminal = ConsoleTerminal::start()?;
     let mut app = ConsoleApp::new();
-    if unsafe { libc::geteuid() } == 0 && !crate::daemon::is_running() {
-        app.notice = Notice::Info(crate::tr!(crate::keys::CONSOLE_DAEMON_NOT_RUNNING_NOTICE));
-    }
     #[cfg(target_os = "linux")]
     let mut feed = (unsafe { libc::geteuid() } == 0).then(|| {
         // F4 must work on the very first frame. Wait for daemon authority before

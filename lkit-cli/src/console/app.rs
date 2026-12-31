@@ -567,10 +567,12 @@ impl ConsoleApp {
                 crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_LIST)
             }
         } else if self.menu() == Menu::Overview && self.focus == Focus::Panel {
-            if self.daemon_deploy_available() {
-                crate::tr!(crate::keys::CONSOLE_OVERVIEW_HINT_DEPLOY)
-            } else {
-                crate::tr!(crate::keys::CONSOLE_OVERVIEW_HINT_FLARE)
+            use super::daemon_panel::DaemonState;
+            match self.daemon_state() {
+                DaemonState::Stopped => crate::tr!(crate::keys::CONSOLE_OVERVIEW_HINT_DEPLOY),
+                DaemonState::Ready => crate::tr!(crate::keys::CONSOLE_OVERVIEW_HINT_FLARE),
+                DaemonState::Pending => crate::tr!("tasks.connecting"),
+                DaemonState::Fault(_, hint) => hint,
             }
         } else {
             match (self.focus, self.menu()) {

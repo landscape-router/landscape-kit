@@ -51,8 +51,7 @@ header/body/footer。
   - Landscape 安装状态(带主语):`Landscape: installed` 绿 /
     `Landscape: not installed` 黄 / `Landscape: root required` 黄 /
     `Landscape: attention required` 红(来自安装快照);
-  - lkit daemon 状态:`daemon: running` 绿 / `daemon: not running` 红
-    (`daemon_is_running()`);
+  - lkit daemon 徽标与[概览](overview.md)共用连接状态，连接中为黄，收到快照后为绿，未运行、接口不可用或协议不兼容为红；
   - 徽标组恰好占据自身所需宽度、右对齐,放得下时完整显示不截断;
     窄终端放不下时两个徽标全部隐藏,只保留品牌标题。
 

@@ -245,7 +245,10 @@ fn wait_for_new_daemon(
     previous_pid: Option<String>,
 ) -> Result<(), InstallError> {
     // Backgrounding init scripts can return before exec is visible in /proc.
-    for _ in 0..30 {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut failure = crate::tr!("tasks.start_timeout");
+    while Instant::now() < deadline {
         let current_pid =
             std::fs::read_to_string(crate::deployment::layout::territory_pidfile()).ok();
         if current_pid != previous_pid
@@ -254,13 +257,23 @@ fn wait_for_new_daemon(
                 .is_ok_and(|pid| pid != 0)
             && crate::daemon::require_capability("service-repair-v1.pid").is_ok()
         {
+            #[cfg(not(target_os = "linux"))]
             return Ok(());
+            #[cfg(target_os = "linux")]
+            match crate::daemon_client::readiness::check(
+                deadline.saturating_duration_since(Instant::now()),
+            ) {
+                Ok(()) => return Ok(()),
+                Err(issue) => {
+                    failure = format!("{} {}", issue.label(), crate::tr!("tasks.start_hint"))
+                }
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    Err(InstallError::Systemd(
-        "lkit daemon did not produce a main pid after start".into(),
-    ))
+    Err(InstallError::Systemd(failure))
 }
 
 fn restart(runtime: &InstallRuntime) -> Result<String, InstallError> {
