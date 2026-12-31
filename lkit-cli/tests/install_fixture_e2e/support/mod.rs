@@ -33,6 +33,14 @@ pub(crate) fn e2e_enabled() -> bool {
     std::env::var_os("LKIT_E2E").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
+pub(crate) fn require_fixture_root() {
+    assert_eq!(
+        unsafe { libc::geteuid() },
+        0,
+        "this scenario must run in the isolated root fixture job"
+    );
+}
+
 pub(crate) const VERSION: &str = "1.2.3";
 pub(crate) const LKIT: &str = env!("CARGO_BIN_EXE_lkit");
 pub(crate) const LANDSCAPE_FIXTURE: &str = env!("CARGO_BIN_EXE_lkit-landscape-fixture");

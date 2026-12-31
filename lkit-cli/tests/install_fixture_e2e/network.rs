@@ -1,6 +1,5 @@
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::Duration;
 
 use super::support::*;
@@ -129,11 +128,8 @@ fn console_blocks_on_pending_network_takeover() {
     if !e2e_enabled() {
         return;
     }
+    require_fixture_root();
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    if unsafe { libc::geteuid() } != 0 {
-        // 非 root 下控制台快照显示 RootRequired，不进入阻塞屏。
-        return;
-    }
     let harness = InstallHarness::new("console-pending-takeover", "healthy", 10_000);
     harness.seed_host_services();
     let output = harness.run_takeover();
@@ -145,27 +141,17 @@ fn console_blocks_on_pending_network_takeover() {
     let transaction = read_only_transaction(&harness.territory);
     assert_eq!(transaction["phase"], "awaiting_network_confirmation");
 
+    // The offline screen still blocks navigation and permits deferring the decision.
     let mut pty = Pty::open();
-    let mut command = Command::new(LKIT);
+    let mut command = harness.command();
     attach_pty(&mut command, &pty);
-    command.env("LKIT_TERRITORY", &harness.territory);
-    let mut child = command.spawn().unwrap();
-    // 阻塞屏文本在 ratatui 增量 diff 的字节流中按词分片(见 console_screen.rs 的
-    // termlens 说明),只能锚定逐字节连续的片段;动作行最后绘制,等它到达时
-    // phase 行与回滚提示已在流中,后续断言不与绘制进度竞态。
-    let entered = pty.read_until("Confirm now", Duration::from_secs(10));
+    let mut child = command.env("LKIT_LANG", "en").spawn().unwrap();
+    let entered = pty.read_until("Later", Duration::from_secs(10));
     assert!(
         entered.contains("awaiting_network_confirmation"),
-        "blocking screen phase missing: {entered:?}"
+        "{entered:?}"
     );
-    assert!(
-        entered.contains("auto rollback"),
-        "blocking screen rollback hint missing: {entered:?}"
-    );
-    assert!(
-        !entered.contains("Navigation"),
-        "menu rendered instead of the blocking screen: {entered:?}"
-    );
+    assert!(!entered.contains("Navigation"), "{entered:?}");
     pty.master.write_all(b"\r").unwrap();
     let exited = pty.read_until("\x1b[?1049l", Duration::from_secs(5));
     let status = child.wait().unwrap();
@@ -173,6 +159,33 @@ fn console_blocks_on_pending_network_takeover() {
     assert!(
         pty.echo_enabled(),
         "blocking screen exit did not restore terminal echo"
+    );
+
+    // Only the daemon can authorize a decision. Check the rendered screen since
+    // the first snapshot can arrive after the terminal's initial paint.
+    let _daemon = harness.spawn_daemon(&harness.daemon_runtime());
+    let mut terminal = termlens::Terminal::builder()
+        .size(80, 24)
+        .env_clear()
+        .env("LKIT_TERRITORY", &harness.territory)
+        .env("LKIT_GLOBAL_DIR", harness.host.join("usr/local"))
+        .env("LKIT_LANG", "en")
+        .timeout(Duration::from_secs(10))
+        .spawn(LKIT)
+        .unwrap();
+    terminal
+        .wait_until(|screen| {
+            screen.contains("awaiting_network_confirmation")
+                && screen.contains("auto rollback")
+                && screen.contains("Confirm now")
+                && !screen.contains("Navigation")
+        })
+        .unwrap();
+    terminal.send(termlens::Key::Enter).unwrap();
+    assert!(terminal.wait_exit().unwrap().success());
+    assert_eq!(
+        read_only_transaction(&harness.territory)["phase"],
+        "awaiting_network_confirmation"
     );
 }
 
@@ -580,9 +593,6 @@ mod terminals {
     }
 
     fn takeover(cancel_first: bool) {
-        if unsafe { libc::geteuid() } != 0 {
-            return;
-        }
         let h = InstallHarness::new("dual-terminal", "healthy", 10_000);
         h.seed_host_services();
         let mut config: Value =
@@ -696,6 +706,7 @@ mod terminals {
         if !e2e_enabled() {
             return;
         }
+        require_fixture_root();
         let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         takeover(false);
     }
@@ -705,6 +716,7 @@ mod terminals {
         if !e2e_enabled() {
             return;
         }
+        require_fixture_root();
         let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         takeover(true);
     }

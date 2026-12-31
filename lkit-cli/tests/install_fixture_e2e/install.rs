@@ -142,6 +142,7 @@ fn corrupted_config_blocks_repository_commands_but_not_plain_reconcile() {
     if !e2e_enabled() {
         return;
     }
+    require_fixture_root();
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let harness = InstallHarness::new("config-corrupt", "healthy", 10_000);
     assert_success(&harness.run());
@@ -326,6 +327,7 @@ fn explicit_repository_bypasses_preset_config_without_modifying_it() {
     if !e2e_enabled() {
         return;
     }
+    require_fixture_root();
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let other = RepositoryServer::start(repository_files_for(VERSION));
     let harness = InstallHarness::new("config-bypass", "healthy", 10_000);
@@ -496,6 +498,7 @@ fn reconcile_accepts_a_modified_service_unit() {
     if !e2e_enabled() {
         return;
     }
+    require_fixture_root();
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let harness = InstallHarness::new("reconcile-modified-unit", "healthy", 10_000);
     assert_success(&harness.run());

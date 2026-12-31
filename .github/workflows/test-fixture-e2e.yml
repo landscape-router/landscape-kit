@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       shards: ${{ steps.inventory.outputs.shards }}
+      root: ${{ steps.inventory.outputs.root }}
     steps:
       - uses: actions/checkout@v7
       - name: Cache Rust build
@@ -53,6 +54,7 @@ jobs:
             --report ci-artifacts/fixture-inventory.json -- \
             "target/ci/$(cat ci-artifacts/test-binary-path)"
           echo "shards=$(jq -c .matrix ci-artifacts/fixture-inventory.json)" >> "$GITHUB_OUTPUT"
+          echo "root=$(jq '.filters | has("root")' ci-artifacts/fixture-inventory.json)" >> "$GITHUB_OUTPUT"
       - name: Package compiled fixture e2e binaries
         run: |
           set -eu
@@ -127,12 +129,8 @@ jobs:
 
   multi-terminal:
     needs: build
-    name: Dual-terminal daemon actions
-    if: >-
-      inputs.shards == '' || inputs.shards == '[]' ||
-      contains(fromJSON(inputs.shards), 'network') ||
-      contains(fromJSON(inputs.shards), 'daemon') ||
-      contains(fromJSON(inputs.shards), 'console')
+    name: Isolated root fixtures and dual-terminal daemon actions
+    if: needs.build.outputs.root == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -149,15 +147,22 @@ jobs:
           binary=$(find target/ci/deps -maxdepth 1 -type f -name 'install_fixture_e2e-*' -perm -111 | head -n 1)
           test -x "$binary"
           echo "FIXTURE_BINARY=$binary" >> "$GITHUB_ENV"
-      - name: Run two PTYs against a root daemon with only loopback networking
+      - name: Run root fixtures with only loopback networking
+        env:
+          SELECTED: ${{ inputs.shards || '[]' }}
         run: |
           sudo unshare --net bash -euc '
             ip link set lo up
             export LKIT_E2E=1 RUST_TEST_THREADS=1
-            python3 scripts/ci/run-test-selection.py --filter network::terminals \
-              --filter console_screen::daemon_preferences \
-              --filter console_screen::daemon_flare_preferences \
-              --filter console_screen::daemon_source_preferences \
-              --filter console_screen::daemon_frontend_preferences \
-              --report "$1/terminal-inventory.json" -- "$2"
-          ' bash "$RUNNER_TEMP" "$FIXTURE_BINARY"
+            export LKIT_TEST_WORLD_DIR="$1/fw" LKIT_TEST_ARTIFACT_DIR="$1/fixture-diagnostics"
+            python3 scripts/ci/run-test-selection.py --fixture-root "$3" \
+              --report "$LKIT_TEST_ARTIFACT_DIR/test-inventory.json" -- "$2"
+          ' bash "$RUNNER_TEMP" "$FIXTURE_BINARY" "$SELECTED"
+      - name: Upload root fixture diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fixture-diagnostics-root-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fixture-diagnostics
+          if-no-files-found: ignore
+          retention-days: 7

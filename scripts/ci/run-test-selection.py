@@ -26,7 +26,25 @@ def inventory(output, filters):
             'unselected': [n for n in names if n not in selected]}
 
 
-def fixture_inventory(output, requested):
+# These cases exercise the production CLI's UID checks. Validate exact names
+# even on partial runs so a rename cannot silently reduce root coverage.
+ROOT_FIXTURES = {
+    'network::console_blocks_on_pending_network_takeover',
+    'network::terminals::disconnected_confirmation_is_observed_and_reuses_its_receipt',
+    'network::terminals::another_terminal_can_cancel_a_queued_confirmation_then_roll_back',
+    'console_screen::daemon_preferences',
+    'console_screen::daemon_flare_preferences',
+    'console_screen::daemon_source_preferences',
+    'console_screen::daemon_frontend_preferences',
+    'console_screen::daemon_backup_survives_console_exit_and_other_terminal_observes_one_result',
+    'console_screen::daemon_trial_handoff_confirms_and_rolls_back_by_transaction',
+    'install::corrupted_config_blocks_repository_commands_but_not_plain_reconcile',
+    'install::explicit_repository_bypasses_preset_config_without_modifying_it',
+    'install::reconcile_accepts_a_modified_service_unit',
+}
+
+
+def fixture_inventory(output, requested, mode='matrix'):
     """Validate ALL compiled tests even when executing just a subset."""
     if not isinstance(requested, list) or len(requested) != len(set(requested)):
         raise ValueError('expected a list of distinct fixture domains')
@@ -41,16 +59,35 @@ def fixture_inventory(output, requested):
         domain = fixture_domain(name.partition('::')[0])
         if domain not in groups or name in tests:
             raise ValueError(f'unassigned or duplicate fixture test: {name}')
-        groups[domain].append(name)
+        if name not in ROOT_FIXTURES:
+            groups[domain].append(name)
         tests.add(name)
+    if ROOT_FIXTURES - tests:
+        raise ValueError(f'missing root fixtures: {sorted(ROOT_FIXTURES - tests)}')
     missing = [domain for domain, names in groups.items() if not names]
     if missing:
         raise ValueError(f'empty fixture groups: {missing}')
     selected = {key: names for key, names in groups.items() if not requested or key in requested}
+    matrix = fixture_matrix(selected)
+    # Network and console share the dual-terminal scenarios. Changes to the
+    # daemon can affect every privileged entry point, including reconcile.
+    domains = set(selected)
+    if domains & {'console', 'network', 'daemon'}:
+        domains.update({'console', 'network'})
+    if 'daemon' in domains:
+        domains.add('install')
+    root = sorted(name for name in ROOT_FIXTURES
+                  if fixture_domain(name.partition('::')[0]) in domains)
+    if mode == 'root':
+        if not root:
+            raise ValueError('no root fixtures selected')
+        selected = {'root': root}
+    elif mode == 'matrix' and root:
+        selected['root'] = root
     unselected = sorted(tests.difference(*selected.values()))
     return {'total': len(tests), 'selected_count': len(tests) - len(unselected),
             'filters': selected, 'empty_filters': [], 'unselected': unselected,
-            'matrix': fixture_matrix(selected)}
+            'matrix': matrix}
 
 
 def main():
@@ -60,6 +97,7 @@ def main():
     source.add_argument('--filter', action='append')
     source.add_argument('--fixture-matrix', type=json.loads)
     source.add_argument('--fixture-domain')
+    source.add_argument('--fixture-root', type=json.loads)
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--list-only', action='store_true')
     parser.add_argument('command', nargs=argparse.REMAINDER)
@@ -69,14 +107,28 @@ def main():
         command = command[1:]
     if not command:
         parser.error('a cargo test command or libtest binary is required after --')
-    if args.fixture_domain is not None and not args.list_only and os.environ.get('LKIT_E2E') != '1':
-        raise ValueError('fixture execution requires LKIT_E2E=1')
+    fixture = args.fixture_domain is not None or args.fixture_root is not None
+    if fixture and not args.list_only:
+        if os.environ.get('LKIT_E2E') != '1':
+            raise ValueError('fixture execution requires LKIT_E2E=1')
+        if args.fixture_root is not None and os.geteuid() != 0:
+            raise ValueError('root fixtures require UID 0')
     # Cargo needs a separator for harness flags; a compiled libtest binary does not.
     separator = ['--'] if Path(command[0]).name == 'cargo' else []
     result = subprocess.run(command + separator + ['--list'], check=True,
                             stdout=subprocess.PIPE, text=True)
     if args.fixture_domain is not None:
-        report = fixture_inventory(result.stdout, args.fixture_domain.split('+'))
+        report = fixture_inventory(result.stdout, args.fixture_domain.split('+'), 'ordinary')
+    elif args.fixture_root is not None:
+        report = fixture_inventory(result.stdout, args.fixture_root, 'root')
+        # libtest also lists #[ignore] cases and otherwise exits successfully
+        # when every selected case is ignored.
+        ignored = subprocess.run(command + separator + ['--list', '--ignored'], check=True,
+                                 stdout=subprocess.PIPE, text=True)
+        skipped = set(ignored.stdout.splitlines()) & {
+            f'{name}: test' for name in report['filters']['root']}
+        if skipped:
+            raise ValueError(f'ignored root fixtures: {sorted(skipped)}')
     elif args.fixture_matrix is not None:
         if not args.list_only:
             parser.error('--fixture-matrix requires --list-only')

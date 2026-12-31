@@ -232,9 +232,10 @@ fn walks_all_panels_and_dumps_real_screens() {
 #[cfg(target_os = "linux")]
 #[test]
 fn daemon_preferences() {
-    if !e2e_enabled() || unsafe { libc::geteuid() } != 0 {
+    if !e2e_enabled() {
         return;
     }
+    require_fixture_root();
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let h = InstallHarness::new("dual-preferences", "healthy", 10_000);
     let _daemon = h.spawn_daemon(&h.daemon_runtime());
@@ -310,9 +311,10 @@ fn daemon_preferences() {
 #[cfg(target_os = "linux")]
 #[test]
 fn daemon_flare_preferences() {
-    if !e2e_enabled() || unsafe { libc::geteuid() } != 0 {
+    if !e2e_enabled() {
         return;
     }
+    require_fixture_root();
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let h = InstallHarness::new("dual-flare", "healthy", 10_000);
     let _daemon = h.spawn_daemon(&h.daemon_runtime());
@@ -396,9 +398,10 @@ fn daemon_flare_preferences() {
 #[test]
 fn daemon_source_preferences() {
     use std::io::Write;
-    if !e2e_enabled() || unsafe { libc::geteuid() } != 0 {
+    if !e2e_enabled() {
         return;
     }
+    require_fixture_root();
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let other = RepositoryServer::start(repository_files_for("2.0.0"));
     let h = InstallHarness::new("dual-sources", "healthy", 30_000);
@@ -511,9 +514,10 @@ fn daemon_source_preferences() {
 #[cfg(target_os = "linux")]
 #[test]
 fn daemon_frontend_preferences() {
-    if !e2e_enabled() || unsafe { libc::geteuid() } != 0 {
+    if !e2e_enabled() {
         return;
     }
+    require_fixture_root();
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let first = RepositoryServer::start(frontend_files_for("1.0.0", "<h1>First UI</h1>"));
     let next = RepositoryServer::start(frontend_files_for("1.1.0", "<h1>Next UI</h1>"));
@@ -634,9 +638,10 @@ fn daemon_frontend_preferences() {
 #[cfg(target_os = "linux")]
 #[test]
 fn daemon_backup_survives_console_exit_and_other_terminal_observes_one_result() {
-    if !e2e_enabled() || unsafe { libc::geteuid() } != 0 {
+    if !e2e_enabled() {
         return;
     }
+    require_fixture_root();
     let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let h = InstallHarness::new("dual-backup", "healthy", 30_000);
     assert_success(&h.run());
@@ -802,6 +807,7 @@ fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
     if !e2e_enabled() {
         return;
     }
+    require_fixture_root();
     let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let h = InstallHarness::new("trial-handoff", "healthy", 30_000);
     assert_success(&h.run());

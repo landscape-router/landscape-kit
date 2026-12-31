@@ -80,13 +80,80 @@ class FixtureTests(unittest.TestCase):
                    for name in sorted(selection.SHARDS)]
         self.listing = ''.join(f'{name}::one: test\n' for name in modules)
         self.listing += 'console_screen::render: test\nrestore::from_console: test\n'
+        self.listing += ''.join(f'{name}: test\n' for name in sorted(selection.ROOT_FIXTURES))
 
     def test_console_includes_screens_without_capturing_other_modules(self):
         report = selection.fixture_inventory(self.listing, ['console'])
         self.assertEqual(report['matrix'], [{'domain': 'console'}])
         self.assertEqual(report['filters']['console'], ['console::one', 'console_screen::render'])
         self.assertIn('restore::from_console', report['unselected'])
-        self.assertEqual(report['selected_count'], 2)
+        self.assertEqual(report['selected_count'], 2 + len(report['filters']['root']))
+
+    def test_root_and_ordinary_jobs_partition_the_planned_inventory(self):
+        for request, count in [([], 12), (['install'], 3), (['daemon'], 12),
+                               (['console'], 9), (['network'], 9), (['repair'], 0),
+                               (['console', 'install'], 12)]:
+            with self.subTest(request=request):
+                plan = selection.fixture_inventory(self.listing, request)
+                executed = []
+                for runner in plan['matrix']:
+                    report = selection.fixture_inventory(
+                        self.listing, runner['domain'].split('+'), 'ordinary')
+                    for names in report['filters'].values():
+                        executed.extend(names)
+                self.assertTrue(selection.ROOT_FIXTURES.isdisjoint(executed))
+                self.assertEqual(len(plan['filters'].get('root', [])), count)
+                if count:
+                    root = selection.fixture_inventory(self.listing, request, 'root')
+                    self.assertEqual(root['filters']['root'], plan['filters']['root'])
+                    executed.extend(root['filters']['root'])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'no root fixtures'):
+                        selection.fixture_inventory(self.listing, request, 'root')
+                self.assertCountEqual(executed, [name for group in plan['filters'].values()
+                                                 for name in group])
+                self.assertEqual(len(set(executed)), plan['selected_count'])
+
+    def test_stale_root_case_fails_even_when_unselected(self):
+        name = 'console_screen::daemon_backup_survives_console_exit_and_other_terminal_observes_one_result'
+        with self.assertRaisesRegex(ValueError, 'missing root fixtures'):
+            selection.fixture_inventory(self.listing.replace(name, 'console_screen::renamed'), ['repair'])
+
+    def test_root_job_requires_both_opt_in_and_root(self):
+        argv = ['runner', '--fixture-root', '[]', '--report', 'unused', '--', 'binary']
+        for env, uid, reason in [({}, 0, 'LKIT_E2E=1'), ({'LKIT_E2E': '1'}, 1000, 'UID 0')]:
+            with patch.dict(os.environ, env, clear=True), patch('sys.argv', argv), \
+                 patch.object(selection.os, 'geteuid', return_value=uid), \
+                 patch.object(selection.subprocess, 'run') as run:
+                with self.assertRaisesRegex(ValueError, reason):
+                    selection.main()
+                run.assert_not_called()
+
+    @patch.dict(os.environ, LKIT_E2E='1')
+    @patch.object(selection.os, 'geteuid', return_value=0)
+    def test_root_runner_executes_exact_reconcile_cases(self, _uid):
+        with tempfile.TemporaryDirectory() as directory:
+            argv = ['runner', '--fixture-root', '["install"]', '--report',
+                    str(Path(directory) / 'inventory.json'), '--', 'binary']
+            with patch('sys.argv', argv), patch.object(selection.subprocess, 'run') as run:
+                run.side_effect = [subprocess.CompletedProcess([], 0, stdout=listing)
+                                   for listing in (self.listing, '', '')]
+                selection.main()
+                self.assertEqual(run.call_count, 3)
+                self.assertEqual(run.call_args_list[1].args[0], ['binary', '--list', '--ignored'])
+                run.assert_called_with(['binary', '--exact',
+                    'install::corrupted_config_blocks_repository_commands_but_not_plain_reconcile',
+                    'install::explicit_repository_bypasses_preset_config_without_modifying_it',
+                    'install::reconcile_accepts_a_modified_service_unit'], check=True)
+
+    def test_ignored_root_case_cannot_pass_as_executed(self):
+        argv = ['runner', '--fixture-root', '[]', '--list-only', '--report', 'unused', '--', 'binary']
+        ignored = 'network::console_blocks_on_pending_network_takeover: test\n'
+        with patch('sys.argv', argv), patch.object(selection.subprocess, 'run') as run:
+            run.side_effect = [subprocess.CompletedProcess([], 0, stdout=listing)
+                               for listing in (self.listing, ignored)]
+            with self.assertRaisesRegex(ValueError, 'ignored root fixtures'):
+                selection.main()
 
     def test_default_release_matrix_covers_every_test_once(self):
         report = selection.fixture_inventory(self.listing, [])
