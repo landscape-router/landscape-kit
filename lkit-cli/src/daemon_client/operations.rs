@@ -121,28 +121,80 @@ pub(super) fn unavailable_socket(mut err: &(dyn std::error::Error + 'static)) ->
     }
 }
 
-pub(crate) async fn backups(full: bool) -> Result<Option<Vec<local::BackupRow>>, InstallError> {
-    let mode = if full { "full" } else { "metadata" };
-    let mut response = match work_client()?
-        .get(format!("http://localhost/v1/local/backups/{mode}"))
+fn backup_offline() -> InstallError {
+    InstallError::Preflight(crate::tr!("tasks.control_unavailable"))
+}
+
+async fn backup_get(route: &str) -> Result<Response, InstallError> {
+    let response = work_client()?
+        .get(format!("http://localhost/v1/{route}"))
         .send()
         .await
-    {
-        Ok(response) => response,
-        Err(e) if e.is_connect() && unavailable_socket(&e) => return Ok(None),
-        Err(_) => return Err(offline(Feed::Offline)),
-    };
-    if !response.status().is_success() {
+        .map_err(|_| backup_offline())?;
+    if response.status() != StatusCode::OK {
         return Err(rejected(decode(response).await.map_err(offline)?));
     }
+    Ok(response)
+}
+
+async fn backup_data(route: &str, limit: usize) -> Result<Vec<u8>, InstallError> {
+    let mut response = backup_get(route).await?;
     let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| offline(Feed::Offline))? {
-        if data.len() + chunk.len() > 64 * 1024 * 1024 {
-            return Err(InstallError::Preflight("backup catalog too large".into()));
+    while let Some(chunk) = response.chunk().await.map_err(|_| backup_offline())? {
+        if data.len() + chunk.len() > limit {
+            return Err(InstallError::Preflight("backup response too large".into()));
         }
         data.extend_from_slice(&chunk);
     }
-    decode_catalog(&data).map(Some)
+    Ok(data)
+}
+
+pub(crate) async fn backups(full: bool) -> Result<Vec<local::BackupRow>, InstallError> {
+    let mode = if full { "full" } else { "metadata" };
+    let data = backup_data(&format!("local/backups/{mode}"), 64 * 1024 * 1024).await?;
+    decode_catalog(&data)
+}
+
+async fn backup_detail<T: serde::de::DeserializeOwned>(
+    id: &str,
+    mode: &str,
+) -> Result<T, InstallError> {
+    let data = backup_data(&format!("local/backups/{id}/{mode}"), 2 * 1024 * 1024).await?;
+    serde_json::from_slice(&data).map_err(|_| backup_offline())
+}
+
+pub(crate) async fn inspect_backup(
+    id: &str,
+    full: bool,
+) -> Result<crate::backup::lkb::Inspection, InstallError> {
+    let detail: crate::backup::lkb::Inspection =
+        backup_detail(id, if full { "verify" } else { "show" }).await?;
+    if detail.metadata.backup_id != id {
+        return Err(InstallError::InvalidBackup("backup ID mismatch".into()));
+    }
+    Ok(detail)
+}
+
+pub(crate) async fn review_backup(
+    id: &str,
+) -> Result<crate::commands::backup::inspect::Review, InstallError> {
+    let review: crate::commands::backup::inspect::Review = backup_detail(id, "review").await?;
+    if review.metadata.backup_id != id
+        || review.confirmation.as_ref().is_ok_and(|confirmation| {
+            let request = &confirmation.request;
+            request.backup_id != id
+                || request.target_version != review.metadata.landscape_version
+                || request.source
+                    != crate::deployment::layout::territory_backups_dir().join(format!("{id}.lkb"))
+        })
+    {
+        return Err(InstallError::InvalidBackup("backup review mismatch".into()));
+    }
+    Ok(review)
+}
+
+pub(crate) async fn download_backup(id: &str) -> Result<Response, InstallError> {
+    backup_get(&format!("backups/{id}/download")).await
 }
 
 fn decode_catalog(data: &[u8]) -> Result<Vec<local::BackupRow>, InstallError> {

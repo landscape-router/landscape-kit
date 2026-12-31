@@ -25,8 +25,8 @@
 
 - 测试层：CLI fixture E2E、Rust 单元、Docker E2E
 - 状态：`已覆盖`
-- 证据：[backup list、show 与 verify](../../../commands/backup.md#backup-list)、[容器格式](../../../backup/lkb-and-rollback.md#容器格式-v1)、`list_marks_symlinks_and_unsafe_permissions_invalid`、`list_marks_content_incomplete_backups_invalid`（lkit-cli/src/commands/backup/）、Docker E2E S10
-- 说明：CLI `backup list` 保持完整校验（checksum + 安全解包检查必需条目），验证损坏 checksum、header、路径逃逸、符号链接和权限不安全文件不会被误报为有效；Docker E2E S10 覆盖 list/show/verify 成功路径。控制台列表改用快速读取（见 BKP-11），不改变 CLI 语义。
+- 证据：[backup list、show 与 verify](../../../commands/backup.md#backup-list)、[容器格式](../../../backup/lkb-and-rollback.md#容器格式-v1)、`list_marks_symlinks_and_unsafe_permissions_invalid`、`list_marks_content_incomplete_backups_invalid`（lkit-cli/src/commands/backup/）、`offline_only_accepts_external_copies`、`missing_daemon_rejects_managed_backup_catalog`、Docker E2E S10
+- 说明：CLI `backup list` 保持完整校验（checksum + 安全解包检查必需条目），验证损坏 checksum、header、路径逃逸、符号链接和权限不安全文件不会被误报为有效；Docker E2E S10 覆盖 list/show/verify 成功路径。控制台列表只读元数据（见 BKP-11）。托管检查依赖 daemon，外部副本可离线校验，父目录别名不能绕过托管目录限制。
 
 ## BKP-04
 

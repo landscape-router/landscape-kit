@@ -9,7 +9,7 @@ use crate::deployment::root::InstallRoot;
 
 mod create;
 mod delete;
-mod inspect;
+pub(crate) mod inspect;
 mod list;
 
 use self::create::run_create;
@@ -101,8 +101,8 @@ pub async fn run(args: &Backup) -> ExitCode {
     match &args.action {
         BackupAction::Create(args) => run_create(args).await,
         BackupAction::List(args) => run_list(args).await,
-        BackupAction::Show(args) => run_show(args),
-        BackupAction::Verify(args) => run_verify(args),
+        BackupAction::Show(args) => run_show(args).await,
+        BackupAction::Verify(args) => run_verify(args).await,
         BackupAction::Delete(args) => run_delete(args).await,
     }
 }

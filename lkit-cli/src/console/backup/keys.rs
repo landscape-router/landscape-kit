@@ -202,7 +202,7 @@ impl ConsoleApp {
                     if entry.metadata.is_some() {
                         self.backup.details = Some(self.backup.selected - 1);
                         self.backup.details_scroll = 0;
-                        // 进入详情即自动完整校验(读文件 + verify_lkb + 解包),
+                        // 进入详情即请求 daemon 校验完整性和恢复资格,
                         // 结果写底栏,不阻塞查看;V 键可随时手动重校验。
                         self.backup.verify = BackupVerifyState::Idle;
                         self.start_backup_verify();
@@ -269,7 +269,11 @@ impl ConsoleApp {
         if matches!(self.backup.verify, BackupVerifyState::Running(_)) {
             return;
         }
-        self.backup.verify = BackupVerifyState::Running(self.backup.ops.verify(entry.path.clone()));
+        let Some(metadata) = &entry.metadata else {
+            return;
+        };
+        self.backup.verify =
+            BackupVerifyState::Running(self.backup.ops.verify(metadata.backup_id.clone()));
         self.notice = Notice::Info(crate::tr!(crate::keys::CONSOLE_BACKUP_VERIFY_RUNNING));
     }
 

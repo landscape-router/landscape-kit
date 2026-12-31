@@ -727,6 +727,8 @@ fn daemon_backup_survives_console_exit_and_other_terminal_observes_one_result() 
     assert_eq!(records[0]["id"], id);
     let backup = list.split_whitespace().next().unwrap();
     assert_eq!(records[0]["maintenance"]["created_backup_id"], backup);
+    assert!(cli(&["backup", "show", "--backup", backup]).contains(&format!("backup_id: {backup}")));
+    cli(&["backup", "verify", "--backup", backup]);
     cli(&["backup", "delete", "--backup", backup, "--yes"]);
     assert!(!h.backups_dir().join(format!("{backup}.lkb")).exists());
 
@@ -795,11 +797,42 @@ fn daemon_backup_survives_console_exit_and_other_terminal_observes_one_result() 
         .unwrap();
     cli(&["service", "restart", "--confirm-drift", token]);
     assert!(cli(&["service", "status"]).contains("Running"));
+    let local = cli(&["backup", "list"]);
+    let local_id = local.split_whitespace().next().unwrap();
+    let managed = h.backups_dir().join(format!("{local_id}.lkb"));
+    assert_eq!(
+        std::fs::read(&managed).unwrap(),
+        std::fs::read(&output).unwrap()
+    );
     let socket = h.run_dir().join("control/daemon.sock");
     std::fs::rename(&socket, socket.with_extension("away")).unwrap();
     // A crashed listener can leave its filesystem node behind.
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    assert!(cli(&["backup", "list"]).contains("remark=local"));
+    for mode in ["show", "verify"] {
+        cli(&["backup", mode, "--file", output.to_str().unwrap()]);
+        for source in [
+            ["--backup", local_id],
+            ["--file", managed.to_str().unwrap()],
+        ] {
+            assert!(
+                !h.command()
+                    .args(["backup", mode])
+                    .args(source)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+    }
+    assert!(
+        !h.command()
+            .args(["backup", "list"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     let before = cli(&["operation", "list"]);
     for args in [
         &["backup", "create", "--remark", "offline"][..],

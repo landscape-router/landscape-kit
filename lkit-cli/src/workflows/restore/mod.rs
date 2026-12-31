@@ -25,8 +25,10 @@ mod rollback;
 mod state;
 
 pub(crate) use self::backup::check_architecture;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use self::backup::read_backup_file;
 use self::backup::resolve_target_backup;
-pub(crate) use self::backup::{read_backup_file, validate_backup_file};
+pub(crate) use self::backup::{open_backup_file, validate_backup_file};
 pub(crate) use self::rollback::{restore_previous_data, rollback_restore, write_file_atomic};
 use self::state::build_restore_state;
 use crate::backup::snapshot::{self, Purpose};
@@ -107,14 +109,14 @@ impl PreparedRestore {
     // restore checks fail, distinguish integrity from eligibility on the same fd.
     pub(crate) fn review(
         path: &std::path::Path,
-    ) -> Result<(String, Result<Self, InstallError>), InstallError> {
+    ) -> Result<(BackupMetadata, Result<Self, InstallError>), InstallError> {
         let mut file = backup::open_backup_file(path)?;
         match Self::verify(file.try_clone()?) {
-            Ok(prepared) => Ok((prepared.metadata.backup_id.clone(), Ok(prepared))),
+            Ok(prepared) => Ok((prepared.metadata.clone(), Ok(prepared))),
             Err(reason) => {
                 let size = file.metadata()?.len();
                 let metadata = super::backup::verify_contents_stream(&mut file, size)?;
-                Ok((metadata.backup_id, Err(reason)))
+                Ok((metadata, Err(reason)))
             }
         }
     }

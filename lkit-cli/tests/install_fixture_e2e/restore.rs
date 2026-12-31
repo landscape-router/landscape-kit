@@ -29,11 +29,13 @@ fn backup(h: &InstallHarness) -> PathBuf {
 }
 fn command(h: &InstallHarness, runtime: &Path, backup: &Path) -> std::process::Command {
     let mut command = h.command();
-    command
-        .args(["restore", "--file"])
-        .arg(backup)
-        .arg("--test-runtime")
-        .arg(runtime);
+    command.arg("restore");
+    if backup.starts_with(h.backups_dir()) {
+        command.arg("--backup").arg(backup.file_stem().unwrap());
+    } else {
+        command.arg("--file").arg(backup);
+    }
+    command.arg("--test-runtime").arg(runtime);
     command
 }
 fn record(h: &InstallHarness) -> serde_json::Value {
@@ -86,6 +88,16 @@ fn native_restore_commits_without_repository_downloads() {
     let runtime = guarded_runtime(&h);
     let _daemon = h.spawn_daemon(&runtime);
     let requests = h.repository.request_paths();
+    let rejected = h
+        .command()
+        .args(["restore", "--file"])
+        .arg(&backup)
+        .args(["--non-interactive", "--yes", "--test-runtime"])
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--backup"));
     assert_success(
         &command(&h, &runtime, &backup)
             .args(["--yes", "--non-interactive"])
@@ -242,7 +254,9 @@ fn unconfirmed_restore_timeout_restores_original_data_and_committed_state() {
     let (h, _territory) =
         InstallHarness::new("restore-timeout", "healthy", 30_000).with_tmpfs_territory();
     assert_success(&h.run());
-    let backup = backup(&h);
+    let managed = backup(&h);
+    let backup = h.host.join("external.lkb");
+    std::fs::copy(managed, &backup).unwrap();
     std::fs::write(h.install_root.join("data/original-marker"), b"original").unwrap();
     let runtime = guarded_runtime(&h);
     let _daemon = h.spawn_daemon(&runtime);

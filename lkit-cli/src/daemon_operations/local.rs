@@ -168,9 +168,9 @@ async fn enqueue(root: String, action: Action) -> Result<Record, InstallError> {
     Ok(record)
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct BackupRow {
     pub name: String,
+    pub size: Option<u64>,
     pub metadata: Option<crate::backup::lkb::BackupMetadata>,
 }

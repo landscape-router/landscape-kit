@@ -156,23 +156,25 @@ pub(crate) async fn create_managed(
             .await?
             .filter(|id| crate::backup::lkb::backup_id_format_ok(id))
             .ok_or_else(|| InstallError::InvalidBackup("missing backup receipt".into()))?;
-        // Open by ID without following links. Read metadata and copy from the
-        // same handle so a concurrent delete cannot redirect the export.
-        let (mut file, len) = crate::backup::local::BackupDir::open()?.open_id(&backup)?;
-        let metadata = crate::backup::lkb::read_backup_metadata_streamed(&mut file, len)?;
-        if metadata.backup_id != backup {
-            return Err(InstallError::InvalidBackup("backup ID changed".into()));
+        let metadata = async {
+            let inspection = operations::inspect_backup(&backup, false).await?;
+            if let Some(output) = output {
+                let out = BackupOutput::prepare(output)?;
+                let response = operations::download_backup(&backup).await?;
+                out.publish_download(response, inspection.size, &inspection.sha256)
+                    .await?;
+            }
+            Ok::<_, InstallError>(inspection.metadata)
         }
-        if let Some(output) = output {
-            BackupOutput::prepare(output).and_then(|out| out.publish_file(file, len)).map_err(|e| {
-                InstallError::Io(std::io::Error::other(format!(
-                    "backup output failed: {e}; verified local backup {backup} was created at {}",
-                    layout::territory_backups_dir()
-                        .join(format!("{backup}.lkb"))
-                        .display()
-                )))
-            })?;
-        }
+        .await
+        .map_err(|e| {
+            InstallError::Io(std::io::Error::other(format!(
+                "backup output failed: {e}; verified local backup {backup} was created at {}",
+                layout::territory_backups_dir()
+                    .join(format!("{backup}.lkb"))
+                    .display()
+            )))
+        })?;
         Ok((metadata, Some(id)))
     }
     #[cfg(not(target_os = "linux"))]
@@ -302,6 +304,8 @@ impl BackupOutput {
                 parent.display()
             )));
         }
+        let target = crate::backup::local::external_path(&target)?;
+        let parent = target.parent().unwrap();
         let temporary = parent.join(format!(".lkit-backup-{}.tmp", uuid::Uuid::now_v7()));
         let file = OpenOptions::new()
             .write(true)
@@ -328,6 +332,38 @@ impl BackupOutput {
         if std::io::copy(&mut source, &mut self.file)? != len {
             return Err(InstallError::InvalidBackup("backup length changed".into()));
         }
+        self.finish()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn publish_download(
+        mut self,
+        mut response: reqwest::Response,
+        mut remaining: u64,
+        sha256: &str,
+    ) -> Result<(), InstallError> {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let mut digest = Sha256::new();
+        if response.content_length() != Some(remaining) {
+            return Err(InstallError::InvalidBackup("backup length changed".into()));
+        }
+        while let Some(chunk) = response.chunk().await.map_err(std::io::Error::other)? {
+            remaining = remaining
+                .checked_sub(chunk.len() as u64)
+                .ok_or_else(|| InstallError::InvalidBackup("backup length changed".into()))?;
+            digest.update(&chunk);
+            self.file.write_all(&chunk)?;
+        }
+        if remaining != 0 || crate::release::artifacts::hex(&digest.finalize()) != sha256 {
+            return Err(InstallError::InvalidBackup(
+                "backup changed during download".into(),
+            ));
+        }
+        self.finish()
+    }
+
+    fn finish(self) -> Result<(), InstallError> {
         self.file.sync_all().map_err(InstallError::Io)?;
         crate::backup::lkb::publish_no_replace(&self.temporary, &self.target)?;
         File::open(self.target.parent().unwrap())
@@ -356,9 +392,37 @@ mod tests {
         root
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn download_publishes_only_the_reviewed_bytes() {
+        let dir = temp_dir("download");
+        let _guard = layout::test_territory(&dir.join("territory"));
+        std::fs::create_dir_all(layout::territory_backups_dir()).unwrap();
+        assert!(BackupOutput::prepare(&layout::territory_backups_dir().join("copy.lkb")).is_err());
+        let target = dir.join("output.lkb");
+        let expected = b"backup";
+        let (sha256, size) = crate::release::artifacts::hash_reader(&expected[..]).unwrap();
+        for bytes in [b"short".as_slice(), b"edited", expected] {
+            let response = axum::http::Response::builder()
+                .body(bytes.to_vec())
+                .unwrap();
+            let output = BackupOutput::prepare(&target).unwrap();
+            let temp = output.temporary.clone();
+            let result = output
+                .publish_download(response.into(), size, &sha256)
+                .await;
+            assert_eq!(result.is_ok(), bytes == expected);
+            assert_eq!(target.exists(), bytes == expected);
+            assert!(!temp.exists());
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn output_refuses_existing_files_and_symlinks() {
         let dir = temp_dir("output");
+        let _guard = layout::test_territory(&dir.join("territory"));
         let source = dir.join("source.lkb");
         std::fs::write(&source, b"lkb bytes").unwrap();
 
@@ -389,6 +453,7 @@ mod tests {
     #[test]
     fn output_supports_bare_relative_names_and_cleans_temporary_files_on_failure() {
         let dir = temp_dir("relative-output");
+        let _guard = layout::test_territory(&dir.join("territory"));
         let source = dir.join("source.lkb");
         std::fs::write(&source, b"backup").unwrap();
         BackupOutput::prepare_in(Path::new("backup.lkb"), &dir)

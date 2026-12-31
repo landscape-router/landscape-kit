@@ -305,7 +305,9 @@ fn valid_foreign_architecture_backup_is_not_reported_as_corrupt() {
         None,
     )
     .unwrap();
-    let verified = crate::console::backup::verify_backup(dir.join(reference.path)).unwrap();
+    let verified = crate::console::backup::VerifiedBackup::from(
+        crate::commands::backup::inspect::review_managed(&reference.backup_id).unwrap(),
+    );
     assert!(
         verified
             .confirmation
@@ -402,6 +404,8 @@ fn backup_delete_esc_cancels_confirmation() {
 fn opening_details_starts_automatic_verify() {
     let _language = LanguageGuard::set(Language::En);
     let mut app = backup_ready_app();
+    let mock = std::sync::Arc::new(super::super::backup::MockBackupOps::manual());
+    app.backup.ops = mock.clone();
 
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -411,19 +415,13 @@ fn opening_details_starts_automatic_verify() {
         "entering details must start the full verification automatically"
     );
 
-    // 等后台校验结束:示例条目路径不存在,校验失败。
-    // 注意:用 backup.poll 而非 app.update()——update() 首次进入菜单会重置
-    // 列表并调用 start(),把 verify 一并重置为 Idle。
-    for _ in 0..200 {
-        app.backup.poll(&mut app.notice);
-        if matches!(app.backup.verify, BackupVerifyState::Complete(_)) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    mock.verify_sender()
+        .send(Err("daemon unavailable".into()))
+        .unwrap();
+    app.backup.poll(&mut app.notice);
     assert!(
         matches!(app.backup.verify, BackupVerifyState::Complete(Err(_))),
-        "the missing sample file must fail verification"
+        "a failed daemon request cannot authorize a restore"
     );
 }
 
@@ -431,6 +429,8 @@ fn opening_details_starts_automatic_verify() {
 fn restore_enter_verifies_before_submitting() {
     let _language = LanguageGuard::set(Language::En);
     let mut app = backup_ready_app();
+    let mock = std::sync::Arc::new(super::super::backup::MockBackupOps::manual());
+    app.backup.ops = mock.clone();
 
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
@@ -443,13 +443,10 @@ fn restore_enter_verifies_before_submitting() {
     assert!(matches!(app.backup.verify, BackupVerifyState::Running(_)));
 
     // 校验失败后再次 Enter:弹损坏框,不提交。
-    for _ in 0..200 {
-        app.backup.poll(&mut app.notice);
-        if matches!(app.backup.verify, BackupVerifyState::Complete(_)) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    mock.verify_sender()
+        .send(Err("daemon unavailable".into()))
+        .unwrap();
+    app.backup.poll(&mut app.notice);
     let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(action.is_none());
     assert!(!app.backup.restore_confirming);
@@ -477,7 +474,7 @@ fn restore_enter_rejects_when_verify_failed_and_dialog_closes() {
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let content = terminal_content(&terminal);
     assert!(
-        content.contains("corrupt"),
+        content.contains("Verification failed"),
         "the corrupt dialog must render"
     );
 

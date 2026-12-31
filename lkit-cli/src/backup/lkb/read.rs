@@ -162,6 +162,30 @@ fn read_archive(bytes: &[u8], target_dir: Option<&Path>) -> Result<BackupMetadat
     read_body(&bytes[LKB_METADATA_CAPACITY..], metadata, target_dir, false)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Inspection {
+    pub metadata: BackupMetadata,
+    pub metadata_bytes: u32,
+    pub size: u64,
+    pub sha256: String,
+}
+
+pub(crate) fn inspect_file(
+    mut file: std::fs::File,
+    full: bool,
+) -> Result<Inspection, InstallError> {
+    let len = file.metadata()?.len();
+    read_stream(
+        &mut file,
+        len,
+        if full {
+            StreamMode::Verify
+        } else {
+            StreamMode::Container
+        },
+    )
+}
+
 pub(super) enum StreamMode<'a> {
     Container,
     Verify,
@@ -172,7 +196,7 @@ pub(crate) fn verify_contents_stream(
     file: &mut std::fs::File,
     len: u64,
 ) -> Result<BackupMetadata, InstallError> {
-    read_stream(file, len, StreamMode::Verify).map(|(metadata, _)| metadata)
+    read_stream(file, len, StreamMode::Verify).map(|result| result.metadata)
 }
 
 pub(crate) fn read_restore(
@@ -181,6 +205,7 @@ pub(crate) fn read_restore(
     target_dir: Option<&Path>,
 ) -> Result<(BackupMetadata, String), InstallError> {
     read_stream(file, len, StreamMode::Restore(target_dir))
+        .map(|result| (result.metadata, result.sha256))
 }
 
 /// Hash the exact compressed bytes consumed, including padding and any bytes
@@ -189,7 +214,7 @@ pub(super) fn read_stream(
     file: &mut std::fs::File,
     len: u64,
     mode: StreamMode<'_>,
-) -> Result<(BackupMetadata, String), InstallError> {
+) -> Result<Inspection, InstallError> {
     use crate::release::artifacts::HashingReader;
     use std::io::Seek;
     file.rewind()?;
@@ -217,7 +242,12 @@ pub(super) fn read_stream(
             "backup size changed during verification".into(),
         ));
     }
-    Ok((metadata, sha256))
+    Ok(Inspection {
+        metadata,
+        metadata_bytes: u32::from_le_bytes(header[6..10].try_into().unwrap()),
+        size: len,
+        sha256,
+    })
 }
 
 fn read_body(
@@ -574,9 +604,9 @@ mod tests {
         assert_eq!(verify_lkb_contents(&bytes).unwrap(), metadata);
         // The fixture binary is opaque bytes. It is intact but cannot be restored.
         let _territory = crate::deployment::layout::test_territory(&temp);
-        let (id, eligibility) =
+        let (reviewed, eligibility) =
             crate::workflows::restore::PreparedRestore::review(&temp.join(&backup.path)).unwrap();
-        assert_eq!(id, metadata.backup_id);
+        assert_eq!(reviewed, metadata);
         assert!(eligibility.is_err_and(|e| e.to_string().contains("executable")));
         drop(_territory);
         assert_eq!(metadata.backup_id, backup.backup_id);

@@ -155,12 +155,12 @@ pub(super) fn handle(
                 .into_iter()
                 .skip(offset)
                 .take(50)
-                .map(|(metadata, path)| {
-                    let id = path
+                .map(|row| {
+                    let id = std::path::Path::new(&row.name)
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .filter(|s| backup_id_format_ok(s));
-                    match metadata {
+                    match row.metadata {
                         Some(m) => json!({
                             "backup_id": m.backup_id,
                             "created_at": m.created_at,

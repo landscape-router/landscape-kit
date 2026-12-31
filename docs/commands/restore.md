@@ -25,7 +25,8 @@ CLI 返回 `0` 表示正在等待确认；用备份中的管理地址重新连�
 超时或确认前整机重启由 daemon 自动回滚；仅重启 daemon 不延长期限。
 
 已有安装的根从 `install-state.json` 发现，命令不接收 `--install-dir` 和 `--accept-network-config`；`--backup <ID>`
-解析 lkit 地盘备份目录中的备份，`--file <PATH>` 指向外部复制的 `.lkb`。
+由 daemon 按 ID 打开托管备份并执行恢复预检，CLI 和控制台使用同一份预检结果。
+daemon 不可用时，客户端无法按 ID 预检。`--file <PATH>` 只接受托管目录之外的独立副本。
 
 CLI 与 TUI 负责确认，daemon 直接执行持久化 restore 操作，不启动子命令进程。
 前端提交安装根、当前版本、完整安装状态摘要、备份位置及已验证字节的 SHA-256；

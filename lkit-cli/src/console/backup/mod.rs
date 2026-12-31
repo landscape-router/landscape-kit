@@ -28,7 +28,7 @@ pub(crate) use self::render::{
 pub(crate) struct BackupEntry {
     pub(crate) metadata: Option<BackupMetadata>,
     pub(crate) path: PathBuf,
-    /// 备份文件大小（字节）；文件在列表加载后消失等情况下为 `None`。
+    /// daemon 打开文件时取得的字节数。
     pub(crate) size: Option<u64>,
 }
 
@@ -66,7 +66,7 @@ pub(crate) trait BackupOps {
     fn list(&self) -> Receiver<Result<Vec<BackupEntry>, String>>;
     fn create(&self, remark: String) -> Receiver<BackupCreateMessage>;
     fn delete(&self, id: String) -> Receiver<DeleteResult>;
-    fn verify(&self, path: PathBuf) -> Receiver<Result<VerifiedBackup, String>>;
+    fn verify(&self, id: String) -> Receiver<Result<VerifiedBackup, String>>;
 }
 
 /// 生产实现:worker 线程执行真实列表/创建/校验流程。
@@ -127,43 +127,26 @@ impl BackupOps for RealBackupOps {
         })
     }
 
-    fn verify(&self, path: PathBuf) -> Receiver<Result<VerifiedBackup, String>> {
-        let (sender, receiver) = mpsc::channel();
-        let language = crate::i18n::current();
-        landscape_terrain_proto::concurrency::spawn_thread(
-            crate::task_names::CONSOLE_BACKUP_VERIFY,
-            move || {
-                let result = crate::i18n::with_language(language, || verify_backup(path));
-                let _ = sender.send(result);
-            },
-        );
-        receiver
+    fn verify(&self, id: String) -> Receiver<Result<VerifiedBackup, String>> {
+        worker(crate::task_names::CONSOLE_BACKUP_VERIFY, async move |_| {
+            crate::commands::backup::inspect::review(&id)
+                .await
+                .map(VerifiedBackup::from)
+                .map_err(|error| error.to_string())
+        })
     }
 }
 
-pub(super) fn verify_backup(path: PathBuf) -> Result<VerifiedBackup, String> {
-    let (backup_id, prepared) =
-        crate::workflows::restore::PreparedRestore::review(&path).map_err(|e| e.to_string())?;
-    let message = crate::tr!(crate::keys::CONSOLE_BACKUP_VERIFIED, backup_id = backup_id);
-    let confirmation = (|| {
-        let prepared = prepared.map_err(|e| e.to_string())?;
-        let root = crate::deployment::state::discover_landscape_root()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "no Landscape installation".to_string())?;
-        let installed = crate::deployment::state::load_state(&root)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "no Landscape installation".to_string())?;
-        crate::workflows::restore::check_architecture(&installed, &prepared.metadata)
-            .map_err(|e| e.to_string())?;
-        lkit_repository::parse_deploy_version(&prepared.metadata.landscape_version)
-            .map_err(|e| e.to_string())?;
-        crate::commands::restore::confirmed_backup(&root, &installed, path, &prepared)
-            .map_err(|e| e.to_string())
-    })();
-    Ok(VerifiedBackup {
-        message,
-        confirmation,
-    })
+impl From<crate::commands::backup::inspect::Review> for VerifiedBackup {
+    fn from(review: crate::commands::backup::inspect::Review) -> Self {
+        Self {
+            message: crate::tr!(
+                crate::keys::CONSOLE_BACKUP_VERIFIED,
+                backup_id = review.metadata.backup_id
+            ),
+            confirmation: review.confirmation,
+        }
+    }
 }
 
 fn default_backup_ops() -> Arc<dyn BackupOps> {
@@ -419,10 +402,10 @@ async fn load_backups() -> Result<Vec<BackupEntry>, String> {
             .map_err(|error| error.to_string())?;
     Ok(rows
         .into_iter()
-        .map(|(metadata, path)| BackupEntry {
-            size: std::fs::metadata(&path).ok().map(|file| file.len()),
-            metadata,
-            path,
+        .map(|row| BackupEntry {
+            size: row.size,
+            metadata: row.metadata,
+            path: crate::deployment::layout::territory_backups_dir().join(row.name),
         })
         .collect())
 }

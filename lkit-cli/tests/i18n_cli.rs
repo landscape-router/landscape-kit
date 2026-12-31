@@ -12,7 +12,7 @@ fn empty_world(name: &str) -> (PathBuf, PathBuf) {
     (territory, landscape)
 }
 
-/// 写入让 `backup list` 可到达"无备份"分支的最小有效安装状态:
+/// 写入让 `backup list` 可到达 daemon 连接检查的最小有效安装状态:
 /// 状态位于地盘 `state/install-state.json`,landscape 根记录在状态中。
 fn write_backup_state(territory: &Path, landscape: &Path) {
     std::fs::create_dir_all(territory.join("state")).unwrap();
@@ -239,8 +239,8 @@ fn config_presets_chinese_language() {
     let output = lkit(&["backup", "list"], &territory, None);
     assert_eq!(output.status.code(), Some(1));
     let text = stderr(&output);
-    assert!(text.contains("在") && text.contains("下没有找到 .lkb 备份"));
-    assert!(!text.contains("no .lkb backups found"));
+    assert!(text.contains("daemon 管理接口不可用"));
+    assert!(!text.contains("Daemon control socket unavailable"));
 }
 
 #[test]
@@ -254,12 +254,12 @@ fn explicit_or_environment_language_overrides_config_preset() {
     ] {
         let output = lkit(&args, &territory, None);
         assert_eq!(output.status.code(), Some(1));
-        assert!(stderr(&output).contains("no .lkb backups found"));
-        assert!(!stderr(&output).contains("下没有找到 .lkb 备份"));
+        assert!(stderr(&output).contains("Daemon control socket unavailable"));
+        assert!(!stderr(&output).contains("daemon 管理接口不可用"));
     }
     let output = lkit(&["backup", "list"], &territory, Some("en"));
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("no .lkb backups found"));
+    assert!(stderr(&output).contains("Daemon control socket unavailable"));
 }
 
 #[test]
@@ -269,7 +269,7 @@ fn unsupported_or_corrupt_config_language_falls_back_to_english() {
     write_backup_state(&territory, &landscape);
     let output = lkit(&["backup", "list"], &territory, None);
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("no .lkb backups found"));
+    assert!(stderr(&output).contains("Daemon control socket unavailable"));
 
     let (territory, landscape) = empty_world("config-corrupt");
     write_backup_state(&territory, &landscape);
@@ -280,7 +280,7 @@ fn unsupported_or_corrupt_config_language_falls_back_to_english() {
         Some(1),
         "corrupt config must not block the command"
     );
-    assert!(stderr(&output).contains("no .lkb backups found"));
+    assert!(stderr(&output).contains("Daemon control socket unavailable"));
 }
 
 #[test]

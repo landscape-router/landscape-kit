@@ -380,18 +380,34 @@ async fn local_backups(
         let _permit = protocol::HEAVY.try_acquire().map_err(|_| error("busy"))?;
         let root = protocol::installed_root().map_err(error)?;
         let rows = list_backups_with(&root, check).map_err(|_| error("backup_unavailable"))?;
-        Ok(Json(
-            rows.into_iter()
-                .map(|(metadata, path)| ops::local::BackupRow {
-                    name: path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                    metadata,
-                })
-                .collect(),
-        ))
+        Ok(Json(rows))
+    })
+    .await
+}
+
+async fn local_backup(
+    State(api): State<Api>,
+    Path((id, mode)): Path<(String, String)>,
+) -> Result<Response, Error> {
+    use crate::commands::backup::inspect;
+    use axum::response::IntoResponse;
+    if !crate::backup::lkb::backup_id_format_ok(&id) {
+        return Err(error("invalid_params"));
+    }
+    api.blocking(move || {
+        let _permit = protocol::HEAVY.try_acquire().map_err(|_| error("busy"))?;
+        protocol::installed_root().map_err(error)?;
+        let unavailable = |_: crate::deployment::plan::InstallError| error("backup_unavailable");
+        match mode.as_str() {
+            "show" | "verify" => Ok(Json(
+                inspect::inspect_managed(&id, mode == "verify").map_err(unavailable)?,
+            )
+            .into_response()),
+            "review" => {
+                Ok(Json(inspect::review_managed(&id).map_err(unavailable)?).into_response())
+            }
+            _ => Err(error("invalid_params")),
+        }
     })
     .await
 }
@@ -403,6 +419,7 @@ fn routes() -> Router<Api> {
             post(local_submit).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
         .route("/local/backups/{mode}", get(local_backups))
+        .route("/local/backups/{id}/{mode}", get(local_backup))
         .route(
             "/info",
             get(|State(api): State<Api>| api.run(Command::Info)),

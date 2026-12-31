@@ -3,7 +3,7 @@ use super::lkb::backup_id_format_ok;
 use crate::deployment::{layout, plan::InstallError};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -59,11 +59,25 @@ impl BackupDir {
     }
 }
 
-pub(crate) fn read_id(id: &str) -> Result<Vec<u8>, InstallError> {
-    let (mut file, _) = BackupDir::open()?.open_id(id)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+/// Resolve parent aliases while keeping the final component for O_NOFOLLOW.
+pub(crate) fn external_path(path: &Path) -> Result<std::path::PathBuf, InstallError> {
+    let absolute = std::path::absolute(path)?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| InstallError::ParameterUsage("expected a backup file".into()))?
+        .canonicalize()?;
+    let managed = layout::territory_backups_dir();
+    if parent.starts_with(&managed)
+        || managed
+            .canonicalize()
+            .is_ok_and(|dir| parent.starts_with(dir))
+    {
+        return Err(InstallError::ParameterUsage("managed backups require --backup <ID>, use a separate file outside the backup directory".into()));
+    }
+    let name = absolute
+        .file_name()
+        .ok_or_else(|| InstallError::ParameterUsage("expected a backup file".into()))?;
+    Ok(parent.join(name))
 }
 
 pub(crate) fn validate_metadata(

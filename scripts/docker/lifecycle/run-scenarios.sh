@@ -568,13 +568,29 @@ set -e
 manual_backup=$(latest_backup)
 manual_id=$(basename "$manual_backup" .lkb)
 assert_manual_backup_metadata "$manual_backup" 2.0.0 "$state_architecture" "$manual_remark"
-lkit backup list | grep -q "$manual_id" \
-  || fail "backup list does not contain $manual_id"
-lkit backup show --backup "$manual_id" \
-  | grep -q "backup_id: $manual_id" \
-  || fail "backup show does not print the backup id"
-lkit backup verify --backup "$manual_id" \
-  || fail "backup verify failed for $manual_id"
+# S10 uses the host socket for all managed reads. Stop the worker before
+# resuming the inline transaction and fault-injection scenarios.
+(
+  /usr/local/bin/lkit daemon --test-runtime "$runtime_config" >"$work_directory/backup-daemon.log" 2>&1 &
+  backup_daemon=$!
+  trap 'kill "$backup_daemon" 2>/dev/null || true; wait "$backup_daemon" || true' EXIT
+  for ((attempt=0; attempt<100; attempt++)); do
+    [[ -S /run/lkit/daemon.sock ]] && break
+    kill -0 "$backup_daemon" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [[ ! -S /run/lkit/daemon.sock ]]; then
+    cat "$work_directory/backup-daemon.log" >&2
+    fail "backup daemon did not become ready"
+  fi
+  lkit backup list | grep -q "$manual_id" \
+    || fail "backup list does not contain $manual_id"
+  lkit backup show --backup "$manual_id" \
+    | grep -q "backup_id: $manual_id" \
+    || fail "backup show does not print the backup id"
+  lkit backup verify --backup "$manual_id" \
+    || fail "backup verify failed for $manual_id"
+)
 restore_lkb_before=$(lkb_count)
 state_before="$territory_root/state/install-state.json"
 config_before="$territory_root/config.toml"

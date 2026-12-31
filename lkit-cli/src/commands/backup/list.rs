@@ -1,10 +1,9 @@
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::backup::lkb::{BackupMetadata, read_backup_metadata_streamed, verify_lkb};
+use crate::backup::lkb::{read_backup_metadata_streamed, verify_contents_stream};
 use crate::backup::local::BackupDir;
+use crate::daemon_operations::local::BackupRow;
 use crate::deployment::layout;
 use crate::deployment::plan;
 use crate::deployment::root::InstallRoot;
@@ -38,8 +37,8 @@ pub(super) async fn run_list(_args: &BackupList) -> ExitCode {
             return exit_code(&error);
         }
     };
-    for (parsed, path) in &rows {
-        match parsed {
+    for row in &rows {
+        match &row.metadata {
             Some(metadata) => {
                 println!(
                     "{} {} {} {} backend={} auto={} scope={} remark={} status=valid",
@@ -54,20 +53,11 @@ pub(super) async fn run_list(_args: &BackupList) -> ExitCode {
                 );
             }
             None => {
-                println!(
-                    "{} status=invalid",
-                    path.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .trim_end_matches(".lkb")
-                );
+                println!("{} status=invalid", row.name.trim_end_matches(".lkb"));
             }
         }
     }
-    let invalid = rows
-        .iter()
-        .filter(|(metadata, _)| metadata.is_none())
-        .count();
+    let invalid = rows.iter().filter(|row| row.metadata.is_none()).count();
     if invalid > 0 {
         eprintln!(
             "backup: {}",
@@ -85,22 +75,14 @@ pub(super) async fn run_list(_args: &BackupList) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Read-only inspection remains available for offline recovery.
 pub(crate) async fn catalog(
-    root: &InstallRoot,
+    _root: &InstallRoot,
     check: BackupListCheck,
-) -> Result<Vec<(Option<BackupMetadata>, PathBuf)>, plan::InstallError> {
+) -> Result<Vec<BackupRow>, plan::InstallError> {
     #[cfg(target_os = "linux")]
-    if let Some(rows) =
-        crate::daemon_client::operations::backups(check == BackupListCheck::Full).await?
-    {
-        let dir = layout::territory_backups_dir();
-        return Ok(rows
-            .into_iter()
-            .map(|row| (row.metadata, dir.join(row.name)))
-            .collect());
-    }
-    list_backups_with(root, check)
+    return crate::daemon_client::operations::backups(check == BackupListCheck::Full).await;
+    #[cfg(not(target_os = "linux"))]
+    list_backups_with(_root, check)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,20 +97,21 @@ pub(crate) enum BackupListCheck {
 pub(crate) fn list_backups_with(
     _root: &InstallRoot,
     check: BackupListCheck,
-) -> Result<Vec<(Option<BackupMetadata>, PathBuf)>, plan::InstallError> {
+) -> Result<Vec<BackupRow>, plan::InstallError> {
     let backups_dir = layout::territory_backups_dir();
     let dir = match BackupDir::open() {
         Ok(dir) => dir,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(plan::InstallError::Io(error)),
     };
-    let mut rows: Vec<(Option<BackupMetadata>, PathBuf)> = Vec::new();
+    let mut rows: Vec<BackupRow> = Vec::new();
     for entry in dir.entries()? {
         let entry = entry.map_err(std::io::Error::from)?;
         let path = backups_dir.join(std::ffi::OsStr::from_bytes(entry.file_name().to_bytes()));
         if path.extension().and_then(|ext| ext.to_str()) != Some("lkb") {
             continue;
         }
+        let name = entry.file_name().to_string_lossy().into_owned();
         let id = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -136,7 +119,11 @@ pub(crate) fn list_backups_with(
         let (mut file, len) = match dir.open_id(id) {
             Ok(opened) => opened,
             Err(plan::InstallError::InvalidBackup(_)) => {
-                rows.push((None, path));
+                rows.push(BackupRow {
+                    name,
+                    metadata: None,
+                    size: None,
+                });
                 continue;
             }
             Err(plan::InstallError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -144,39 +131,23 @@ pub(crate) fn list_backups_with(
         };
         let parsed = match check {
             BackupListCheck::Metadata => read_backup_metadata_streamed(&mut file, len).ok(),
-            BackupListCheck::Full => read_verified(file)?,
+            BackupListCheck::Full => verify_contents_stream(&mut file, len).ok(),
         }
         .filter(|m| m.backup_id == id);
-        rows.push((parsed, path));
+        rows.push(BackupRow {
+            name,
+            metadata: parsed,
+            size: Some(len),
+        });
     }
     rows.sort_by(|a, b| {
-        b.0.as_ref()
+        b.metadata
+            .as_ref()
             .map(|m| m.created_at)
-            .cmp(&a.0.as_ref().map(|m| m.created_at))
-            .then_with(|| a.1.cmp(&b.1))
+            .cmp(&a.metadata.as_ref().map(|m| m.created_at))
+            .then_with(|| a.name.cmp(&b.name))
     });
     Ok(rows)
-}
-
-fn read_verified(mut file: std::fs::File) -> Result<Option<BackupMetadata>, plan::InstallError> {
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let parsed = match verify_lkb(&bytes) {
-        Ok(parsed) => parsed,
-        Err(_) => return Ok(None),
-    };
-    // 内容完整性校验与 verify 相同:归档必须包含全部必需条目。
-    let verify_dir =
-        std::env::temp_dir().join(format!("lkit-backup-list-{}", uuid::Uuid::now_v7()));
-    let content = crate::backup::lkb::create_secure_dir(&verify_dir, 0o700)
-        .and_then(|()| crate::backup::lkb::extract_lkb(&bytes, &verify_dir));
-    let result = match content {
-        Ok(_) => Ok(Some(parsed)),
-        Err(plan::InstallError::InvalidBackup(_)) => Ok(None),
-        Err(error) => Err(error),
-    };
-    let _ = std::fs::remove_dir_all(&verify_dir);
-    result
 }
 
 #[cfg(test)]
@@ -286,11 +257,10 @@ mod tests {
         std::fs::copy(&valid, &loose).unwrap();
         std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        #[cfg(feature = "test-support")]
-        let args = BackupList { test_runtime: None };
-        #[cfg(not(feature = "test-support"))]
-        let args = BackupList {};
-        assert_eq!(run_list(&args).await, ExitCode::FAILURE);
+        let rows =
+            list_backups_with(&discover_root().unwrap().unwrap(), BackupListCheck::Full).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().filter(|row| row.metadata.is_none()).count(), 2);
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 
@@ -390,24 +360,24 @@ mod tests {
         let (_guard, territory) = setup("list-incomplete");
         let backups = territory.join("backups");
         std::fs::create_dir_all(&backups).unwrap();
-        std::fs::write(backups.join("20260801-163000-a1b2c3d4.lkb"), wrap(&tar_gz)).unwrap();
-        std::fs::set_permissions(
-            backups.join("20260801-163000-a1b2c3d4.lkb"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
+        let bytes = wrap(&tar_gz);
+        let id = crate::backup::lkb::verify_lkb(&bytes).unwrap().backup_id;
+        let path = backups.join(format!("{id}.lkb"));
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        #[cfg(feature = "test-support")]
-        let args = BackupList { test_runtime: None };
-        #[cfg(not(feature = "test-support"))]
-        let args = BackupList {};
-        assert_eq!(run_list(&args).await, ExitCode::FAILURE);
+        let rows =
+            list_backups_with(&discover_root().unwrap().unwrap(), BackupListCheck::Full).unwrap();
+        assert!(super::super::inspect::inspect_managed(&id, false).is_ok());
+        assert!(super::super::inspect::inspect_managed(&id, true).is_err());
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].metadata.is_none());
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn missing_daemon_still_allows_offline_backup_catalog() {
+    async fn missing_daemon_rejects_managed_backup_catalog() {
         let (_guard, territory) = setup("offline-catalog");
         let root = crate::deployment::root::InstallRoot {
             install_root: territory.clone(),
@@ -417,9 +387,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("bad.lkb"), b"bad").unwrap();
         for mode in [BackupListCheck::Metadata, BackupListCheck::Full] {
-            let rows = catalog(&root, mode).await.unwrap();
-            assert_eq!(rows.len(), 1);
-            assert!(rows[0].0.is_none());
+            assert!(catalog(&root, mode).await.is_err());
         }
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
@@ -459,7 +427,7 @@ mod tests {
 
         let rows = list_backups_with(&root, BackupListCheck::Full).unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].0.is_some());
+        assert!(rows[0].metadata.is_some());
 
         // 归档体被篡改但 header/metadata 完好：Full 标记 invalid，
         // Metadata 快速模式仍能展示（V 键与 restore 做完整校验）。
@@ -469,9 +437,9 @@ mod tests {
         bad[end - 1] ^= 0xFF;
         std::fs::write(&path, &bad).unwrap();
         let rows = list_backups_with(&root, BackupListCheck::Full).unwrap();
-        assert!(rows[0].0.is_none());
+        assert!(rows[0].metadata.is_none());
         let rows = list_backups_with(&root, BackupListCheck::Metadata).unwrap();
-        assert!(rows[0].0.is_some());
+        assert!(rows[0].metadata.is_some());
 
         // 结构性损坏（magic 被改）：两种模式都标记 invalid。
         let mut bad = bytes.clone();
@@ -479,7 +447,10 @@ mod tests {
         std::fs::write(&path, &bad).unwrap();
         for check in [BackupListCheck::Full, BackupListCheck::Metadata] {
             let rows = list_backups_with(&root, check).unwrap();
-            assert!(rows[0].0.is_none(), "{check:?} must reject a bad header");
+            assert!(
+                rows[0].metadata.is_none(),
+                "{check:?} must reject a bad header"
+            );
         }
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }

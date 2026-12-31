@@ -1,34 +1,20 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::backup::lkb::{
-    LKB_METADATA_CAPACITY, backup_id_format_ok, verify_lkb, verify_lkb_contents,
-};
-use crate::deployment::plan;
-use crate::workflows::restore::read_backup_file;
+use super::{BackupShow, BackupVerify, architecture_key, exit_code, scope_key};
+use crate::backup::lkb::{self, Inspection, LKB_METADATA_CAPACITY, backup_id_format_ok};
+use crate::deployment::plan::InstallError;
 
-use super::architecture_key;
-use super::discover_root;
-use super::exit_code;
-use super::scope_key;
-use super::{BackupShow, BackupVerify};
-
-pub(super) fn run_show(args: &BackupShow) -> ExitCode {
-    let (bytes, label) = match resolve_backup_bytes(&args.backup, &args.file) {
+pub(super) async fn run_show(args: &BackupShow) -> ExitCode {
+    let (result, label) = match inspect(&args.backup, &args.file, false).await {
         Ok(value) => value,
         Err(error) => {
             eprintln!("backup: {error}");
             return exit_code(&error);
         }
     };
-    let metadata = match verify_lkb(&bytes) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            eprintln!("backup: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let metadata_len = metadata_bytes_len(&bytes).unwrap_or(0);
+    let metadata = result.metadata;
+    let metadata_len = result.metadata_bytes;
     println!("{label}");
     println!("backup_id: {}", metadata.backup_id);
     println!("created_at: {}", metadata.created_at);
@@ -59,70 +45,109 @@ pub(super) fn run_show(args: &BackupShow) -> ExitCode {
     println!("metadata_bytes: {metadata_len}");
     println!(
         "archive_bytes: {}",
-        bytes.len().saturating_sub(LKB_METADATA_CAPACITY)
+        result.size.saturating_sub(LKB_METADATA_CAPACITY as u64)
     );
     ExitCode::SUCCESS
 }
 
-pub(super) fn run_verify(args: &BackupVerify) -> ExitCode {
-    let (bytes, label) = match resolve_backup_bytes(&args.backup, &args.file) {
+pub(super) async fn run_verify(args: &BackupVerify) -> ExitCode {
+    let (result, label) = match inspect(&args.backup, &args.file, true).await {
         Ok(value) => value,
         Err(error) => {
             eprintln!("backup: {error}");
             return exit_code(&error);
         }
     };
-    let metadata = match verify_lkb_contents(&bytes) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            eprintln!("backup: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
     println!(
         "backup: {}",
         crate::tr!(
             crate::keys::BACKUP_VERIFIED,
-            backup_id = metadata.backup_id,
+            backup_id = result.metadata.backup_id,
             label = label
         )
     );
     ExitCode::SUCCESS
 }
 
-fn resolve_backup_bytes(
+async fn inspect(
     backup: &Option<String>,
     file: &Option<PathBuf>,
-) -> Result<(Vec<u8>, String), plan::InstallError> {
+    full: bool,
+) -> Result<(Inspection, String), InstallError> {
     match (backup, file) {
         (Some(id), None) => {
-            if !backup_id_format_ok(id) {
-                return Err(plan::InstallError::ParameterUsage(format!(
-                    "--backup {id} does not match the backup ID format YYYYMMDD-HHMMSS-<8 lowercase hex>"
-                )));
-            }
-            let _root = discover_root()?.ok_or_else(|| {
-                plan::InstallError::ParameterUsage(crate::tr!(
-                    crate::keys::BACKUP_REQUIRES_EXISTING_INSTALLATION
-                ))
-            })?;
-            Ok((
-                crate::backup::local::read_id(id)?,
-                format!("backups/{id}.lkb"),
-            ))
+            validate_id(id)?;
+            #[cfg(target_os = "linux")]
+            let result = crate::daemon_client::operations::inspect_backup(id, full).await?;
+            #[cfg(not(target_os = "linux"))]
+            let result = inspect_managed(id, full)?;
+            Ok((result, format!("backups/{id}.lkb")))
         }
-        (None, Some(path)) => Ok((read_backup_file(path)?, path.display().to_string())),
-        _ => Err(plan::InstallError::ParameterUsage(
+        (None, Some(path)) => {
+            let external = crate::backup::local::external_path(path)?;
+            let file = crate::workflows::restore::open_backup_file(&external)?;
+            Ok((lkb::inspect_file(file, full)?, path.display().to_string()))
+        }
+        _ => Err(InstallError::ParameterUsage(
             "--backup and --file cannot be combined; one of them is required".into(),
         )),
     }
 }
 
-fn metadata_bytes_len(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < 32 {
-        return None;
+fn validate_id(id: &str) -> Result<(), InstallError> {
+    if !backup_id_format_ok(id) {
+        return Err(InstallError::ParameterUsage(format!(
+            "--backup {id} does not match the backup ID format YYYYMMDD-HHMMSS-<8 lowercase hex>"
+        )));
     }
-    Some(u32::from_le_bytes(bytes[6..10].try_into().ok()?) as usize)
+    Ok(())
+}
+
+pub(crate) fn inspect_managed(id: &str, full: bool) -> Result<Inspection, InstallError> {
+    let (file, _) = crate::backup::local::BackupDir::open()?.open_id(id)?;
+    let result = lkb::inspect_file(file, full)?;
+    if result.metadata.backup_id != id {
+        return Err(InstallError::InvalidBackup("backup ID mismatch".into()));
+    }
+    Ok(result)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Review {
+    pub metadata: lkb::BackupMetadata,
+    pub confirmation: Result<crate::commands::restore::RestoreConfirmation, String>,
+}
+
+pub(crate) async fn review(id: &str) -> Result<Review, InstallError> {
+    validate_id(id)?;
+    #[cfg(target_os = "linux")]
+    return crate::daemon_client::operations::review_backup(id).await;
+    #[cfg(not(target_os = "linux"))]
+    review_managed(id)
+}
+
+pub(crate) fn review_managed(id: &str) -> Result<Review, InstallError> {
+    validate_id(id)?;
+    let path = crate::deployment::layout::territory_backups_dir().join(format!("{id}.lkb"));
+    let (metadata, prepared) = crate::workflows::restore::PreparedRestore::review(&path)?;
+    if metadata.backup_id != id {
+        return Err(InstallError::InvalidBackup("backup ID mismatch".into()));
+    }
+    let confirmation = (|| {
+        let prepared = prepared?;
+        let root = super::discover_root()?
+            .ok_or_else(|| InstallError::Preflight("no Landscape installation".into()))?;
+        let installed = crate::deployment::state::load_state(&root)?
+            .ok_or_else(|| InstallError::Preflight("no Landscape installation".into()))?;
+        crate::workflows::restore::check_architecture(&installed, &metadata)?;
+        crate::backup::rollback::validate_release_target_dir(&root, &metadata.landscape_version)?;
+        crate::commands::restore::confirmed_backup(&root, &installed, path, &prepared)
+    })()
+    .map_err(|error| error.to_string());
+    Ok(Review {
+        metadata,
+        confirmation,
+    })
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -212,92 +237,23 @@ mod tests {
         bytes
     }
 
-    /// 写入一个 `territory:backups/<id>.lkb` 文件并设为 `0600`。
-    fn write_backup_file(dir: &std::path::Path, bytes: &[u8]) {
-        let backups = dir.join("backups");
-        std::fs::create_dir_all(&backups).unwrap();
-        std::fs::write(backups.join("20260801-163000-a1b2c3d4.lkb"), bytes).unwrap();
-        std::fs::set_permissions(
-            backups.join("20260801-163000-a1b2c3d4.lkb"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
+    fn write_backup_file(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    fn verify_args() -> BackupVerify {
-        BackupVerify {
-            backup: Some("20260801-163000-a1b2c3d4".into()),
-            file: None,
+    #[tokio::test]
+    async fn verify_checks_config_and_rejects_incomplete_archives() {
+        let dir = temp_dir("verify");
+        let _guard = crate::deployment::layout::test_territory(&dir.join("territory"));
+        let external = dir.join("copy.lkb");
+        let args = BackupVerify {
+            backup: None,
+            file: Some(external.clone()),
             test_runtime: None,
-        }
-    }
-
-    /// 建立隔离测试现场并写入有效状态(discover 需要),返回 (守卫, 地盘)。
-    fn setup(
-        name: &str,
-    ) -> (
-        crate::deployment::layout::TerritoryOverride,
-        std::path::PathBuf,
-    ) {
-        let temp = temp_dir(name);
-        let territory = temp.join("territory");
-        std::fs::create_dir_all(&territory).unwrap();
-        let guard = crate::deployment::layout::test_territory(&territory);
-        let install = temp.join("install");
-        std::fs::create_dir_all(&install).unwrap();
-        let state = crate::deployment::state::InstallState {
-            schema_version: 1,
-            layout_version: 2,
-            install_root: install.display().to_string(),
-            canonical_install_root: install.display().to_string(),
-            active_version: "1.2.3".into(),
-            assets: crate::deployment::state::Assets {
-                webserver: crate::deployment::state::WebserverAsset {
-                    architecture: crate::deployment::state::StateArchitecture::X86_64,
-                    sha256: "a".repeat(64),
-                    size: 1,
-                    official_verification: None,
-                    build_id: None,
-                    commit: None,
-                },
-                static_archive: crate::deployment::state::ArchiveAsset {
-                    sha256: "b".repeat(64),
-                    size: 1,
-                },
-            },
-            frontend: None,
-            initialization: crate::deployment::state::InitializationState {
-                status: crate::deployment::state::InitStatus::Complete,
-                lock_present: true,
-                initialized_at: Some(chrono::Utc::now()),
-            },
-            service: crate::deployment::state::ServiceState {
-                manager: crate::deployment::state::StateServiceManager::Systemd,
-                registered: true,
-                enabled: true,
-                verified: true,
-                definition_path: Some("service/landscape-router.service".into()),
-                definition_sha256: Some("c".repeat(64)),
-            },
-            last_transaction_id: None,
-            committed_at: Some(chrono::Utc::now()),
         };
-        crate::deployment::state::write_state(
-            &crate::deployment::root::InstallRoot {
-                install_root: install.clone(),
-                canonical: install.clone(),
-            },
-            &state,
-        )
-        .unwrap();
-        (guard, territory)
-    }
-
-    #[test]
-    fn verify_checks_config_and_rejects_incomplete_archives() {
-        let (_guard, territory) = setup("verify");
         write_backup_file(
-            &territory,
+            &external,
             &wrap(&gzip_tar(&raw_tar(&[
                 ("landscape-webserver", b'0', b"bin"),
                 ("landscape_init.toml", b'0', b"version = '1.2.3'"),
@@ -306,7 +262,7 @@ mod tests {
                 ("geo_tmp", b'5', b""),
             ]))),
         );
-        assert_eq!(run_verify(&verify_args()), ExitCode::SUCCESS);
+        assert_eq!(run_verify(&args).await, ExitCode::SUCCESS);
         for config in [
             &b"# no configuration"[..],
             &b"password = PRIVATE_CONFIGURATION"[..],
@@ -320,16 +276,16 @@ mod tests {
                 ("static", b'5', b""),
                 ("geo_tmp", b'5', b""),
             ])));
-            assert!(verify_lkb(&legacy).is_ok());
-            let error = verify_lkb_contents(&legacy).unwrap_err();
+            assert!(lkb::verify_lkb(&legacy).is_ok());
+            let error = lkb::verify_lkb_contents(&legacy).unwrap_err();
             assert!(error.to_string().contains("landscape_init.toml"));
             assert!(!error.to_string().contains("PRIVATE_CONFIGURATION"));
-            write_backup_file(&territory, &legacy);
-            assert_eq!(run_verify(&verify_args()), ExitCode::FAILURE);
+            write_backup_file(&external, &legacy);
+            assert_eq!(run_verify(&args).await, ExitCode::FAILURE);
         }
         // 归档缺少必需条目 landscape_init.toml 时,verify 必须失败。
         write_backup_file(
-            &territory,
+            &external,
             &wrap(&gzip_tar(&raw_tar(&[
                 ("landscape-webserver", b'0', b"bin"),
                 ("static.zip", b'0', b"zip"),
@@ -337,8 +293,51 @@ mod tests {
                 ("geo_tmp", b'5', b""),
             ]))),
         );
-        assert_eq!(run_verify(&verify_args()), ExitCode::FAILURE);
-        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+        assert_eq!(run_verify(&args).await, ExitCode::FAILURE);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_only_accepts_external_copies() {
+        let dir = temp_dir("offline-inspect");
+        let _guard = crate::deployment::layout::test_territory(&dir.join("territory"));
+        let backups = crate::deployment::layout::territory_backups_dir();
+        std::fs::create_dir_all(&backups).unwrap();
+        let bytes = wrap(&gzip_tar(&raw_tar(&[
+            ("landscape-webserver", b'0', b"bin"),
+            ("landscape_init.toml", b'0', b"version = '1.2.3'"),
+            ("static.zip", b'0', b"zip"),
+            ("static", b'5', b""),
+            ("geo_tmp", b'5', b""),
+        ])));
+        let id = lkb::verify_lkb(&bytes).unwrap().backup_id;
+        let name = format!("{id}.lkb");
+        let managed = backups.join(&name);
+        let external = dir.join("external.lkb");
+        write_backup_file(&managed, &bytes);
+        write_backup_file(&external, &bytes);
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&backups, &alias).unwrap();
+        for full in [false, true] {
+            assert!(inspect_managed(&id, full).is_ok());
+            assert!(inspect(&Some(id.clone()), &None, full).await.is_err());
+            for path in [
+                managed.clone(),
+                alias.join(&name),
+                backups.join("../backups").join(&name),
+            ] {
+                assert!(matches!(
+                    inspect(&None, &Some(path), full).await,
+                    Err(InstallError::ParameterUsage(_))
+                ));
+            }
+            let (inspection, _) = inspect(&None, &Some(external.clone()), full).await.unwrap();
+            assert_eq!(inspection.metadata.backup_id, id);
+            assert_eq!(inspection.size, bytes.len() as u64);
+        }
+        assert!(review(&id).await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn gzip_tar(mut tar: &[u8]) -> Vec<u8> {

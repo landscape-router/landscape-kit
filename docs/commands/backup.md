@@ -23,7 +23,9 @@ lkit backup delete --backup <ID> [--yes]
 
 Linux 上，创建和删除由 daemon 持锁执行。CLI 输出任务 ID，断线后可在另一个终端用
 `lkit status` 或 F4 核对进度和结果。写请求没有收到回执时先查询任务列表，避免重复创建。
-列表通过 daemon 获取，socket 不存在或连接被拒绝时直接读取本机目录。daemon 返回忙碌或其他错误时保留该错误。跨版本试跑时，列表仍按已登记的安装根读取，创建、删除和恢复仍需通过各自的部署状态检查。`show`、`verify` 在本机执行。
+
+CLI 和控制台通过 [daemon socket](../service/socks/README.md#lkit-主机客户端) 获取托管备份列表、按 ID 查看和校验备份、执行恢复预检及下载副本。
+daemon 不可用或拒绝请求时，客户端报告错误，不直接读取托管目录。跨版本试跑时，列表仍按已登记的安装根读取，创建、删除和恢复仍需通过各自的部署状态检查。
 
 控制台（裸 `lkit`）在 Backup 面板提供同样的能力：列表做快速读取（只读 32 字节 header 与
 metadata JSON，不做归档校验和与解包校验），Enter 查看 metadata 详情，R 进入恢复确认，
@@ -62,7 +64,8 @@ daemon 取得安装锁后执行，避免与 switch、repair 或 restore 同时�
 `--output <PATH>` 在本地备份之外，将备份原子写入指定的新文件；相对路径（如
 `backup.lkb`）按当前工作目录解析。目标文件不得已存在、不得是符号链接，父目录必须
 存在且可写，最终权限为 `root:root`、`0600`。CLI 在提交前检查目标和父目录可写性，等待任务时不保留临时文件。
-收到成功回执后，CLI 再次核对目标，创建私有临时文件并从已校验的同一文件描述符复制。
+副本必须保存在托管目录之外。收到成功回执后，CLI 向 daemon 取得该备份的长度和整文件 SHA-256，
+再次核对目标，并通过下载接口将数据流写入私有临时文件。长度和摘要一致时才发布副本。
 CLI 提前退出时，daemon 仍完成地盘内备份，指定路径的副本可能尚未写出。写入期间目标被其他程序创建时拒绝覆盖。后期输出失败返回非零，
 清理临时文件，同时明确报告已验证的本地备份 ID 和保留路径，用户可从该路径继续复制。
 
@@ -101,10 +104,10 @@ ID、创建时间、Landscape 版本、后端状态（`official` / `custom` / `d
 
 `--backup <ID>` 只解析 lkit 地盘备份目录的备份 ID，ID 必须符合备份 ID 格式
 `YYYYMMDD-HHMMSS-<8位小写hex>`，其他取值视为参数错误；`--file <PATH>` 用于检查外部
-复制的备份。路径必须指向 root 所有、权限不宽于 `0600` 的普通文件。
+复制的备份。外部文件由客户端离线检查，无需安装 Landscape 或启动 daemon。路径必须指向 root 所有、权限不宽于 `0600` 的普通文件。
+`--file` 的父目录经解析后必须位于托管备份目录之外。直接指定托管文件或通过父目录别名指向它时，命令提示改用 `--backup <ID>`。
 
-`show` 展示 metadata 和备份边界；`verify` 额外完整读取并校验 header、metadata、零填充、
-tar.gz checksum、归档路径、条目类型和内容完整性，但不会改变安装现场。内容完整性要求
+`show` 校验 header、metadata、零填充和 tar.gz checksum，展示 metadata 和备份边界；`verify` 还会流式检查归档路径、条目类型和内容完整性，但不会改变安装现场。内容完整性要求
 与 restore 相同：`landscape-webserver`、`landscape_init.toml` 与 `static.zip` 必须为
 普通文件，`static/` 与 `geo_tmp/` 必须为目录；缺失任一必需条目的备份拒绝通过。
 `verify` 检查 `landscape_init.toml` 是否为非空的 UTF-8 TOML。配置声明 `version` 时，

@@ -30,7 +30,7 @@ pub(super) fn resolve_target_backup(args: &RestoreArgs) -> Result<File, InstallE
 
 // The console and queued restore worker retain a path between selection and
 // execution. Reopen local backups by ID even when the caller only has a path.
-pub(super) fn open_backup_file(path: &Path) -> Result<File, InstallError> {
+pub(crate) fn open_backup_file(path: &Path) -> Result<File, InstallError> {
     if path.parent() == Some(crate::deployment::layout::territory_backups_dir().as_path())
         && let Some(id) = path
             .file_name()
@@ -49,6 +49,7 @@ pub(super) fn open_backup_file(path: &Path) -> Result<File, InstallError> {
     Ok(file)
 }
 
+#[cfg(test)]
 pub(crate) fn read_backup_file(path: &Path) -> Result<Vec<u8>, InstallError> {
     use std::io::Read;
     let mut bytes = Vec::new();

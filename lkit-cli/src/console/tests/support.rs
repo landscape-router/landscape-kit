@@ -226,6 +226,7 @@ pub(crate) fn pending_takeover_snapshot() -> Snapshot {
 
 pub(crate) fn backup_ready_app() -> ConsoleApp {
     let mut app = ConsoleApp::new();
+    app.backup.ops = Arc::new(super::super::backup::MockBackupOps::manual());
     app.menu_index = 2;
     app.focus = Focus::Panel;
     app.snapshot = installed_snapshot();

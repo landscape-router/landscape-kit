@@ -200,8 +200,8 @@ pub(crate) fn create_backup_with_backend(
         let tmp = tmp_dir.join(format!("{backup_id}.tmp"));
         let tmp_cleanup = TmpCleanup(tmp.clone());
         let (file_sha256, len) = write_lkb_container(&tmp, &metadata_json, &archive_tmp)?;
-        let (_, actual) = read_stream(&mut File::open(&tmp)?, len, StreamMode::Container)?;
-        if actual != file_sha256 {
+        let actual = read_stream(&mut File::open(&tmp)?, len, StreamMode::Container)?;
+        if actual.sha256 != file_sha256 {
             return Err(invalid_backup("backup changed before publication".into()));
         }
         let final_path = backups_dir.join(format!("{backup_id}.lkb"));

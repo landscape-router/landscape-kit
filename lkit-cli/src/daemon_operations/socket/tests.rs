@@ -245,6 +245,32 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
     let rows = call("GET", "/backups", Value::Null);
     assert_eq!(rows["backups"][0]["backup_id"], backup_id);
     assert_eq!(rows["backups"][0]["remark"], "测试");
+    let path = layout::territory_backups_dir().join(format!("{backup_id}.lkb"));
+    let (digest, size) = crate::release::artifacts::hash_file(&path).unwrap();
+    for mode in ["show", "verify"] {
+        let detail = call(
+            "GET",
+            &format!("/local/backups/{backup_id}/{mode}"),
+            Value::Null,
+        );
+        assert_eq!(detail["metadata"]["backup_id"], backup_id);
+        assert_eq!(detail["sha256"], digest);
+        assert_eq!(detail["size"], size);
+        assert!(detail["metadata_bytes"].as_u64().unwrap() > 0);
+    }
+    let review = call(
+        "GET",
+        &format!("/local/backups/{backup_id}/review"),
+        Value::Null,
+    );
+    assert_eq!(
+        review["confirmation"]["Ok"]["request"]["backup_sha256"], digest,
+        "{review}"
+    );
+    assert_eq!(
+        review["confirmation"]["Ok"]["request"]["backup_id"],
+        backup_id
+    );
     // Trial activation can switch current before committing the new state.
     let current = root.canonical.join("current");
     let original = fs::read_link(&current).unwrap();
@@ -256,6 +282,7 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
         let local = call("GET", &format!("/local/backups/{mode}"), Value::Null);
         assert_eq!(local[0]["name"], format!("{backup_id}.lkb"));
         assert_eq!(local[0]["metadata"]["remark"], "测试");
+        assert_eq!(local[0]["size"], size);
         assert_eq!(local[0]["metadata"]["backup_id"], backup_id);
     }
     fs::remove_file(&current).unwrap();
@@ -869,6 +896,12 @@ async fn download_preserves_damaged_body_but_restore_rejects_it() {
     task.await.unwrap();
     assert!(received == bytes);
     assert!(crate::backup::lkb::verify_lkb_contents(&received).is_err());
+    for mode in ["show", "verify", "review"] {
+        assert_eq!(
+            call("GET", &format!("/local/backups/{id}/{mode}"), Value::Null),
+            protocol::failure("backup_unavailable")
+        );
+    }
     assert_eq!(
         call("POST", &format!("/backups/{id}/restore"), json!({})),
         protocol::failure("backup_unavailable")

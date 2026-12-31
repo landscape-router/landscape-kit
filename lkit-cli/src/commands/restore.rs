@@ -42,7 +42,7 @@ pub struct Restore {
     pub test_runtime: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RestoreConfirmation {
     pub root: String,
     pub request: crate::daemon_operations::RestoreRequest,
@@ -116,7 +116,12 @@ async fn submit(args: &Restore, runtime: InstallRuntime) -> Result<u8, plan::Ins
         )
         .await;
     }
-    if let Some(path) = &args.file
+    let file = args
+        .file
+        .as_deref()
+        .map(crate::backup::local::external_path)
+        .transpose()?;
+    if let Some(path) = &file
         && state::read_state()?.is_none()
     {
         return submit_bootstrap(args, path, &runtime).await;
@@ -138,41 +143,50 @@ async fn submit(args: &Restore, runtime: InstallRuntime) -> Result<u8, plan::Ins
     })?;
     let workflow = RestoreArgs {
         backup_id: args.backup.clone(),
-        file_path: args.file.clone(),
+        file_path: file,
         allow_no_backup: args.allow_no_backup,
         yes: args.yes,
         console_confirmed: args.console_confirmed,
     };
-    let prepared = crate::workflows::restore::prepare_restore(&root, &installed, &workflow)?;
-    crate::workflows::restore::confirm_plan(
-        &workflow,
-        &installed,
-        &prepared.metadata,
-        &crate::interaction::interactive::confirm,
-    )?;
-    let source = match (&args.backup, &args.file) {
+    let (metadata, mut confirmation) = match (&workflow.backup_id, &workflow.file_path) {
         (Some(id), None) => {
-            crate::deployment::layout::territory_backups_dir().join(format!("{id}.lkb"))
+            let review = super::backup::inspect::review(id).await?;
+            let confirmation = review
+                .confirmation
+                .map_err(plan::InstallError::InvalidBackup)?;
+            if confirmation.request.state_identity
+                != crate::daemon_operations::installation_identity(&installed)?
+                || confirmation.root != root.canonical.to_string_lossy()
+            {
+                return Err(plan::InstallError::Preflight(
+                    "installation changed during backup review".into(),
+                ));
+            }
+            (review.metadata, confirmation)
         }
-        (None, Some(path)) => std::path::absolute(path).map_err(plan::InstallError::Io)?,
+        (None, Some(path)) => {
+            let prepared =
+                crate::workflows::restore::prepare_restore(&root, &installed, &workflow)?;
+            let confirmation = confirmed_backup(&root, &installed, path.clone(), &prepared)?;
+            (prepared.metadata, confirmation)
+        }
         _ => {
             return Err(plan::InstallError::ParameterUsage(
                 "choose one restore backup".into(),
             ));
         }
     };
+    crate::workflows::restore::confirm_plan(
+        &workflow,
+        &installed,
+        &metadata,
+        &crate::interaction::interactive::confirm,
+    )?;
+    confirmation.request.allow_no_backup = args.allow_no_backup;
     crate::daemon_operations::submit_restore_and_wait(
-        root.canonical.to_string_lossy().into_owned(),
-        crate::daemon_operations::RestoreRequest {
-            from_version: installed.active_version.clone(),
-            state_identity: crate::daemon_operations::installation_identity(&installed)?,
-            source,
-            backup_id: prepared.metadata.backup_id,
-            backup_sha256: prepared.sha256,
-            target_version: prepared.metadata.landscape_version,
-            allow_no_backup: args.allow_no_backup,
-        },
-        args.console_confirmed,
+        confirmation.root,
+        confirmation.request,
+        false,
     )
     .await
 }

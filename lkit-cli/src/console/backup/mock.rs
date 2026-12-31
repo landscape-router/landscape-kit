@@ -84,7 +84,7 @@ impl BackupOps for MockBackupOps {
         rx
     }
 
-    fn verify(&self, _path: PathBuf) -> mpsc::Receiver<Result<VerifiedBackup, String>> {
+    fn verify(&self, _id: String) -> mpsc::Receiver<Result<VerifiedBackup, String>> {
         let (sender, receiver) = mpsc::channel();
         *self.verify_tx.lock().unwrap() = Some(sender);
         receiver

@@ -14,7 +14,7 @@ expression: terminal.backend()
 "│  Common software     ││                                                                          │"
 "│  Reinit              ││                                                                          │"
 "│  Download proxy      ││                                                                          │"
-"│  Frontend       ┌Backup corrupt────────────────────────────────────────────────┐                 │"
+"│  Frontend       ┌Verification failed───────────────────────────────────────────┐                 │"
 "│  Release source │The full verification failed, so this backup cannot be        │                 │"
 "│                 │restored.                                                     │                 │"
 "│                 │                                                              │                 │"

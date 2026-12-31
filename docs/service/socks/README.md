@@ -96,14 +96,19 @@ lkit 在检查管理接口、启动或重启服务、读取状态和建立订阅
 | --- | --- |
 | `POST /v1/local/operations` | 提交安装、安装状态核对、迁移、重新初始化、版本切换、恢复、空机导入、修复、卸载、前端应用或本地包部署。正文含绝对安装根、语言和一项类型化操作，上限 1 MiB。返回 202 和任务 ID。 |
 | `POST /v1/local/trials/{id}/confirm`、`POST /v1/local/trials/{id}/rollback` | 按试跑事务 ID 提交决定，返回 `trial_confirm` 或 `trial_rollback` 任务 ID。见[任务操作](events.md#任务操作)。 |
-| `GET /v1/local/backups/metadata` | 控制台所用的备份文件名和完整元数据列表，损坏条目的元数据为 null。 |
+| `GET /v1/local/backups/metadata` | 控制台列表返回文件名 `name`、字节数 `size` 和完整元数据 `metadata`。无法安全打开时大小为 null，元数据不可用时为 null。 |
 | `GET /v1/local/backups/full` | CLI 列表使用相同结构，逐项完整校验归档。 |
+| `GET /v1/local/backups/{id}/show` | 校验容器和归档校验和，返回 `metadata`、`metadata_bytes`、整文件字节数 `size` 和整文件摘要 `sha256`。 |
+| `GET /v1/local/backups/{id}/verify` | 完整检查归档内容和配置，成功响应同 `show`。 |
+| `GET /v1/local/backups/{id}/review` | 控制台校验及按 ID 恢复预检。返回 `metadata` 和 `confirmation`。完整性通过后，`Ok` 携带绑定安装身份和文件摘要的恢复上下文，`Err` 说明不能恢复的原因。 |
 
 客户端按自身工作目录解析本地输入路径，daemon 在入队前暂存本地程序包和前端归档。
 收到受理回执后，CLI 在等待任务结果前释放自己的临时副本。
 恢复请求携带已核对的备份摘要和安装身份，执行时重新核对。安装密码由 daemon 写入私有输入文件，
 不出现在回执、任务 JSON 或事件中。调用端不得记录请求正文。
-本机列表和本地文件暂存共用耗时操作名额。主机客户端读取列表的响应上限为 64 MiB。
+托管备份的列表、单项检查与本地文件暂存共用耗时操作名额。列表响应上限为 64 MiB，单项检查响应上限为 2 MiB。
+单项检查只接受备份 ID，文件名与元数据 ID 必须一致。检查不创建任务。客户端遇到错误时不回退到本机目录。
+导出副本时，客户端用 `show` 的长度和摘要核对[下载](#备份下载)的数据流。外部文件的独立查看和校验在客户端完成。
 
 ## 任务查询与断线
 
