@@ -19,9 +19,13 @@ NetworkManager、firewalld、systemd-resolved、OpenSSH 与两个 virtio 网卡�
 boot rollback 恢复 WAN SSH 和三个宿主服务，并断言事务为 `rolled_back`、未提交的安装状态
 和整个 `data/` 已删除。故障注入期间移走 WAN 配置，要求本次启动的 daemon 至少两次
 尝试激活同一个 WAN UUID，失败期间检查回滚事务与待提交状态。重新放回配置时关闭
-自动连接，验证由恢复程序激活该连接。第二台虚拟机再次接管网络，从新 LAN 地址运行 `lkit network
-confirm`，断言事务和安装状态提交且恢复 unit 已清理。测试同时验证确认前保留 WAN
-地址，确认后按事务中的 Static 或 DHCP 计划验证 WAN IPv4 配置。
+自动连接，验证由恢复程序激活该连接。
+
+第二台虚拟机从 WAN SSH 发起安装。进入待确认阶段后，[来宾脚本](../../scripts/qemu/network/socket_guest.py)
+通过 LAN SSH 记录 daemon 实例、安装任务、事务 ID 和截止时间，再用 pidfd 终止受监管的 daemon 子进程。
+新的 LAN SSH 会话验证同一监管进程拉起了新实例，原任务、事务和截止时间均未改变，确认和回滚仍可用。
+随后运行 `lkit network confirm --transaction <ID>`，核对原安装和唯一确认操作的独立成功回执、
+已提交事务、安装状态及恢复 unit 清理结果。确认前保留 WAN 地址，确认后按事务中的 Static 或 DHCP 计划验证 WAN IPv4 配置。
 
 第二台虚拟机执行正式业务备份与离线恢复。按 ID 恢复并确认，删除目录内原备份后，
 使用外部文件逐一验证主动回滚、真实 600 秒超时、未确认整机重启及强杀 QEMU 后冷启动的恢复结果。

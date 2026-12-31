@@ -973,6 +973,47 @@ fn daemon_readiness_recovers_in_the_same_terminal() {
     daemon.crash();
     term.wait_until(|s| s.contains("[ Deploy the lkit daemon ]") && !s.contains("daemon: running"))
         .unwrap();
+    // SIGKILL leaves the old listener's filesystem node in this fixture.
+    std::fs::remove_file(&socket).unwrap();
+    // Keep the original TUI running while an incompatible build owns the
+    // endpoint. Only the capability probe may be sent to this stand-in.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::time::timeout(TIMEOUT, async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+            }
+            assert!(request.starts_with("GET /v1/info "));
+            let body = r#"{"protocol_version":2,"capabilities":["events","state","operations"]}"#;
+            reader
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("TUI did not probe the replacement");
+        term.wait_until(|s| {
+            s.contains("Incompatible daemon protocol")
+                && !s.contains("[ Deploy the lkit daemon ]")
+                && !s.contains("daemon: running")
+        })
+        .unwrap();
+    });
     let _replacement = h.spawn_daemon(&runtime);
     term.wait_until(|s| {
         s.contains("daemon: running")

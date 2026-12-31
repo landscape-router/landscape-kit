@@ -84,7 +84,7 @@
 - 测试层：Rust 单元、Fixture E2E（CI）
 - 状态：`已覆盖`
 - 证据：[恢复决策](../../../../lkit-cli/src/network/recovery.rs)、[daemon fixture](../../../../lkit-cli/tests/install_fixture_e2e/daemon.rs)、[恢复契约](../../../network/daemon-recovery.md)
-- 说明：覆盖首次安装与 reinit 的截止时刻、同次启动继续等待、主机重启提前回滚、提交中续做和回滚重试决策。fixture 验证到期和模拟启动标识改变后清理未提交安装；本地不运行 fixture。
+- 说明：覆盖首次安装与 reinit 的截止时刻、同次启动继续等待、主机重启提前回滚、提交中续做和回滚重试决策。fixture 在等待期间强制结束 daemon，验证同次启动的替代进程保留原事务和截止时间，到期后自动回滚。模拟主机启动标识改变时立即回滚。
 
 ## DAE-08
 
@@ -296,11 +296,12 @@
 
 **多终端观察任务、满载降级与绑定事务的确认**
 
-- 测试层：Rust 单元测试（Linux，临时地盘、Unix socket 对、回环 HTTP 和内存终端）
+- 测试层：Rust 单元测试、Linux 终端 fixture、Debian/systemd QEMU
 - 状态：`部分覆盖`
 - 证据：[全局状态](../../../service/socks/events.md#全局状态)、[订阅与限流](../../../../lkit-cli/src/daemon_operations/socket/events/tests.rs)、[客户端重连](../../../../lkit-cli/src/daemon_client/mod.rs)、[终端操作](../../../../lkit-cli/src/console/tests/tasks.rs)、[事务核对](../../../../lkit-cli/src/network/takeover.rs)
 - 说明：验证订阅配额与短请求隔离、慢连接写超时、进度合并、重启后接收首帧、原任务与决定的独立回执、保留编辑草稿、断线和过期提示禁止确认。
-- 缺口：真实多终端跨 SSH 断线、daemon 重启与网络接管的组合场景需要隔离环境验证。
+- 说明：[终端测试](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)在同一 TUI 会话中模拟不兼容的接口，再切回真实 daemon。[KVM 网络接管](../../qemu-network-takeover.md)在独立 SSH 会话中验证进程替换和原事务确认。
+- 缺口：协议不兼容由模拟端点提供，未使用两个不同发布版本的 TUI 和 daemon。
 
 ## DAE-28
 
@@ -310,8 +311,9 @@
 - 状态：`已覆盖`
 - 证据：[双终端场景](../../../../lkit-cli/tests/install_fixture_e2e/network.rs)、[工作流](../../../../.github/workflows/test-fixture-e2e.yml)、[操作协议](../../../service/socks/events.md#任务操作)
 - 说明：安装锁暂时阻止领取。A 终端提交确认后断开，B 终端的旧回滚提示失效。相反请求收到已有操作 ID。
-  释放安装锁后验证提交结果和重试回执。另一路径在 socket 不可达时检查 CLI 不会直接修改队列，
-  再由 B 终端取消排队的确认、提交回滚并核对最终事务与安装状态。
+  daemon 崩溃后，B 终端撤销旧操作，再次连接时选中原操作 ID。释放安装锁后验证提交结果和重试回执。
+  另一路径在 socket 不可达时检查 CLI 不会直接修改队列，再由 B 终端取消排队的确认、提交回滚并核对最终事务与安装状态。
+  两个独立 CLI 并发确认和回滚时，检查仅一条回执入队、冲突方拿到同一 ID，最终事务与获准的决定一致。
 
 ## DAE-29
 

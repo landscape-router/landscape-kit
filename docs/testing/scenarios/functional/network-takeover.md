@@ -69,10 +69,9 @@
 - 状态：`部分覆盖`
 - 证据：[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/)、[QEMU 网络接管](../../qemu-network-takeover.md)、[控制台测试](../../../../lkit-cli/src/console/)
 - 说明：`lkit network confirm` 不校验 SSH 会话来源，在任意可达会话（含本地控制台）均可
-  运行；双网口在确认前保留 WAN 地址，确认检查通过后按 Static 或 DHCP 计划验证；网络
-  计划校验失败不提交。进入
-  TUI 时若存在待确认网络接管，直接显示阻塞屏（“稍后”退出、“确认执行”内联运行
-  `lkit network confirm`），Install 菜单不可进入。
+  运行。QEMU 在等待确认时中断 daemon，新 LAN SSH 会话按原事务 ID 确认，并核对安装与确认的独立回执。
+  双网口在确认前保留 WAN 地址，确认检查通过后按 Static 或 DHCP 计划验证。网络计划校验失败不提交。
+  TUI 若存在待确认网络接管，直接显示阻塞屏。“稍后”退出，“确认执行”向 daemon 提交指定事务的确认。
 - 缺口：确认时 `verify_interfaces`/`verify_live` 校验失败不提交的路径无直接断言。
 
 ## NET-07
@@ -131,7 +130,8 @@
 - 证据：[操作队列测试](../../../../lkit-cli/src/daemon_operations/tests.rs)、[网络 fixture](../../../../lkit-cli/tests/install_fixture_e2e/network.rs)、[网络命令](../../../commands/network.md)
 - 说明：验证网络操作可处理阻挡普通队列的事务、拒绝事务 ID 不匹配、只允许排队取消。
   确认与回滚分别在接受动作后及事务终结但结果尚未写入时强杀 daemon，重启后检查
-  原操作 ID 的持久化成功结果；回滚恢复宿主服务并清理未提交的数据。
+  原操作 ID 的持久化成功结果。再次启动并等待调度器检查终态队列后，回执内容保持不变。
+  回滚恢复宿主服务并清理未提交的数据。
 - 缺口：原生操作链路的 OpenRC／SysVinit 故障注入矩阵尚未单独覆盖。
 
 ## NET-14

@@ -465,10 +465,16 @@ fn native_network_actions_survive_observer_disconnect_and_daemon_crash() {
         drop(observer);
         daemon.crash();
         std::fs::remove_file(gate).unwrap();
-        let _daemon = h.spawn_daemon(&runtime);
+        let replacement = h.spawn_daemon(&runtime);
         h.wait_for_status(&before, "succeeded", Duration::from_secs(50));
-        assert_eq!(record()["transaction_id"], tx["transaction_id"]);
-        assert_eq!(record()["exit_code"], 0);
+        let completed = record();
+        assert_eq!(completed["id"], before["id"]);
+        assert_eq!(completed["transaction_id"], tx["transaction_id"]);
+        assert_eq!(completed["exit_code"], 0);
+        drop(replacement);
+        // Observe a second scheduler pass with the terminal receipt on disk.
+        let _restarted = h.restart_with_terminal_queue(&runtime);
+        assert_eq!(record(), completed, "terminal receipt was rewritten");
         assert_eq!(read_only_transaction(&h.territory)["phase"], outcome);
         assert_eq!(h.state_path().exists(), action == "confirm");
         if action == "rollback" {
@@ -592,30 +598,28 @@ mod terminals {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
-    fn takeover(cancel_first: bool) {
-        let h = InstallHarness::new("dual-terminal", "healthy", 10_000);
+    fn pending_takeover(name: &str) -> InstallHarness {
+        let h = InstallHarness::new(name, "healthy", 10_000);
         h.seed_host_services();
         let mut config: Value =
             serde_json::from_slice(&std::fs::read(&h.runtime_config).unwrap()).unwrap();
         config["network_confirm_timeout_ms"] = 180_000.into();
         write_json(&h.runtime_config, &config);
         assert_success(&h.run_takeover());
+        h
+    }
+
+    fn takeover(cancel_first: bool) {
+        let h = pending_takeover("dual-terminal");
         let tx = read_only_transaction(&h.territory);
         let id = tx["transaction_id"].as_str().unwrap();
 
         // Prevent claiming the decision until both terminals have observed it.
         let lock = std::fs::File::open(h.run_dir().join("install.lock")).unwrap();
         lock.lock().unwrap();
-        let _daemon = h.spawn_daemon(&h.daemon_runtime());
+        let runtime = h.daemon_runtime();
+        let mut daemon = h.spawn_daemon(&runtime);
         let socket = h.run_dir().join("control/daemon.sock");
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while !socket.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "control socket did not start"
-            );
-            std::thread::sleep(Duration::from_millis(30));
-        }
         let mut a = terminal(&h, id);
         let mut b = terminal(&h, id);
         b.send(Key::Char('r')).unwrap();
@@ -648,6 +652,18 @@ mod terminals {
         );
         assert_eq!(records(&h).len(), 1);
 
+        b.send(Key::Down).unwrap();
+        b.wait_until(|s| s.contains(first) && s.contains("X Cancel"))
+            .unwrap();
+        daemon.crash();
+        b.wait_until(|s| s.contains("lkit daemon is not running") && !s.contains("X Cancel"))
+            .unwrap();
+        let _replacement = h.spawn_daemon(&runtime);
+        b.wait_until(|s| s.contains(first) && s.contains("X Cancel"))
+            .unwrap();
+        assert_eq!(records(&h), queued, "restart changed an unclaimed decision");
+        assert_eq!(read_only_transaction(&h.territory), tx);
+
         if cancel_first {
             // An unreachable endpoint must never cause a local queue write.
             let moved = socket.with_extension("offline");
@@ -660,9 +676,6 @@ mod terminals {
             std::fs::rename(&moved, &socket).unwrap();
             assert!(!cancel.status.success());
             assert_eq!(records(&h)[0]["status"], "queued");
-            b.send(Key::Down).unwrap();
-            b.wait_until(|s| s.contains(first) && s.contains("X Cancel"))
-                .unwrap();
             b.send(Key::Char('x')).unwrap();
             b.wait_until(|s| s.contains("Cancel this task?")).unwrap();
             b.send(Key::Enter).unwrap();
@@ -699,6 +712,64 @@ mod terminals {
             assert_eq!(read_only_transaction(&h.territory)["phase"], "committed");
             assert!(h.state_path().exists());
         }
+    }
+
+    #[test]
+    fn concurrent_clients_cannot_commit_opposite_network_decisions() {
+        if !e2e_enabled() {
+            return;
+        }
+        require_fixture_root();
+        let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let h = pending_takeover("decision-race");
+        let tx = read_only_transaction(&h.territory);
+        let id = tx["transaction_id"].as_str().unwrap();
+        let lock = std::fs::File::open(h.run_dir().join("install.lock")).unwrap();
+        lock.lock().unwrap();
+        let _daemon = h.spawn_daemon(&h.daemon_runtime());
+        // Both clients can enqueue. Only the losing client can exit until
+        // the install lock is released, regardless of scheduling order.
+        let submit = |action: &'static str| async {
+            tokio::process::Command::from(h.command())
+                .args(["--lang", "en", "network", action, "--transaction", id])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let confirm = submit("confirm");
+            let rollback = submit("rollback");
+            tokio::pin!(confirm, rollback);
+            let (lost, confirmed) = tokio::select! {
+                output = &mut confirm => (output, false),
+                output = &mut rollback => (output, true),
+                _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("neither client received a conflict"),
+            };
+            let queued = records(&h);
+            assert_eq!(queued.len(), 1, "{lost:?}");
+            let op = queued[0]["id"].as_str().unwrap();
+            assert_eq!(queued[0]["network_transaction"], id);
+            assert_eq!(queued[0]["status"], "queued");
+            assert_eq!(queued[0]["kind"], if confirmed { "network_confirm" } else { "network_rollback" });
+            assert!(!lost.status.success() && String::from_utf8_lossy(&lost.stderr).contains(op), "{lost:?}");
+            drop(lock);
+            let winner = tokio::time::timeout(Duration::from_secs(60), async {
+                if confirmed { confirm.await } else { rollback.await }
+            }).await.expect("decision did not finish");
+            assert_success(&winner);
+            assert!(String::from_utf8_lossy(&winner.stderr).contains(op), "{winner:?}");
+            let done = records(&h);
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0]["id"], op);
+            assert_eq!(done[0]["status"], "succeeded");
+            assert_eq!(read_only_transaction(&h.territory)["phase"], if confirmed { "committed" } else { "rolled_back" });
+            assert_eq!(h.state_path().exists(), confirmed);
+        });
     }
 
     #[test]

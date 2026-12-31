@@ -103,6 +103,37 @@ fn disconnect_and_expiry_cannot_confirm_stale_target() {
 }
 
 #[test]
+fn a_replacement_daemon_requires_a_new_decision_even_if_watch_skips_offline() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    for kind in [Decision::Network, Decision::Trial] {
+        for key in ['c', 'r'] {
+            let mut app = ConsoleApp::new();
+            let mut state = pending("same-tx").snapshot().unwrap().clone();
+            let target = state.pending_confirmation.as_mut().unwrap();
+            target.kind = kind;
+            if kind == Decision::Trial {
+                target.phase = Phase::AwaitingTrialConfirmation;
+            }
+            state.daemon_id = "old".into();
+            state.seq = 42;
+            app.apply_feed(Feed::Live(Arc::new(state.clone())));
+            press(&mut app, KeyCode::F(4));
+            press(&mut app, KeyCode::Char(key));
+            state.daemon_id = "new".into();
+            state.seq = 1;
+            app.apply_feed(Feed::Polling(Arc::new(state.clone())));
+            assert!(press(&mut app, KeyCode::Enter).is_none());
+            assert!(app.tasks.open);
+            press(&mut app, KeyCode::Char(key));
+            state.seq += 1;
+            app.apply_feed(Feed::Live(Arc::new(state)));
+            assert!(press(&mut app, KeyCode::Enter).is_some());
+        }
+    }
+}
+
+#[test]
 fn f4_works_before_first_frame_but_decisions_wait_for_daemon() {
     let work = crate::package::Work::new().unwrap();
     let _guard = layout::test_territory(&work.0);
@@ -172,6 +203,31 @@ fn completed(id: &str, kind: &str) -> crate::daemon_protocol::Task {
         available_actions: vec![],
         exit_code: Some(0),
     }
+}
+
+#[test]
+fn cancel_prompt_does_not_survive_daemon_replacement() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let mut app = ConsoleApp::new();
+    let mut task = completed("same-id", "backup_create");
+    task.status = crate::daemon_operations::Status::Queued;
+    task.exit_code = None;
+    task.available_actions = vec![Action::Cancel];
+    let mut state = State {
+        daemon_id: "old".into(),
+        queued_count: 1,
+        queued_operations: vec![task],
+        ..Default::default()
+    };
+    app.apply_feed(Feed::Live(Arc::new(state.clone())));
+    press(&mut app, KeyCode::F(4));
+    press(&mut app, KeyCode::Char('x'));
+    state.daemon_id = "new".into();
+    app.apply_feed(Feed::Live(Arc::new(state)));
+    // Esc exits the panel directly only if there is no cancellation prompt.
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.tasks.open);
 }
 
 #[test]

@@ -31,6 +31,7 @@ def inventory(output, filters):
 ROOT_FIXTURES = {
     'network::console_blocks_on_pending_network_takeover',
     'network::terminals::disconnected_confirmation_is_observed_and_reuses_its_receipt',
+    'network::terminals::concurrent_clients_cannot_commit_opposite_network_decisions',
     'network::terminals::another_terminal_can_cancel_a_queued_confirmation_then_roll_back',
     'console_screen::daemon_preferences',
     'console_screen::daemon_readiness_recovers_in_the_same_terminal',

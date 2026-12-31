@@ -252,8 +252,8 @@ fn exercise_takeover_recovery(reboot: bool) {
         harness.spawn_daemon(&harness.runtime_config)
     } else {
         let original = std::fs::read(&file).unwrap();
-        let daemon = harness.spawn_daemon_at_checkpoint(&harness.runtime_config, point);
-        for _ in 0..2 {
+        let mut daemon = harness.spawn_daemon_at_checkpoint(&harness.runtime_config, point);
+        for cycle in 0..2 {
             wait_for_checkpoint(&harness, point, "daemon");
             std::fs::remove_file(
                 harness
@@ -265,6 +265,11 @@ fn exercise_takeover_recovery(reboot: bool) {
             assert_eq!(std::fs::read(&file).unwrap(), original);
             assert!(harness.install_root.join("current").exists());
             assert!(harness.install_root.join("data").is_dir());
+            if cycle == 0 {
+                // On the same boot a replacement must keep the original deadline.
+                daemon.crash();
+                daemon = harness.spawn_daemon_at_checkpoint(&harness.runtime_config, point);
+            }
         }
         tx["network_takeover"]["confirmation_deadline"] = (chrono::Utc::now()
             - chrono::Duration::seconds(1))

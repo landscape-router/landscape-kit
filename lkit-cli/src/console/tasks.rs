@@ -381,19 +381,24 @@ impl ConsoleApp {
     pub(super) fn apply_feed(&mut self, feed: Feed) {
         let previous = self.tasks.state();
         let next = feed.snapshot();
+        // watch may coalesce the disconnect and the first new snapshot. Even
+        // a durable transaction with the same ID needs a fresh user decision.
+        let replaced = previous
+            .zip(next)
+            .is_some_and(|(old, new)| old.daemon_id != new.daemon_id);
         let refresh = next.is_some_and(|s| {
             previous.is_none_or(|old| {
                 old.deployment.version != s.deployment.version
                     || old.deployment.unavailable != s.deployment.unavailable
                     || old.deployment.phase != s.deployment.phase
                     || old.pending_confirmation != s.pending_confirmation
-                    || old.daemon_id != s.daemon_id
+                    || replaced
             })
         });
         if self.menu() == super::widgets::Menu::Backup
             && next.is_some_and(|state| {
                 previous.is_none_or(|old| {
-                    old.daemon_id != state.daemon_id
+                    replaced
                         || state.recent_operations.iter().any(|task| {
                             let changed = match task.kind.as_str() {
                                 "backup_create" | "backup_delete" => {
@@ -417,7 +422,7 @@ impl ConsoleApp {
         }
         let invalidate_restart = self.tasks.restart_prompt
             && previous.zip(next).is_none_or(|(old, new)| {
-                old.daemon_id != new.daemon_id
+                replaced
                     || old.deployment != new.deployment
                     || new.busy()
                     || new.recent_operations.iter().any(|t| {
@@ -434,7 +439,7 @@ impl ConsoleApp {
         if self
             .tasks
             .prompt
-            .is_some_and(|a| self.tasks.current().is_none_or(|row| !row.allows(a)))
+            .is_some_and(|a| replaced || self.tasks.current().is_none_or(|row| !row.allows(a)))
         {
             self.tasks.prompt = None;
             self.tasks.notice = Some(crate::tr!("tasks.changed"));

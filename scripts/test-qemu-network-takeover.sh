@@ -1008,8 +1008,11 @@ GUEST
 run_confirmation() {
   boot_vm confirm
   start_takeover confirm
-  lan_ssh '/usr/local/bin/lkit network confirm' \
+  # Keep the daemon interruption and the pinned confirmation in separate SSH sessions.
+  lan_ssh 'python3 /var/lib/lkit-qemu/socket_guest.py interrupt-takeover' \
     >"$artifact_dir/confirm-command.log" 2>&1
+  lan_ssh 'python3 /var/lib/lkit-qemu/socket_guest.py confirm-takeover' \
+    >>"$artifact_dir/confirm-command.log" 2>&1
   assert_confirmed_wan_plan confirm
   lan_ssh "jq -e '.phase == \"committed\"' /root/.lkit/transactions/*.json" >/dev/null
   lan_ssh "jq -e '.active_version != null' /root/.lkit/state/install-state.json" >/dev/null

@@ -293,6 +293,17 @@ async fn watch_endpoint(tx: &watch::Sender<Feed>, client: &Client) {
                     break;
                 }
             };
+            // Polls use independent connections. A replacement daemon can
+            // appear between successful requests with no transport error.
+            if tx
+                .borrow()
+                .snapshot()
+                .is_some_and(|old| old.daemon_id != state.daemon_id)
+            {
+                publish(tx, Feed::Offline);
+                retry = Instant::now();
+                break;
+            }
             let seconds = if state.busy() { 1 } else { 3 };
             publish(tx, Feed::Polling(Arc::new(state)));
             tokio::time::sleep_until(retry.min(Instant::now() + Duration::from_secs(seconds)))
@@ -433,6 +444,42 @@ mod tests {
             sample("实例", 2)
         );
         assert!(decoder.push::<Snapshot>(&vec![b'x'; LIMIT + 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn polling_rechecks_a_replacement_before_exposing_its_actions() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .resolve("localhost", listener.local_addr().unwrap())
+            .build()
+            .unwrap();
+        let (tx, mut rx) = watch::channel(Feed::Polling(Arc::new(sample("old", 42))));
+        let follow = tokio::spawn(async move { watch_endpoint(&tx, &client).await });
+        let compatible = r#"{"protocol_version":1,"capabilities":["state","events","operations"]}"#;
+        let incompatible = compatible.replace(":1", ":2");
+        let unexpected = serde_json::to_string(&sample("unsupported", 1)).unwrap();
+        let exercise = async {
+            for (path, code, body) in [
+                ("info", 200, compatible),
+                ("events", 503, ""),
+                ("state", 200, &unexpected),
+                ("info", 200, &incompatible),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 2048];
+                let n = socket.read(&mut bytes).await.unwrap();
+                assert!(bytes[..n].starts_with(format!("GET /v1/{path} ").as_bytes()));
+                if body == incompatible {
+                    assert_eq!(*rx.borrow_and_update(), Feed::Offline);
+                }
+                socket.write_all(format!("HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            rx.changed().await.unwrap();
+            assert_eq!(*rx.borrow(), Feed::Fault(Problem::Incompatible));
+        };
+        timeout(Duration::from_secs(5), exercise).await.unwrap();
+        follow.abort();
     }
 
     #[tokio::test]

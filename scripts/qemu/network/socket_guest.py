@@ -14,7 +14,7 @@ from uuid import UUID
 
 from custom_guest import (BASE, DAEMON, LIVE, MARKER, STATE, TX, api, cli, daemon_pid,
                           digest, pid, prepare_candidate, read, running, validate_rejection)
-from journey import PIN, VERSION, check
+from journey import PIN, VERSION, check, durable_save
 
 ENDPOINT = '/run/lkit/daemon.sock'
 OPS = TX.parent / 'run/operations'
@@ -37,8 +37,8 @@ def response(client, expected, error=None):
         return reply
 
 
-def request(method, route, params=None, *, expected=200, error=None):
-    with closing(Daemon('localhost', timeout=120)) as client:
+def request(method, route, params=None, *, expected=200, error=None, timeout=120):
+    with closing(Daemon('localhost', timeout=timeout)) as client:
         client.request(method, '/v1' + route, json.dumps(params) if params is not None else None,
                        {'Content-Type': 'application/json'})
         return response(client, expected, error)
@@ -122,6 +122,87 @@ def transaction(op):
     return tx
 
 
+def interrupt_daemon(child):
+    fd = os.pidfd_open(child)
+    try:
+        check(daemon_pid() == child, 'daemon changed before interruption')
+        exited = select.poll()
+        exited.register(fd, select.POLLIN)
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        check(exited.poll(10000), 'daemon did not exit')
+    finally:
+        os.close(fd)
+
+
+def await_replacement(supervisor, child):
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            # The socket is bound just before capability publication.
+            current = int((OPS.parent / 'lkit.pid').read_text())
+            if current != child and int((OPS.parent / 'custom-v1.pid').read_text()) == current:
+                request('GET', '/info', timeout=2)
+                break
+        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, RemoteDisconnected, TimeoutError):
+            pass
+        check(time.monotonic() < deadline, 'daemon socket did not return')
+        time.sleep(0.25)
+    check(pid(DAEMON) == supervisor and daemon_pid() != child, 'supervisor did not replace daemon')
+
+
+HANDOFF = BASE / 'takeover-handoff.json'
+
+
+def pending_install(snapshot):
+    pending = snapshot['pending_confirmation']
+    check(pending and pending['kind'] == 'network' and not pending['restore']
+          and pending['phase'] == 'awaiting_network_confirmation', 'expected pending installation')
+    check(set(pending['available_actions']) == {'confirm', 'rollback'}, 'decision not actionable')
+    check(pending['operation_id'] and pending['transaction_id'], 'missing install identity')
+    return {key: pending[key] for key in ('transaction_id', 'operation_id', 'deadline')}
+
+
+def interrupt_takeover():
+    # The installation SSH session has ended. Do not interrupt a still-running
+    # workflow between writing its transaction and publishing its receipt.
+    supervisor, child = pid(DAEMON), daemon_pid()
+    deadline = time.monotonic() + 30
+    while True:
+        snapshot = request('GET', '/state')
+        pending = snapshot.get('pending_confirmation')
+        op = pending and pending.get('operation_id')
+        if op and status(op)['status'] == 'awaiting_confirmation':
+            break
+        check(time.monotonic() < deadline, 'install receipt never reached confirmation')
+        time.sleep(0.25)
+    target = pending_install(snapshot)
+    check(status(op)['kind'] == 'install', 'unexpected pending operation')
+    durable_save(HANDOFF, dict(target=target, supervisor=supervisor, child=child,
+                               instance=snapshot['daemon_id']))
+    interrupt_daemon(child)
+    print(f'Interrupted daemon {child} while waiting for install {op}', flush=True)
+
+
+def confirm_takeover():
+    # Deliberately invoked from a new LAN SSH connection.
+    before = read(HANDOFF)
+    await_replacement(before['supervisor'], before['child'])
+    snapshot = request('GET', '/state')
+    check(snapshot['daemon_id'] != before['instance'], 'stale daemon snapshot')
+    target = pending_install(snapshot)
+    check(target == before['target'], 'installation, operation or deadline changed across restart')
+    tx, op = target['transaction_id'], target['operation_id']
+    cli('network', 'confirm', '--transaction', tx)
+    wait(op, 'install', 'succeeded')
+    decisions = [record for record in map(read, OPS.glob('*.json')) if record.get('network_transaction') == tx]
+    check(len(decisions) == 1 and decisions[0]['kind'] == 'network_confirm'
+          and decisions[0]['id'] != op, 'missing or duplicate decision receipt')
+    wait(decisions[0]['id'], 'network_confirm', 'succeeded')
+    check(read(STATE)['last_transaction_id'] == tx and read(TX / f'{tx}.json')['phase'] == 'committed',
+          'committed a different installation')
+    print(f'PASS: new SSH session confirmed {tx} after daemon replacement, original operation {op}', flush=True)
+
+
 def restart_during_upload():
     supervisor, child = pid(DAEMON), daemon_pid()
     with begin('backup', BACKUP) as (client, uid):
@@ -130,24 +211,8 @@ def restart_during_upload():
         partial = OPS / f'.upload-{uid}.part'
         check(partial.is_file(), 'partial upload not staged')
         request('GET', f'/uploads/{uid}', expected=503, error='busy')
-        fd = os.pidfd_open(child)
-        try:
-            check(daemon_pid() == child, 'daemon changed before interruption')
-            exited = select.poll()
-            exited.register(fd, select.POLLIN)
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
-            check(exited.poll(10000), 'daemon did not exit')
-        finally:
-            os.close(fd)
-    deadline = time.monotonic() + 45
-    while True:
-        try:
-            request('GET', '/info')
-            break
-        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, RemoteDisconnected):
-            check(time.monotonic() < deadline, 'daemon socket did not return')
-            time.sleep(0.25)
-    check(pid(DAEMON) == supervisor and daemon_pid() != child, 'supervisor did not replace daemon')
+        interrupt_daemon(child)
+    await_replacement(supervisor, child)
     request('GET', f'/uploads/{uid}', expected=404, error='upload_unavailable')
     check(not partial.exists(), 'partial upload survived restart')
 
@@ -234,4 +299,5 @@ if __name__ == '__main__':
     if action in ('confirm', 'timeout'):
         finish(action)
     else:
-        {'packages': packages, 'restore': restore}[action]()
+        {'packages': packages, 'restore': restore, 'interrupt-takeover': interrupt_takeover,
+         'confirm-takeover': confirm_takeover}[action]()

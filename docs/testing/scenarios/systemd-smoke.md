@@ -45,7 +45,8 @@
 
 - 测试层：QEMU/KVM
 - 状态：`低频 smoke`
-- 证据：[QEMU 网络接管](../qemu-network-takeover.md)
+- 证据：[QEMU 网络接管](../qemu-network-takeover.md)、[来宾端交接验证](../../../scripts/qemu/network/socket_guest.py)
+- 说明：等待确认时终止 daemon 子进程，独立 LAN SSH 会话验证接管前后的事务、回执和截止时间并完成确认。
 
 ## SYS-06
 

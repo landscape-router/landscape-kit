@@ -72,3 +72,59 @@ class UploadEvidenceTests(unittest.TestCase):
                 guest.wait('task', 'custom', 'failed', 5)
             path.unlink()
             self.assertEqual(guest.wait('task', 'custom', 'failed', 5), result)
+
+
+class TakeoverHandoffTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        for name in ('OPS', 'TX', 'HANDOFF', 'STATE'):
+            self.enterContext(patch.object(guest, name, root / name))
+        guest.OPS.mkdir()
+        guest.TX.mkdir()
+        self.target = dict(transaction_id='tx', operation_id='install', deadline='deadline')
+        guest.HANDOFF.write_text(json.dumps(dict(instance='old', supervisor=10, child=11, target=self.target)))
+        self.pending = dict(self.target, kind='network', restore=False, phase='awaiting_network_confirmation',
+                            available_actions=['rollback', 'confirm'])
+        self.snapshot = dict(daemon_id='replacement', pending_confirmation=self.pending)
+        self.enterContext(patch.object(guest, 'await_replacement'))
+        self.enterContext(patch.object(guest, 'request', return_value=self.snapshot))
+        self.cli = self.enterContext(patch.object(guest, 'cli'))
+        self.wait = self.enterContext(patch.object(guest, 'wait'))
+
+    def test_interrupt_saves_only_an_actionable_install_before_stopping_the_child(self):
+        with patch.object(guest, 'pid', return_value=10), patch.object(guest, 'daemon_pid', return_value=11), \
+                patch.object(guest, 'status', return_value=dict(kind='install', status='awaiting_confirmation')), \
+                patch.object(guest, 'interrupt_daemon') as stop:
+            with patch.dict(self.pending, {'available_actions': []}), self.assertRaises(AssertionError):
+                guest.interrupt_takeover()
+            stop.assert_not_called()
+            guest.interrupt_takeover()
+            stop.assert_called_once_with(11)
+            self.assertEqual(guest.read(guest.HANDOFF), dict(instance='replacement', supervisor=10,
+                                                            child=11, target=self.target))
+
+    def test_handoff_refuses_stale_or_changed_confirmation_before_submission(self):
+        self.snapshot['daemon_id'] = 'old'
+        with self.assertRaisesRegex(AssertionError, 'stale'):
+            guest.confirm_takeover()
+        self.snapshot['daemon_id'] = 'new'
+        for key, value in [('transaction_id', 'other'), ('operation_id', 'other'),
+                           ('deadline', 'extended'), ('available_actions', [])]:
+            with self.subTest(key=key), patch.dict(self.pending, {key: value}), self.assertRaises(AssertionError):
+                guest.confirm_takeover()
+        self.cli.assert_not_called()
+
+    def test_handoff_pins_the_transaction_and_checks_both_receipts(self):
+        guest.STATE.write_text(json.dumps(dict(last_transaction_id='tx')))
+        (guest.TX / 'tx.json').write_text(json.dumps(dict(phase='committed')))
+        record = dict(id='decision', kind='network_confirm', network_transaction='tx')
+        (guest.OPS / 'decision.json').write_text(json.dumps(record))
+        guest.confirm_takeover()
+        self.cli.assert_called_once_with('network', 'confirm', '--transaction', 'tx')
+        self.wait.assert_any_call('install', 'install', 'succeeded')
+        self.wait.assert_any_call('decision', 'network_confirm', 'succeeded')
+        (guest.OPS / 'extra.json').write_text(json.dumps(record | dict(id='other')))
+        with self.assertRaisesRegex(AssertionError, 'duplicate decision'):
+            guest.confirm_takeover()
