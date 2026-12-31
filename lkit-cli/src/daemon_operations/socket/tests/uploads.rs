@@ -108,6 +108,14 @@ async fn package_requires_review_and_retries_survive_restart_and_cancellation() 
         management(&uploads, "package", denied)["error"]["code"],
         "confirmation_required"
     );
+    let replacement = layout::territory_run_dir().join("fixture-installed-lkit");
+    fs::write(&replacement, b"replacement").unwrap();
+    assert_eq!(
+        management(&uploads, "package", approval.clone())["error"]["code"],
+        "daemon_changed"
+    );
+    assert!(ops::list().unwrap().is_empty());
+    fs::remove_file(replacement).unwrap();
     let gate = std::sync::Barrier::new(2);
     let submit = || {
         gate.wait();

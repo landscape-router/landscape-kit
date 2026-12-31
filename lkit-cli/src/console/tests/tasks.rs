@@ -103,32 +103,38 @@ fn disconnect_and_expiry_cannot_confirm_stale_target() {
 }
 
 #[test]
-fn a_replacement_daemon_requires_a_new_decision_even_if_watch_skips_offline() {
+fn reconnect_requires_a_new_decision_even_if_watch_skips_offline() {
     let work = crate::package::Work::new().unwrap();
     let _guard = layout::test_territory(&work.0);
-    for kind in [Decision::Network, Decision::Trial] {
-        for key in ['c', 'r'] {
-            let mut app = ConsoleApp::new();
-            let mut state = pending("same-tx").snapshot().unwrap().clone();
-            let target = state.pending_confirmation.as_mut().unwrap();
-            target.kind = kind;
-            if kind == Decision::Trial {
-                target.phase = Phase::AwaitingTrialConfirmation;
+    for replacement in [true, false] {
+        for kind in [Decision::Network, Decision::Trial] {
+            for key in ['c', 'r'] {
+                let mut app = ConsoleApp::new();
+                let mut state = pending("same-tx").snapshot().unwrap().clone();
+                let target = state.pending_confirmation.as_mut().unwrap();
+                target.kind = kind;
+                if kind == Decision::Trial {
+                    target.phase = Phase::AwaitingTrialConfirmation;
+                }
+                state.daemon_id = "old".into();
+                state.seq = 42;
+                app.apply_feed(Feed::Live(Arc::new(state.clone())));
+                press(&mut app, KeyCode::F(4));
+                press(&mut app, KeyCode::Char(key));
+                if replacement {
+                    state.daemon_id = "new".into();
+                    state.seq = 1;
+                } else {
+                    state.connection_epoch += 1;
+                }
+                app.apply_feed(Feed::Polling(Arc::new(state.clone())));
+                assert!(press(&mut app, KeyCode::Enter).is_none());
+                assert!(app.tasks.open);
+                press(&mut app, KeyCode::Char(key));
+                state.seq += 1;
+                app.apply_feed(Feed::Live(Arc::new(state)));
+                assert!(press(&mut app, KeyCode::Enter).is_some());
             }
-            state.daemon_id = "old".into();
-            state.seq = 42;
-            app.apply_feed(Feed::Live(Arc::new(state.clone())));
-            press(&mut app, KeyCode::F(4));
-            press(&mut app, KeyCode::Char(key));
-            state.daemon_id = "new".into();
-            state.seq = 1;
-            app.apply_feed(Feed::Polling(Arc::new(state.clone())));
-            assert!(press(&mut app, KeyCode::Enter).is_none());
-            assert!(app.tasks.open);
-            press(&mut app, KeyCode::Char(key));
-            state.seq += 1;
-            app.apply_feed(Feed::Live(Arc::new(state)));
-            assert!(press(&mut app, KeyCode::Enter).is_some());
         }
     }
 }

@@ -299,7 +299,7 @@
 - 测试层：Rust 单元测试、Linux 终端 fixture、Debian/systemd QEMU
 - 状态：`部分覆盖`
 - 证据：[全局状态](../../../service/socks/events.md#全局状态)、[订阅与限流](../../../../lkit-cli/src/daemon_operations/socket/events/tests.rs)、[客户端重连](../../../../lkit-cli/src/daemon_client/mod.rs)、[终端操作](../../../../lkit-cli/src/console/tests/tasks.rs)、[事务核对](../../../../lkit-cli/src/network/takeover.rs)
-- 说明：验证订阅配额与短请求隔离、慢连接写超时、进度合并、重启后接收首帧、原任务与决定的独立回执、保留编辑草稿、断线和过期提示禁止确认。
+- 说明：验证订阅配额与短请求隔离、慢连接写超时、进度合并、重启后接收首帧、原任务与决定的独立回执、保留编辑草稿、断线和过期提示禁止确认。验证同一 daemon 快速重连和实例切换时，即使跳过离线帧也会撤销待提交的决定。
 - 说明：[终端测试](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)在同一 TUI 会话中模拟不兼容的接口，再切回真实 daemon。[KVM 网络接管](../../qemu-network-takeover.md)在独立 SSH 会话中验证进程替换和原事务确认。
 - 缺口：协议不兼容由模拟端点提供，未使用两个不同发布版本的 TUI 和 daemon。
 
@@ -314,6 +314,7 @@
   daemon 崩溃后，B 终端撤销旧操作，再次连接时选中原操作 ID。释放安装锁后验证提交结果和重试回执。
   另一路径在 socket 不可达时检查 CLI 不会直接修改队列，再由 B 终端取消排队的确认、提交回滚并核对最终事务与安装状态。
   两个独立 CLI 并发确认和回滚时，检查仅一条回执入队、冲突方拿到同一 ID，最终事务与获准的决定一致。
+- 证据：[队列单测](../../../../lkit-cli/src/daemon_operations/tests.rs)验证自动回滚先于领取完成以及领取后关联前中断的回执，[接口单测](../../../../lkit-cli/src/daemon_operations/socket/events/tests.rs)验证回滚中允许继续回滚并拒绝确认。
 
 ## DAE-29
 
@@ -331,7 +332,7 @@
 - 测试层：Rust 单元测试、Linux 双 PTY fixture E2E、隔离容器内真实 daemon
 - 状态：`已覆盖`
 - 证据：[配置协议](../../../service/socks/config.md#flare-恢复通道)、[HTTP 路由测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[监听状态](../../../../lkit-cli/src/flare/status.rs)、[双终端](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、[daemon socket](../../../../scripts/flare/daemon_socket.py)、[网卡热插拔](../../../../scripts/flare/e2e-daemon.sh)
-- 说明：两个终端并发编辑端口和启停时，拒绝过期保存并保留草稿。核对常规查询脱敏、显式查看和清除密钥、无效配置拒写、启停及失败重试。网卡缺失时报告部分监听，网卡上线后重新绑定。
+- 说明：两个终端并发编辑端口和启停时，拒绝过期保存并保留草稿。核对常规查询脱敏、显式查看和清除密钥、无效配置拒写、启停及失败重试。网卡缺失时报告部分监听，网卡上线后重新绑定。控制 socket 缺失时验证 CLI 只显示脱敏配置，拒绝写入。
 
 ## DAE-31
 

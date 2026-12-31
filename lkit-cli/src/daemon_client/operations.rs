@@ -104,7 +104,7 @@ pub(crate) async fn enqueue(submission: &local::Submission) -> Result<String, In
 
 // Only a missing or abandoned socket allows offline inspection. Never bypass
 // a live daemon's rejection, permissions error or response validation.
-fn unavailable_socket(mut err: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn unavailable_socket(mut err: &(dyn std::error::Error + 'static)) -> bool {
     loop {
         if let Some(io) = err.downcast_ref::<std::io::Error>()
             && matches!(

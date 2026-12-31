@@ -198,7 +198,7 @@ lkit 在检查管理接口、启动或重启服务、读取状态和建立订阅
 3. 有 `confirmation_deadline` 时显示截止时间。管理员确认网络可用后发送 `POST /v1/operations/{id}/confirm`，或选择 `POST /v1/operations/{id}/rollback`。两者均传原恢复任务 ID，禁止自动确认。主机上也可使用 `lkit network confirm` 或 `lkit network rollback`。
 4. 保存返回的新任务 ID，继续查询新任务和原恢复任务。原任务的终态可能在后续调度周期才更新。确认成功后原任务成功，回滚成功后原任务失败。
 
-两种请求都要求事务仍在等待网络确认。到期或主机重启后，daemon 会自动回滚，`POST /v1/operations/{id}/confirm` 返回 `not_awaiting_confirmation`。
+按原恢复任务 ID 提交新决定时，事务必须仍在等待网络确认。处于 `rolling_back` 时可通过[按事务 ID 回滚](events.md#任务操作)继续。到期或主机重启后，daemon 会自动回滚，`POST /v1/operations/{id}/confirm` 返回 `not_awaiting_confirmation`。
 回滚请求入队时不检查截止时间或主机是否重启，执行时仍会复核事务状态。
 
 ## 备份下载

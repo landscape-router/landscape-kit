@@ -413,6 +413,23 @@ async fn concurrent_decisions_share_one_receipt_and_reject_the_opposite() {
 }
 
 #[tokio::test]
+async fn rolling_back_allows_retry_but_never_confirmation() {
+    let (fixture, original) = ops::tests::pending_socket_restore();
+    let mut tx = ops::read_transaction(&original).unwrap().unwrap();
+    tx.phase = crate::deployment::transaction::Phase::RollingBack;
+    fixture.write_tx(&tx);
+    let id = tx.transaction_id;
+    assert_eq!(
+        submit_action(&format!("/network/{id}/confirm")).await.0,
+        409
+    );
+    assert_eq!(
+        submit_action(&format!("/network/{id}/rollback")).await.0,
+        202
+    );
+}
+
+#[tokio::test]
 async fn cancelled_decision_can_be_replaced_and_shared_with_restore_decision() {
     let (_fixture, original) = ops::tests::pending_socket_restore();
     let id = original.transaction_id.as_deref().unwrap();

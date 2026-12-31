@@ -90,7 +90,7 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(report['selected_count'], 2 + len(report['filters']['root']))
 
     def test_root_and_ordinary_jobs_partition_the_planned_inventory(self):
-        for request, count in [([], 14), (['install'], 3), (['daemon'], 14),
+        for request, count in [([], 19), (['install'], 3), (['self'], 5), (['daemon'], 19),
                                (['console'], 11), (['network'], 11), (['repair'], 0),
                                (['console', 'install'], 14)]:
             with self.subTest(request=request):

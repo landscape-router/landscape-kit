@@ -100,7 +100,9 @@ fn decide(id: String, kind: ops::Kind) -> Result<Record, Error> {
             crate::workflows::trial::validate_decision(&tx, kind == ops::Kind::TrialConfirm)?;
             return Ok(root.canonical.to_string_lossy().into_owned());
         }
-        if tx.phase != Phase::AwaitingNetworkConfirmation {
+        if tx.phase != Phase::AwaitingNetworkConfirmation
+            && !(kind == ops::Kind::NetworkRollback && tx.phase == Phase::RollingBack)
+        {
             return Err(InstallError::ParameterUsage(
                 "not awaiting confirmation".into(),
             ));
@@ -127,7 +129,7 @@ fn decide(id: String, kind: ops::Kind) -> Result<Record, Error> {
             StatusCode::CONFLICT,
             Json(protocol::failure("not_awaiting_confirmation")),
         ),
-        ops::DecisionError::Other(_) => error("submission_failed"),
+        ops::DecisionError::Other(e) => error(protocol::submission_error(e)),
     })
 }
 
@@ -376,7 +378,7 @@ async fn local_backups(
     };
     api.blocking(move || {
         let _permit = protocol::HEAVY.try_acquire().map_err(|_| error("busy"))?;
-        let (root, _) = protocol::installation().map_err(error)?;
+        let root = protocol::installed_root().map_err(error)?;
         let rows = list_backups_with(&root, check).map_err(|_| error("backup_unavailable"))?;
         Ok(Json(
             rows.into_iter()

@@ -141,4 +141,4 @@
 - 测试层：Rust 单元测试、Linux 双 PTY fixture E2E、回环仓库
 - 状态：`已覆盖`
 - 证据：[配置接口](../../../service/socks/config.md#自定义前端源)、[HTTP 测试](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[控制台测试](../../../../lkit-cli/src/console/tests/frontend.rs)、[双终端](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
-- 说明：安装前登记与选择不下载页面，冲突后重新读取仍保留草稿。首次安装使用默认源，CLI 切换默认源后当前页面保持不变，确认立即应用后核对页面内容和部署记录。托管服务失联时拒绝写入。
+- 说明：安装前登记与选择不下载页面，冲突后重新读取仍保留草稿。首次安装使用默认源，CLI 切换默认源后当前页面保持不变，确认立即应用后核对页面内容和部署记录。控制 socket 缺失时可以查看已配置的前端和部署状态，拒绝修改默认源。

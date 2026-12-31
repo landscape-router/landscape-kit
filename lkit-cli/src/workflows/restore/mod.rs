@@ -103,8 +103,20 @@ impl PreparedRestore {
         })
     }
 
-    pub(crate) fn from_path(path: &std::path::Path) -> Result<Self, InstallError> {
-        Self::verify(backup::open_backup_file(path)?)
+    // A restorable backup already passed all integrity checks. If stricter
+    // restore checks fail, distinguish integrity from eligibility on the same fd.
+    pub(crate) fn review(
+        path: &std::path::Path,
+    ) -> Result<(String, Result<Self, InstallError>), InstallError> {
+        let mut file = backup::open_backup_file(path)?;
+        match Self::verify(file.try_clone()?) {
+            Ok(prepared) => Ok((prepared.metadata.backup_id.clone(), Ok(prepared))),
+            Err(reason) => {
+                let size = file.metadata()?.len();
+                let metadata = super::backup::verify_contents_stream(&mut file, size)?;
+                Ok((metadata.backup_id, Err(reason)))
+            }
+        }
     }
 
     // The source might have been edited in place after preflight. Compare

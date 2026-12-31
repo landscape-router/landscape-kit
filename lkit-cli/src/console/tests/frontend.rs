@@ -43,12 +43,14 @@ fn frontend_input_paste_tag_policy_and_confirmation_are_separate() {
     app.handle_key(key(KeyCode::Esc));
     assert!(app.frontend.preview.is_none());
     app.frontend.preview = Some(preview());
+    let Some(ConsoleAction::Command { command }) = app.handle_key(key(KeyCode::Enter)) else {
+        panic!("expected a frontend command");
+    };
+    assert!(crate::fullscreen_command(&command));
     assert!(matches!(
-        app.handle_key(key(KeyCode::Enter)),
-        Some(ConsoleAction::Command {
-            command: Commands::Frontend(crate::commands::frontend::Frontend {
-                action: FrontendAction::Confirmed(_)
-            })
+        command,
+        Commands::Frontend(crate::commands::frontend::Frontend {
+            action: FrontendAction::Confirmed(_)
         })
     ));
 }

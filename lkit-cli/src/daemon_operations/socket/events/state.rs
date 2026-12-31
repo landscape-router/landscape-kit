@@ -242,6 +242,7 @@ fn assemble(
     let queued = records.iter().filter(|r| r.status == Status::Queued);
     Snapshot {
         daemon_id: String::new(),
+        connection_epoch: 0,
         seq: 0,
         deployment,
         active_operation,

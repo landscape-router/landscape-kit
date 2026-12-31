@@ -64,6 +64,9 @@ Linux 上控制台通过 [daemon 配置接口](../service/socks/config.md)保存
 尚未部署 daemon 时可以直接在本机配置。已部署的 daemon 不可达时，保存会提示失败，
 避免绕过服务修改文件。两条路径写入时都在 `config.lock` 保护下读取并修改配置。
 
+控制 socket 缺失或拒绝连接时，无参数的 `lkit flare setup` 以及 `lkit frontend status`、`list`、按来源 ID 执行的 `inspect` 可以读取本机保存的配置，并标明配置来源。
+Flare 仅显示已有指纹和脱敏设置，无法查询实时监听状态。服务返回错误、权限不足或响应损坏时，命令保留错误。
+
 ## 下载代理（`[proxy]`）
 
 ```toml

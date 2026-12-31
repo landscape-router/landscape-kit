@@ -245,12 +245,21 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
     let rows = call("GET", "/backups", Value::Null);
     assert_eq!(rows["backups"][0]["backup_id"], backup_id);
     assert_eq!(rows["backups"][0]["remark"], "测试");
+    // Trial activation can switch current before committing the new state.
+    let current = root.canonical.join("current");
+    let original = fs::read_link(&current).unwrap();
+    fs::create_dir_all(root.canonical.join("releases/2.0.0")).unwrap();
+    fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink("releases/2.0.0", &current).unwrap();
+    assert!(protocol::installation().is_err());
     for mode in ["full", "metadata"] {
         let local = call("GET", &format!("/local/backups/{mode}"), Value::Null);
         assert_eq!(local[0]["name"], format!("{backup_id}.lkb"));
         assert_eq!(local[0]["metadata"]["remark"], "测试");
         assert_eq!(local[0]["metadata"]["backup_id"], backup_id);
     }
+    fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink(original, &current).unwrap();
     let restore = call("POST", &format!("/backups/{backup_id}/restore"), json!({}));
     assert!(restore.get("error").is_none(), "{restore}");
     let restored = ops::cancel(restore["operation_id"].as_str().unwrap()).unwrap();

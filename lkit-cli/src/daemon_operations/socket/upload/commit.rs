@@ -75,7 +75,7 @@ impl Uploads {
             Kind::Package => custom::CAPABILITY,
             Kind::Backup => "restore-v2.pid",
         };
-        let _guard = ops::submission_lock(capability).map_err(|_| "submission_failed")?;
+        let _guard = ops::submission_lock(capability).map_err(protocol::submission_error)?;
         let mut entries = self.0.lock().unwrap();
         if !entries.contains_key(&args.upload_id) {
             drop(entries);

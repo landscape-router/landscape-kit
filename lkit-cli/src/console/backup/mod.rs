@@ -142,13 +142,11 @@ impl BackupOps for RealBackupOps {
 }
 
 pub(super) fn verify_backup(path: PathBuf) -> Result<VerifiedBackup, String> {
-    let prepared =
-        crate::workflows::restore::PreparedRestore::from_path(&path).map_err(|e| e.to_string())?;
-    let message = crate::tr!(
-        crate::keys::CONSOLE_BACKUP_VERIFIED,
-        backup_id = prepared.metadata.backup_id
-    );
+    let (backup_id, prepared) =
+        crate::workflows::restore::PreparedRestore::review(&path).map_err(|e| e.to_string())?;
+    let message = crate::tr!(crate::keys::CONSOLE_BACKUP_VERIFIED, backup_id = backup_id);
     let confirmation = (|| {
+        let prepared = prepared.map_err(|e| e.to_string())?;
         let root = crate::deployment::state::discover_landscape_root()
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "no Landscape installation".to_string())?;

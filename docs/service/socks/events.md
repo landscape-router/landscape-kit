@@ -11,7 +11,7 @@ SSE 名额已满时新订阅返回 HTTP 503 和 `busy`，已有订阅不受影�
 
 lkit 在首次连接和重新订阅前[核验协议能力](README.md#能力发现)。连接中断时撤销旧快照上的操作。
 轮询期间若 `daemon_id` 改变，客户端撤销旧快照，重新核验接口后再显示可执行操作。
-即使没有收到离线通知，实例切换也会使 TUI 中未提交的确认、回滚和取消提示失效。
+TUI 断线重连或切换 daemon 实例后会关闭未提交的确认、回滚、取消和重启提示。即使离线通知与新快照合并，也需要重新选择操作。
 管理接口不可用或不兼容时，每 2 秒重试探测，恢复后以新快照为准。
 订阅名额耗尽时，兼容的客户端仍可轮询 `/v1/state`，并定期尝试恢复订阅。
 
@@ -43,13 +43,14 @@ TUI 和 `lkit status --watch` 立即查询 `/v1/state`，空闲时每 3 秒一�
 | --- | --- | --- | --- |
 | `/v1/operations/{id}/cancel` | 任务 ID | 无 | 排队中或允许取消的下载阶段。重复取消返回原任务 ID |
 | `/v1/network/{id}/confirm` | 事务 ID | `language` | 当前网络事务等待确认，期限和主机启动标识有效 |
-| `/v1/network/{id}/rollback` | 事务 ID | `language` | 当前网络事务仍等待决定，未接受确认 |
+| `/v1/network/{id}/rollback` | 事务 ID | `language` | 当前网络事务等待决定或正在回滚，未接受确认 |
 | `/v1/local/trials/{id}/confirm` | 试跑事务 ID | `language` | 确认窗口有效，执行时核对候选程序、前端和服务 |
 | `/v1/local/trials/{id}/rollback` | 试跑事务 ID | `language` | 试跑待决定或正在回滚。已受理的回滚以同一事务的最终结果为准 |
 
 `language` 为 `zh` 或 `en`，省略时用 daemon 的语言。daemon 按事务查找安装根。
 受理返回 HTTP 202，正文包含 `operation_id`。取消返回目标任务 ID，
 网络和试跑决定返回独立任务 ID。任务的最终结果需按该 ID 查询。客户端断线不会撤回已受理的操作。
+自动恢复先于队列完成回滚时，已受理的回滚按原事务的 `rolled_back` 结果报告成功，不会作用于另一笔事务。
 
 daemon 在队列锁内按事务 ID 核对已有决定。排队中、执行中、恢复中或已成功的同一决定复用任务 ID，
 相反决定返回 HTTP 409、`error.code=decision_conflict` 及 `error.operation_id`。

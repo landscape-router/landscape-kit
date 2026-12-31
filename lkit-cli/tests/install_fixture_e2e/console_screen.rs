@@ -388,6 +388,18 @@ fn daemon_flare_preferences() {
     a.send(Key::Enter).unwrap();
     a.wait_until(|s| s.contains("test-only-discovery-key"))
         .unwrap();
+    let saved = std::fs::read(h.config_path()).unwrap();
+    let socket = h.run_dir().join("control/daemon.sock");
+    std::fs::rename(&socket, socket.with_extension("away")).unwrap();
+    let offline = setup(&[]);
+    assert!(offline.contains("runtime status unavailable") && !offline.contains("test-only-"));
+    let write = h
+        .command()
+        .args(["flare", "setup", "--enabled", "false"])
+        .output()
+        .unwrap();
+    assert!(!write.status.success());
+    assert_eq!(std::fs::read(h.config_path()).unwrap(), saved);
     for mut term in [a, b] {
         term.send(Key::Ctrl('c')).unwrap();
         assert!(term.wait_exit().unwrap().success());
@@ -626,6 +638,8 @@ fn daemon_frontend_preferences() {
     let saved = std::fs::read(h.config_path()).unwrap();
     let socket = h.run_dir().join("control/daemon.sock");
     std::fs::rename(&socket, socket.with_extension("away")).unwrap();
+    assert!(cli(&["list"]).contains("next-ui"));
+    assert!(cli(&["status"]).contains("source_id=next-ui"));
     let failed = h
         .command()
         .args(["frontend", "select", "official"])

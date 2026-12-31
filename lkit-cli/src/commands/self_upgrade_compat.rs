@@ -50,7 +50,35 @@ pub(super) fn ensure_downgrade_compatible(target: &Version) -> Result<(), Instal
             }
         }
     }
+    inspect_flare(target)?;
     inspect_operations(target)
+}
+
+// Released readers expect CSV strings. Check the persisted representation,
+// since deserializing through the current reader normalizes both formats.
+pub(super) fn inspect_flare(target: &Version) -> Result<(), InstallError> {
+    let path = layout::territory_config_file();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(unverifiable(&path, e)),
+    };
+    #[derive(serde::Deserialize)]
+    struct LegacyConfig {
+        #[serde(rename = "flare")]
+        _flare: Option<LegacyFlare>,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyFlare {
+        #[serde(rename = "devices")]
+        _devices: Option<String>,
+        #[serde(rename = "forward_ports")]
+        _forward_ports: Option<String>,
+    }
+    toml::from_str::<LegacyConfig>(&text).map_err(|_| {
+        unverifiable(&path, format!("lkit {target} requires a readable config with string flare.devices and flare.forward_ports"))
+    })?;
+    Ok(())
 }
 
 fn unverifiable(path: &Path, reason: impl std::fmt::Display) -> InstallError {
@@ -152,7 +180,11 @@ pub(super) fn inspect_operations(target: &Version) -> Result<(), InstallError> {
         ]
         .iter()
         .any(|key| value.pointer(key).is_some());
-        if unsupported || value["schema_version"].as_u64().is_none_or(|v| v > limit) {
+        let trial = matches!(
+            value["kind"].as_str(),
+            Some("trial_confirm" | "trial_rollback")
+        );
+        if trial || unsupported || value["schema_version"].as_u64().is_none_or(|v| v > limit) {
             return Err(unverifiable(
                 path,
                 format!("lkit {target} cannot read this operation"),
@@ -347,6 +379,23 @@ mod tests {
     }
 
     #[test]
+    fn downgrade_checks_raw_flare_fields_without_rewriting_configuration() {
+        let f = Fixture::new();
+        let _territory = layout::test_territory(&f.0);
+        let path = layout::territory_config_file();
+        let target = Version::parse("0.8.0-rc1").unwrap();
+        std::fs::write(&path, "[flare]\ndevices='eth0'\nforward_ports='22'").unwrap();
+        ensure_downgrade_compatible(&target).unwrap();
+        for field in ["devices={ mode='all' }", "forward_ports=[22,6443]"] {
+            let text = format!("[flare]\npsk='never echo this'\n{field}");
+            std::fs::write(&path, &text).unwrap();
+            let err = ensure_downgrade_compatible(&target).unwrap_err();
+            assert!(!err.to_string().contains("never echo this"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
     fn downgrade_rejects_a_deployment_the_reader_cannot_preserve() {
         let f = Fixture::new();
         let _territory = layout::test_territory(&f.0);
@@ -393,6 +442,18 @@ mod tests {
             result
         };
         check(&original).unwrap();
+        for kind in ["trial_confirm", "trial_rollback"] {
+            let decision = json!({
+                "id": id, "schema_version": 6, "kind": kind, "status": "succeeded",
+                "install_root": f.0, "network_transaction": uuid::Uuid::now_v7().to_string()
+            });
+            assert!(
+                check(&decision)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot read this operation")
+            );
+        }
         for (key, value) in [
             ("approval", Value::Null),
             ("accept_custom_backend", true.into()),

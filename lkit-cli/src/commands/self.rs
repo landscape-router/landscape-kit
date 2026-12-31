@@ -642,10 +642,12 @@ async fn upgrade(runtime: &InstallRuntime, args: &UpgradeArgs) -> Result<(), Ins
         verify_version_output(&output, &version)?;
         // The install lock protects state and transactions, but requests can
         // be submitted during a download. Close that gap at replacement.
-        let _queue = if downgrade {
+        let _guards = if downgrade {
             let guard = crate::daemon_operations::queue_lock()?;
+            let config = crate::deployment::config::config_lock()?;
             upgrade_compat::inspect_operations(&version)?;
-            Some(guard)
+            upgrade_compat::inspect_flare(&version)?;
+            Some((guard, config))
         } else {
             None
         };

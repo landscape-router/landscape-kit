@@ -538,7 +538,7 @@ async fn inspect(target: &str) -> Result<(), InstallError> {
         let section = if is_url {
             Default::default()
         } else {
-            preferences::read_frontend()?.section
+            preferences::inspect_frontend()?.section
         };
         let source = resolve_use_source(
             &FrontendUse {
@@ -840,7 +840,7 @@ fn remove(args: &FrontendRemove) -> Result<(), InstallError> {
 }
 
 fn list() -> Result<(), InstallError> {
-    let section = preferences::read_frontend()?.section;
+    let section = preferences::inspect_frontend()?.section;
     let active = section.active.as_deref().unwrap_or(FRONTEND_OFFICIAL);
     println!("active: {active}");
     if section.sources.is_empty() {
@@ -868,7 +868,7 @@ fn list() -> Result<(), InstallError> {
 }
 
 fn status() -> Result<(), InstallError> {
-    let section = preferences::read_frontend()?.section;
+    let section = preferences::inspect_frontend()?.section;
     let active = section.active.as_deref().unwrap_or(FRONTEND_OFFICIAL);
     if active == FRONTEND_OFFICIAL {
         println!("configured: official (no custom frontend source is active)");

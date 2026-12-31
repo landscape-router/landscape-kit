@@ -29,6 +29,11 @@ def inventory(output, filters):
 # These cases exercise the production CLI's UID checks. Validate exact names
 # even on partial runs so a rename cannot silently reduce root coverage.
 ROOT_FIXTURES = {
+    'self_cmd::repeated_self_install_restart_failure_restores_the_original_service',
+    'self_cmd::self_install_and_restart_require_a_responsive_control_socket',
+    'self_cmd::self_install_provisions_the_flare_psk_before_starting_the_daemon',
+    'self_cmd::self_installs_and_removes_the_lkit_service',
+    'self_cmd::self_upgrade_replaces_binary_and_restarts_active_daemon',
     'network::console_blocks_on_pending_network_takeover',
     'network::terminals::disconnected_confirmation_is_observed_and_reuses_its_receipt',
     'network::terminals::concurrent_clients_cannot_commit_opposite_network_decisions',
@@ -77,7 +82,7 @@ def fixture_inventory(output, requested, mode='matrix'):
     if domains & {'console', 'network', 'daemon'}:
         domains.update({'console', 'network'})
     if 'daemon' in domains:
-        domains.add('install')
+        domains.update({'install', 'self'})
     root = sorted(name for name in ROOT_FIXTURES
                   if fixture_domain(name.partition('::')[0]) in domains)
     if mode == 'root':

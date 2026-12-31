@@ -164,7 +164,15 @@ fn read_archive(bytes: &[u8], target_dir: Option<&Path>) -> Result<BackupMetadat
 
 pub(super) enum StreamMode<'a> {
     Container,
+    Verify,
     Restore(Option<&'a Path>),
+}
+
+pub(crate) fn verify_contents_stream(
+    file: &mut std::fs::File,
+    len: u64,
+) -> Result<BackupMetadata, InstallError> {
+    read_stream(file, len, StreamMode::Verify).map(|(metadata, _)| metadata)
 }
 
 pub(crate) fn read_restore(
@@ -196,6 +204,7 @@ pub(super) fn read_stream(
     let mut body = HashingReader::new(&mut whole);
     let metadata = match mode {
         StreamMode::Container => metadata,
+        StreamMode::Verify => read_body(&mut body, metadata, None, false)?,
         StreamMode::Restore(target_dir) => read_body(&mut body, metadata, target_dir, true)?,
     };
     std::io::copy(&mut body, &mut std::io::sink())?;
@@ -563,6 +572,13 @@ mod tests {
         let bytes = std::fs::read(backups.join(format!("{}.lkb", backup.backup_id))).unwrap();
         let metadata = verify_lkb(&bytes).unwrap();
         assert_eq!(verify_lkb_contents(&bytes).unwrap(), metadata);
+        // The fixture binary is opaque bytes. It is intact but cannot be restored.
+        let _territory = crate::deployment::layout::test_territory(&temp);
+        let (id, eligibility) =
+            crate::workflows::restore::PreparedRestore::review(&temp.join(&backup.path)).unwrap();
+        assert_eq!(id, metadata.backup_id);
+        assert!(eligibility.is_err_and(|e| e.to_string().contains("executable")));
+        drop(_territory);
         assert_eq!(metadata.backup_id, backup.backup_id);
         assert_eq!(metadata.landscape_version, "1.2.3");
         assert_eq!(metadata.scope, BackupScope::Minimal);

@@ -321,6 +321,24 @@ mod tests {
             token: None,
         };
         run_setup(&args).unwrap();
+        let _reader = crate::daemon::test_queue_reader();
+        let before = std::fs::read(layout::territory_config_file()).unwrap();
+        run_setup(&args).unwrap();
+        assert!(crate::preferences::inspect_frontend().is_ok());
+        assert!(crate::preferences::read_frontend().is_err());
+        assert!(crate::preferences::read_flare().is_err());
+        assert!(
+            run_setup(&SetupArgs {
+                enabled: Some(false),
+                ..args
+            })
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(layout::territory_config_file()).unwrap(),
+            before
+        );
+        drop(_reader);
         let section = load_flare().unwrap();
         assert_eq!(
             section.psk.as_deref(),
@@ -470,14 +488,13 @@ mod tests {
 
 /// 显示或更新 daemon 托管的 `[flare]` 配置段。带任一修改选项时,在既有配置
 /// 基础上覆盖对应字段并写回 `config.toml`(daemon 最多 2 秒后自动拾取);
-/// 不带选项时打印当前有效配置,psk 一并显示,供分发给 `lflare` 恢复客户端。
+/// 不带选项时仅显示配置摘要和可用的运行状态，不输出密钥。
 #[cfg(target_os = "linux")]
 fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
     use crate::deployment::config::{
         FLARE_PSK_MIN_LENGTH,
         flare_settings::{Patch, ports},
     };
-    let section = crate::preferences::read_flare()?;
     let modifying = args.enabled.is_some()
         || args.exclude_dev.is_some()
         || args.public_discovery
@@ -489,6 +506,7 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
         || args.forward_ports.is_some()
         || args.token.is_some();
     if !modifying {
+        let section = crate::preferences::inspect_flare()?;
         println!("flare: public discovery: {}", section.public_discovery);
         if let Some(fingerprint) = section.fingerprint.as_ref() {
             println!("flare: device fingerprint: {fingerprint}");
@@ -514,10 +532,11 @@ fn run_setup(args: &SetupArgs) -> Result<(), Box<dyn std::error::Error>> {
                 println!("flare: unavailable: {}", runtime.missing.join(", "));
             }
         } else {
-            println!("flare: daemon not deployed");
+            println!("flare: runtime status unavailable");
         }
         return Ok(());
     }
+    let section = crate::preferences::read_flare()?;
     if args
         .psk
         .as_ref()

@@ -233,6 +233,11 @@ mod tests {
         bad.sha256 = "0".repeat(64);
         assert!(enqueue(bad).is_err());
         let record = enqueue(a.clone()).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            super::super::socket::test_status(&record)["target_version"],
+            a.version
+        );
         let file = frontend::pkg_path(&record.id).unwrap();
         assert_eq!(
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,

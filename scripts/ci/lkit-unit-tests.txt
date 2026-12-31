@@ -1,7 +1,10 @@
 # Reviewed CLI unit test filters; system-level fixtures run separately.
 deployment::config::tests
 deployment::legality::tests
-network::config_cli::tests::bounded_package_config_output_is_limited_and_errors_are_redacted
+network::config_cli::tests
+commands::auth::tests
+deployment::plan::tests
+workflows::install::init_config::tests
 commands::package::tests::fetch_repackages_a_verified_cross_arch_release_for_offline_use
 package::tests
 frontend::tests

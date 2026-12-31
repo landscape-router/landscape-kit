@@ -69,7 +69,7 @@ impl Fixture {
         associate(record, &tx).unwrap();
         tx
     }
-    fn write_tx(&self, tx: &transaction::TransactionFile) {
+    pub(super) fn write_tx(&self, tx: &transaction::TransactionFile) {
         std::fs::create_dir_all(layout::territory_transactions_dir()).unwrap();
         std::fs::write(
             layout::territory_transactions_dir().join(format!("{}.json", tx.transaction_id)),
@@ -1798,6 +1798,27 @@ fn socket_rollback_is_bound_to_the_pending_restore_and_expired_confirmation_is_r
     assert_eq!(reply["operation_id"], queued.id);
     assert_eq!(queued.kind, Kind::NetworkRollback);
     assert_eq!(queued.network_transaction, Some(tx.transaction_id));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn network_rollback_observes_recovery_before_claim_or_association() {
+    use crate::service::{host_network::TestInitManager, manager::ServiceManagerKind};
+    for claimed in [false, true] {
+        let (fixture, original) = pending_socket_restore();
+        let mut tx = read_transaction(&original).unwrap().unwrap();
+        let reply = socket::restore_decision(original, false, fixture_boot_id).unwrap();
+        if claimed {
+            claim_kind(true).unwrap().unwrap();
+        }
+        tx.phase = transaction::Phase::RolledBack;
+        fixture.write_tx(&tx);
+        let manager = TestInitManager::new(ServiceManagerKind::Openrc, &fixture.dir.join("etc"));
+        process_one(&InstallRuntime::with_test_manager(Box::new(manager))).unwrap();
+        let done = read(reply["operation_id"].as_str().unwrap()).unwrap();
+        assert_eq!(done.transaction_id, Some(tx.transaction_id));
+        assert_eq!((done.status, done.exit_code), (Status::Succeeded, Some(0)));
+    }
 }
 
 #[cfg(target_os = "linux")]

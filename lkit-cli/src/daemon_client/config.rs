@@ -23,7 +23,13 @@ async fn request<T: DeserializeOwned>(
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(data);
     }
-    let response = req.send().await.map_err(|_| UNAVAILABLE)?;
+    let response = req.send().await.map_err(|e| {
+        if e.is_connect() && super::operations::unavailable_socket(&e) {
+            "daemon_offline"
+        } else {
+            UNAVAILABLE
+        }
+    })?;
     match response.status() {
         StatusCode::OK => decode(response).await.map_err(|_| UNAVAILABLE),
         StatusCode::CONFLICT => Err("config_changed"),

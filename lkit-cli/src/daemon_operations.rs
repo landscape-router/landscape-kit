@@ -878,6 +878,21 @@ fn read_transaction(record: &Record) -> Result<Option<transaction::TransactionFi
     read_transaction_by_id(record, id)
 }
 
+// A crash can occur between claiming a rollback and associating its transaction.
+// Only follow the exact accepted target, and never replay a confirmation.
+fn rollback_evidence(
+    record: &Record,
+) -> Result<Option<transaction::TransactionFile>, InstallError> {
+    use transaction::Phase;
+    if matches!(record.kind, Kind::NetworkRollback | Kind::TrialRollback)
+        && let Some(id) = record.network_transaction.as_deref()
+    {
+        return Ok(read_transaction_by_id(record, id)?
+            .filter(|tx| matches!(tx.phase, Phase::RollingBack | Phase::RolledBack)));
+    }
+    Ok(None)
+}
+
 fn read_transaction_by_id(
     record: &Record,
     id: &str,
@@ -968,7 +983,14 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
     let previous_status = record.status;
     let recovered = result.is_none();
     let execution_failed = result.as_ref().is_some_and(|r| r.is_err());
-    let evidence = read_transaction(record).and_then(|tx| {
+    let transaction = if record.transaction_id.is_none() && recovered {
+        rollback_evidence(record).inspect(|tx| {
+            record.transaction_id = tx.as_ref().map(|tx| tx.transaction_id.clone());
+        })
+    } else {
+        read_transaction(record)
+    };
+    let evidence = transaction.and_then(|tx| {
         if record.cancel_requested
             && !record.cancel_cleaned
             && let Some(tx) = &tx
@@ -1949,13 +1971,8 @@ fn execute_decision(runtime: &InstallRuntime, record: &mut Record) -> Result<(),
     ))?;
     // Recovery runs before the queue worker. It may already have fulfilled
     // this accepted rollback. Never apply that receipt to a newer transaction.
-    if record.kind == Kind::TrialRollback
-        && let Some(id) = record.network_transaction.as_deref()
-        && let Some(tx) = read_transaction_by_id(record, id)?
-        && matches!(
-            tx.phase,
-            transaction::Phase::RolledBack | transaction::Phase::RollingBack
-        )
+    if let Some(tx) = rollback_evidence(record)?
+        && (tx.phase == transaction::Phase::RolledBack || record.kind == Kind::TrialRollback)
     {
         return associate(record, &tx);
     }

@@ -21,7 +21,9 @@ fn managed() -> bool {
 fn message(code: &str) -> String {
     match code {
         "config_changed" => crate::tr!(crate::keys::CONSOLE_CONFIG_CHANGED),
-        "daemon_unavailable" => crate::tr!(crate::keys::CONSOLE_CONFIG_DAEMON_UNAVAILABLE),
+        "daemon_offline" | "daemon_unavailable" => {
+            crate::tr!(crate::keys::CONSOLE_CONFIG_DAEMON_UNAVAILABLE)
+        }
         "invalid_proxy" => crate::tr!(crate::keys::CONSOLE_PROXY_INVALID_SETTINGS),
         _ => crate::tr!(crate::keys::CONSOLE_CONFIG_UNAVAILABLE),
     }
@@ -58,6 +60,34 @@ fn flare_message(code: &str) -> String {
         "invalid_flare" => crate::tr!(crate::keys::CONSOLE_FLARE_INVALID),
         _ => message(code),
     }
+}
+
+// Only diagnostic CLI commands may inspect saved settings without the daemon.
+// A live rejection or malformed response must remain visible.
+#[cfg(target_os = "linux")]
+fn inspect<T>(
+    remote: impl FnOnce() -> Result<T, &'static str>,
+    local: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    if managed() {
+        match remote() {
+            Err("daemon_offline") => eprintln!("daemon unavailable; showing saved local settings"),
+            result => return result,
+        }
+    }
+    local()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn inspect_flare() -> Result<View, String> {
+    inspect(remote::read_flare, flare_settings::read).map_err(flare_message)
+}
+
+pub(crate) fn inspect_frontend() -> Result<frontend_settings::View, InstallError> {
+    #[cfg(target_os = "linux")]
+    return inspect(remote::read_frontend, frontend_settings::read).map_err(frontend_error);
+    #[cfg(not(target_os = "linux"))]
+    read_frontend()
 }
 
 pub(crate) fn read_flare() -> Result<View, String> {

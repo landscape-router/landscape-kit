@@ -112,16 +112,20 @@ async fn async_main() -> ExitCode {
     run_command(command, false).await
 }
 
+fn fullscreen_command(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Update(_)
+            | Commands::Restore(_)
+            | Commands::Reinit(_)
+            | Commands::Install(_)
+            | Commands::Uninstall(_)
+            | Commands::Frontend(_)
+    )
+}
+
 async fn run_command(command: Commands, from_console: bool) -> ExitCode {
-    let interrupt_result = if from_console
-        && matches!(
-            &command,
-            Commands::Update(_)
-                | Commands::Restore(_)
-                | Commands::Reinit(_)
-                | Commands::Install(_)
-                | Commands::Uninstall(_)
-        ) {
+    let interrupt_result = if from_console && fullscreen_command(&command) {
         interaction::presentation::InterruptGuard::install_console()
     } else {
         interaction::presentation::InterruptGuard::install()

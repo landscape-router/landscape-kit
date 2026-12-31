@@ -924,7 +924,7 @@ pub(crate) fn write_language(language: Language) -> Result<(), InstallError> {
 }
 
 /// Independent of install.lock: serializes UI, CLI and daemon configuration edits.
-fn config_lock() -> Result<std::fs::File, InstallError> {
+pub(crate) fn config_lock() -> Result<std::fs::File, InstallError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 

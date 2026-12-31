@@ -76,8 +76,15 @@ type Reply = Result<Value, &'static str>;
 pub(super) fn failure(code: &str) -> Value {
     json!({"error":{"code":code}})
 }
+pub(super) fn submission_error(err: InstallError) -> &'static str {
+    match err {
+        InstallError::QueueReaderChanged(_) => "daemon_changed",
+        _ => "submission_failed",
+    }
+}
+
 fn submitted(record: Result<Record, InstallError>) -> Reply {
-    let record = record.map_err(|_| "submission_failed")?;
+    let record = record.map_err(submission_error)?;
     Ok(json!({"operation_id":record.id}))
 }
 pub(super) fn handle(
@@ -329,7 +336,7 @@ pub(in crate::daemon_operations) fn restore_decision(
         Err(DecisionError::Conflict(id)) => {
             Ok(json!({"error":{"code":"decision_conflict","operation_id":id}}))
         }
-        Err(DecisionError::Other(_)) => Err("submission_failed"),
+        Err(DecisionError::Other(e)) => Err(submission_error(e)),
     }
 }
 
@@ -354,7 +361,7 @@ fn check_drift(
     }
 }
 
-fn installed_root() -> Result<InstallRoot, &'static str> {
+pub(super) fn installed_root() -> Result<InstallRoot, &'static str> {
     state::discover_landscape_root()
         .map_err(|_| "installation_unavailable")?
         .ok_or("not_installed")
@@ -423,7 +430,8 @@ pub(in crate::daemon_operations) fn status(op: &Record) -> Value {
         "exit_code": op.exit_code,
         "backup_id": backup_id,
         "target_version": op.switch.as_ref().map(|s| &s.target)
-            .or_else(|| op.restore.as_ref().map(|r| &r.target_version)),
+            .or_else(|| op.restore.as_ref().map(|r| &r.target_version))
+            .or_else(|| op.custom.as_ref().map(|c| &c.version)),
         "confirmation_deadline": deadline
     })
 }

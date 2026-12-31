@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     pub daemon_id: String,
+    /// Client-local only. A watch receiver may skip an intermediate offline frame.
+    #[serde(skip)]
+    pub connection_epoch: u64,
     pub seq: u64,
     pub deployment: Deployment,
     pub active_operation: Option<Task>,

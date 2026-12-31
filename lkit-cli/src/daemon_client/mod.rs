@@ -226,11 +226,12 @@ impl Decoder {
     }
 }
 
-async fn stream(client: &Client, tx: &watch::Sender<Feed>) -> Result<(), Feed> {
+async fn stream(client: &Client, tx: &watch::Sender<Feed>, epoch: u64) -> Result<(), Feed> {
     let mut response = get(client, "events").await?;
     let mut decoder = Decoder::default();
     while let Some(chunk) = response.chunk().await.map_err(|_| Feed::Offline)? {
-        if let Some(state) = decoder.push(&chunk)? {
+        if let Some(mut state) = decoder.push::<Snapshot>(&chunk)? {
+            state.connection_epoch = epoch;
             tx.send_replace(Feed::Live(Arc::new(state)));
         }
     }
@@ -260,20 +261,25 @@ async fn follow(tx: &watch::Sender<Feed>) {
 }
 
 async fn watch_endpoint(tx: &watch::Sender<Feed>, client: &Client) {
+    let mut epoch = 0;
     let mut backoff = 5u64;
     let mut retry = Instant::now();
     loop {
         // Negotiate on connection and reconnection. Never accept a snapshot
         // from an incompatible endpoint, even when /state still responds.
         if let Err(issue) = readiness::probe(client).await {
+            if tx.borrow().snapshot().is_some() {
+                epoch += 1;
+            }
             publish(tx, Feed::Fault(issue));
             sleep(Duration::from_secs(2)).await;
             retry = Instant::now();
             continue;
         }
         if Instant::now() >= retry {
-            let _ = stream(client, tx).await;
+            let _ = stream(client, tx, epoch).await;
             if matches!(&*tx.borrow(), Feed::Live(_)) {
+                epoch += 1;
                 publish(tx, Feed::Offline);
                 backoff = 5;
                 retry = Instant::now() + Duration::from_secs(backoff);
@@ -284,9 +290,10 @@ async fn watch_endpoint(tx: &watch::Sender<Feed>, client: &Client) {
             backoff = (backoff * 2).min(30);
         }
         loop {
-            let state = match once(client).await {
+            let mut state = match once(client).await {
                 Ok(state) => state,
                 Err(_) => {
+                    epoch += 1;
                     publish(tx, Feed::Fault(Problem::unreachable()));
                     sleep(Duration::from_secs(2)).await;
                     retry = Instant::now();
@@ -300,10 +307,12 @@ async fn watch_endpoint(tx: &watch::Sender<Feed>, client: &Client) {
                 .snapshot()
                 .is_some_and(|old| old.daemon_id != state.daemon_id)
             {
+                epoch += 1;
                 publish(tx, Feed::Offline);
                 retry = Instant::now();
                 break;
             }
+            state.connection_epoch = epoch;
             let seconds = if state.busy() { 1 } else { 3 };
             publish(tx, Feed::Polling(Arc::new(state)));
             tokio::time::sleep_until(retry.min(Instant::now() + Duration::from_secs(seconds)))
@@ -528,11 +537,26 @@ mod tests {
                     // Do not offer the old actions while the first poll is outstanding.
                     rx.changed().await.unwrap();
                     assert_eq!(*rx.borrow_and_update(), Feed::Offline);
-                    break;
+                    // A fast poll can replace Offline before the UI wakes up.
+                    // Even an identical snapshot must carry a new local epoch.
+                    continue;
                 }
                 assert!(request.starts_with("GET /v1/state "));
-                let body = serde_json::to_string(&sample("old", 9)).unwrap();
+                let reconnect = matches!(&*rx.borrow(), Feed::Offline);
+                let state = if reconnect {
+                    sample("new", 1)
+                } else {
+                    sample("old", 9)
+                };
+                let body = serde_json::to_string(&state).unwrap();
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                if reconnect {
+                    rx.changed().await.unwrap();
+                    let mut expected = state;
+                    expected.connection_epoch = 1;
+                    assert_eq!(*rx.borrow(), Feed::Polling(Arc::new(expected)));
+                    break;
+                }
                 if count == 0 {
                     rx.changed().await.unwrap();
                     assert_eq!(
