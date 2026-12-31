@@ -630,9 +630,7 @@ fn daemon_frontend_preferences() {
     );
     assert!(next.request_paths().is_empty());
     assert_eq!(std::fs::read_to_string(&live).unwrap(), "<h1>First UI</h1>");
-    cli(&["use", "next-ui", "--yes"]);
-    assert_eq!(std::fs::read_to_string(&live).unwrap(), "<h1>Next UI</h1>");
-    assert!(cli(&["status"]).contains("source_id=next-ui"));
+    correct_frontend_choices(&h, &first, &next, &cli);
     cli(&["remove", "first-ui"]);
     cli(&["add", "another", "demo/another", "--tag", "v1"]);
     let saved = std::fs::read(h.config_path()).unwrap();
@@ -647,6 +645,180 @@ fn daemon_frontend_preferences() {
         .unwrap();
     assert!(!failed.status.success());
     assert_eq!(std::fs::read(h.config_path()).unwrap(), saved);
+}
+
+// FE-11 / FE-10 共用已安装的 root fixture。默认源是 next-ui，现场仍是 first-ui。
+#[cfg(target_os = "linux")]
+fn correct_frontend_choices(
+    h: &InstallHarness,
+    first: &RepositoryServer,
+    next: &RepositoryServer,
+    cli: &impl Fn(&[&str]) -> String,
+) {
+    use std::fs;
+
+    let live = h.install_root.join("current/static");
+    let page = || fs::read_to_string(live.join("index.html")).unwrap();
+    let config = || fs::read(h.config_path()).unwrap();
+    let state = || fs::read(h.state_path()).unwrap();
+    let baseline = || fs::read(h.install_root.join("current/static.zip")).unwrap();
+    let official = baseline();
+    let backend_requests = h.repository.request_paths();
+    let first_requests = first.request_paths();
+    let pid = h.running_pid();
+    let saved = config();
+    let installed = state();
+
+    // 源码目录本身也有入口，拒绝原因必须指向源码标记和正确的构建目录。
+    let source = h.world.path("web-ui");
+    let dist = source.join("dist");
+    fs::create_dir_all(dist.join("assets")).unwrap();
+    fs::write(source.join("package.json"), "{}").unwrap();
+    fs::write(source.join("index.html"), "<h1>Source UI</h1>").unwrap();
+    fs::write(dist.join("index.html"), "<h1>Local UI</h1>").unwrap();
+    fs::write(dist.join("assets/main.js"), "console.log('local')").unwrap();
+    let before_apply = h.operation_records();
+    let rejected = h
+        .command()
+        .args(["frontend", "apply", "--yes"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert_eq!(rejected.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("package.json") && error.contains("dist/"),
+        "{error}"
+    );
+    assert_eq!(page(), "<h1>First UI</h1>");
+    assert_eq!(h.operation_records(), before_apply);
+    assert_eq!(state(), installed);
+    assert_eq!(config(), saved);
+    assert_eq!(baseline(), official);
+
+    cli(&["apply", dist.to_str().unwrap(), "--yes"]);
+    let local = state();
+    let deployed: serde_json::Value = serde_json::from_slice(&local).unwrap();
+    assert_eq!(deployed["frontend"]["origin"], "local");
+    assert!(deployed["frontend"]["source_id"].is_null());
+    let tree = deployed["frontend"]["tree_sha256"].as_str().unwrap();
+    assert_eq!(tree.len(), 64);
+    let status = cli(&["status"]);
+    assert!(status.contains("deployed: origin=local"), "{status}");
+    assert!(status.contains("lkit frontend use next-ui"), "{status}");
+    let check_local = |expected_config: &[u8]| {
+        assert_eq!(page(), "<h1>Local UI</h1>");
+        assert_eq!(
+            fs::read_to_string(live.join("assets/main.js")).unwrap(),
+            "console.log('local')"
+        );
+        assert!(!live.join("package.json").exists());
+        assert_eq!(state(), local);
+        assert_eq!(config(), expected_config);
+        assert_eq!(baseline(), official);
+        assert_eq!(h.running_pid(), pid);
+    };
+    check_local(&saved);
+    assert_eq!(h.repository.request_paths(), backend_requests);
+    assert_eq!(first.request_paths(), first_requests);
+    assert!(next.request_paths().is_empty());
+
+    // 粘贴了新地址却沿用旧源 ID，不能覆盖已登记的地址或提前下载。
+    let wrong = h
+        .command()
+        .args(["frontend", "use", &next.base_url])
+        .args(["--id", "first-ui", "--yes"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&wrong.stderr);
+    assert_eq!(wrong.status.code(), Some(2), "{error}");
+    assert!(
+        error.contains("first-ui") && error.contains("--id"),
+        "{error}"
+    );
+    assert!(next.request_paths().is_empty());
+    check_local(&saved);
+
+    // 等 CLI 完成预览再改变条件，确保失败发生在用户确认后的 daemon 操作中。
+    let preview = |args: &[&str], url: &str| {
+        let mut term = termlens::Terminal::builder()
+            .size(160, 32)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_LANG", "en")
+            .args(["frontend", "use"])
+            .args(args)
+            .timeout(OPERATION_COMPLETION_TIMEOUT)
+            .spawn(LKIT)
+            .unwrap();
+        term.wait_until(|s| s.contains(url) && s.contains("Type `yes` to trust and apply"))
+            .unwrap();
+        term
+    };
+    let confirm_failure = |mut term: termlens::Terminal, reason: &str| {
+        let previous = h.operation_records();
+        term.send_str("yes").unwrap();
+        term.send(Key::Enter).unwrap();
+        let code = term.wait_exit().unwrap().code();
+        assert_eq!(code, Some(1), "{}", term.screen().text());
+        assert!(term.screen().contains(reason), "{}", term.screen().text());
+        let records = h.operation_records();
+        assert_eq!(records.len(), previous.len() + 1);
+        let failed = records
+            .iter()
+            .find(|r| !previous.iter().any(|old| old["id"] == r["id"]))
+            .unwrap();
+        assert_eq!(failed["kind"], "frontend");
+        assert_eq!(failed["status"], "failed");
+        let message = failed["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+    };
+    let broken = RepositoryServer::start(frontend_files_for("2.0.0", "<h1>Other UI</h1>"));
+    let attempt = preview(&[&broken.base_url, "--id", "other-ui"], &broken.base_url);
+    let preview_requests = broken.request_paths().len();
+    let archive = "/releases/2.0.0/static.zip";
+    broken.truncate_response(Some(archive));
+    confirm_failure(attempt, "request failed");
+    assert!(
+        broken.request_paths()[preview_requests..]
+            .iter()
+            .any(|p| p == archive)
+    );
+    check_local(&saved);
+
+    let stale = preview(&["next-ui"], &next.base_url);
+    cli(&["select", "first-ui"]);
+    let concurrent = config();
+    assert_ne!(concurrent, saved);
+    confirm_failure(stale, "frontend configuration changed since preview");
+    check_local(&concurrent);
+    assert!(cli(&["list"]).contains("active: first-ui"));
+
+    cli(&["use", "next-ui", "--yes"]);
+    assert_eq!(page(), "<h1>Next UI</h1>");
+    assert!(!live.join("assets/main.js").exists());
+    let updated: serde_json::Value = serde_json::from_slice(&state()).unwrap();
+    assert_eq!(updated["frontend"]["origin"], "http");
+    assert_eq!(updated["frontend"]["source_id"], "next-ui");
+    assert_eq!(updated["frontend"]["location"], next.base_url);
+    let (digest, _) = sha256(&static_zip_for("<h1>Next UI</h1>"));
+    assert_eq!(updated["frontend"]["asset_sha256"], digest);
+    let next_tree = updated["frontend"]["tree_sha256"].as_str().unwrap();
+    assert_eq!(next_tree.len(), 64);
+    assert_ne!(next_tree, tree);
+    let status = cli(&["status"]);
+    assert!(
+        status.contains("configured: \"next-ui\"") && status.contains("source_id=next-ui"),
+        "{status}"
+    );
+    assert!(
+        !status.contains("differ from the configured source"),
+        "{status}"
+    );
+    assert_eq!(baseline(), official);
+    assert_eq!(h.repository.request_paths(), backend_requests);
+    assert_eq!(h.running_pid(), pid);
 }
 
 #[cfg(target_os = "linux")]
@@ -967,6 +1139,267 @@ fn daemon_backup_survives_console_exit_and_other_terminal_observes_one_result() 
 
 #[cfg(target_os = "linux")]
 #[test]
+fn console_restore_rejects_stale_confirmations_then_retries() {
+    if !e2e_enabled() {
+        return;
+    }
+    require_fixture_root();
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("tui-restore-conflicts", "healthy", 30_000);
+    assert_success(&h.run());
+    let runtime = h.daemon_runtime();
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&runtime).unwrap()).unwrap();
+    config["network_confirm_timeout_ms"] = 120_000.into();
+    write_json(&runtime, &config);
+    let _daemon = h.spawn_daemon(&runtime);
+    let cache = h.install_root.join("data/geo_tmp/geo.dat");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    let open = || {
+        let mut term = termlens::Terminal::builder()
+            .size(120, 32)
+            .env_clear()
+            .env(
+                lkit_test_fixture::SYSTEMCTL_CONFIG_ENV,
+                &h.world.systemctl_config,
+            )
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_INSTALL_DIR", &h.install_root)
+            .env("LKIT_TEST_CONSOLE_RUNTIME", &runtime)
+            .env("LKIT_LANG", "en")
+            .timeout(Duration::from_secs(30))
+            .spawn(LKIT)
+            .unwrap();
+        term.wait_until(|s| s.contains("Navigation") && s.contains("Live"))
+            .unwrap();
+        term.send(Key::Down).unwrap();
+        term.send(Key::Enter).unwrap();
+        term.wait_until(|s| s.contains("> Create backup")).unwrap();
+        term
+    };
+    let backups = || {
+        std::fs::read_dir(h.backups_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "lkb"))
+            .collect::<Vec<_>>()
+    };
+    let create = |term: &mut termlens::Terminal, remark: &str| {
+        std::fs::write(&cache, remark).unwrap();
+        term.send(Key::Enter).unwrap();
+        term.wait_until(|s| s.contains("Remark:")).unwrap();
+        for c in remark.chars() {
+            term.send(Key::Char(c)).unwrap();
+        }
+        term.send(Key::Enter).unwrap();
+        // The input dialog already says "will be created" and echoes the remark.
+        // Wait for the exact completion notice and the refreshed catalog row.
+        term.wait_until_for(
+            |s| {
+                s.contains("> Create backup")
+                    && s.contains(remark)
+                    && backups().iter().any(|path| {
+                        let id = path.file_stem().unwrap().to_str().unwrap();
+                        s.contains(&format!("backup {id} created"))
+                    })
+            },
+            OPERATION_COMPLETION_TIMEOUT,
+        )
+        .unwrap();
+        let paths = backups();
+        assert_eq!(paths.len(), 1);
+        std::fs::write(&cache, b"live").unwrap();
+        paths.into_iter().next().unwrap()
+    };
+    let review = |id: &str| {
+        let mut term = open();
+        term.wait_until(|s| s.contains(id.rsplit_once('-').unwrap().1))
+            .unwrap();
+        term.send(Key::Down).unwrap();
+        term.send(Key::Enter).unwrap();
+        term.wait_until(|s| {
+            s.contains("Backup details") && s.contains(&format!("backup {id} verified"))
+        })
+        .unwrap();
+        term.send(Key::Char('r')).unwrap();
+        term.wait_until(|s| {
+            s.contains("Confirm restore")
+                && s.contains(id)
+                && s.contains("Data created after the backup will be lost")
+                && s.contains("[ ] B: Continue if the protection backup fails")
+                && s.contains("confirm network access")
+        })
+        .unwrap();
+        term
+    };
+    let reject = |mut term: termlens::Terminal, id: &str, digest: &str, reason: &str| {
+        // Take the baseline after the other terminal has finished its own work.
+        let before = h.operation_records();
+        let state = std::fs::read(h.state_path()).unwrap();
+        let current = std::fs::read_link(h.install_root.join("current")).unwrap();
+        let pid = h.running_pid();
+        let transactions = transaction_count(&h.territory);
+        let files = backups();
+        term.send(Key::Enter).unwrap();
+        term.wait_until(|s| s.contains("Restore failed") && s.contains(reason))
+            .unwrap();
+        term.send(Key::Ctrl('c')).unwrap();
+        assert_eq!(term.wait_exit().unwrap().code(), Some(1));
+        let after = h.operation_records();
+        assert_eq!(after.len(), before.len() + 1);
+        let failed = after
+            .iter()
+            .find(|r| !before.iter().any(|old| old["id"] == r["id"]))
+            .unwrap();
+        assert_eq!(failed["kind"], "restore");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["restore"]["backup_id"], id);
+        assert_eq!(failed["restore"]["backup_sha256"], digest);
+        assert!(failed["message"].as_str().unwrap().contains(reason));
+        assert!(failed["transaction_id"].is_null());
+        assert_eq!(transaction_count(&h.territory), transactions);
+        assert_eq!(backups(), files);
+        assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+        assert_eq!(
+            std::fs::read_link(h.install_root.join("current")).unwrap(),
+            current
+        );
+        assert_eq!(std::fs::read(&cache).unwrap(), b"live");
+        assert_eq!(h.running_pid(), pid);
+        failed["restore"]["state_identity"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Keep a valid copy to simulate putting the wrong file back later.
+    let mut other = open();
+    other
+        .wait_until(|s| s.contains("No backups found"))
+        .unwrap();
+    let first = create(&mut other, "earlier");
+    let first_id = first.file_stem().unwrap().to_str().unwrap();
+    let saved = h.host.join("earlier.lkb");
+    std::fs::copy(&first, &saved).unwrap();
+    let first_sha = sha256(&std::fs::read(&saved).unwrap()).0;
+    let stale = review(first_id);
+    other.send(Key::Down).unwrap();
+    other.send(Key::Char('d')).unwrap();
+    other
+        .wait_until(|s| s.contains("Confirm delete") && s.contains(first_id))
+        .unwrap();
+    other.send(Key::Enter).unwrap();
+    other
+        .wait_until(|s| {
+            s.contains(&format!("backup {first_id} deleted")) && s.contains("No backups found")
+        })
+        .unwrap();
+    assert!(backups().is_empty());
+
+    // The only row now belongs to another backup. The open confirmation
+    // must still reference the deleted ID, even after the catalog changes.
+    let target = create(&mut other, "selected");
+    other.send(Key::Ctrl('c')).unwrap();
+    assert!(other.wait_exit().unwrap().success());
+    let id = target.file_stem().unwrap().to_str().unwrap();
+    let digest = sha256(&std::fs::read(&target).unwrap()).0;
+    assert_ne!(id, first_id);
+    assert_ne!(digest, first_sha);
+    reject(stale, first_id, &first_sha, "os error 2");
+    assert_eq!(sha256(&std::fs::read(&target).unwrap()).0, digest);
+
+    let stale = review(id);
+    let original = h.host.join("selected.lkb");
+    std::fs::rename(&target, &original).unwrap();
+    std::fs::copy(&saved, &target).unwrap();
+    reject(
+        stale,
+        id,
+        &digest,
+        "backup changed since restore confirmation",
+    );
+    assert_eq!(sha256(&std::fs::read(&target).unwrap()).0, first_sha);
+    std::fs::rename(&original, &target).unwrap();
+
+    // A same-version repair commits a new installation identity, even though
+    // the reviewed backup, the current symlink and the running PID still match.
+    let stale = review(id);
+    let old_state = std::fs::read(h.state_path()).unwrap();
+    assert_success(
+        &h.command()
+            .args(["repair", "static", "--repository", &h.repository.base_url])
+            .arg("--test-runtime")
+            .arg(&runtime)
+            .output()
+            .unwrap(),
+    );
+    let repaired = std::fs::read(h.state_path()).unwrap();
+    assert_ne!(repaired, old_state);
+    let old_identity = reject(
+        stale,
+        id,
+        &digest,
+        "installation state changed since restore confirmation",
+    );
+
+    // Review afresh and follow the actual restore transaction through the
+    // separate network decision, including its automatic protection backup.
+    let requests = h.repository.request_paths();
+    let mut retry = review(id);
+    retry.send(Key::Enter).unwrap();
+    retry
+        .wait_until_for(
+            |s| s.contains("Restore awaiting network confirmation"),
+            OPERATION_COMPLETION_TIMEOUT,
+        )
+        .unwrap();
+    let pending = h
+        .operation_records()
+        .into_iter()
+        .find(|r| r["kind"] == "restore" && r["status"] == "awaiting_confirmation")
+        .unwrap();
+    assert_ne!(pending["restore"]["state_identity"], old_identity);
+    assert_eq!(pending["restore"]["allow_no_backup"], false);
+    let tx_id = pending["transaction_id"].as_str().unwrap();
+    let tx_path = h.transactions_dir().join(format!("{tx_id}.json"));
+    let transaction = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&tx_path).unwrap()).unwrap()
+    };
+    let tx = transaction();
+    assert_eq!(tx["phase"], "awaiting_network_confirmation");
+    assert_eq!(tx["restore_backup"]["backup_id"], id);
+    assert_eq!(tx["restore_backup"]["sha256"], digest);
+    assert_eq!(std::fs::read(h.state_path()).unwrap(), repaired);
+    assert_eq!(std::fs::read(&cache).unwrap(), b"selected");
+    retry.send(Key::Enter).unwrap();
+    retry
+        .wait_until(|s| s.contains("Confirm network access and commit this operation?"))
+        .unwrap();
+    retry.send(Key::Enter).unwrap();
+    assert!(retry.wait_exit().unwrap().success());
+    h.wait_for_status(&pending, "succeeded", OPERATION_COMPLETION_TIMEOUT);
+    assert_eq!(transaction()["phase"], "committed");
+    let installed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(installed["last_transaction_id"], tx_id);
+    assert_eq!(installed["active_version"], VERSION);
+    assert_eq!(std::fs::read(&cache).unwrap(), b"selected");
+    h.running_pid();
+    let protection = tx["backup"]["backup_id"].as_str().unwrap();
+    assert_ne!(protection, id);
+    assert_eq!(backups().len(), 2);
+    assert_success(
+        &h.command()
+            .args(["backup", "verify", "--backup", protection])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(h.repository.request_paths(), requests);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn console_redeploy_from_retained_backup_after_uninstall() {
     if !e2e_enabled() {
         return;
@@ -1126,7 +1559,7 @@ fn console_redeploy_from_retained_backup_after_uninstall() {
     term.wait_until(|s| s.contains("Restore awaiting network confirmation"))
         .unwrap();
     term.send(Key::Enter).unwrap();
-    term.wait_until(|s| s.contains("Confirm network access"))
+    term.wait_until(|s| s.contains("Confirm network access and commit this operation?"))
         .unwrap();
     term.send(Key::Enter).unwrap();
     assert!(term.wait_exit().unwrap().success());
@@ -1367,4 +1800,115 @@ fn daemon_readiness_recovers_in_the_same_terminal() {
     .unwrap();
     term.send(Key::Ctrl('c')).unwrap();
     assert!(term.wait_exit().unwrap().success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn auth_reset_password_rejects_invalid_input_and_retries() {
+    if !e2e_enabled() {
+        return;
+    }
+    require_fixture_root();
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("auth-reset", "healthy", 30_000);
+    assert_success(&h.run());
+    let data = h.install_root.canonicalize().unwrap().join("data");
+    let calls = data.join("fixture-auth.calls");
+    std::fs::write(&calls, "").unwrap();
+    let expect_calls = |expected: &str| {
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected);
+        std::fs::write(&calls, "").unwrap();
+    };
+    let interactive = || {
+        termlens::Terminal::builder()
+            .size(120, 24)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_LANG", "en")
+            .env("LKIT_FIXTURE_AUTH_DATA", &data)
+            .args(["auth", "reset-password"])
+            .timeout(Duration::from_secs(30))
+    };
+
+    // An older backend advertises only --stdin-file. Do not prompt for input.
+    let mut legacy = interactive()
+        .env("LKIT_FIXTURE_AUTH_LEGACY", "1")
+        .spawn(LKIT)
+        .unwrap();
+    assert_eq!(legacy.wait_exit().unwrap().code(), Some(2));
+    assert!(
+        legacy
+            .screen()
+            .contains("This Landscape release does not support auth reset-password --stdin")
+    );
+    assert!(!legacy.screen().contains("Enter the new password"));
+    expect_calls("help\n");
+
+    let non_interactive = |args: &[&str], code, message: Option<&str>| {
+        let output = h
+            .command()
+            .env("LKIT_LANG", "en")
+            .env("LKIT_FIXTURE_AUTH_DATA", &data)
+            .env_remove("LKIT_FIXTURE_AUTH_LEGACY")
+            .args(["--non-interactive", "auth", "reset-password"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("FixtureFile13"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("FixtureFile13"));
+        assert_eq!(output.status.code(), Some(code), "{stderr}");
+        if let Some(message) = message {
+            assert!(stderr.contains(message), "{stderr}");
+        }
+    };
+    non_interactive(&["--user", " fixture-ops"], 1, Some("admin user must not"));
+    expect_calls("");
+    non_interactive(
+        &[],
+        2,
+        Some("--password-file is required in non-interactive mode"),
+    );
+    expect_calls("help\n");
+
+    std::fs::write(&h.password, "FixtureFile13\r\n").unwrap();
+    let args = [
+        "--user",
+        "fixture-ops",
+        "--password-file",
+        h.password.to_str().unwrap(),
+    ];
+    std::fs::set_permissions(&h.password, std::fs::Permissions::from_mode(0o640)).unwrap();
+    non_interactive(&args, 1, Some("must not grant group or other permissions"));
+    expect_calls("help\n");
+    std::fs::set_permissions(&h.password, std::fs::Permissions::from_mode(0o600)).unwrap();
+    non_interactive(&args, 0, None);
+    expect_calls("help\nnamed\n");
+
+    // A mismatch ends this invocation. Retry from a fresh prompt without --user.
+    for (confirmation, code) in [("FixtureTypo13", 1), ("FixtureTty13", 0)] {
+        let mut term = interactive().spawn(LKIT).unwrap();
+        term.wait_until(|s| s.contains("Enter the new password:"))
+            .unwrap();
+        term.send_str("FixtureTty13").unwrap();
+        term.send(Key::Enter).unwrap();
+        term.wait_until(|s| s.contains("Enter the new password (again):"))
+            .unwrap();
+        assert!(!term.screen().contains("FixtureTty13"));
+        term.send_str(confirmation).unwrap();
+        term.send(Key::Enter).unwrap();
+        assert_eq!(term.wait_exit().unwrap().code(), Some(code));
+        let screen = term.screen();
+        assert!(!screen.contains("FixtureTty13"));
+        assert!(!screen.contains(confirmation));
+        if code == 1 {
+            assert!(screen.contains("password confirmation does not match"));
+            expect_calls("help\n");
+        } else {
+            expect_calls("help\ndefault\n");
+        }
+    }
 }

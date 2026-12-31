@@ -1,29 +1,54 @@
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Output};
 
 use super::support::*;
 
-/// 复用 run_takeover 的向导输入(网络计划),后续追加 3 个 yes 确认。
 fn run_reinit(harness: &InstallHarness, password: &Path) -> Output {
+    run_reinit_with(harness, password, &harness.runtime_config, false)
+}
+
+fn run_reinit_with(
+    harness: &InstallHarness,
+    password: &Path,
+    runtime: &Path,
+    allow_no_backup: bool,
+) -> Output {
     let mut pty = Pty::open();
-    pty.master
-        .write_all(b"1\n1\n\n\n\nyes\nyes\nyes\n")
-        .unwrap();
-    Command::new(LKIT)
-        .env(
-            lkit_test_fixture::SYSTEMCTL_CONFIG_ENV,
-            &harness.world.systemctl_config,
-        )
-        .env("LKIT_TERRITORY", &harness.territory)
+    let mut command = harness.command();
+    command
+        .env("LKIT_LANG", "en")
         .env("LKIT_TEST_TTY", &pty.slave_path)
         .args(["reinit", "--admin-user", "admin", "--password-file"])
         .arg(password)
-        .args(["--test-runtime"])
-        .arg(&harness.runtime_config)
-        .output()
-        .unwrap()
+        .arg("--test-runtime")
+        .arg(runtime);
+    // Network plan, destructive confirmation, optional backup prompt, network window.
+    pty.master.write_all(b"1\n1\n\n\n\nyes\n").unwrap();
+    if allow_no_backup {
+        command.arg("--allow-no-backup");
+    } else {
+        pty.master.write_all(b"yes\n").unwrap();
+    }
+    pty.master.write_all(b"yes\n").unwrap();
+    command.output().unwrap()
+}
+
+fn assert_no_protection_backup(h: &InstallHarness) {
+    for entry in std::fs::read_dir(h.backups_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        assert_ne!(path.extension().and_then(|ext| ext.to_str()), Some("lkb"));
+    }
+}
+
+// A retry leaves multiple reinit records. Follow the state written by confirm or rollback.
+fn last_transaction(h: &InstallHarness) -> serde_json::Value {
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    let id = state["last_transaction_id"].as_str().unwrap();
+    let path = h.transactions_dir().join(format!("{id}.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
 #[test]
@@ -300,6 +325,131 @@ fn reinit_refused_confirmation_leaves_no_side_effects() {
     );
 }
 
+/// REI-03:导出接口不可用时保持原现场,恢复接口后可以直接重试。
+#[test]
+fn reinit_blocks_on_missing_export_api_and_retries_with_protection() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("reinit-export-retry", "healthy", 10_000);
+    h.seed_host_services();
+    assert_success(&h.run_takeover());
+    assert_success(&h.network_command(&["confirm"]));
+    let state = std::fs::read(h.state_path()).unwrap();
+    let data = h.install_root.join("data");
+    let init = data.join("landscape_init.toml");
+    let original = std::fs::read(&init).unwrap();
+    let db = data.join("landscape_db.sqlite");
+    let original_db = std::fs::read(&db).unwrap();
+    let pid = h.running_pid();
+    std::fs::write(&h.password, b"NewSecret456\n").unwrap();
+
+    // Only the export route is missing. Health checks still reach the running service.
+    let mut runtime: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&h.runtime_config).unwrap()).unwrap();
+    let base = runtime["export_base_url"].as_str().unwrap();
+    runtime["export_base_url"] = format!("{base}/unsupported").into();
+    let missing_export = h.world.path("missing-export.json");
+    write_json(&missing_export, &runtime);
+    let refused = run_reinit_with(&h, &h.password, &missing_export, false);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("returned 404 Not Found"));
+    let failed = transaction_of_operation(&h.territory, "reinit");
+    assert_eq!(failed["phase"], "failed");
+    assert_eq!(failed["no_backup"], false);
+    assert!(failed["backup"].is_null());
+    assert_no_protection_backup(&h);
+    assert_eq!(h.running_pid(), pid);
+    assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+    assert!(std::fs::read(&init).unwrap() == original);
+    assert_eq!(std::fs::read(&db).unwrap(), original_db);
+
+    assert_success(&run_reinit(&h, &h.password));
+    assert_success(&h.network_command(&["confirm"]));
+    let retry = last_transaction(&h);
+    assert_ne!(retry["transaction_id"], failed["transaction_id"]);
+    assert_eq!(retry["operation"], "reinit");
+    assert_eq!(retry["phase"], "committed");
+    assert_eq!(retry["no_backup"], false);
+    let backup = retry["backup"]["backup_id"].as_str().unwrap();
+    assert!(h.backups_dir().join(format!("{backup}.lkb")).is_file());
+    let rebuilt = std::fs::read_to_string(init).unwrap();
+    assert!(rebuilt.contains("NewSecret456"));
+}
+
+/// REI-03/08:无保护备份时仍需确认,下一次重建初始化失败仍能恢复已确认的数据。
+#[test]
+fn reinit_without_backup_can_commit_and_recover_from_failed_initialization() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("reinit-no-backup", "export_error", 10_000);
+    h.seed_host_services();
+    assert_success(&h.run_takeover());
+    assert_success(&h.network_command(&["confirm"]));
+    std::fs::write(&h.password, b"NewSecret456\n").unwrap();
+    let allowed = run_reinit_with(&h, &h.password, &h.runtime_config, true);
+    assert_success(&allowed);
+    let warning = String::from_utf8_lossy(&allowed.stderr);
+    assert!(
+        warning.contains("config export returned status 500"),
+        "{warning}"
+    );
+    assert!(warning.contains("continuing without a portable configuration snapshot"));
+    let pending = transaction_of_operation(&h.territory, "reinit");
+    assert_eq!(pending["phase"], "awaiting_network_confirmation");
+    assert_eq!(pending["no_backup"], true);
+    assert!(pending["backup"].is_null());
+    assert_no_protection_backup(&h);
+    assert_success(&h.network_command(&["confirm"]));
+    let committed = last_transaction(&h);
+    assert_eq!(committed["transaction_id"], pending["transaction_id"]);
+    assert_eq!(committed["phase"], "committed");
+    let data = h.install_root.join("data");
+    let init = data.join("landscape_init.toml");
+    let original = std::fs::read_to_string(&init).unwrap();
+    assert!(original.contains("NewSecret456"));
+    let db = data.join("landscape_db.sqlite");
+    let inode = std::fs::metadata(&db).unwrap().ino();
+    let pid = h.running_pid();
+    let starts = || {
+        std::fs::read_to_string(h.world.path("systemctl-calls.jsonl"))
+            .unwrap()
+            .matches(r#"["start","landscape-router.service"]"#)
+            .count()
+    };
+    let before = starts();
+
+    // The running process keeps returning 500. Subsequent starts leave existing
+    // init artifacts intact, but cannot initialize an empty data directory.
+    let path = h.world.path("landscape.json");
+    let mut fixture = lkit_test_fixture::LandscapeFixtureConfig::read(&path).unwrap();
+    fixture.scenario = lkit_test_fixture::Scenario::MissingInitArtifacts;
+    write_json(&path, &serde_json::to_value(fixture).unwrap());
+    std::fs::write(&h.password, b"AnotherSecret789\n").unwrap();
+    let rolled_back = run_reinit_with(&h, &h.password, &h.runtime_config, true);
+    assert_eq!(rolled_back.status.code(), Some(5), "{rolled_back:?}");
+    let stderr = String::from_utf8_lossy(&rolled_back.stderr);
+    assert!(
+        stderr.contains("config export returned status 500"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("previous installation was restored automatically"));
+    assert_eq!(starts(), before + 2, "expected both service starts");
+    let restored = last_transaction(&h);
+    assert_ne!(restored["transaction_id"], committed["transaction_id"]);
+    assert_eq!(restored["operation"], "reinit");
+    assert_eq!(restored["phase"], "rolled_back");
+    assert_eq!(restored["no_backup"], true);
+    assert!(restored["backup"].is_null());
+    assert_no_protection_backup(&h);
+    assert!(std::fs::read_to_string(init).unwrap() == original);
+    assert_eq!(std::fs::metadata(db).unwrap().ino(), inode);
+    assert_ne!(h.running_pid(), pid);
+}
+
 /// REI-08:激活和回滚复检都命中故障探针，原数据恢复，事务保留在回滚中。
 #[test]
 fn reinit_rolls_back_when_activation_health_check_fails() {
@@ -336,23 +486,7 @@ fn reinit_rolls_back_when_activation_health_check_fails() {
     )
     .unwrap();
 
-    let mut pty = Pty::open();
-    pty.master
-        .write_all(b"1\n1\n\n\n\nyes\nyes\nyes\n")
-        .unwrap();
-    let reinit = Command::new(LKIT)
-        .env(
-            lkit_test_fixture::SYSTEMCTL_CONFIG_ENV,
-            &harness.world.systemctl_config,
-        )
-        .env("LKIT_TERRITORY", &harness.territory)
-        .env("LKIT_TEST_TTY", &pty.slave_path)
-        .args(["reinit", "--admin-user", "admin", "--password-file"])
-        .arg(&new_password)
-        .args(["--test-runtime"])
-        .arg(&broken_runtime)
-        .output()
-        .unwrap();
+    let reinit = run_reinit_with(&harness, &new_password, &broken_runtime, false);
     assert_eq!(
         reinit.status.code(),
         Some(6),

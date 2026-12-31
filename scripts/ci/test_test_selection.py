@@ -90,9 +90,18 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(report['selected_count'], 2 + len(report['filters']['root']))
 
     def test_root_and_ordinary_jobs_partition_the_planned_inventory(self):
-        for request, count in [([], 21), (['restore'], 1), (['install'], 3), (['self'], 5), (['daemon'], 21),
-                               (['console'], 12), (['network'], 12), (['repair'], 0),
-                               (['console', 'install'], 15)]:
+        all_root = selection.ROOT_FIXTURES
+        self.assertEqual(len(all_root), 23)
+        terminals = {name for name in all_root if name.startswith(('console_screen::', 'network::'))}
+        install = {name for name in all_root if name.startswith('install::')}
+        for request, expected in [
+            ([], all_root), (['daemon'], all_root),
+            (['restore'], {name for name in all_root if name.startswith('restore::')}),
+            (['self'], {name for name in all_root if name.startswith('self_cmd::')}),
+            (['install'], install), (['repair'], set()),
+            (['console'], terminals), (['network'], terminals),
+            (['console', 'install'], terminals | install),
+        ]:
             with self.subTest(request=request):
                 plan = selection.fixture_inventory(self.listing, request)
                 executed = []
@@ -102,8 +111,8 @@ class FixtureTests(unittest.TestCase):
                     for names in report['filters'].values():
                         executed.extend(names)
                 self.assertTrue(selection.ROOT_FIXTURES.isdisjoint(executed))
-                self.assertEqual(len(plan['filters'].get('root', [])), count)
-                if count:
+                self.assertCountEqual(plan['filters'].get('root', []), expected)
+                if expected:
                     root = selection.fixture_inventory(self.listing, request, 'root')
                     self.assertEqual(root['filters']['root'], plan['filters']['root'])
                     executed.extend(root['filters']['root'])
@@ -113,6 +122,13 @@ class FixtureTests(unittest.TestCase):
                 self.assertCountEqual(executed, [name for group in plan['filters'].values()
                                                  for name in group])
                 self.assertEqual(len(set(executed)), plan['selected_count'])
+
+    def test_restore_confirmation_and_password_reset_require_the_root_terminal_job(self):
+        report = selection.fixture_inventory(self.listing, ['console'])
+        self.assertIn('console_screen::auth_reset_password_rejects_invalid_input_and_retries',
+                      report['filters']['root'])
+        self.assertIn('console_screen::console_restore_rejects_stale_confirmations_then_retries',
+                      report['filters']['root'])
 
     def test_stale_root_case_fails_even_when_unselected(self):
         name = 'console_screen::daemon_backup_survives_console_exit_and_other_terminal_observes_one_result'

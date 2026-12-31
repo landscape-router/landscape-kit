@@ -97,21 +97,26 @@
 
 **`frontend use` 一步生效、后端仓库解耦与跨配置并发保护**
 
-- 测试层：单元、daemon、e2e fixture
-- 状态：`部分覆盖`
-- 证据：[`lkit frontend use`](../../../commands/frontend.md#frontend-use一步生效)、`frontend_recovery_restores_config_pages_archive_and_state`、`official_frontend_ignores_untrusted_config_and_rejects_explicit_third_party`、`update_frontend_if_unchanged_detects_concurrent_changes`（lkit-cli/src/deployment/config.rs）、`custom_frontend_repair_static_decouples_from_backend_repo_and_supports_prerelease`（lkit-cli/src/workflows/repair.rs）
-- 缺口：完整 daemon 端到端 `frontend use` fixture 测试。
-- 说明：确认同源信任后提交明确来源与 `[frontend]` 配置乐观锁，daemon 直接拉取并原子替换 `current/static/`（不查询后端官方 Release），成功后条件更新 `[frontend]` 段且不覆盖并发修改的其他配置段；并发篡改配置不会替换用户确认的来源，下载失败不污染 `config.toml`。
+- 测试层：单元、daemon、Linux root PTY fixture E2E、回环仓库
+- 状态：`已覆盖`
+- 证据：[`lkit frontend use`](../../../commands/frontend.md#frontend-use一步生效)、[`daemon_frontend_preferences` / `correct_frontend_choices`](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、
+  [`update_frontend_if_unchanged_detects_concurrent_changes`](../../../../lkit-cli/src/deployment/config.rs)、
+  [`frontend_recovery_restores_config_pages_archive_and_state`、`official_frontend_ignores_untrusted_config_and_rejects_explicit_third_party`、`custom_frontend_repair_static_decouples_from_backend_repo_and_supports_prerelease`](../../../../lkit-cli/src/workflows/repair.rs)
+- 说明：地址与已登记 ID 冲突时，CLI 在下载前拒绝。预览通过后，若 daemon 下载 ZIP 时连接中断，或另一终端在信任确认期间切换默认源，
+  操作记录标为失败，保留本地页面、安装状态和最新配置。重新选择正确来源后，核对默认源、实际来源、归档摘要和页面内容，确认本地专属资源已移除。
+  整个过程不查询后端仓库、不替换官方 `static.zip`、不重启服务。daemon 按确认时的 `[frontend]` 版本条件写入，保留其他配置段的并发修改。
 
 ## FE-11
 
 **`frontend apply` 本地 ZIP / 构建目录离线一次性应用**
 
-- 测试层：单元、CLI、e2e fixture
+- 测试层：单元、CLI、Linux root daemon fixture E2E、回环仓库
 - 状态：`部分覆盖`
-- 证据：[`lkit frontend apply`](../../../commands/frontend.md#frontend-apply本地一次性调试)、`rejects_frontend_source_repo_markers`（lkit-cli/src/release/repository/archive.rs）、`frontend_local_archive_stages_cancels_cleans_orphans_and_verifies_sha256`（lkit-cli/src/daemon_operations/tests.rs）
-- 缺口：完整 daemon 端到端 `frontend apply` fixture 测试。
-- 说明：完全离线应用本地 `static.zip` 或构建目录（拒绝含 `.git/`、`.env`、`node_modules/`、`package.json` 的源码根目录）；不修改 `config.toml`、不改官方基线 `static.zip`，记录实际落盘身份 `origin = "local"`。
+- 证据：[`lkit frontend apply`](../../../commands/frontend.md#frontend-apply本地一次性调试)、[`daemon_frontend_preferences` / `correct_frontend_choices`](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、`rejects_frontend_source_repo_markers`（lkit-cli/src/release/repository/archive.rs）、`frontend_local_archive_stages_cancels_cleans_orphans_and_verifies_sha256`（lkit-cli/src/daemon_operations/tests.rs）
+- 缺口：直接传入本地 ZIP 文件的 CLI 到 daemon 端到端流程。
+- 说明：误选含 `package.json` 和 `index.html` 的源码根目录时，CLI 指出源码标记并提示改选 `dist/`，原页面和安装状态保持不变。
+  改选构建目录后，核对入口、嵌套资源和 `origin = "local"`，确认目录树摘要长 64 字符且切回远端后发生变化。`frontend status` 提示如何同步到配置源。
+  两次操作均不访问前后端回环仓库，`config.toml` 和官方基线 `static.zip` 逐字节不变。
 
 ## FE-12
 

@@ -151,6 +151,18 @@ fn migrate_command(harness: &InstallHarness, source: &Path, runtime: &Path) -> C
     command
 }
 
+fn migration_backup_count(harness: &InstallHarness) -> usize {
+    let backups = harness.backups_dir();
+    if !backups.exists() {
+        return 0;
+    }
+    std::fs::read_dir(backups)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "lkb"))
+        .count()
+}
+
 #[test]
 fn migrates_manual_deployment_through_full_cli() {
     if !e2e_enabled() {
@@ -196,12 +208,7 @@ fn migrates_manual_deployment_through_full_cli() {
         std::fs::read_to_string(harness.install_root.join("data/landscape_init.toml")).unwrap(),
         format!("version = \"{VERSION}\"\n")
     );
-    let lkb_count = std::fs::read_dir(harness.backups_dir())
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("lkb"))
-        .count();
-    assert_eq!(lkb_count, 1, "the migration backup must be preserved");
+    assert_eq!(migration_backup_count(&harness), 1);
 
     assert!(
         !harness.host.join("units/legacy-landscape.service").exists(),
@@ -230,6 +237,76 @@ fn migrates_manual_deployment_through_full_cli() {
         release.join("landscape-webserver").canonicalize().unwrap(),
         "the new managed instance must run from the migrated release"
     );
+}
+
+#[test]
+fn migrate_retries_after_replacing_a_static_symlink_with_a_regular_file() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("migrate-static", "healthy", 10_000);
+    let (source, mut old) = start_manual_install(&h);
+    let asset = "static/assets/theme.css";
+    let shared = h.world.path("shared-theme.css");
+    let theme = "body { color: navy; }";
+    std::fs::write(&shared, theme).unwrap();
+    std::os::unix::fs::symlink(&shared, source.join(asset)).unwrap();
+    let originals = [
+        source.join("landscape.toml"),
+        source.join("landscape_db.sqlite"),
+        source.join("static.zip"),
+        h.host.join("units/legacy-landscape.service"),
+    ]
+    .map(|path| {
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+
+    let mut migrate = migrate_command(&h, &source, &h.runtime_config);
+    let failed = migrate.output().unwrap();
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("static.zip") && stderr.contains(asset),
+        "{stderr}"
+    );
+    let tx = read_only_transaction(&h.territory);
+    assert_eq!(tx["operation"], "migrate");
+    assert_eq!(tx["phase"], "failed");
+    assert!(tx["backup"].is_null());
+    assert_eq!(migration_backup_count(&h), 0);
+    assert!(!h.state_path().exists());
+    assert!(!h.install_root.exists());
+    assert!(old.child.try_wait().unwrap().is_none());
+    assert_host_services_restored(&h, &["legacy-landscape.service"]);
+    for (path, bytes) in originals {
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
+    }
+    assert_eq!(std::fs::read_link(source.join(asset)).unwrap(), shared);
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), theme);
+
+    // 用户只整理旧站点的静态文件，在同一目标目录直接重试。
+    std::fs::remove_file(source.join(asset)).unwrap();
+    std::fs::copy(&shared, source.join(asset)).unwrap();
+    assert_success(&migrate.output().unwrap());
+    assert_eq!(migration_backup_count(&h), 1);
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(state["active_version"], VERSION);
+    assert_eq!(state["service"]["verified"], true);
+    let current = h.install_root.join("current");
+    assert_eq!(std::fs::read_to_string(current.join(asset)).unwrap(), theme);
+    let packed = std::fs::File::open(current.join("static.zip")).unwrap();
+    let mut zip = zip::ZipArchive::new(packed).unwrap();
+    assert_eq!(
+        std::io::read_to_string(zip.by_name(asset).unwrap()).unwrap(),
+        theme
+    );
+    assert_success(&systemctl(
+        &h.world,
+        &["is-active", "landscape-router.service"],
+    ));
 }
 
 #[test]
@@ -309,7 +386,29 @@ fn migrates_manual_deployment_through_native_daemon() {
     let harness = InstallHarness::new("migrate-daemon", "healthy", 20_000);
     let daemon_runtime = harness.daemon_runtime();
     let _daemon = harness.spawn_daemon(&daemon_runtime);
-    let (source, _old_instance) = start_manual_install(&harness);
+    let (source, mut old) = start_manual_install(&harness);
+
+    // 选中了有完整配置文件的副本，但运行中的旧实例仍指向原目录。
+    let copy = harness.world.path("manual-copy");
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::copy(source.join("landscape.toml"), copy.join("landscape.toml")).unwrap();
+    let refused = migrate_command(&harness, &copy, &daemon_runtime)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("unidentified processes") && stderr.contains(&old.child.id().to_string()),
+        "{stderr}"
+    );
+    assert!(harness.operation_records().is_empty());
+    if harness.transactions_dir().exists() {
+        assert_eq!(transaction_count(&harness.territory), 0);
+    }
+    assert_eq!(migration_backup_count(&harness), 0);
+    assert!(old.child.try_wait().unwrap().is_none());
+    assert_host_services_restored(&harness, &["legacy-landscape.service"]);
+
     let output = migrate_command(&harness, &source, &daemon_runtime)
         .output()
         .unwrap();
@@ -347,12 +446,7 @@ fn migrates_manual_deployment_through_native_daemon() {
     let active = systemctl(&harness.world, &["is-active", "landscape-router.service"]);
     assert_success(&active);
     assert_eq!(String::from_utf8_lossy(&active.stdout).trim(), "active");
-    let lkb_count = std::fs::read_dir(harness.backups_dir())
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("lkb"))
-        .count();
-    assert_eq!(lkb_count, 1, "the migration backup must be preserved");
+    assert_eq!(migration_backup_count(&harness), 1);
 }
 
 #[test]
