@@ -46,6 +46,7 @@ ROOT_FIXTURES = {
     'console_screen::daemon_frontend_preferences',
     'console_screen::daemon_backup_survives_console_exit_and_other_terminal_observes_one_result',
     'console_screen::console_redeploy_from_retained_backup_after_uninstall',
+    'console_screen::console_restore_rejects_stale_confirmations_then_retries',
     'console_screen::daemon_trial_handoff_confirms_and_rolls_back_by_transaction',
     'install::corrupted_config_blocks_repository_commands_but_not_plain_reconcile',
     'install::explicit_repository_bypasses_preset_config_without_modifying_it',

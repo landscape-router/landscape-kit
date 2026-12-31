@@ -184,24 +184,20 @@
 **控制台恢复确认绑定安装身份与备份内容**
 
 - 测试层：Rust 单元、CI Fixture E2E
-- 状态：`部分覆盖`
-- 证据：[恢复入口](../../../../lkit-cli/src/commands/restore.rs)、[控制台测试](../../../../lkit-cli/src/console/tests/backup.rs)、[原生恢复 fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
+- 状态：`已覆盖`
+- 证据：[恢复入口](../../../../lkit-cli/src/commands/restore.rs)、[控制台测试](../../../../lkit-cli/src/console/tests/backup.rs)、[原生恢复 fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)、[`console_restore_rejects_stale_confirmations_then_retries`](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
 - 说明：TUI 展示数据损失范围并传递类型化确认上下文；提交时验证安装身份、备份 ID 与摘要，备份被替换则拒绝。裸 `--console-confirmed` 不能绕过确认；daemon 不打开终端。
-- 缺口：真实终端中的完整 TUI 恢复操作链路。
+- 说明：已安装实例在真实终端中从备份详情自动校验进入恢复确认。核对数据丢失警告、保护备份默认选项和网络确认提示。发生冲突后重新打开详情并确认，核对新安装身份、目标备份 ID 和 SHA-256。等待网络确认时 Geo 缓存来自目标备份，安装状态仍是恢复前的内容。确认后核对同一事务提交、服务运行和保护备份校验结果。
 
 ## BKP-08
 
 **控制台创建备份：备注输入、TUI 内执行与进度弹窗**
 
-- 测试层：Rust 单元（console）
+- 测试层：Rust 单元（console）、CI Fixture E2E
 - 状态：`已覆盖`
 - 证据：[交互控制台](../../../interaction/console.md)、`backup_create_runs_in_console_with_progress_dialog`（lkit-cli/src/console/tests/backup.rs，断言创建对话框渲染、备注逐字符输入、Enter 启动控制台内创建 后台线程、进度弹窗显示阶段文案）
-- 说明：Enter 打开创建对话框（标题、minimal scope 说明——"将创建 minimal 配置级快照，
-  包含恢复所需的最小文件集"、备注输入行带光标、Enter 创建/Esc 取消）；最多 256 字符、
-  Enter 提交走与 CLI 相同的备注校验，空备注直接创建。提交后在 TUI 内后台执行与 CLI
-  相同的完整流程（共用 `create_manual_backup`），居中弹窗显示导出/归档/落盘阶段，
-  不退出控制台。
-- 缺口：真实安装现场下 TUI 内创建并刷新列表的完整链路未做 E2E 断言（控制台单测在无安装现场下验证状态机与渲染）。
+- 说明：Enter 打开创建对话框，显示最小配置快照范围和备注输入框。备注最多 256 字符，可留空。Esc 取消，Enter 提交后通过 `create_managed` 请求 daemon 创建备份，居中弹窗显示导出、归档和落盘阶段。
+- 证据：[终端夹具](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs) 在已安装实例输入备注并提交，核对成功提示、列表中的备注和唯一的托管文件。删除后在同一终端再次创建，另一终端可打开并校验。
 
 ## BKP-09
 
@@ -221,7 +217,8 @@
 - 状态：`部分覆盖`
 - 证据：[恢复规格](../../../commands/restore.md)、[操作观察器](../../../../lkit-cli/src/interaction/presentation/operation.rs)、[恢复页面](../../../../lkit-cli/src/interaction/presentation/screens/restore.rs)、[原生恢复 fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
 - 说明：前端观察持久化操作记录，映射准备、停止服务、激活和健康检查四步进度；恢复页独立显示进行中、成功与失败标题。页面单元验证步骤 Gauge 和结果措辞；fixture 验证原生恢复提交及崩溃后的原操作回执。
-- 缺口：真实终端中的 daemon 记录到全屏恢复页的完整显示链路。
+- 证据：[终端夹具](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs) 核对全屏失败标题和 daemon 回执中的拒绝原因，重试后从全屏等待页打开网络确认层并提交。
+- 缺口：真实终端未逐阶段断言四步进度条。
 
 ## BKP-10
 
@@ -269,10 +266,10 @@
 **确认后备份或安装状态变化时拒绝执行**
 
 - 测试层：隔离单元、CI fixture E2E
-- 状态：`部分覆盖`
-- 证据：[restore fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)、[请求校验](../../../../lkit-cli/src/daemon_operations/tests.rs)
+- 状态：`已覆盖`
+- 证据：[restore fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)、[请求校验](../../../../lkit-cli/src/daemon_operations/tests.rs)、[`console_restore_rejects_stale_confirmations_then_retries`](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
 - 说明：拒绝数据损失提示时不提交操作。确认期间备份被损坏或替换为同版本的另一份有效快照时不创建事务、不修改 state；请求校验拒绝缺失摘要和相对路径，排队取消不读取备份。
-- 缺口：TUI 确认期间输入备份被替换的端到端场景。
+- 说明：停在 TUI 恢复确认层时，另一终端删除选中的备份并创建新备份，旧确认仍指向已删除的 ID。另两种冲突分别是把另一份有效快照放到同一路径、执行同版本 `repair static` 提交新的安装状态。每次按 Enter 只产生一条失败恢复回执，保留原备份 ID 和摘要，事务 ID 为空。以冲突发生后的现场为准，事务和备份数量、安装状态、`current`、Geo 缓存及服务 PID 均保持不变。
 
 ## RST-17
 
