@@ -470,7 +470,6 @@ fn stale_install_decisions_leave_reinit_pending_until_rollback_with_current_id()
     assert_success(&h.run_takeover());
     let install = read_only_transaction(&h.territory);
     let old_id = install["transaction_id"].as_str().unwrap();
-    std::fs::write(h.config_path(), "[flare]\nenabled = false\n").unwrap();
     let runtime = h.daemon_runtime();
     let decide = |action: &str, target: &str| {
         h.command()

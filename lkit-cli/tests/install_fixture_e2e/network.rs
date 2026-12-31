@@ -12,7 +12,6 @@ fn takeover_can_retry_after_wrong_wan_and_lan_numbers() {
     let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let h = InstallHarness::new("network-interface-numbers", "healthy", 30_000);
     h.seed_host_services();
-    std::fs::write(h.config_path(), "[flare]\nenabled = false\n").unwrap();
     let units = [
         "NetworkManager.service",
         "firewalld.service",
