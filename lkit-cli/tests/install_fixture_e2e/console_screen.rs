@@ -1021,8 +1021,17 @@ fn console_restore_rejects_stale_confirmations_then_retries() {
             term.send(Key::Char(c)).unwrap();
         }
         term.send(Key::Enter).unwrap();
+        // The input dialog already says "will be created" and echoes the remark.
+        // Wait for the exact completion notice and the refreshed catalog row.
         term.wait_until_for(
-            |s| s.contains("created") && s.contains(remark) && s.contains("> Create backup"),
+            |s| {
+                s.contains("> Create backup")
+                    && s.contains(remark)
+                    && backups().iter().any(|path| {
+                        let id = path.file_stem().unwrap().to_str().unwrap();
+                        s.contains(&format!("backup {id} created"))
+                    })
+            },
             OPERATION_COMPLETION_TIMEOUT,
         )
         .unwrap();
