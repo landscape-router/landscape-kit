@@ -779,21 +779,40 @@ fn daemon_backup_survives_console_exit_and_other_terminal_observes_one_result() 
     );
     cli(&["backup", "verify", "--file", copy.to_str().unwrap()]);
 
-    // Export the same ID from the still-open TUI, without leaving the list.
-    let tui_copy = export_dir.join("from-tui.lkb");
+    // Try an occupied filename, then edit just the suffix in the same dialog.
+    let occupied = export_dir.join("from-tui.lkb");
+    std::fs::write(&occupied, b"previous export").unwrap();
+    let tui_copy = export_dir.join("from-tui-2.lkb");
     browser.send(Key::Down).unwrap();
     browser.send(Key::Char('e')).unwrap();
     browser
         .wait_until(|s| s.contains("Export backup") && s.contains(backup))
         .unwrap();
-    for c in tui_copy.to_str().unwrap().chars() {
+    for c in occupied.to_str().unwrap().chars() {
         browser.send(Key::Char(c)).unwrap();
     }
     browser.wait_until(|s| s.contains("from-tui.lkb_")).unwrap();
     browser.send(Key::Enter).unwrap();
     browser
-        .wait_until(|s| s.contains("exported backup") && s.contains("shared"))
+        .wait_until(|s| {
+            s.contains("Choose a new path") && s.contains("from-tui.lkb_") && s.contains(backup)
+        })
         .unwrap();
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"previous export");
+    for _ in ".lkb".chars() {
+        browser.send(Key::Backspace).unwrap();
+    }
+    for c in "-2.lkb".chars() {
+        browser.send(Key::Char(c)).unwrap();
+    }
+    browser
+        .wait_until(|s| s.contains("from-tui-2.lkb_") && !s.contains("Choose a new path"))
+        .unwrap();
+    browser.send(Key::Enter).unwrap();
+    browser
+        .wait_until(|s| s.contains(&format!("exported backup {backup}")) && s.contains("shared"))
+        .unwrap();
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"previous export");
     assert_eq!(
         std::fs::read(&tui_copy).unwrap(),
         std::fs::read(&copy).unwrap()
@@ -1038,20 +1057,61 @@ fn console_redeploy_from_retained_backup_after_uninstall() {
         std::fs::read(h.backups_dir().join(format!("{backup_id}.lkb"))).unwrap()
     );
 
-    // Open details, verify automatically, then press R to review and confirm redeploy.
+    // A manually copied data directory must survive an attempted redeploy.
+    let data = h.install_root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("manual-copy"), b"keep me").unwrap();
+    let before = h.operation_records();
     term.send(Key::Enter).unwrap();
     term.wait_until(|s| {
         s.contains("Backup details") && s.contains(&format!("backup {backup_id} verified"))
     })
     .unwrap();
     term.send(Key::Char('r')).unwrap();
+    term.wait_until(|s| s.contains("Confirm redeploy") && s.contains("data already exists"))
+        .unwrap();
+    term.send(Key::Enter).unwrap();
+    term.wait_until(|s| s.contains("Backup details") && s.contains("cannot restore here"))
+        .unwrap();
+    let assert_not_submitted = || {
+        assert_eq!(h.operation_records(), before);
+        assert!(!h.state_path().exists());
+        assert_eq!(
+            std::fs::symlink_metadata(h.install_root.join("current"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    };
+    assert_not_submitted();
+    assert_eq!(std::fs::read(data.join("manual-copy")).unwrap(), b"keep me");
+    let saved = h.host.join("saved-data");
+    std::fs::rename(&data, &saved).unwrap();
+    term.send(Key::Char('v')).unwrap();
+    term.wait_until(|s| s.contains(&format!("backup {backup_id} verified")))
+        .unwrap();
+    let review_redeploy = |term: &mut termlens::Terminal| {
+        term.send(Key::Char('r')).unwrap();
+        term.wait_until(|s| {
+            s.contains("Confirm redeploy")
+                && s.contains(&backup_id)
+                && s.contains("52:54:00:12:34:01")
+                && s.contains("52:54:00:12:34:02")
+                && s.contains("192.168.10.1/24")
+        })
+        .unwrap();
+    };
+    // Back out after reviewing the network changes. Esc must leave the same
+    // backup open without submitting a bootstrap or starting installation.
+    review_redeploy(&mut term);
+    term.send(Key::Esc).unwrap();
     term.wait_until(|s| {
-        s.contains("Confirm redeploy")
-            && s.contains("52:54:00:12:34:01")
-            && s.contains("52:54:00:12:34:02")
-            && s.contains("192.168.10.1/24")
+        !s.contains("Confirm redeploy") && s.contains("Backup details") && s.contains(&backup_id)
     })
     .unwrap();
+    assert_not_submitted();
+
+    review_redeploy(&mut term);
     term.send(Key::Enter).unwrap();
 
     // Fullscreen restore screen runs bootstrap and waits for network confirmation.
@@ -1062,6 +1122,10 @@ fn console_redeploy_from_retained_backup_after_uninstall() {
         .unwrap();
     term.send(Key::Enter).unwrap();
     assert!(term.wait_exit().unwrap().success());
+    assert_eq!(
+        std::fs::read(saved.join("manual-copy")).unwrap(),
+        b"keep me"
+    );
 
     let installed: serde_json::Value =
         serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
