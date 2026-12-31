@@ -54,13 +54,17 @@ class ApiMutationTests(unittest.TestCase):
         api.call.side_effect = lambda method, path, payload=None: reads[path] if method == "GET" else None
         api.snapshot.return_value = {
             "redirects": [{"id": journey.RULE_A}, {"id": journey.RULE_LATER}],
-            "dhcp": {"config": {"address_lease_time": 600}}, "export": {"changed": True},
+            "dhcp": {"config": {"address_lease_time": 600}},
+            "export": {"dns_redirects": [{"id": journey.RULE_LATER}],
+                       "dhcpv4_services": [{"config": {"address_lease_time": 600}}]},
         }
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             # The saved comparison state intentionally has no update_at revision.
             (directory / "expected.json").write_text(json.dumps({
-                "dhcp": journey.normalized(current_dhcp), "export": {},
+                "dhcp": journey.normalized(current_dhcp),
+                "export": {"dns_redirects": [{"id": journey.RULE_B}],
+                           "dhcpv4_services": [journey.normalized(current_dhcp)]},
             }))
             with patch.object(journey, "assert_dns"), contextlib.redirect_stdout(io.StringIO()):
                 journey.mutate(api, directory, "192.0.2.1")

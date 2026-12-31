@@ -195,21 +195,31 @@ def remove_stale_registration_socket(root, table):
     print('PASS: removed only the stopped Landscape registration socket after checking /proc/net/unix', flush=True)
 
 
-def prepare():
+def prepare(source='source'):
     check(not STATE.exists(), 'prepare requires an uninstalled VM')
     check(not Path('/etc/systemd/system/lkit.service').exists(), 'lkit is already installed')
     check(set(path.name for path in Path('/srv').iterdir()) <= {'lost+found'},
           '/srv must be empty before the old installation')
     check(run('findmnt', '-n', '-o', 'SOURCE', '--mountpoint', '/srv') == '/dev/vdb',
           '/srv is not the disposable second disk')
-    verify_release(BASE / 'legacy-lkit', PIN['source'])
+    release = PIN[source]
+    verify_release(BASE / 'legacy-lkit', release)
     candidate_digest()
     command('umount', '/srv')
+    if source == 'legacy':
+        # Keep the system-disk installation visible after reboot. Only the
+        # separate move-to-disk scenario remounts the installation volume.
+        fstab = Path('/etc/fstab')
+        mount = '/dev/vdb /srv ext4 defaults 0 2\n'
+        content = fstab.read_text()
+        check(content.count(mount) == 1, 'unexpected guest fstab')
+        fstab.write_text(content.replace(mount, ''))
+        command('systemctl', 'daemon-reload')
     check(Path('/srv').stat().st_dev == Path('/root').stat().st_dev,
           'old release must install on one filesystem because of its EXDEV limitation')
     deploy(BASE / 'legacy-lkit')
-    verify_release(CLI, PIN['source'])
-    print(f"PASS: {PIN['source']['tag']} staged; old install starts with /srv on the system disk", flush=True)
+    verify_release(CLI, release)
+    print(f"PASS: {release['tag']} staged; old install starts with /srv on the system disk", flush=True)
 
 
 def move_to_disk():
@@ -261,6 +271,26 @@ def assert_boot_copy():
           'PID 1 has not loaded the boot-readable definition')
 
 
+def install_candidate():
+    expected = candidate_digest()
+    deploy(BASE / 'candidate-lkit')
+    check(digest(CLI) == expected, 'candidate publication checksum mismatch')
+    command(str(CLI), '--non-interactive', 'self', 'install')
+    await_candidate_daemon(expected)
+    print('PASS: unpublished candidate deployed separately by atomic replacement and self install', flush=True)
+
+
+def legacy_candidate():
+    verify_release(CLI, PIN['legacy'])
+    before = service()
+    check(before['ActiveState'] == 'active', 'no running legacy Landscape')
+    install_candidate()
+    assert_service(before)
+    command(str(CLI), '--non-interactive', 'repair', 'service')
+    assert_service(before)
+    print('PASS: v0.6.2 to candidate, old Landscape kept running through repair', flush=True)
+
+
 def upgrade():
     verify_release(CLI, PIN['source'])
     before = saved('old-service.json')
@@ -272,13 +302,8 @@ def upgrade():
     check(digest(ORIGIN) == saved('old-definition-sha256.json'), 'self upgrade rewrote Landscape definition')
     print(f"PASS: {PIN['source']['tag']} self upgrade installed {PIN['released_target']['tag']}", flush=True)
 
-    expected = candidate_digest()
-    deploy(BASE / 'candidate-lkit')
-    check(digest(CLI) == expected, 'candidate publication checksum mismatch')
-    command(str(CLI), '--non-interactive', 'self', 'install')
-    await_candidate_daemon(expected)
+    install_candidate()
     assert_service(before)
-    print('PASS: unpublished candidate deployed separately by atomic replacement and self install', flush=True)
 
     command(str(CLI), '--non-interactive', 'repair', 'service')
     assert_service(before)
@@ -339,6 +364,7 @@ def main():
             if line.startswith('GITHUB_TOKEN='):
                 os.environ['GITHUB_TOKEN'] = line.removeprefix('GITHUB_TOKEN=')
     actions = {'prepare': prepare, 'move-to-disk': move_to_disk, 'upgrade': upgrade,
+               'legacy-prepare': lambda: prepare('legacy'), 'legacy-candidate': legacy_candidate,
                'assert-rebooted': assert_rebooted}
     check(len(sys.argv) == 2 and sys.argv[1] in actions, 'unknown upgrade acceptance stage')
     WORK.mkdir(mode=0o700, exist_ok=True)
