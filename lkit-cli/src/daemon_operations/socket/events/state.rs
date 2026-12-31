@@ -151,9 +151,11 @@ fn deployment_state(
             let root = crate::deployment::root::normalize_install_root(std::path::Path::new(
                 &s.canonical_install_root,
             ))?;
+            let data_dir = root.canonical.join("data");
+            let config_dir = std::fs::canonicalize(&data_dir).unwrap_or(data_dir);
             deployment.version = Some(s.active_version);
-            deployment.install_root_sha256 = Some(crate::release::artifacts::hash_str(
-                &root.canonical.to_string_lossy(),
+            deployment.config_dir_sha256 = Some(crate::release::artifacts::hash_str(
+                &config_dir.to_string_lossy(),
             ));
             root
         }
