@@ -113,7 +113,11 @@ impl BackupOps for MockBackupOps {
         rx
     }
 
-    fn verify(&self, _id: String) -> mpsc::Receiver<Result<VerifiedBackup, String>> {
+    fn verify(
+        &self,
+        _id: String,
+        _install_dir: Option<PathBuf>,
+    ) -> mpsc::Receiver<Result<VerifiedBackup, String>> {
         let (sender, receiver) = mpsc::channel();
         *self.verify_tx.lock().unwrap() = Some(sender);
         receiver
@@ -183,16 +187,53 @@ pub(crate) fn backup_rows() -> Vec<BackupEntry> {
 pub(crate) fn sample_verified_backup() -> VerifiedBackup {
     VerifiedBackup {
         message: "verified".into(),
-        confirmation: Ok(crate::commands::restore::RestoreConfirmation {
-            root: "/fixture/landscape".into(),
-            request: crate::daemon_operations::RestoreRequest {
-                from_version: "1.3.0".into(),
-                state_identity: "a".repeat(64),
+        confirmation: Ok(crate::commands::restore::ConfirmedRestore::Installed(
+            crate::commands::restore::RestoreConfirmation {
+                root: "/fixture/landscape".into(),
+                request: crate::daemon_operations::RestoreRequest {
+                    from_version: "1.3.0".into(),
+                    state_identity: "a".repeat(64),
+                    source: sample_backup_entry().path,
+                    backup_id: sample_backup_metadata().backup_id,
+                    backup_sha256: "b".repeat(64),
+                    target_version: "1.2.3".into(),
+                    allow_no_backup: false,
+                },
+            },
+        )),
+    }
+}
+
+pub(crate) fn sample_verified_bootstrap() -> VerifiedBackup {
+    use crate::network::config::{NetworkMode, NetworkPlan, SelectedInterface, WanIpv4Config};
+    VerifiedBackup {
+        message: "verified".into(),
+        confirmation: Ok(crate::commands::restore::ConfirmedRestore::Bootstrap {
+            root: "/opt/landscape".into(),
+            request: crate::workflows::bootstrap::Request {
                 source: sample_backup_entry().path,
-                backup_id: sample_backup_metadata().backup_id,
-                backup_sha256: "b".repeat(64),
-                target_version: "1.2.3".into(),
-                allow_no_backup: false,
+                sha256: "b".repeat(64),
+                version: "1.2.3".into(),
+                network: NetworkPlan {
+                    mode: NetworkMode::RoutedLan {
+                        wan: "eth0".into(),
+                        wan_ipv4: Some(WanIpv4Config::Dhcp),
+                        lan: vec!["eth1".into()],
+                        management: "192.168.10.1/24".parse().unwrap(),
+                        dhcp_start: "192.168.10.20".parse().unwrap(),
+                        dhcp_end: "192.168.10.100".parse().unwrap(),
+                    },
+                    selected_macs: vec![
+                        SelectedInterface {
+                            name: "eth0".into(),
+                            mac: "02:01:02:03:04:05".into(),
+                        },
+                        SelectedInterface {
+                            name: "eth1".into(),
+                            mac: "02:01:02:03:04:06".into(),
+                        },
+                    ],
+                },
             },
         }),
     }

@@ -133,12 +133,12 @@
 - 状态：`已覆盖`
 - 证据：[控制台规格](../../../interaction/console.md)、[备份命令](../../../commands/backup.md)、[面板测试](../../../../lkit-cli/src/console/tests/backup.rs)、[多终端备份夹具](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
 - 说明：列表和详情页按 E 导出已有备份，覆盖路径粘贴、长路径、取消、重试、避免重复提交和延迟刷新。终端夹具核对 CLI 和 TUI 导出的文件内容、完整校验以及备份和任务数量。
-  未安装或非 root 时面板只显示原因提示。已安装时由 daemon 提供元数据列表（带表头，列依次为创建时间、大小、ID 后缀、版本、后端状态与备注，备注为空
+  非 root 或安装状态不可读时面板只显示原因提示。已安装与未安装状态下均由 daemon 提供元数据列表（带表头，列依次为创建时间、大小、ID 后缀、版本、后端状态与备注，备注为空
   不影响列对齐），Enter 打开 metadata 详情（**备注排第一**,含文件大小,进入详情自动后台
-  `verify` 并写底栏，V 可手动重校验，R 打开恢复确认层但校验失败时弹损坏框），顶部
-  创建动作支持备注编辑并在 Enter 后生成与 CLI 等价的结构化 `Backup`/`Restore` 请求；
-  列表行单行展示、备注恒排最后且按剩余长度截断，完整备注进详情页。恢复确认层 Enter 前必须通过校验
-  （未校验先启动并提示校验中，失败弹损坏框），通过才提交；`--yes` 由控制台确认层覆盖。
+  `verify` 并写底栏，V 可手动重校验，R 打开恢复或重新部署确认层但校验失败时弹损坏框）。
+  已安装时顶部创建动作支持备注编辑并支持 D 删除；未安装时隐藏创建与删除入口，按 R 打开重新部署确认层并展示目标目录、WAN/LAN 接口与 MAC 映射、网络地址和确认窗口，确认后提交 `bootstrap` 并在全屏恢复页完成网络确认（`console_redeploy_from_retained_backup_after_uninstall`）。
+  列表行单行展示、备注恒排最后且按剩余长度截断，完整备注进详情页。恢复与重新部署确认层 Enter 前必须通过校验且与当前安装状态一致
+  （未校验先启动并提示校验中，失败弹损坏框），通过才提交；`--yes` 与 `--accept-network-config` 由控制台确认层覆盖。
 - 缺口：损坏条目标记通过注入元数据覆盖，面板自动校验后确认恢复的完整流程仍需端到端验证。
 
 ## UI-12
@@ -326,12 +326,7 @@
 - 证据：[门禁测试](../../../../lkit-cli/src/console/tests/gates.rs)、
   [备份键处理](../../../../lkit-cli/src/console/backup/keys.rs)、
   [更新键处理](../../../../lkit-cli/src/console/update.rs)
-- 说明：Backup/Update 面板的渲染层在非 root（`Snapshot::RootRequired`）或
-  未安装时只画门禁提示、不画列表/表单；键处理层在列表/表单分支前用同一
-  谓词（`matches!(snapshot, Snapshot::Installed)`）先行返回，两层门禁永远
-  一致；门禁返回 `None` 而非吞键，Esc/Tab/Left 返回侧栏导航的语义不受
-  门禁影响（由不变量测试 `navigation_walks_reachable_panels_in_process`
-  锁定）。测试把 app 直接摆进门禁态——含残留列表行（列表曾成功后现场翻转）
+- 说明：Backup 面板在非 root（`Snapshot::RootRequired`）或安装状态不可读（`Snapshot::Unavailable`）时只画门禁提示、不画列表；未安装（`Snapshot::NotInstalled`）时允许查看、校验、导出与重新部署，但禁用创建与删除。Update 面板在非 root 或未安装时只画门禁提示、不画表单。键处理层与渲染层使用同一谓词，两层门禁永远一致；门禁返回 `None` 而非吞键，Esc/Tab/Left 返回侧栏导航的语义不受门禁影响（由不变量测试 `navigation_walks_reachable_panels_in_process` 锁定）。测试把 app 直接摆进门禁态——含残留列表行（列表曾成功后现场翻转）
   与会话中途状态刷新两种现场——逐键断言「什么都没发生」：Enter 不打开
   备份详情/创建弹窗、不进入版本编辑、不启动解析 后台线程，R/D 不打开恢复/
   删除确认层。Overview 的部署/查看 psk/flare 三个弹窗都读写仅 root 可

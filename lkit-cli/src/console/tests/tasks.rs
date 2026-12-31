@@ -264,6 +264,7 @@ fn shared_backup_refresh_skips_local_receipt_and_preserves_selection() {
     app.backup.ops = mock.clone();
     let mut state = State::default();
     app.apply_feed(Feed::Live(Arc::new(state.clone())));
+    app.snapshot = installed_snapshot();
     app.backup.stale = false;
     app.backup.last_mutation = Some("local".into());
     app.backup.selected = 1;
@@ -287,15 +288,15 @@ fn shared_backup_refresh_skips_local_receipt_and_preserves_selection() {
         .push(completed("other", "repair_binary"));
     app.apply_feed(Feed::Live(Arc::new(state)));
     assert!(app.backup.stale);
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     app.backup.start();
     let sender = mock.list_sender();
     app.backup.stale = true;
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     let mut first = sample_backup_entry();
     first.path = "new.lkb".into();
     sender.send(Ok(vec![first, sample_backup_entry()])).unwrap();
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     assert_eq!(app.backup.selected, 2);
     app.backup_menu_active = true;
     app.update();

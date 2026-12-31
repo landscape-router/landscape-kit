@@ -924,6 +924,129 @@ fn daemon_backup_survives_console_exit_and_other_terminal_observes_one_result() 
     assert_eq!(cli(&["operation", "list"]), before);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn console_redeploy_from_retained_backup_after_uninstall() {
+    if !e2e_enabled() {
+        return;
+    }
+    require_fixture_root();
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("tui-redeploy-backup", "healthy", 30_000);
+    h.seed_host_services();
+    assert_success(&h.run_takeover());
+    let runtime = h.daemon_runtime();
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&runtime).unwrap()).unwrap();
+    config["network_confirm_timeout_ms"] = 120_000.into();
+    write_json(&runtime, &config);
+    let _daemon = h.spawn_daemon(&runtime);
+    assert_success(
+        &h.command()
+            .args(["network", "confirm", "--test-runtime"])
+            .arg(&runtime)
+            .output()
+            .unwrap(),
+    );
+    assert!(h.state_path().exists());
+
+    // Full uninstall removes state and installation files while retaining the backup.
+    assert_success(
+        &h.command()
+            .args(["uninstall", "--yes", "--non-interactive", "--test-runtime"])
+            .arg(&runtime)
+            .output()
+            .unwrap(),
+    );
+    assert!(!h.state_path().exists());
+
+    let list_out = h
+        .command()
+        .env("LKIT_LANG", "en")
+        .args(["backup", "list"])
+        .output()
+        .unwrap();
+    assert_success(&list_out);
+    let list = String::from_utf8(list_out.stdout).unwrap();
+    let backup_id = list.split_whitespace().next().unwrap().to_string();
+    let short_id = backup_id.rsplit_once('-').unwrap().1.to_string();
+    let requests = h.repository.request_paths();
+
+    let mut term = termlens::Terminal::builder()
+        .size(120, 32)
+        .env_clear()
+        .env("LKIT_TERRITORY", &h.territory)
+        .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+        .env("LKIT_INSTALL_DIR", &h.install_root)
+        .env("LKIT_TEST_CONSOLE_RUNTIME", &runtime)
+        .env("LKIT_LANG", "en")
+        .timeout(Duration::from_secs(30))
+        .spawn(LKIT)
+        .unwrap();
+    term.wait_until(|s| s.contains("Navigation") && s.contains("Live"))
+        .unwrap();
+    // Uninstalled menu order: Overview -> Install -> Backup.
+    term.send(Key::Down).unwrap();
+    term.send(Key::Down).unwrap();
+    term.send(Key::Enter).unwrap();
+    term.wait_until(|s| {
+        s.contains("Landscape is not installed")
+            && s.contains(&short_id)
+            && !s.contains("Create backup")
+    })
+    .unwrap();
+
+    // Export the retained backup from the uninstalled TUI.
+    let exported = h.host.join("tui-post-uninstall.lkb");
+    term.send(Key::Char('e')).unwrap();
+    term.wait_until(|s| s.contains("Export backup") && s.contains(&backup_id))
+        .unwrap();
+    for c in exported.to_str().unwrap().chars() {
+        term.send(Key::Char(c)).unwrap();
+    }
+    term.send(Key::Enter).unwrap();
+    term.wait_until(|s| s.contains("exported backup") && s.contains(&backup_id))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&exported).unwrap(),
+        std::fs::read(h.backups_dir().join(format!("{backup_id}.lkb"))).unwrap()
+    );
+
+    // Open details, verify automatically, then press R to review and confirm redeploy.
+    term.send(Key::Enter).unwrap();
+    term.wait_until(|s| {
+        s.contains("Backup details") && s.contains(&format!("backup {backup_id} verified"))
+    })
+    .unwrap();
+    term.send(Key::Char('r')).unwrap();
+    term.wait_until(|s| {
+        s.contains("Confirm redeploy")
+            && s.contains("52:54:00:12:34:01")
+            && s.contains("52:54:00:12:34:02")
+            && s.contains("192.168.10.1/24")
+    })
+    .unwrap();
+    term.send(Key::Enter).unwrap();
+
+    // Fullscreen restore screen runs bootstrap and waits for network confirmation.
+    term.wait_until(|s| s.contains("Restore awaiting network confirmation"))
+        .unwrap();
+    term.send(Key::Enter).unwrap();
+    term.wait_until(|s| s.contains("Confirm network access"))
+        .unwrap();
+    term.send(Key::Enter).unwrap();
+    assert!(term.wait_exit().unwrap().success());
+
+    let installed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(installed["active_version"], VERSION);
+    assert_eq!(
+        installed["canonical_install_root"],
+        h.install_root.display().to_string()
+    );
+    assert_eq!(h.repository.request_paths(), requests);
+}
+
 /// One CLI stages a trial, then a new terminal decides the exact transaction.
 #[test]
 fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {

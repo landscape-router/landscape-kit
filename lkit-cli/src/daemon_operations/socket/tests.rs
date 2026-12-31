@@ -263,6 +263,7 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
         &format!("/local/backups/{backup_id}/review"),
         Value::Null,
     );
+    assert_eq!(review["confirmation"]["Ok"]["mode"], "restore", "{review}");
     assert_eq!(
         review["confirmation"]["Ok"]["request"]["backup_sha256"], digest,
         "{review}"
@@ -351,6 +352,91 @@ fn management_responses_without_an_installation_or_operations() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn retained_backups_are_accessible_and_reviewable_for_bootstrap_without_installation() {
+    use crate::network::config::{LandscapeInit, NetworkMode, NetworkPlan, SelectedInterface};
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    // No install-state.json exists, yet local backup list is empty rather than not_installed.
+    for mode in ["full", "metadata"] {
+        assert_eq!(
+            call("GET", &format!("/local/backups/{mode}"), Value::Null),
+            json!([])
+        );
+    }
+    let plan = NetworkPlan {
+        mode: NetworkMode::WanDhcp { wan: "eth0".into() },
+        selected_macs: vec![SelectedInterface {
+            name: "eth0".into(),
+            mac: "02:01:02:03:04:05".into(),
+        }],
+    };
+    let init = toml::to_string(
+        &LandscapeInit::new(&semver::Version::new(1, 2, 3), "admin", "secret", &plan).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir(work.0.join("static")).unwrap();
+    fs::write(work.0.join("static/index.html"), "hello").unwrap();
+    fs::create_dir(work.0.join("geo_tmp")).unwrap();
+    fs::write(work.0.join("binary"), crate::package::tests::host_elf()).unwrap();
+    let bootstrap_ref = crate::backup::lkb::create_backup_with_backend(
+        &layout::territory_backups_dir(),
+        &semver::Version::new(1, 2, 3),
+        std::env::consts::ARCH,
+        &work.0.join("binary"),
+        &init,
+        &work.0.join("static"),
+        &work.0.join("geo_tmp"),
+        "retained",
+        false,
+        None,
+        Some(&plan.selected_macs),
+        None,
+    )
+    .unwrap();
+    let id = bootstrap_ref.backup_id;
+    let path = layout::territory_backups_dir().join(format!("{id}.lkb"));
+    let (digest, size) = crate::release::artifacts::hash_file(&path).unwrap();
+
+    for mode in ["full", "metadata"] {
+        let rows = call("GET", &format!("/local/backups/{mode}"), Value::Null);
+        assert_eq!(rows[0]["name"], format!("{id}.lkb"));
+        assert_eq!(rows[0]["metadata"]["backup_id"], id);
+        assert_eq!(rows[0]["size"], size);
+    }
+    for mode in ["show", "verify"] {
+        let detail = call("GET", &format!("/local/backups/{id}/{mode}"), Value::Null);
+        assert_eq!(detail["metadata"]["backup_id"], id);
+        assert_eq!(detail["sha256"], digest);
+        assert_eq!(detail["size"], size);
+    }
+    let review = call("GET", &format!("/local/backups/{id}/review"), Value::Null);
+    assert_eq!(review["metadata"]["backup_id"], id);
+    assert_eq!(
+        review["confirmation"]["Ok"]["mode"], "bootstrap",
+        "{review}"
+    );
+    assert_eq!(review["confirmation"]["Ok"]["sha256"], digest);
+    assert_eq!(review["confirmation"]["Ok"]["version"], "1.2.3");
+    assert_eq!(
+        review["confirmation"]["Ok"]["network"]["selected_macs"][0]["mac"],
+        "02:01:02:03:04:05"
+    );
+
+    // A retained backup without MAC evidence still passes integrity checks,
+    // while review reports why bootstrap cannot use it.
+    let plain = work.0.join("plain");
+    fs::create_dir(&plain).unwrap();
+    let (no_evidence_id, _) = local_backup(&plain);
+    let review = call(
+        "GET",
+        &format!("/local/backups/{no_evidence_id}/review"),
+        Value::Null,
+    );
+    assert_eq!(review["metadata"]["backup_id"], no_evidence_id);
+    assert!(review["confirmation"]["Err"].is_string(), "{review}");
 }
 
 #[cfg(feature = "test-support")]

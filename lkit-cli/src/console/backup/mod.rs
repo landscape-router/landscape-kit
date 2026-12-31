@@ -13,6 +13,7 @@ pub(crate) use mock::MockBackupOps;
 #[cfg(test)]
 pub(crate) use mock::{
     backup_rows, sample_backup_entry, sample_backup_metadata, sample_verified_backup,
+    sample_verified_bootstrap,
 };
 
 use std::path::PathBuf;
@@ -46,8 +47,8 @@ pub(crate) enum BackupListState {
 #[derive(Clone)]
 pub(crate) struct VerifiedBackup {
     pub message: String,
-    /// Integrity can succeed even when this installation cannot restore it.
-    pub confirmation: Result<crate::commands::restore::RestoreConfirmation, String>,
+    /// Integrity can succeed even when this host cannot restore or redeploy it.
+    pub confirmation: Result<crate::commands::restore::ConfirmedRestore, String>,
 }
 
 pub(crate) enum BackupVerifyState {
@@ -76,7 +77,11 @@ pub(crate) trait BackupOps {
         stop: tokio::sync::oneshot::Receiver<()>,
     ) -> Receiver<ExportResult>;
     fn delete(&self, id: String) -> Receiver<DeleteResult>;
-    fn verify(&self, id: String) -> Receiver<Result<VerifiedBackup, String>>;
+    fn verify(
+        &self,
+        id: String,
+        install_dir: Option<PathBuf>,
+    ) -> Receiver<Result<VerifiedBackup, String>>;
 }
 
 /// 在后台线程执行备份操作。
@@ -154,25 +159,60 @@ impl BackupOps for RealBackupOps {
         })
     }
 
-    fn verify(&self, id: String) -> Receiver<Result<VerifiedBackup, String>> {
+    fn verify(
+        &self,
+        id: String,
+        install_dir: Option<PathBuf>,
+    ) -> Receiver<Result<VerifiedBackup, String>> {
         worker(crate::task_names::CONSOLE_BACKUP_VERIFY, async move |_| {
             crate::commands::backup::inspect::review(&id)
                 .await
-                .map(VerifiedBackup::from)
+                .map(|review| VerifiedBackup::from_review(review, install_dir.as_deref()))
                 .map_err(|error| error.to_string())
         })
     }
 }
 
-impl From<crate::commands::backup::inspect::Review> for VerifiedBackup {
-    fn from(review: crate::commands::backup::inspect::Review) -> Self {
+impl VerifiedBackup {
+    pub(crate) fn from_review(
+        review: crate::commands::backup::inspect::Review,
+        install_dir: Option<&std::path::Path>,
+    ) -> Self {
+        use crate::commands::backup::inspect::ReviewTarget;
+        use crate::commands::restore::ConfirmedRestore;
+        let confirmation = review.confirmation.and_then(|target| match target {
+            ReviewTarget::Restore(confirmation) => Ok(ConfirmedRestore::Installed(confirmation)),
+            ReviewTarget::Bootstrap(request) => {
+                let runtime = crate::deployment::runtime::InstallRuntime::for_command(
+                    #[cfg(feature = "test-support")]
+                    crate::console::test_runtime_path().as_deref(),
+                )
+                .map_err(|error| error.to_string())?;
+                let root = crate::commands::restore::prepare_bootstrap_target(
+                    install_dir,
+                    &request,
+                    &runtime,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(ConfirmedRestore::Bootstrap {
+                    root: root.canonical.display().to_string(),
+                    request,
+                })
+            }
+        });
         Self {
             message: crate::tr!(
                 crate::keys::CONSOLE_BACKUP_VERIFIED,
                 backup_id = review.metadata.backup_id
             ),
-            confirmation: review.confirmation,
+            confirmation,
         }
+    }
+}
+
+impl From<crate::commands::backup::inspect::Review> for VerifiedBackup {
+    fn from(review: crate::commands::backup::inspect::Review) -> Self {
+        Self::from_review(review, None)
     }
 }
 
@@ -273,7 +313,7 @@ impl BackupPanel {
         });
     }
 
-    pub(crate) fn poll(&mut self, notice: &mut Notice) {
+    pub(crate) fn poll(&mut self, notice: &mut Notice, installed: bool) {
         // Another terminal may finish a backup while this panel is open.
         // Never replace the item being reviewed or clear a remark draft.
         if self.stale
@@ -291,7 +331,7 @@ impl BackupPanel {
             && !self.corrupt_dialog
             && !matches!(self.verify, BackupVerifyState::Running(_))
         {
-            self.restore_selection = self.selected_entry().map(|row| row.path.clone());
+            self.restore_selection = self.selected_entry(installed).map(|row| row.path.clone());
             self.state = BackupListState::NotRun;
         }
         if let Some(rx) = &self.deleting {
@@ -322,7 +362,9 @@ impl BackupPanel {
                         self.selected = entries
                             .iter()
                             .position(|row| row.path == path)
-                            .map_or(0, |i| i + 1);
+                            .map_or(0, |i| if installed { i + 1 } else { i });
+                    } else if !installed {
+                        self.selected = self.selected.min(entries.len().saturating_sub(1));
                     }
                     self.state = BackupListState::Complete(entries);
                     self.details = None;
@@ -406,31 +448,36 @@ impl BackupPanel {
         }
     }
 
-    /// 当前选中的备份行；第 0 行是“创建备份”动作。
-    pub(crate) fn selected_entry(&self) -> Option<&BackupEntry> {
-        if self.selected == 0 {
-            None
+    pub(crate) fn entry_index(&self, installed: bool) -> Option<usize> {
+        let index = if installed {
+            self.selected.checked_sub(1)?
         } else {
-            self.rows().get(self.selected - 1)
-        }
+            self.selected
+        };
+        (index < self.rows().len()).then_some(index)
+    }
+
+    /// 当前选中的备份行；已安装时第 0 行是“创建备份”动作，未安装时从第 0 行起为备份条目。
+    pub(crate) fn selected_entry(&self, installed: bool) -> Option<&BackupEntry> {
+        self.entry_index(installed)
+            .and_then(|index| self.rows().get(index))
     }
 
     pub(crate) fn details_entry(&self) -> Option<&BackupEntry> {
         self.details.and_then(|index| self.rows().get(index))
     }
+
+    pub(crate) fn active_entry(&self, installed: bool) -> Option<&BackupEntry> {
+        self.details_entry()
+            .or_else(|| self.selected_entry(installed))
+    }
 }
 
 /// 详情页按需完整校验。
 async fn load_backups() -> Result<Vec<BackupEntry>, String> {
-    let root = crate::deployment::state::discover_landscape_root()
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| {
-            crate::tr!(crate::keys::BACKUP_REQUIRES_EXISTING_INSTALLATION).to_string()
-        })?;
-    let rows =
-        crate::commands::backup::catalog(&root, crate::commands::backup::BackupListCheck::Metadata)
-            .await
-            .map_err(|error| error.to_string())?;
+    let rows = crate::commands::backup::catalog(crate::commands::backup::BackupListCheck::Metadata)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(rows
         .into_iter()
         .map(|row| BackupEntry {

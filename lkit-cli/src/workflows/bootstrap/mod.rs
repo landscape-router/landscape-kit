@@ -17,7 +17,7 @@ use crate::release::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -59,11 +59,7 @@ pub(crate) fn validate_root(root: &InstallRoot) -> Result<(), InstallError> {
 impl Backup {
     pub(crate) fn open(path: &Path, expected: Option<&Request>) -> Result<Self, InstallError> {
         let source = std::path::absolute(path)?;
-        super::restore::validate_backup_file(&source)?;
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&source)?;
+        let mut file = super::restore::open_backup_file(&source)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o177 != 0 {
             return Err(invalid(

@@ -349,8 +349,8 @@
 
 - 测试层：Rust 单元测试、Linux 双 PTY fixture E2E
 - 状态：`已覆盖`
-- 证据：[提交与凭据](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[订阅与回执](../../../../lkit-cli/src/daemon_client/operations.rs)、[双终端备份](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、[恢复确认](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
-- 说明：终端 A 发起备份并退出，终端 B 按相同任务 ID 观察成功，核对仅一份归档。按 ID 导出时中断下载，再用新的 CLI 重试，核对副本内容、备份列表和任务记录。验证另一终端中备份列表的自动刷新、删除不存在的文件、额外副本与托管备份的字节一致性。残留 socket 无法连接时，托管列表、按 ID 查看和校验均失败，外部副本仍可独立查看及校验。验证服务状态、重启、无效令牌和后端变化后的显式批准。断线或订阅满额时只查询原任务，未取得可靠回执时不自动重发。验证断线时能从同一任务的终态记录找回备份 ID 或失败原因，拒绝未完成或类型不符的回执。恢复待确认时拒绝手工创建备份。
+- 证据：[提交与凭据](../../../../lkit-cli/src/daemon_operations/socket/tests.rs)、[订阅与回执](../../../../lkit-cli/src/daemon_client/operations.rs)、[双终端备份与卸载后重新部署](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、[恢复确认与按 ID 重新部署](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
+- 说明：终端 A 发起备份并退出，终端 B 按相同任务 ID 观察成功，核对仅一份归档。按 ID 导出时中断下载，再用新的 CLI 重试，核对副本内容、备份列表和任务记录。验证另一终端中备份列表的自动刷新、删除不存在的文件、额外副本与托管备份的字节一致性。卸载 Landscape 后，本地备份列表、按 ID 查看、校验、导出与 `bootstrap` 预检继续经 daemon 工作，而公共管理接口仍返回 `not_installed`；CLI 与控制台均可通过保留备份 ID 重新部署并完成网络确认。残留 socket 无法连接时，托管列表、按 ID 查看和校验均失败，外部副本仍可独立查看及校验。验证服务状态、重启、无效令牌和后端变化后的显式批准。断线或订阅满额时只查询原任务，未取得可靠回执时不自动重发。验证断线时能从同一任务的终态记录找回备份 ID 或失败原因，拒绝未完成或类型不符的回执。恢复待确认时拒绝手工创建备份。
 
 ## DAE-33
 

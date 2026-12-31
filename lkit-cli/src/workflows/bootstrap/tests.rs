@@ -1,6 +1,7 @@
 use super::*;
 use crate::deployment::{layout, root::normalize_install_root, transaction::TransactionFile};
 use crate::network::config::{LandscapeInit, NetworkMode, SelectedInterface, WanIpv4Config};
+use std::os::unix::fs::OpenOptionsExt;
 
 fn routed() -> NetworkPlan {
     NetworkPlan {

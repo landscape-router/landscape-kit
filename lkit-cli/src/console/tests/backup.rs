@@ -113,18 +113,160 @@ fn backup_list_aligns_rows_with_and_without_remark() {
 }
 
 #[test]
-fn backup_menu_without_installation_shows_requirements() {
+fn backup_menu_without_installation_lists_retained_backups_and_forbids_create_or_delete() {
     let _language = LanguageGuard::set(Language::En);
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
     let mut app = ConsoleApp::new();
     app.menu_index = 2;
     app.focus = Focus::Panel;
     app.snapshot = Snapshot::NotInstalled;
+    app.backup.state = BackupListState::Complete(backup_rows());
 
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let content = terminal_content(&terminal);
     assert!(content.contains("Landscape is not installed"));
-    assert!(content.contains("Backup and restore require an existing installation"));
+    assert!(content.contains("Retained backups") && content.contains("redeployed"));
+    assert!(!content.contains("Create backup"));
+    assert!(content.contains("ab12cd34"));
+    assert!(content.contains("R Redeploy"));
+    assert!(!content.contains("D Delete"));
+
+    // Create and Delete are disabled without an installation.
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(!app.backup.delete_confirming);
+    assert!(app.backup.delete_target.is_none());
+
+    // Enter on index 0 opens the first backup's details instead of a create dialog.
+    let mock = std::sync::Arc::new(super::super::backup::MockBackupOps::manual());
+    app.backup.ops = mock.clone();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.backup.editing);
+    assert_eq!(app.backup.details, Some(0));
+    assert!(matches!(app.backup.verify, BackupVerifyState::Running(_)));
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(!app.backup.delete_confirming);
+
+    // Export works from details without an installation.
+    app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(app.backup.export.is_some());
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.backup.export.is_none());
+}
+
+#[test]
+fn backup_menu_with_unavailable_state_stays_gated() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    let mut app = ConsoleApp::new();
+    app.menu_index = 2;
+    app.focus = Focus::Panel;
+    app.snapshot = Snapshot::Unavailable("corrupted install-state.json".into());
+    app.backup.state = BackupListState::Complete(backup_rows());
+
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let content = terminal_content(&terminal);
+    assert!(content.contains("corrupted install-state.json"));
+    assert!(!content.contains("ab12cd34"));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.backup.details.is_none());
+    assert!(app.backup.export.is_none());
+    assert!(!app.backup.restore_confirming);
+}
+
+#[test]
+fn uninstalled_backup_redeploy_verifies_shows_network_plan_and_builds_bootstrap_command() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = ConsoleApp::new();
+    app.menu_index = 2;
+    app.focus = Focus::Panel;
+    app.snapshot = Snapshot::NotInstalled;
+    app.backup.state = BackupListState::Complete(vec![sample_backup_entry()]);
+    let mock = std::sync::Arc::new(super::super::backup::MockBackupOps::manual());
+    app.backup.ops = mock.clone();
+
+    // Pressing R on an unverified retained backup opens confirmation and starts verification.
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.backup.restore_confirming);
+    assert!(matches!(app.backup.verify, BackupVerifyState::Running(_)));
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_none(),
+        "Enter must wait until verification finishes and the network plan is shown"
+    );
+
+    // B toggle does not apply to uninstalled redeploy.
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert!(!app.backup.allow_no_backup);
+
+    mock.verify_sender()
+        .send(Ok(crate::console::backup::sample_verified_bootstrap()))
+        .unwrap();
+    app.backup.poll(&mut app.notice, false);
+
+    for (width, height) in [(100, 28), (72, 18)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let content = terminal_content(&terminal);
+        assert!(content.contains("Confirm redeploy"), "{content}");
+        assert!(content.contains("/opt/landscape"), "{content}");
+        assert!(
+            content.contains("eth0") && content.contains("02:01:02:03:04:05"),
+            "{content}"
+        );
+        assert!(content.contains("192.168.10.1/24"), "{content}");
+        assert!(content.contains("lkit network confirm"), "{content}");
+        assert!(!content.contains("protection backup"), "{content}");
+    }
+
+    let action = app
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    let ConsoleAction::Command {
+        command: Commands::Restore(restore),
+    } = action
+    else {
+        panic!("expected bootstrap restore command");
+    };
+    assert_eq!(restore.backup.as_deref(), Some("20260807-131500-ab12cd34"));
+    assert_eq!(
+        restore.install_dir.as_deref(),
+        Some(std::path::Path::new("/opt/landscape"))
+    );
+    assert!(restore.accept_network_config);
+    assert!(restore.yes);
+    assert!(restore.console_confirmed);
+    assert!(!restore.allow_no_backup);
+    match restore.confirmed.unwrap() {
+        crate::commands::restore::ConfirmedRestore::Bootstrap { root, request } => {
+            assert_eq!(root, "/opt/landscape");
+            assert_eq!(request.version, "1.2.3");
+            assert_eq!(request.sha256, "b".repeat(64));
+        }
+        other => panic!("expected Bootstrap confirmation, got {other:?}"),
+    }
+}
+
+#[test]
+fn redeploy_confirmation_rejects_state_flip_between_verify_and_enter() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = ConsoleApp::new();
+    app.menu_index = 2;
+    app.focus = Focus::Panel;
+    app.snapshot = Snapshot::NotInstalled;
+    app.backup.state = BackupListState::Complete(vec![sample_backup_entry()]);
+    app.backup.verify =
+        BackupVerifyState::Complete(Ok(crate::console::backup::sample_verified_backup()));
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.backup.restore_confirming);
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_none()
+    );
+    assert!(!app.backup.restore_confirming);
+    assert!(matches!(app.backup.verify, BackupVerifyState::Idle));
+    assert!(app.notice.contains("Installation state changed"));
 }
 
 #[test]
@@ -210,7 +352,10 @@ fn backup_restore_flow_builds_restore_command() {
         restore.console_confirmed,
         "the console must mark the restore as confirmed so no TTY prompt appears"
     );
-    let context = restore.confirmed.unwrap();
+    let crate::commands::restore::ConfirmedRestore::Installed(context) = restore.confirmed.unwrap()
+    else {
+        panic!("expected installed restore confirmation");
+    };
     assert_eq!(context.request.backup_sha256, "b".repeat(64));
     assert_eq!(context.request.state_identity, "a".repeat(64));
     assert!(!context.request.allow_no_backup);
@@ -247,7 +392,11 @@ fn restore_without_protection_requires_an_explicit_non_sticky_opt_in() {
         panic!("expected explicitly confirmed restore");
     };
     assert!(restore.allow_no_backup);
-    assert!(restore.confirmed.unwrap().request.allow_no_backup);
+    let crate::commands::restore::ConfirmedRestore::Installed(context) = restore.confirmed.unwrap()
+    else {
+        panic!("expected installed restore confirmation");
+    };
+    assert!(context.request.allow_no_backup);
 }
 
 #[test]
@@ -380,7 +529,7 @@ fn backup_delete_waits_for_daemon_and_does_not_resubmit_on_enter() {
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(app.backup.state, BackupListState::Complete(_)));
     mock.finish_delete("20260807-131500-ab12cd34");
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     assert!(app.notice.contains("deleted"));
     assert!(matches!(app.backup.state, BackupListState::NotRun));
 }
@@ -418,7 +567,7 @@ fn opening_details_starts_automatic_verify() {
     mock.verify_sender()
         .send(Err("daemon unavailable".into()))
         .unwrap();
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     assert!(
         matches!(app.backup.verify, BackupVerifyState::Complete(Err(_))),
         "a failed daemon request cannot authorize a restore"
@@ -446,7 +595,7 @@ fn restore_enter_verifies_before_submitting() {
     mock.verify_sender()
         .send(Err("daemon unavailable".into()))
         .unwrap();
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(action.is_none());
     assert!(!app.backup.restore_confirming);
@@ -549,12 +698,12 @@ fn restore_confirmation_rejects_verification_for_another_selected_backup() {
     let mut app = backup_ready_app();
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     let mut verified = crate::console::backup::sample_verified_backup();
-    verified
-        .confirmation
-        .as_mut()
-        .unwrap()
-        .request
-        .target_version = "9.0.0".into();
+    let crate::commands::restore::ConfirmedRestore::Installed(confirmation) =
+        verified.confirmation.as_mut().unwrap()
+    else {
+        panic!("expected installed confirmation");
+    };
+    confirmation.request.target_version = "9.0.0".into();
     app.backup.verify = BackupVerifyState::Complete(Ok(verified));
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
     assert!(app.backup.restore_confirming);
@@ -574,11 +723,11 @@ fn another_terminals_backup_refresh_waits_for_the_open_draft() {
     app.backup.stale = true;
     app.backup.editing = true;
     app.backup.remark = "not finished".into();
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     assert_eq!(app.backup.remark, "not finished");
     assert!(matches!(app.backup.state, BackupListState::Complete(_)));
     app.backup.editing = false;
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     assert!(matches!(app.backup.state, BackupListState::NotRun));
 }
 
@@ -611,7 +760,7 @@ fn export_pins_the_id_preserves_failed_path_and_retries_without_mutation() {
     app.handle_key(key(KeyCode::Char('l')));
     app.handle_paste("ocal backup.lkb\r\n");
     app.backup.stale = true;
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     assert!(matches!(app.backup.state, BackupListState::Complete(_)));
     app.handle_key(key(KeyCode::Enter));
     app.handle_key(key(KeyCode::Enter));
@@ -626,7 +775,7 @@ fn export_pins_the_id_preserves_failed_path_and_retries_without_mutation() {
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     assert!(terminal_content(&terminal).contains("Downloading and checking"));
     tx.send(Err("already exists".into())).unwrap();
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let screen = terminal_content(&terminal);
     assert!(screen.contains("already exists") && screen.contains("local backup.lkb_"));
@@ -638,11 +787,11 @@ fn export_pins_the_id_preserves_failed_path_and_retries_without_mutation() {
     assert_eq!(id, retry_id);
     assert_eq!(retry_path, std::path::Path::new("./副本.lkb"));
     tx.send(Ok(ExportOutcome::Saved)).unwrap();
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     assert!(app.backup.export.is_none());
     assert!(app.notice.contains(&id) && app.notice.contains("副本.lkb"));
     assert!(app.backup.last_mutation.is_none());
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     assert!(matches!(app.backup.state, BackupListState::NotRun));
 }
 
@@ -672,7 +821,7 @@ fn export_from_details_cancels_only_the_copy_and_keeps_the_selection() {
     app.handle_key(key(KeyCode::Esc));
     assert_eq!(stop.try_recv(), Ok(()));
     done.send(Ok(ExportOutcome::Cancelled)).unwrap();
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
     assert!(app.notice.contains("cancelled"));
     assert!(app.backup.export.is_none());
     assert_eq!(app.backup.details, Some(0));

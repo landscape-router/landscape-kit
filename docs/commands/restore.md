@@ -1,16 +1,16 @@
 # `lkit restore`
 
 `restore` 支持两种模式：在已有有效安装内恢复指定 `.lkb`（不限版本方向，允许同版本、
-降级或升级），或在无已提交安装的空机上从外部 `.lkb` 执行首次克隆部署。两种模式均不
-下载仓库资产，目标版本由备份 metadata 决定。
+降级或升级），或在无已提交安装的空机／卸载后主机上从外部 `.lkb` 或保留的托管备份 ID
+执行首次克隆部署。两种模式均不下载仓库资产，目标版本由备份 metadata 决定。
 
 ```text
 # 已有安装恢复
 lkit restore (--backup <ID> | --file <PATH>)
              [--allow-no-backup] [--yes]
 
-# 空机首次克隆部署（无已提交安装状态时）
-lkit restore --file <PATH> [--install-dir <PATH>]
+# 空机或卸载后首次克隆部署（无已提交安装状态时）
+lkit restore (--backup <ID> | --file <PATH>) [--install-dir <PATH>]
              [--accept-network-config] [--yes]
 ```
 
@@ -43,13 +43,14 @@ daemon 持锁后复核安装根路径、活动版本、安装状态摘要和备�
 
 ## 空机首次克隆部署
 
-当 lkit 地盘不存在已提交 `install-state.json` 且提供 `--file <PATH>` 时，`restore`
+当 lkit 地盘不存在已提交 `install-state.json` 且提供 `--backup <ID>` 或 `--file <PATH>` 时，`restore`
 在内部创建**以备份为输入的首次安装事务**（绝不伪造旧 state 复用已有安装的 Restore
 事务），复用首次安装的前置主机检查、前镜像记录与多 init 后端（systemd、OpenRC、
 SysVinit）注册能力：
 
-- 空机输入文件上限 512 MiB，页面从已校验的 `static.zip` 解压并部署，忽略并列的 `static/` 副本；
-- 要求目标安装根无残留 `current`/`data`/冲突服务，且支持该能力的运行中 daemon 已就绪
+- 使用 `--backup <ID>` 时，CLI 与控制台通过 daemon 的 `/v1/local/backups/{id}/review` 按 ID 校验备份并提取部署计划，客户端不直接打开托管目录中的 `.lkb`；使用 `--file <PATH>` 时只接受托管目录之外的独立副本；
+- 输入文件上限 512 MiB，页面从已校验的 `static.zip` 解压并部署，忽略并列的 `static/` 副本；
+- 要求目标安装根无残留 `current`/`data`/冲突服务（例如卸载时带 `--keep-data` 保留了 `data/` 的目录不能直接复用，须清理或改用新的 `--install-dir`），且支持该能力的运行中 daemon 已就绪
   （无 daemon 时给出明确 `lkit self install` 引导）；
 - 交互与 `--yes` 确认必须明确告知该操作将导入 `.lkb` 内的原机 `landscape_init.toml`
   （含原机管理员账号密码、接口绑定与路由/NAT/DNS 配置）；

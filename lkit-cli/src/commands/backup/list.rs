@@ -6,31 +6,15 @@ use crate::backup::local::BackupDir;
 use crate::daemon_operations::local::BackupRow;
 use crate::deployment::layout;
 use crate::deployment::plan;
-use crate::deployment::root::InstallRoot;
 
 use super::BackupList;
 use super::architecture_key;
-use super::discover_root;
 use super::exit_code;
 use super::scope_key;
 
 pub(super) async fn run_list(_args: &BackupList) -> ExitCode {
-    let root = match discover_root() {
-        Ok(Some(root)) => root,
-        Ok(None) => {
-            eprintln!(
-                "backup: {}",
-                crate::tr!(crate::keys::BACKUP_REQUIRES_EXISTING_INSTALLATION)
-            );
-            return ExitCode::from(2);
-        }
-        Err(error) => {
-            eprintln!("backup: {error}");
-            return exit_code(&error);
-        }
-    };
     let backups_dir = layout::territory_backups_dir();
-    let rows = match catalog(&root, BackupListCheck::Full).await {
+    let rows = match catalog(BackupListCheck::Full).await {
         Ok(rows) => rows,
         Err(error) => {
             eprintln!("backup: {error}");
@@ -75,14 +59,11 @@ pub(super) async fn run_list(_args: &BackupList) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-pub(crate) async fn catalog(
-    _root: &InstallRoot,
-    check: BackupListCheck,
-) -> Result<Vec<BackupRow>, plan::InstallError> {
+pub(crate) async fn catalog(check: BackupListCheck) -> Result<Vec<BackupRow>, plan::InstallError> {
     #[cfg(target_os = "linux")]
     return crate::daemon_client::operations::backups(check == BackupListCheck::Full).await;
     #[cfg(not(target_os = "linux"))]
-    list_backups_with(_root, check)
+    list_backups_with(check)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,7 +76,6 @@ pub(crate) enum BackupListCheck {
 }
 
 pub(crate) fn list_backups_with(
-    _root: &InstallRoot,
     check: BackupListCheck,
 ) -> Result<Vec<BackupRow>, plan::InstallError> {
     let backups_dir = layout::territory_backups_dir();
@@ -257,8 +237,7 @@ mod tests {
         std::fs::copy(&valid, &loose).unwrap();
         std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        let rows =
-            list_backups_with(&discover_root().unwrap().unwrap(), BackupListCheck::Full).unwrap();
+        let rows = list_backups_with(BackupListCheck::Full).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows.iter().filter(|row| row.metadata.is_none()).count(), 2);
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
@@ -366,8 +345,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        let rows =
-            list_backups_with(&discover_root().unwrap().unwrap(), BackupListCheck::Full).unwrap();
+        let rows = list_backups_with(BackupListCheck::Full).unwrap();
         assert!(super::super::inspect::inspect_managed(&id, false).is_ok());
         assert!(super::super::inspect::inspect_managed(&id, true).is_err());
         assert_eq!(rows.len(), 1);
@@ -379,15 +357,11 @@ mod tests {
     #[tokio::test]
     async fn missing_daemon_rejects_managed_backup_catalog() {
         let (_guard, territory) = setup("offline-catalog");
-        let root = crate::deployment::root::InstallRoot {
-            install_root: territory.clone(),
-            canonical: territory.clone(),
-        };
         let dir = territory.join("backups");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("bad.lkb"), b"bad").unwrap();
         for mode in [BackupListCheck::Metadata, BackupListCheck::Full] {
-            assert!(catalog(&root, mode).await.is_err());
+            assert!(catalog(mode).await.is_err());
         }
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
@@ -420,14 +394,19 @@ mod tests {
         )
         .unwrap();
         let path = backups.join(format!("{}.lkb", backup.backup_id));
-        let root = crate::deployment::root::InstallRoot {
-            install_root: territory.clone(),
-            canonical: territory.clone(),
-        };
 
-        let rows = list_backups_with(&root, BackupListCheck::Full).unwrap();
+        let rows = list_backups_with(BackupListCheck::Full).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].metadata.is_some());
+
+        // Removing install-state.json still lists retained managed backups.
+        std::fs::remove_file(layout::territory_state_path()).unwrap();
+        let rows = list_backups_with(BackupListCheck::Full).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].metadata.as_ref().unwrap().backup_id,
+            backup.backup_id
+        );
 
         // 归档体被篡改但 header/metadata 完好：Full 标记 invalid，
         // Metadata 快速模式仍能展示（V 键与 restore 做完整校验）。
@@ -436,9 +415,9 @@ mod tests {
         let end = bad.len();
         bad[end - 1] ^= 0xFF;
         std::fs::write(&path, &bad).unwrap();
-        let rows = list_backups_with(&root, BackupListCheck::Full).unwrap();
+        let rows = list_backups_with(BackupListCheck::Full).unwrap();
         assert!(rows[0].metadata.is_none());
-        let rows = list_backups_with(&root, BackupListCheck::Metadata).unwrap();
+        let rows = list_backups_with(BackupListCheck::Metadata).unwrap();
         assert!(rows[0].metadata.is_some());
 
         // 结构性损坏（magic 被改）：两种模式都标记 invalid。
@@ -446,7 +425,7 @@ mod tests {
         bad[0] = b'X';
         std::fs::write(&path, &bad).unwrap();
         for check in [BackupListCheck::Full, BackupListCheck::Metadata] {
-            let rows = list_backups_with(&root, check).unwrap();
+            let rows = list_backups_with(check).unwrap();
             assert!(
                 rows[0].metadata.is_none(),
                 "{check:?} must reject a bad header"

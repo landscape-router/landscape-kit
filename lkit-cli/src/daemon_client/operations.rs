@@ -178,15 +178,28 @@ pub(crate) async fn inspect_backup(
 pub(crate) async fn review_backup(
     id: &str,
 ) -> Result<crate::commands::backup::inspect::Review, InstallError> {
+    use crate::commands::backup::inspect::ReviewTarget;
     let review: crate::commands::backup::inspect::Review = backup_detail(id, "review").await?;
+    let expected_source =
+        crate::deployment::layout::territory_backups_dir().join(format!("{id}.lkb"));
     if review.metadata.backup_id != id
-        || review.confirmation.as_ref().is_ok_and(|confirmation| {
-            let request = &confirmation.request;
-            request.backup_id != id
-                || request.target_version != review.metadata.landscape_version
-                || request.source
-                    != crate::deployment::layout::territory_backups_dir().join(format!("{id}.lkb"))
-        })
+        || review
+            .confirmation
+            .as_ref()
+            .is_ok_and(|target| match target {
+                ReviewTarget::Restore(confirmation) => {
+                    let request = &confirmation.request;
+                    request.backup_id != id
+                        || request.target_version != review.metadata.landscape_version
+                        || request.source != expected_source
+                }
+                ReviewTarget::Bootstrap(request) => {
+                    request.version != review.metadata.landscape_version
+                        || request.source != expected_source
+                        || !lkit_repository::is_valid_sha256(&request.sha256)
+                        || request.network.validate().is_err()
+                }
+            })
     {
         return Err(InstallError::InvalidBackup("backup review mismatch".into()));
     }

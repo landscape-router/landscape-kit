@@ -21,10 +21,10 @@ pub struct Restore {
     #[arg(long, value_name = "PATH", conflicts_with = "backup")]
     pub file: Option<PathBuf>,
     /// Installation root for empty-host backup installation
-    #[arg(long, requires = "file")]
+    #[arg(long)]
     pub install_dir: Option<PathBuf>,
     /// Authorize the imported network settings on an empty host
-    #[arg(long, requires = "file")]
+    #[arg(long)]
     pub accept_network_config: bool,
     /// 保护备份无法创建时继续,不产生可移植的当前配置快照
     #[arg(long)]
@@ -36,10 +36,19 @@ pub struct Restore {
     #[arg(long, hide = true)]
     pub console_confirmed: bool,
     #[arg(skip)]
-    pub(crate) confirmed: Option<RestoreConfirmation>,
+    pub(crate) confirmed: Option<ConfirmedRestore>,
     #[cfg(feature = "test-support")]
     #[arg(long, value_name = "PATH", hide = true)]
     pub test_runtime: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ConfirmedRestore {
+    Installed(RestoreConfirmation),
+    Bootstrap {
+        root: String,
+        request: crate::workflows::bootstrap::Request,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -87,7 +96,8 @@ pub async fn run(args: &Restore) -> ExitCode {
     if runtime.inline_fixture()
         && args.install_dir.is_none()
         && !args.accept_network_config
-        && (args.file.is_none() || matches!(state::read_state(), Ok(Some(_))))
+        && ((args.file.is_none() && args.backup.is_none())
+            || matches!(state::read_state(), Ok(Some(_))))
     {
         return run_inline(args, runtime).await;
     }
@@ -106,29 +116,45 @@ async fn submit(args: &Restore, runtime: InstallRuntime) -> Result<u8, plan::Ins
         ));
     }
     if args.console_confirmed {
-        let confirmation = args.confirmed.as_ref().ok_or_else(|| {
-            plan::InstallError::ParameterUsage("missing restore confirmation context".into())
-        })?;
-        return crate::daemon_operations::submit_restore_and_wait(
-            confirmation.root.clone(),
-            confirmation.request.clone(),
-            true,
-        )
-        .await;
+        return match args.confirmed.as_ref() {
+            Some(ConfirmedRestore::Installed(confirmation)) => {
+                crate::daemon_operations::submit_restore_and_wait(
+                    confirmation.root.clone(),
+                    confirmation.request.clone(),
+                    true,
+                )
+                .await
+            }
+            Some(ConfirmedRestore::Bootstrap { root, request }) => {
+                crate::daemon_operations::bootstrap::submit_and_wait(
+                    root.clone(),
+                    request.clone(),
+                    true,
+                )
+                .await
+            }
+            None => Err(plan::InstallError::ParameterUsage(
+                "missing restore confirmation context".into(),
+            )),
+        };
     }
     let file = args
         .file
         .as_deref()
         .map(crate::backup::local::external_path)
         .transpose()?;
-    if let Some(path) = &file
-        && state::read_state()?.is_none()
-    {
-        return submit_bootstrap(args, path, &runtime).await;
+    if state::read_state()?.is_none() {
+        if let Some(path) = &file {
+            return submit_bootstrap_file(args, path, &runtime).await;
+        }
+        if let Some(id) = &args.backup {
+            return submit_bootstrap_backup(args, id, &runtime).await;
+        }
     }
     if args.install_dir.is_some() || args.accept_network_config {
         return Err(plan::InstallError::ParameterUsage(
-            "--install-dir and --accept-network-config require an empty host and --file".into(),
+            "--install-dir and --accept-network-config require an empty host with --backup or --file"
+                .into(),
         ));
     }
     let root = state::discover_landscape_root()?.ok_or_else(|| {
@@ -151,9 +177,17 @@ async fn submit(args: &Restore, runtime: InstallRuntime) -> Result<u8, plan::Ins
     let (metadata, mut confirmation) = match (&workflow.backup_id, &workflow.file_path) {
         (Some(id), None) => {
             let review = super::backup::inspect::review(id).await?;
-            let confirmation = review
+            let confirmation = match review
                 .confirmation
-                .map_err(plan::InstallError::InvalidBackup)?;
+                .map_err(plan::InstallError::InvalidBackup)?
+            {
+                super::backup::inspect::ReviewTarget::Restore(confirmation) => confirmation,
+                super::backup::inspect::ReviewTarget::Bootstrap(_) => {
+                    return Err(plan::InstallError::Preflight(
+                        "installation changed during backup review".into(),
+                    ));
+                }
+            };
             if confirmation.request.state_identity
                 != crate::daemon_operations::installation_identity(&installed)?
                 || confirmation.root != root.canonical.to_string_lossy()
@@ -332,59 +366,27 @@ async fn run_inline(args: &Restore, runtime: InstallRuntime) -> ExitCode {
     }
 }
 
-async fn submit_bootstrap(
-    args: &Restore,
-    path: &std::path::Path,
+pub(crate) fn prepare_bootstrap_target(
+    install_dir: Option<&std::path::Path>,
+    request: &crate::workflows::bootstrap::Request,
     runtime: &InstallRuntime,
-) -> Result<u8, plan::InstallError> {
-    use crate::interaction::interactive;
-    use crate::network::config::{NetworkMode, WanIpv4Config};
-    use crate::workflows::bootstrap;
-    use plan::InstallError;
-    if args.allow_no_backup {
-        return Err(InstallError::ParameterUsage(
-            "--allow-no-backup requires an existing installation".into(),
-        ));
-    }
-    if interactive::is_non_interactive() && (!args.yes || !args.accept_network_config) {
-        return Err(InstallError::ParameterUsage(
-            "empty-host restore requires --yes and --accept-network-config in non-interactive mode"
-                .into(),
-        ));
-    }
+) -> Result<crate::deployment::root::InstallRoot, plan::InstallError> {
     let root = crate::deployment::root::normalize_install_root(&plan::select_install_root(
-        args.install_dir.as_deref(),
+        install_dir,
         None,
     )?)?;
-    bootstrap::validate_root(&root)?;
+    crate::workflows::bootstrap::validate_root(&root)?;
     crate::daemon::require_capability(crate::daemon_operations::bootstrap::CAPABILITY)?;
     crate::workflows::install::native::ensure_clean_first_install_service(
         runtime.service_manager.as_ref(),
     )?;
-    let backup = bootstrap::Backup::open(path, None)?;
-    let request = backup.request.clone();
-    let network = &request.network;
-    crate::network::takeover::verify_interfaces(network, runtime)?;
-    eprintln!(
-        "Restore minimal backup {} to {}. This runs Landscape {} as root (backup backend label {}, unverified).",
-        backup.id,
-        root.canonical.display(),
-        request.version,
-        backup.status
-    );
-    drop(backup);
-    eprintln!(
-        "Import the original administrator credentials, interface bindings, routes, NAT and DNS. Runtime data outside the backup is unavailable."
-    );
-    for nic in &network.selected_macs {
-        let role = if nic.name == network.wan() {
-            "WAN"
-        } else {
-            "LAN"
-        };
-        eprintln!("{role}  {} → {}  ({})", nic.name, nic.name, nic.mac);
-    }
-    let wan = match &network.mode {
+    crate::network::takeover::verify_interfaces(&request.network, runtime)?;
+    Ok(root)
+}
+
+pub(crate) fn format_wan_ipv4(network: &crate::network::config::NetworkPlan) -> String {
+    use crate::network::config::{NetworkMode, WanIpv4Config};
+    match &network.mode {
         NetworkMode::WanOnly {
             address, gateway, ..
         }
@@ -398,7 +400,111 @@ async fn submit_bootstrap(
             ..
         } => "DHCP".into(),
         NetworkMode::RoutedLan { wan_ipv4: None, .. } => "unconfigured".into(),
+    }
+}
+
+fn check_bootstrap_args(args: &Restore) -> Result<(), plan::InstallError> {
+    use crate::interaction::interactive;
+    use plan::InstallError;
+    if args.allow_no_backup {
+        return Err(InstallError::ParameterUsage(
+            "--allow-no-backup requires an existing installation".into(),
+        ));
+    }
+    if interactive::is_non_interactive() && (!args.yes || !args.accept_network_config) {
+        return Err(InstallError::ParameterUsage(
+            "empty-host restore requires --yes and --accept-network-config in non-interactive mode"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn submit_bootstrap_file(
+    args: &Restore,
+    path: &std::path::Path,
+    runtime: &InstallRuntime,
+) -> Result<u8, plan::InstallError> {
+    use crate::workflows::bootstrap;
+    check_bootstrap_args(args)?;
+    let root = crate::deployment::root::normalize_install_root(&plan::select_install_root(
+        args.install_dir.as_deref(),
+        None,
+    )?)?;
+    bootstrap::validate_root(&root)?;
+    crate::daemon::require_capability(crate::daemon_operations::bootstrap::CAPABILITY)?;
+    crate::workflows::install::native::ensure_clean_first_install_service(
+        runtime.service_manager.as_ref(),
+    )?;
+    let backup = bootstrap::Backup::open(path, None)?;
+    let request = backup.request.clone();
+    let id = backup.id.clone();
+    let status = backup.status;
+    drop(backup);
+    crate::network::takeover::verify_interfaces(&request.network, runtime)?;
+    confirm_and_submit_bootstrap(args, &root, &id, status, request).await
+}
+
+async fn submit_bootstrap_backup(
+    args: &Restore,
+    id: &str,
+    runtime: &InstallRuntime,
+) -> Result<u8, plan::InstallError> {
+    super::backup::validate_id(id)?;
+    check_bootstrap_args(args)?;
+    let root = crate::deployment::root::normalize_install_root(&plan::select_install_root(
+        args.install_dir.as_deref(),
+        None,
+    )?)?;
+    crate::workflows::bootstrap::validate_root(&root)?;
+    crate::daemon::require_capability(crate::daemon_operations::bootstrap::CAPABILITY)?;
+    crate::workflows::install::native::ensure_clean_first_install_service(
+        runtime.service_manager.as_ref(),
+    )?;
+    let review = super::backup::inspect::review(id).await?;
+    let request = match review
+        .confirmation
+        .map_err(plan::InstallError::InvalidBackup)?
+    {
+        super::backup::inspect::ReviewTarget::Bootstrap(request) => request,
+        super::backup::inspect::ReviewTarget::Restore(_) => {
+            return Err(plan::InstallError::Preflight(
+                "installation changed during backup review".into(),
+            ));
+        }
     };
+    crate::network::takeover::verify_interfaces(&request.network, runtime)?;
+    let status = review.metadata.backend_status_label();
+    confirm_and_submit_bootstrap(args, &root, &review.metadata.backup_id, status, request).await
+}
+
+async fn confirm_and_submit_bootstrap(
+    args: &Restore,
+    root: &crate::deployment::root::InstallRoot,
+    backup_id: &str,
+    status: &str,
+    request: crate::workflows::bootstrap::Request,
+) -> Result<u8, plan::InstallError> {
+    use crate::interaction::interactive;
+    use plan::InstallError;
+    let network = &request.network;
+    eprintln!(
+        "Restore minimal backup {backup_id} to {}. This runs Landscape {} as root (backup backend label {status}, unverified).",
+        root.canonical.display(),
+        request.version,
+    );
+    eprintln!(
+        "Import the original administrator credentials, interface bindings, routes, NAT and DNS. Runtime data outside the backup is unavailable."
+    );
+    for nic in &network.selected_macs {
+        let role = if nic.name == network.wan() {
+            "WAN"
+        } else {
+            "LAN"
+        };
+        eprintln!("{role}  {} → {}  ({})", nic.name, nic.name, nic.mac);
+    }
+    let wan = format_wan_ipv4(network);
     eprintln!(
         "WAN IPv4 {wan} · management {}",
         network
@@ -424,6 +530,91 @@ async fn submit_bootstrap(
     crate::daemon_operations::bootstrap::submit_and_wait(
         root.canonical.display().to_string(),
         request,
+        false,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_cli_accepts_bootstrap_flags_with_backup_or_file() {
+        let parse = |args: &[&str]| {
+            crate::cli::localized_command()
+                .try_get_matches_from(["lkit", "restore"].into_iter().chain(args.iter().copied()))
+        };
+        let id = "20260807-131500-ab12cd34";
+        assert!(
+            parse(&[
+                "--backup",
+                id,
+                "--install-dir",
+                "/srv/landscape",
+                "--accept-network-config",
+                "--yes",
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&[
+                "--file",
+                "./backup.lkb",
+                "--install-dir",
+                "/srv/landscape",
+                "--accept-network-config",
+                "--yes",
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["--backup", id, "--file", "./backup.lkb"]).is_err());
+    }
+
+    #[test]
+    fn bootstrap_arg_checks_reject_allow_no_backup_and_missing_confirmations() {
+        let _guard = crate::interaction::interactive::test_guard();
+        crate::interaction::interactive::configure(true);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::interaction::interactive::configure(false);
+            }
+        }
+        let _reset = Reset;
+        let base = || Restore {
+            backup: Some("20260807-131500-ab12cd34".into()),
+            file: None,
+            install_dir: None,
+            accept_network_config: true,
+            allow_no_backup: false,
+            yes: true,
+            console_confirmed: false,
+            confirmed: None,
+            #[cfg(feature = "test-support")]
+            test_runtime: None,
+        };
+        assert!(check_bootstrap_args(&base()).is_ok());
+
+        let mut no_backup = base();
+        no_backup.allow_no_backup = true;
+        assert!(matches!(
+            check_bootstrap_args(&no_backup),
+            Err(plan::InstallError::ParameterUsage(_))
+        ));
+
+        let mut no_accept = base();
+        no_accept.accept_network_config = false;
+        assert!(matches!(
+            check_bootstrap_args(&no_accept),
+            Err(plan::InstallError::ParameterUsage(_))
+        ));
+
+        let mut no_yes = base();
+        no_yes.yes = false;
+        assert!(matches!(
+            check_bootstrap_args(&no_yes),
+            Err(plan::InstallError::ParameterUsage(_))
+        ));
+    }
 }

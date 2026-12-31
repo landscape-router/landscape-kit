@@ -378,8 +378,7 @@ async fn local_backups(
     };
     api.blocking(move || {
         let _permit = protocol::HEAVY.try_acquire().map_err(|_| error("busy"))?;
-        let root = protocol::installed_root().map_err(error)?;
-        let rows = list_backups_with(&root, check).map_err(|_| error("backup_unavailable"))?;
+        let rows = list_backups_with(check).map_err(|_| error("backup_unavailable"))?;
         Ok(Json(rows))
     })
     .await
@@ -396,7 +395,6 @@ async fn local_backup(
     }
     api.blocking(move || {
         let _permit = protocol::HEAVY.try_acquire().map_err(|_| error("busy"))?;
-        protocol::installed_root().map_err(error)?;
         let unavailable = |_: crate::deployment::plan::InstallError| error("backup_unavailable");
         match mode.as_str() {
             "show" | "verify" => Ok(Json(

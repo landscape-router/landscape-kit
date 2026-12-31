@@ -185,8 +185,9 @@ fn poll_software(app: &mut ConsoleApp) {
 }
 
 fn poll_backup(app: &mut ConsoleApp) {
+    let installed = app.backup_installed();
     let ConsoleApp { backup, notice, .. } = app;
-    backup.poll(notice);
+    backup.poll(notice, installed);
 }
 
 /// 基础包安装:通道回传 Ok 后 run 清理、底栏成功。
@@ -325,6 +326,7 @@ fn backup_create_and_verify_flow_through_mock_ops() {
     assert!(app.backup.create.is_none());
 
     // 校验:列表完成后 R 校验选中条目,结果经通道回传。
+    app.snapshot = installed_snapshot();
     app.backup.state = BackupListState::Complete(vec![sample_backup_entry()]);
     // selected == 0 是「创建备份」动作行,列表条目从 1 开始。
     app.backup.selected = 1;

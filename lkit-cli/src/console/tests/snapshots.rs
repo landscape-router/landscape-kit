@@ -388,7 +388,7 @@ fn snapshot_backup_create_progress_en() {
             .send(BackupCreateMessage::Progress(BackupProgress::Exporting))
             .unwrap();
         let ConsoleApp { backup, notice, .. } = app;
-        backup.poll(notice);
+        backup.poll(notice, true);
     });
 }
 
@@ -409,7 +409,7 @@ fn snapshot_backup_detail_verified_en() {
             .send(Ok(crate::console::backup::sample_verified_backup()))
             .unwrap();
         let ConsoleApp { backup, notice, .. } = app;
-        backup.poll(notice);
+        backup.poll(notice, true);
     });
 }
 
@@ -570,6 +570,50 @@ fn snapshot_backup_restore_confirm_en() {
         app.backup.selected = 1;
         app.backup.verify =
             BackupVerifyState::Complete(Ok(crate::console::backup::sample_verified_backup()));
+        app.backup.restore_confirming = true;
+    });
+}
+
+#[test]
+fn snapshot_backup_list_uninstalled_en() {
+    let _language = LanguageGuard::set(Language::En);
+    let _territory = DaemonTerritory::new("backup-uninstalled-en", false);
+    assert_screen_snapshot("backup-list-uninstalled-en", 100, 28, |app| {
+        app.snapshot = Snapshot::NotInstalled;
+        app.menu_index = 2;
+        app.focus = Focus::Panel;
+        app.backup.state = BackupListState::Complete(backup_rows());
+    });
+}
+
+#[test]
+fn snapshot_backup_redeploy_confirm_en() {
+    let _language = LanguageGuard::set(Language::En);
+    let _territory = DaemonTerritory::new("redeploy-confirm-en", false);
+    assert_screen_snapshot("backup-redeploy-confirm-en", 100, 28, |app| {
+        app.snapshot = Snapshot::NotInstalled;
+        app.menu_index = 2;
+        app.focus = Focus::Panel;
+        app.backup.state = BackupListState::Complete(backup_rows());
+        app.backup.selected = 0;
+        app.backup.verify =
+            BackupVerifyState::Complete(Ok(crate::console::backup::sample_verified_bootstrap()));
+        app.backup.restore_confirming = true;
+    });
+}
+
+#[test]
+fn snapshot_backup_redeploy_confirm_zh() {
+    let _language = LanguageGuard::set(Language::Zh);
+    let _territory = DaemonTerritory::new("redeploy-confirm-zh", false);
+    assert_screen_snapshot("backup-redeploy-confirm-zh", 80, 24, |app| {
+        app.snapshot = Snapshot::NotInstalled;
+        app.menu_index = 2;
+        app.focus = Focus::Panel;
+        app.backup.state = BackupListState::Complete(backup_rows());
+        app.backup.selected = 0;
+        app.backup.verify =
+            BackupVerifyState::Complete(Ok(crate::console::backup::sample_verified_bootstrap()));
         app.backup.restore_confirming = true;
     });
 }

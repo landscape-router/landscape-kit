@@ -405,7 +405,7 @@ impl ConsoleApp {
                                     task.status == crate::daemon_operations::Status::Succeeded
                                 }
                                 "switch" | "repair_binary" | "custom" | "restore" | "reinit"
-                                | "uninstall" => true,
+                                | "uninstall" | "bootstrap" | "install" => true,
                                 _ => false,
                             };
                             changed
@@ -457,7 +457,12 @@ impl ConsoleApp {
                 if self.takeover_pending() || matches!(self.snapshot, Local::Trial(_)) {
                     self.takeover_choice = 0;
                 }
+                let was_installed = self.backup_installed();
                 self.snapshot = fresh;
+                if self.backup_installed() != was_installed {
+                    self.backup.verify = super::backup::BackupVerifyState::Idle;
+                    self.backup.stale = true;
+                }
                 if matches!(self.snapshot, Local::Installed { .. }) {
                     self.identity = super::frontend::identity();
                 }

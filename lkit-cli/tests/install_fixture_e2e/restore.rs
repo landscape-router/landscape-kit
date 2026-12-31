@@ -339,3 +339,171 @@ fn accepted_restore_confirmation_finishes_after_daemon_crash() {
         assert_eq!(installed["last_transaction_id"], before["transaction_id"]);
     }
 }
+
+#[test]
+fn post_uninstall_retained_backup_can_be_inspected_exported_and_redeployed_by_id() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("restore-after-uninstall", "healthy", 30_000);
+    h.seed_host_services();
+    assert_success(&h.run_takeover());
+    let runtime = guarded_runtime(&h);
+    let _daemon = h.spawn_daemon(&runtime);
+    assert_success(&confirm_command(&h, &runtime).output().unwrap());
+    assert!(h.state_path().exists());
+
+    // Uninstall with --keep-data: state is removed, protection backup is retained,
+    // and data/ remains in the original root.
+    assert_success(
+        &h.command()
+            .args([
+                "uninstall",
+                "--yes",
+                "--non-interactive",
+                "--keep-data",
+                "--test-runtime",
+            ])
+            .arg(&runtime)
+            .output()
+            .unwrap(),
+    );
+    assert!(!h.state_path().exists());
+    assert!(h.install_root.join("data").is_dir());
+
+    let cli = |args: &[&str]| {
+        let output = h
+            .command()
+            .env("LKIT_LANG", "en")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_success(&output);
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    // Managed backup inspection and export continue to work via the daemon after uninstall.
+    let list = cli(&["backup", "list"]);
+    assert_eq!(list.lines().count(), 1, "{list}");
+    assert!(list.contains("status=valid"), "{list}");
+    let backup_id = list.split_whitespace().next().unwrap();
+    let managed = h.backups_dir().join(format!("{backup_id}.lkb"));
+    assert!(
+        cli(&["backup", "show", "--backup", backup_id])
+            .contains(&format!("backup_id: {backup_id}"))
+    );
+    cli(&["backup", "verify", "--backup", backup_id]);
+    let exported = h.host.join("after-uninstall.lkb");
+    cli(&[
+        "backup",
+        "export",
+        "--backup",
+        backup_id,
+        "--output",
+        exported.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        std::fs::read(&exported).unwrap(),
+        std::fs::read(&managed).unwrap()
+    );
+    cli(&["backup", "verify", "--file", exported.to_str().unwrap()]);
+
+    // Managed backup path via --file is still rejected.
+    let file_rejected = h
+        .command()
+        .args(["restore", "--file"])
+        .arg(&managed)
+        .args([
+            "--install-dir",
+            h.world.path("redeployed").to_str().unwrap(),
+            "--accept-network-config",
+            "--yes",
+            "--non-interactive",
+            "--test-runtime",
+        ])
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    assert_eq!(file_rejected.status.code(), Some(2));
+
+    // Redeploy into the --keep-data root is rejected because data/ still exists.
+    let keep_data_rejected = h
+        .command()
+        .args(["restore", "--backup", backup_id, "--install-dir"])
+        .arg(&h.install_root)
+        .args([
+            "--accept-network-config",
+            "--yes",
+            "--non-interactive",
+            "--test-runtime",
+        ])
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    assert!(!keep_data_rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&keep_data_rejected.stderr).contains("data already exists"),
+        "{}",
+        String::from_utf8_lossy(&keep_data_rejected.stderr)
+    );
+
+    let redeploy_root = h.world.path("redeployed");
+    // Uninstalled restore rejects --allow-no-backup and requires --accept-network-config.
+    for extra in [
+        &["--allow-no-backup", "--accept-network-config", "--yes"][..],
+        &["--yes"][..],
+    ] {
+        let out = h
+            .command()
+            .args(["restore", "--backup", backup_id, "--install-dir"])
+            .arg(&redeploy_root)
+            .args(extra)
+            .args(["--non-interactive", "--test-runtime"])
+            .arg(&runtime)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+
+    // Redeploy by backup ID into a clean root without touching the repository.
+    let requests = h.repository.request_paths();
+    assert_success(
+        &h.command()
+            .args(["restore", "--backup", backup_id, "--install-dir"])
+            .arg(&redeploy_root)
+            .args([
+                "--accept-network-config",
+                "--yes",
+                "--non-interactive",
+                "--test-runtime",
+            ])
+            .arg(&runtime)
+            .output()
+            .unwrap(),
+    );
+    let bootstrap_records: Vec<serde_json::Value> =
+        std::fs::read_dir(h.run_dir().join("operations"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|e| e == "json"))
+            .map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap())
+            .filter(|record: &serde_json::Value| record["kind"] == "bootstrap")
+            .collect();
+    assert_eq!(bootstrap_records.len(), 1);
+    let pending = &bootstrap_records[0];
+    assert_eq!(pending["status"], "awaiting_confirmation");
+    assert!(!h.state_path().exists());
+    assert!(redeploy_root.join("current").exists());
+
+    assert_success(&confirm_command(&h, &runtime).output().unwrap());
+    h.wait_for_status(pending, "succeeded", RESTORE_TIMEOUT);
+    let installed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(installed["active_version"], VERSION);
+    assert_eq!(
+        installed["canonical_install_root"],
+        redeploy_root.display().to_string()
+    );
+    assert_eq!(h.repository.request_paths(), requests);
+}

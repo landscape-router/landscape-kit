@@ -96,11 +96,11 @@ lkit 在检查管理接口、启动或重启服务、读取状态和建立订阅
 | --- | --- |
 | `POST /v1/local/operations` | 提交安装、安装状态核对、迁移、重新初始化、版本切换、恢复、空机导入、修复、卸载、前端应用或本地包部署。正文含绝对安装根、语言和一项类型化操作，上限 1 MiB。返回 202 和任务 ID。 |
 | `POST /v1/local/trials/{id}/confirm`、`POST /v1/local/trials/{id}/rollback` | 按试跑事务 ID 提交决定，返回 `trial_confirm` 或 `trial_rollback` 任务 ID。见[任务操作](events.md#任务操作)。 |
-| `GET /v1/local/backups/metadata` | 控制台列表返回文件名 `name`、字节数 `size` 和完整元数据 `metadata`。无法安全打开时大小为 null，元数据不可用时为 null。 |
-| `GET /v1/local/backups/full` | CLI 列表使用相同结构，逐项完整校验归档。 |
-| `GET /v1/local/backups/{id}/show` | 校验容器和归档校验和，返回 `metadata`、`metadata_bytes`、整文件字节数 `size` 和整文件摘要 `sha256`。 |
-| `GET /v1/local/backups/{id}/verify` | 完整检查归档内容和配置，成功响应同 `show`。 |
-| `GET /v1/local/backups/{id}/review` | 控制台校验及按 ID 恢复预检。返回 `metadata` 和 `confirmation`。完整性通过后，`Ok` 携带绑定安装身份和文件摘要的恢复上下文，`Err` 说明不能恢复的原因。 |
+| `GET /v1/local/backups/metadata` | 控制台列表返回文件名 `name`、字节数 `size` 和完整元数据 `metadata`。不要求当前已安装 Landscape。无法安全打开时大小为 null，元数据不可用时为 null。 |
+| `GET /v1/local/backups/full` | CLI 列表使用相同结构，逐项完整校验归档。不要求当前已安装 Landscape。 |
+| `GET /v1/local/backups/{id}/show` | 校验容器和归档校验和，返回 `metadata`、`metadata_bytes`、整文件字节数 `size` 和整文件摘要 `sha256`。不要求当前已安装 Landscape。 |
+| `GET /v1/local/backups/{id}/verify` | 完整检查归档内容和配置，成功响应同 `show`。不要求当前已安装 Landscape。 |
+| `GET /v1/local/backups/{id}/review` | 控制台校验及按 ID 恢复／重新部署预检。返回 `metadata` 和 `confirmation`。完整性通过后，已安装时 `Ok` 携带绑定安装身份和文件摘要的 `restore` 上下文，未安装时 `Ok` 携带含网络计划的 `bootstrap` 上下文，`Err` 说明不能恢复或重新部署的原因。 |
 
 客户端按自身工作目录解析本地输入路径，daemon 在入队前暂存本地程序包和前端归档。
 收到受理回执后，CLI 在等待任务结果前释放自己的临时副本。
@@ -126,7 +126,7 @@ lkit 在检查管理接口、启动或重启服务、读取状态和建立订阅
 | `total_bytes` | 非负整数或 null | 总字节数，未知时为 null |
 | `exit_code` | 0 至 255 的整数或 null | 非终态也可能有退出码 |
 | `backup_id` | 字符串或 null | 删除和恢复入队时即有目标 ID（外部备份的 ID 不代表本地存在该备份），创建任务生成备份后返回新 ID，其余为 null |
-| `target_version` | 字符串或 null | `switch`、`custom` 或 `restore` 的目标版本。共享队列中的切换目标可能为 `latest` |
+| `target_version` | 字符串或 null | `switch`、`custom`、`restore` 或 `bootstrap` 的目标版本。共享队列中的切换目标可能为 `latest` |
 | `confirmation_deadline` | 字符串或 null | 恢复任务等待网络确认时的 RFC 3339 UTC 截止时间，不适用或不可读时为 null |
 
 - 非终态为 `queued`、`running`、`recovering`、`awaiting_confirmation`。终态为 `succeeded`、`failed`、`interrupted`、`cancelled`。

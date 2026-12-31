@@ -122,7 +122,7 @@ pub async fn run(args: &Backup) -> ExitCode {
     }
 }
 
-fn validate_id(id: &str) -> Result<(), plan::InstallError> {
+pub(crate) fn validate_id(id: &str) -> Result<(), plan::InstallError> {
     if !crate::backup::lkb::backup_id_format_ok(id) {
         return Err(plan::InstallError::ParameterUsage(crate::tr!(
             crate::keys::BACKUP_INVALID_ID,

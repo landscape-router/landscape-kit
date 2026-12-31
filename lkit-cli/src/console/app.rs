@@ -269,7 +269,7 @@ impl ConsoleApp {
             self.preflight.start();
         }
         self.poll_preflight();
-        if self.menu() == Menu::Backup {
+        if self.menu() == Menu::Backup && self.backup_panel_available() {
             if !self.backup_menu_active {
                 self.backup_menu_active = true;
                 if !matches!(
@@ -285,7 +285,8 @@ impl ConsoleApp {
         } else {
             self.backup_menu_active = false;
         }
-        self.backup.poll(&mut self.notice);
+        let backup_installed = self.backup_installed();
+        self.backup.poll(&mut self.notice, backup_installed);
         if self.menu() == Menu::Update {
             if !self.update_menu_active {
                 self.update_menu_active = true;
@@ -568,16 +569,29 @@ impl ConsoleApp {
                 crate::tr!(crate::keys::CONSOLE_REINIT_HINT_PANEL)
             }
         } else if self.menu() == Menu::Backup && self.focus == Focus::Panel {
+            let installed = self.backup_installed();
             if self.backup.delete_confirming {
                 crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_DELETE_CONFIRM)
             } else if self.backup.restore_confirming {
-                crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_RESTORE_CONFIRM)
+                if installed {
+                    crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_RESTORE_CONFIRM)
+                } else {
+                    crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_REDEPLOY_CONFIRM)
+                }
             } else if self.backup.editing {
                 crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_CREATE)
             } else if self.backup.details.is_some() {
-                crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_DETAILS)
-            } else {
+                if installed {
+                    crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_DETAILS)
+                } else {
+                    crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_REDEPLOY_DETAILS)
+                }
+            } else if installed {
                 crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_LIST)
+            } else if self.backup_panel_available() {
+                crate::tr!(crate::keys::CONSOLE_BACKUP_HINT_REDEPLOY_LIST)
+            } else {
+                crate::tr!(crate::keys::CONSOLE_HINT_PANEL)
             }
         } else if self.menu() == Menu::Overview && self.focus == Focus::Panel {
             use super::daemon_panel::DaemonState;

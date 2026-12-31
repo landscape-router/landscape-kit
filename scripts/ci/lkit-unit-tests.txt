@@ -99,6 +99,7 @@ network::takeover::eligibility_tests
 commands::network::tests
 commands::uninstall::tests
 workflows::bootstrap::tests
+commands::restore::tests
 workflows::restore::tests
 workflows::restore::backup::tests
 workflows::restore::native::tests

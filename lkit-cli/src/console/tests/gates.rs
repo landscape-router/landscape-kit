@@ -102,7 +102,7 @@ fn backup_list_keys_inert_while_create_runs() {
             crate::backup::lkb::BackupProgress::Exporting,
         ))
         .unwrap();
-    app.backup.poll(&mut app.notice);
+    app.backup.poll(&mut app.notice, true);
 
     app.handle_key(key(KeyCode::Enter));
     app.handle_key(key(KeyCode::Char('r')));

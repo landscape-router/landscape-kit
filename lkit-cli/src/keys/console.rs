@@ -209,6 +209,16 @@ pub(crate) const CONSOLE_BACKUP_INVALID_BADGE: &str = "console.backup_invalid_ba
 pub(crate) const CONSOLE_BACKUP_INVALID: &str = "console.backup_invalid";
 pub(crate) const CONSOLE_BACKUP_SELECT_TO_RESTORE: &str = "console.backup_select_to_restore";
 pub(crate) const CONSOLE_BACKUP_REQUIRES_INSTALL: &str = "console.backup_requires_install";
+pub(crate) const CONSOLE_BACKUP_RETAINED_BANNER: &str = "console.backup_retained_banner";
+pub(crate) const CONSOLE_BACKUP_REDEPLOY_TITLE: &str = "console.backup_redeploy_title";
+pub(crate) const CONSOLE_BACKUP_REDEPLOY_PLAN: &str = "console.backup_redeploy_plan";
+pub(crate) const CONSOLE_BACKUP_REDEPLOY_SCOPE: &str = "console.backup_redeploy_scope";
+pub(crate) const CONSOLE_BACKUP_REDEPLOY_LOADING_PLAN: &str =
+    "console.backup_redeploy_loading_plan";
+pub(crate) const CONSOLE_BACKUP_REDEPLOY_NETWORK_SUMMARY: &str =
+    "console.backup_redeploy_network_summary";
+pub(crate) const CONSOLE_BACKUP_REDEPLOY_NETWORK_CONFIRMATION: &str =
+    "console.backup_redeploy_network_confirmation";
 pub(crate) const CONSOLE_BACKUP_DETAILS_TITLE: &str = "console.backup_details_title";
 pub(crate) const CONSOLE_BACKUP_ID_LABEL: &str = "console.backup_id_label";
 pub(crate) const CONSOLE_BACKUP_SIZE_LABEL: &str = "console.backup_size_label";
@@ -252,6 +262,11 @@ pub(crate) const CONSOLE_BACKUP_CREATE_SCOPE: &str = "console.backup_create_scop
 pub(crate) const CONSOLE_BACKUP_HINT_LIST: &str = "console.backup_hint_list";
 pub(crate) const CONSOLE_BACKUP_HINT_DETAILS: &str = "console.backup_hint_details";
 pub(crate) const CONSOLE_BACKUP_HINT_RESTORE_CONFIRM: &str = "console.backup_hint_restore_confirm";
+pub(crate) const CONSOLE_BACKUP_HINT_REDEPLOY_LIST: &str = "console.backup_hint_redeploy_list";
+pub(crate) const CONSOLE_BACKUP_HINT_REDEPLOY_DETAILS: &str =
+    "console.backup_hint_redeploy_details";
+pub(crate) const CONSOLE_BACKUP_HINT_REDEPLOY_CONFIRM: &str =
+    "console.backup_hint_redeploy_confirm";
 pub(crate) const CONSOLE_BACKUP_HINT_CREATE: &str = "console.backup_hint_create";
 pub(crate) const CONSOLE_BACKUP_CREATED: &str = "console.backup_created";
 pub(crate) const CONSOLE_BACKUP_CREATE_RUNNING: &str = "console.backup_create_running";

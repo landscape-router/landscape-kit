@@ -10,9 +10,10 @@ use super::super::ConsoleApp;
 use super::super::network_wizard::Snapshot;
 use super::super::render::{dialog_hint_line, display_pad, panel_block};
 use super::super::widgets::Focus;
-use super::{BackupEntry, BackupListState};
+use super::{BackupEntry, BackupListState, BackupVerifyState};
 use crate::backup::lkb::BackupProgress;
 use crate::commands::backup::{architecture_key, scope_key};
+use crate::commands::restore::{ConfirmedRestore, format_wan_ipv4};
 
 pub(crate) fn render_backup(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: Rect) {
     let focused = app.focus == Focus::Panel;
@@ -42,11 +43,8 @@ pub(crate) fn render_backup(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: R
         );
         return;
     }
-    if !matches!(app.snapshot, Snapshot::Installed { .. }) {
+    if !app.backup_panel_available() {
         let message = match &app.snapshot {
-            Snapshot::NotInstalled => {
-                crate::tr!(crate::keys::CONSOLE_LANDSCAPE_NOT_INSTALLED)
-            }
             Snapshot::Unavailable(error) => error.clone(),
             _ => unreachable!(),
         };
@@ -72,25 +70,33 @@ pub(crate) fn render_backup(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: R
 }
 
 fn render_backup_list(frame: &mut Frame<'_>, app: &mut ConsoleApp, focused: bool, area: Rect) {
-    let create_selected = app.focus == Focus::Panel && app.backup.selected == 0;
+    let installed = app.backup_installed();
     let highlight = Style::default()
         .fg(Color::Black)
         .bg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
-    let mut lines = vec![Line::styled(
-        format!(
-            "{}{}",
-            if create_selected { "> " } else { "  " },
-            crate::tr!(crate::keys::CONSOLE_BACKUP_CREATE)
-        ),
-        if create_selected {
-            highlight
-        } else {
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD)
-        },
-    )];
+    let mut lines = if installed {
+        let create_selected = app.focus == Focus::Panel && app.backup.selected == 0;
+        vec![Line::styled(
+            format!(
+                "{}{}",
+                if create_selected { "> " } else { "  " },
+                crate::tr!(crate::keys::CONSOLE_BACKUP_CREATE)
+            ),
+            if create_selected {
+                highlight
+            } else {
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            },
+        )]
+    } else {
+        vec![Line::styled(
+            crate::tr!(crate::keys::CONSOLE_BACKUP_RETAINED_BANNER),
+            Style::default().fg(Color::Yellow),
+        )]
+    };
     match &app.backup.state {
         BackupListState::NotRun | BackupListState::Running(_) => {
             lines.push(Line::raw(""));
@@ -196,8 +202,10 @@ fn append_backup_table(
         Style::default().fg(Color::DarkGray),
     ));
 
+    let installed = app.backup_installed();
     for (index, (entry, row)) in rows.iter().zip(&cells).enumerate() {
-        let cursor = app.focus == Focus::Panel && app.backup.selected == index + 1;
+        let cursor = app.focus == Focus::Panel
+            && app.backup.selected == if installed { index + 1 } else { index };
         let marker = if cursor { "> " } else { "  " };
         let style = if cursor { highlight } else { Style::default() };
         let (row, metadata) = match (row, &entry.metadata) {
@@ -553,23 +561,39 @@ pub(crate) fn render_backup_corrupt_dialog(frame: &mut Frame<'_>, app: &ConsoleA
 }
 
 pub(crate) fn render_backup_restore_confirmation(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
+    let installed = app.backup_installed();
     let Some(metadata) = app
         .backup
-        .selected_entry()
+        .active_entry(installed)
         .and_then(|entry| entry.metadata.as_ref())
     else {
         return;
     };
     let screen = frame.area();
     let width = 76.min(screen.width.saturating_sub(2));
-    let height = 18.min(screen.height.saturating_sub(2));
+    let height = if installed { 18 } else { 13 }.min(screen.height.saturating_sub(2));
     let area = Rect::new(
         screen.x + screen.width.saturating_sub(width) / 2,
         screen.y + screen.height.saturating_sub(height) / 2,
         width,
         height,
     );
-    super::super::render::begin_dialog(frame, area);
+    let gutter = if installed {
+        area
+    } else {
+        let x = area.x.saturating_sub(1);
+        Rect::new(
+            x,
+            area.y,
+            (width + 2).min(screen.width.saturating_sub(x - screen.x)),
+            height,
+        )
+    };
+    super::super::render::begin_dialog(frame, gutter);
+    if !installed {
+        render_backup_redeploy_confirmation(frame, app, metadata, area);
+        return;
+    }
     frame.render_widget(
         Paragraph::new(vec![
             Line::raw(crate::tr!(
@@ -610,6 +634,88 @@ pub(crate) fn render_backup_restore_confirmation(frame: &mut Frame<'_>, app: &mu
         ])
         .wrap(Wrap { trim: false })
         .block(Block::bordered().title(crate::tr!(crate::keys::CONSOLE_BACKUP_RESTORE_TITLE))),
+        area,
+    );
+}
+
+fn render_backup_redeploy_confirmation(
+    frame: &mut Frame<'_>,
+    app: &ConsoleApp,
+    metadata: &crate::backup::lkb::BackupMetadata,
+    area: Rect,
+) {
+    let verified_bootstrap = match &app.backup.verify {
+        BackupVerifyState::Complete(Ok(verified)) => match &verified.confirmation {
+            Ok(ConfirmedRestore::Bootstrap { root, request }) => Some(Ok((root, request))),
+            Err(reason) => Some(Err(reason.as_str())),
+            Ok(ConfirmedRestore::Installed(_)) => None,
+        },
+        _ => None,
+    };
+    let target_root = match verified_bootstrap {
+        Some(Ok((root, _))) => root.as_str(),
+        _ => app.install.install_dir.as_str(),
+    };
+    let mut lines = vec![
+        Line::raw(crate::tr!(
+            crate::keys::CONSOLE_BACKUP_REDEPLOY_PLAN,
+            id = metadata.backup_id,
+            version = metadata.landscape_version,
+            root = target_root,
+            status = metadata.backend_status_label()
+        )),
+        Line::raw(crate::tr!(crate::keys::CONSOLE_BACKUP_REDEPLOY_SCOPE)),
+    ];
+    match verified_bootstrap {
+        Some(Ok((_, request))) => {
+            let network = &request.network;
+            let nics = network
+                .selected_macs
+                .iter()
+                .map(|nic| {
+                    let role = if nic.name == network.wan() {
+                        "WAN"
+                    } else {
+                        "LAN"
+                    };
+                    format!("{role} {} ({})", nic.name, nic.mac)
+                })
+                .collect::<Vec<_>>()
+                .join("  ");
+            if !nics.is_empty() {
+                lines.push(Line::styled(nics, Style::default().fg(Color::Cyan)));
+            }
+            let management = network
+                .management_address()
+                .map(|addr| addr.to_string())
+                .unwrap_or_else(|| "WAN DHCP".into());
+            lines.push(Line::raw(crate::tr!(
+                crate::keys::CONSOLE_BACKUP_REDEPLOY_NETWORK_SUMMARY,
+                wan = format_wan_ipv4(network),
+                management = management
+            )));
+        }
+        Some(Err(reason)) => {
+            lines.push(Line::styled(
+                reason.to_string(),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        None => {
+            lines.push(Line::styled(
+                crate::tr!(crate::keys::CONSOLE_BACKUP_REDEPLOY_LOADING_PLAN),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+    }
+    lines.push(Line::raw(crate::tr!(
+        crate::keys::CONSOLE_BACKUP_REDEPLOY_NETWORK_CONFIRMATION
+    )));
+    lines.push(dialog_hint_line(app));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(crate::tr!(crate::keys::CONSOLE_BACKUP_REDEPLOY_TITLE))),
         area,
     );
 }

@@ -67,9 +67,19 @@ pub(super) fn submit(root: String, request: Request) -> Result<Record, InstallEr
     save(&record)?;
     Ok(record)
 }
-pub(crate) async fn submit_and_wait(root: String, request: Request) -> Result<u8, InstallError> {
+pub(crate) async fn submit_and_wait(
+    root: String,
+    request: Request,
+    fullscreen: bool,
+) -> Result<u8, InstallError> {
     crate::daemon::require_capability(CAPABILITY)?;
-    local::run(root, local::Action::Bootstrap(request), CAPABILITY, false).await
+    local::run(
+        root,
+        local::Action::Bootstrap(request),
+        CAPABILITY,
+        fullscreen,
+    )
+    .await
 }
 
 #[cfg(test)]

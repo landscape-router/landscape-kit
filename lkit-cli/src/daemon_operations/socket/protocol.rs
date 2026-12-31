@@ -147,8 +147,8 @@ pub(super) fn handle(
         }
         Command::Backups(offset) => {
             let _permit = HEAVY.try_acquire().map_err(|_| "busy")?;
-            let root = installed_root()?;
-            let rows = backup::list_backups_with(&root, backup::BackupListCheck::Metadata)
+            let _root = installed_root()?;
+            let rows = backup::list_backups_with(backup::BackupListCheck::Metadata)
                 .map_err(|_| "backup_unavailable")?;
             let total = rows.len();
             let backups = rows
@@ -431,7 +431,8 @@ pub(in crate::daemon_operations) fn status(op: &Record) -> Value {
         "backup_id": backup_id,
         "target_version": op.switch.as_ref().map(|s| &s.target)
             .or_else(|| op.restore.as_ref().map(|r| &r.target_version))
-            .or_else(|| op.custom.as_ref().map(|c| &c.version)),
+            .or_else(|| op.custom.as_ref().map(|c| &c.version))
+            .or_else(|| op.bootstrap.as_ref().map(|b| &b.version)),
         "confirmation_deadline": deadline
     })
 }

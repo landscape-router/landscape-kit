@@ -105,10 +105,9 @@ impl ExportDialog {
 }
 
 impl BackupPanel {
-    pub(super) fn open_export(&mut self, notice: &mut Notice) {
+    pub(super) fn open_export(&mut self, installed: bool, notice: &mut Notice) {
         let Some(metadata) = self
-            .details_entry()
-            .or_else(|| self.selected_entry())
+            .active_entry(installed)
             .and_then(|entry| entry.metadata.as_ref())
         else {
             *notice = Notice::Info(crate::tr!(keys::CONSOLE_BACKUP_SELECT_TO_EXPORT));

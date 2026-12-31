@@ -103,10 +103,17 @@ pub(crate) fn inspect_managed(id: &str, full: bool) -> Result<Inspection, Instal
     Ok(result)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub(crate) enum ReviewTarget {
+    Restore(crate::commands::restore::RestoreConfirmation),
+    Bootstrap(crate::workflows::bootstrap::Request),
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Review {
     pub metadata: lkb::BackupMetadata,
-    pub confirmation: Result<crate::commands::restore::RestoreConfirmation, String>,
+    pub confirmation: Result<ReviewTarget, String>,
 }
 
 pub(crate) async fn review(id: &str) -> Result<Review, InstallError> {
@@ -124,15 +131,30 @@ pub(crate) fn review_managed(id: &str) -> Result<Review, InstallError> {
     if metadata.backup_id != id {
         return Err(InstallError::InvalidBackup("backup ID mismatch".into()));
     }
-    let confirmation = (|| {
-        let prepared = prepared?;
-        let root = super::discover_root()?
-            .ok_or_else(|| InstallError::Preflight("no Landscape installation".into()))?;
-        let installed = crate::deployment::state::load_state(&root)?
-            .ok_or_else(|| InstallError::Preflight("no Landscape installation".into()))?;
-        crate::workflows::restore::check_architecture(&installed, &metadata)?;
-        crate::backup::rollback::validate_release_target_dir(&root, &metadata.landscape_version)?;
-        crate::commands::restore::confirmed_backup(&root, &installed, path, &prepared)
+    let confirmation = (|| match super::discover_root()? {
+        Some(root) => {
+            let prepared = prepared?;
+            let installed = crate::deployment::state::load_state(&root)?
+                .ok_or_else(|| InstallError::Preflight("no Landscape installation".into()))?;
+            crate::workflows::restore::check_architecture(&installed, &metadata)?;
+            crate::backup::rollback::validate_release_target_dir(
+                &root,
+                &metadata.landscape_version,
+            )?;
+            Ok(ReviewTarget::Restore(
+                crate::commands::restore::confirmed_backup(&root, &installed, path, &prepared)?,
+            ))
+        }
+        None => {
+            let prepared = prepared?;
+            let backup = crate::workflows::bootstrap::Backup::open(&path, None)?;
+            if backup.id != id || backup.request.sha256 != prepared.sha256 {
+                return Err(InstallError::InvalidBackup(
+                    "backup changed during review".into(),
+                ));
+            }
+            Ok(ReviewTarget::Bootstrap(backup.request))
+        }
     })()
     .map_err(|error| error.to_string());
     Ok(Review {
