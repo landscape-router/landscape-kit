@@ -86,13 +86,12 @@ class FixtureTests(unittest.TestCase):
         report = selection.fixture_inventory(self.listing, ['console'])
         self.assertEqual(report['matrix'], [{'domain': 'console'}])
         self.assertEqual(report['filters']['console'], ['console::one', 'console_screen::render'])
-        self.assertIn('console_screen::auth_reset_password_rejects_invalid_input_and_retries',
-                      report['filters']['root'])
         self.assertIn('restore::from_console', report['unselected'])
         self.assertEqual(report['selected_count'], 2 + len(report['filters']['root']))
 
     def test_root_and_ordinary_jobs_partition_the_planned_inventory(self):
         all_root = selection.ROOT_FIXTURES
+        self.assertEqual(len(all_root), 23)
         terminals = {name for name in all_root if name.startswith(('console_screen::', 'network::'))}
         install = {name for name in all_root if name.startswith('install::')}
         for request, expected in [
@@ -124,8 +123,10 @@ class FixtureTests(unittest.TestCase):
                                                  for name in group])
                 self.assertEqual(len(set(executed)), plan['selected_count'])
 
-    def test_restore_confirmation_requires_the_root_terminal_job(self):
+    def test_restore_confirmation_and_password_reset_require_the_root_terminal_job(self):
         report = selection.fixture_inventory(self.listing, ['console'])
+        self.assertIn('console_screen::auth_reset_password_rejects_invalid_input_and_retries',
+                      report['filters']['root'])
         self.assertIn('console_screen::console_restore_rejects_stale_confirmations_then_retries',
                       report['filters']['root'])
 
