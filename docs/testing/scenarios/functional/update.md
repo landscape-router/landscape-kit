@@ -34,8 +34,12 @@ update 独有的行为；事务、备份、回滚与退出码语义全部继承 
 
 - 测试层：CLI fixture E2E、Docker E2E
 - 状态：`已覆盖`
-- 证据：[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/update.rs)
-- 说明：显式版本与默认 latest 在目标比较、确认和执行阶段遵循相同流程；降级行为继承
+- 证据：[`update_retries_with_an_available_pinned_version_after_a_typo`](../../../../lkit-cli/tests/install_fixture_e2e/update.rs)
+- 说明：在只提供 `2.0.0` 的仓库误填 `--version 2.0.1`，终端明确提示版本不存在并返回 `1`。
+  不提交操作、不创建事务或备份、不下载资产，安装状态、`current`、首页内容和服务 PID 不变。
+  在同一仓库改填 `2.0.0`，核对终端展示的当前版本和目标版本后输入 `yes`。仅提交一次
+  switch 操作，核对保护备份、事务提交、新版本链接、安装状态和运行中的服务。全程不查询 stable 渠道。
+  显式版本与默认 latest 在目标比较、确认和执行阶段遵循相同流程。降级行为继承
   [`SW-02`](switch.md#sw-02)，同版本行为由 `UP-04` 单独定义。
 
 ## UP-04
