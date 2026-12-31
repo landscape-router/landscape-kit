@@ -1,0 +1,30 @@
+name: Build network rootfs
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  network-base:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare one clean Debian system for this run
+        run: |
+          bash scripts/ci/install-runner-tools.sh mmdebstrap zstd
+          sudo bash scripts/qemu/network/build-rootfs.sh "$RUNNER_TEMP/rootfs"
+          sudo tar --numeric-owner --acls --xattrs -I 'zstd -T0 -3' \
+            -cf "$RUNNER_TEMP/network-rootfs.tar.zst" -C "$RUNNER_TEMP/rootfs" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: network-rootfs
+          path: ${{ runner.temp }}/network-rootfs.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true

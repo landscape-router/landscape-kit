@@ -34,6 +34,24 @@ FLARE_RUNNERS = (
 # Ordered by coverage. "network" is the complete VM run, including the
 # production 600-second timeout. A narrower match can never lower this level.
 NETWORK_MODES = ('', 'takeover', 'recovery', 'network')
+COMPATIBILITY = set(range(14, 26))
+# Match production paths after the unit-only exclusions below. Take the union
+# for changes spanning several domains (e.g. switch + restore).
+COMPAT_CLI = [
+    ('commands/self*.rs workflows/repair_service.rs daemon_supervisor.rs', {14, 20}),
+    ('daemon_operations/reinit.rs', {15, 21}),
+    ('daemon_operations/maintenance.rs', {14, 20, 23}),
+    ('daemon_operations.rs daemon_operations/local.rs deployment/state.rs', COMPATIBILITY),
+    ('deployment/transaction/*', {18, 19, 20, 22, 23}),
+    ('network/takeover.rs network/recovery.rs commands/network.rs', {15, 18, 20, 21, 24}),
+    ('workflows/reinit* commands/reinit*.rs network/config_cli.rs workflows/install/init_config.rs',
+     {15, 16, 21}),
+    ('workflows/switch* commands/switch.rs commands/update.rs workflows/install/switch_tests.rs',
+     {16, 17, 18, 19, 21, 22, 23, 24, 25}),
+    ('release/* proxy.rs', {17, 22, 23}),
+    ('backup/* commands/backup/* strict_tar.rs', {14, 17, 18, 19, 20, 23, 24}),
+    ('commands/restore.rs workflows/restore/*', {18, 20, 24}),
+]
 # Only cfg(test) files with a complete, reviewed module in the unit manifest
 # can bypass their production directory's integration jobs. No *_tests globs.
 CLI_UNIT_FILES = {
@@ -150,6 +168,7 @@ class Plan:
     shards: set = field(default_factory=set)
     packages: set = field(default_factory=set)
     network_mode: str = ''
+    compatibility: set = field(default_factory=set)
 
     def add(self, suites, shards, packages):
         jobs = set(suites.split())
@@ -169,7 +188,7 @@ class Plan:
 
     @classmethod
     def full(cls):
-        return cls(SUITES.copy(), SHARDS.copy(), {'workspace'}, 'network')
+        return cls(SUITES.copy(), SHARDS.copy(), {'workspace'}, 'network', COMPATIBILITY.copy())
 
     def outputs(self, *, pull_request=False):
         if not self.suites <= SUITES | {'custom'} or not self.shards <= SHARDS:
@@ -180,7 +199,11 @@ class Plan:
         if network == 'network':
             network = 'recovery' if pull_request else 'full'
         flare = 'quick' if pull_request else 'full'
-        return {'suites': sorted(self.suites), 'shards': sorted(self.shards),
+        if not self.compatibility <= COMPATIBILITY:
+            raise ValueError('unknown compatibility scenario')
+        suites = self.suites | ({'compatibility'} if self.compatibility else set())
+        return {'suites': sorted(suites), 'shards': sorted(self.shards),
+                'compatibility': [f'compat-{number}' for number in sorted(self.compatibility)],
                 'packages': packages,
                 'network_mode': network, 'flare_mode': flare if 'flare' in self.suites else ''}
 
@@ -228,6 +251,9 @@ def select(paths):
             if source in CLI_UNIT_FILES or matches(source, 'console/tests/snapshots/*.snap'):
                 plan.add('', '', 'lkit-cli')
                 continue
+            for patterns, scenarios in COMPAT_CLI:
+                if matches(source, patterns):
+                    plan.compatibility.update(scenarios)
             for patterns, suites, shards in CLI:
                 if matches(source, patterns):
                     plan.add(suites, shards, 'lkit-cli')
@@ -236,6 +262,27 @@ def select(paths):
                 plan.add('lifecycle network rescue alpine sysvinit', '*', 'lkit-cli')
                 matched = True
         else:
+            compat = re.fullmatch(r'scripts/qemu/network/compat[-_](\d+)\.(?:sh|py)', path)
+            if compat and int(compat[1]) in COMPATIBILITY:
+                number = int(compat[1])
+                plan.compatibility.add(number)
+                # Consumer scenarios source or import helpers from these files.
+                plan.compatibility.update({14: {20}, 15: {21}, 16: {25},
+                                           18: {20, 23, 24}, 19: {22, 23}}.get(number, set()))
+                continue
+            if path == 'scripts/qemu/network/custom_guest.py':
+                plan.compatibility.update({18, 20, 22, 23, 24})
+            if path == 'scripts/qemu/network/socket_guest.py':
+                plan.compatibility.add(22)
+            if matches(path, 'scripts/qemu/network/compat* scripts/qemu/network/journey* '
+                       'scripts/qemu/network/setup.sh scripts/qemu/network/install.sh '
+                       'scripts/qemu/network/build-rootfs.sh .github/actions/prepare-vm/* '
+                       'scripts/qemu/network/restore-faults.sh '
+                       'scripts/qemu/network/upgrade-guest.py scripts/qemu/network/*release*.json '
+                       'scripts/test-qemu-network-takeover.sh .github/workflows/test-qemu-network-takeover.yml'):
+                plan.compatibility.update(COMPATIBILITY)
+            if path.startswith('crates/lkit-repository/'):
+                plan.compatibility.update({17, 22, 23})
             module = re.fullmatch(r'lkit-cli/tests/install_fixture_e2e/(\w+)\.rs', path)
             if module and fixture_domain(module[1]) in SHARDS:
                 plan.add('', fixture_domain(module[1]), '')
@@ -370,6 +417,10 @@ def event_plan(kind, event):
             base = None
         if not base:
             return Plan.full(), 'No verified branch baseline, full regression', ''
+    elif kind == 'schedule' and event.get('schedule') == '17 20 * * 0-2,4-6':
+        daily = Plan.full()
+        daily.compatibility.clear()
+        return daily, 'Daily regression without weekly release scenarios', ''
     else:
         return Plan.full(), 'Full regression', ''
     try:

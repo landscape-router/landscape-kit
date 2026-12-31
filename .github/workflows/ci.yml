@@ -5,7 +5,9 @@ on:
   push:
     branches: [main, dev, ci-custom-deployment-e2e]
   schedule:
-    - cron: '17 20 * * *'
+    # Add the real-release matrix to Wednesday's regular full run.
+    - cron: '17 20 * * 0-2,4-6'
+    - cron: '17 20 * * 3'
   workflow_dispatch:
 
 permissions:
@@ -24,6 +26,7 @@ jobs:
       suites: ${{ steps.plan.outputs.suites }}
       shards: ${{ steps.plan.outputs.shards }}
       packages: ${{ steps.plan.outputs.packages }}
+      compatibility: ${{ steps.plan.outputs.compatibility }}
       network_mode: ${{ steps.plan.outputs.network_mode }}
       flare_mode: ${{ steps.plan.outputs.flare_mode }}
     steps:
@@ -56,50 +59,21 @@ jobs:
   production:
     needs: plan
     if: |
+      contains(fromJSON(needs.plan.outputs.suites), 'compatibility') ||
       contains(fromJSON(needs.plan.outputs.suites), 'custom') ||
       contains(fromJSON(needs.plan.outputs.suites), 'rescue') ||
       contains(fromJSON(needs.plan.outputs.suites), 'sysvinit') ||
       contains(fromJSON(needs.plan.outputs.suites), 'network')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/prepare-vm
-      - run: tar -C target/release -cf "$RUNNER_TEMP/vm.tar" lkit lflare
-      - uses: actions/upload-artifact@v7
-        with:
-          name: vm-programs
-          path: ${{ runner.temp }}/vm.tar
-          retention-days: 1
-          if-no-files-found: error
-          overwrite: true
+    uses: ./.github/workflows/prepare-production.yml
 
   network-base:
     needs: plan
     if: |
+      contains(fromJSON(needs.plan.outputs.suites), 'compatibility') ||
       contains(fromJSON(needs.plan.outputs.suites), 'custom') ||
       contains(fromJSON(needs.plan.outputs.suites), 'rescue') ||
       contains(fromJSON(needs.plan.outputs.suites), 'network')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Prepare one clean Debian system for this run
-        run: |
-          bash scripts/ci/install-runner-tools.sh mmdebstrap zstd
-          sudo bash scripts/qemu/network/build-rootfs.sh "$RUNNER_TEMP/rootfs"
-          sudo tar --numeric-owner --acls --xattrs -I 'zstd -T0 -3' \
-            -cf "$RUNNER_TEMP/network-rootfs.tar.zst" -C "$RUNNER_TEMP/rootfs" .
-      - uses: actions/upload-artifact@v7
-        with:
-          name: network-rootfs
-          path: ${{ runner.temp }}/network-rootfs.tar.zst
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-          overwrite: true
+    uses: ./.github/workflows/prepare-network-base.yml
 
   rust:
     needs: plan
@@ -182,12 +156,21 @@ jobs:
       prebuilt: true
       mode: ${{ fromJSON(needs.plan.outputs.network_mode) }}
 
+  compatibility:
+    needs: [plan, production, network-base]
+    if: contains(fromJSON(needs.plan.outputs.suites), 'compatibility')
+    uses: ./.github/workflows/test-qemu-network-takeover.yml
+    with:
+      prebuilt: true
+      compatibility: selected
+      groups: ${{ needs.plan.outputs.compatibility }}
+
   result:
     name: CI Result
     if: always()
     # Network takeover reports separately. Its real expiration window must not
     # delay the required suites' verdict. The full run still records its result.
-    needs: [plan, production, network-base, rust, fixture, hostnet, publish, musl, software, lifecycle, flare, alpine, sysvinit, rescue, custom]
+    needs: [plan, production, network-base, rust, fixture, hostnet, publish, musl, software, lifecycle, flare, alpine, sysvinit, rescue, custom, compatibility]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -201,9 +184,9 @@ jobs:
           if jobs['plan']['result'] != 'success':
               raise SystemExit('Test selection did not complete')
           selected = set(json.loads(jobs['plan']['outputs']['suites']))
-          if selected & {'custom', 'network', 'rescue', 'sysvinit'}:
+          if selected & {'compatibility', 'custom', 'network', 'rescue', 'sysvinit'}:
               selected.add('production')
-          if selected & {'custom', 'network', 'rescue'}:
+          if selected & {'compatibility', 'custom', 'network', 'rescue'}:
               selected.add('network-base')
           if 'network' in selected:
               print('Network takeover reports separately as an observational check.')

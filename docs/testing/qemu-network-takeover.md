@@ -84,8 +84,10 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 因此 networkd 管理真实网卡时的接管、SSH 重连与重启恢复仍缺少 QEMU 验收。
 常规验收在 restore 待确认阶段验证实际超时与突然终止。手动选择
 [JNY-19](scenarios/functional/compat-19.md) 可验证 switch 在新版本启动期间突然终止后的恢复。
-首次安装接管的实际超时、
-所有持久化写入边界，以及 OpenRC／SysVinit 完整网络接管仍需对应验收。
+[JNY-22](scenarios/functional/compat-22.md) 和 [JNY-23](scenarios/functional/compat-23.md)
+分别验证下载期间断网与安装盘空间不足后的重试。[JNY-24](scenarios/functional/compat-24.md)
+在专用 TAP 上检查真实 DHCPv4 获租和主动续租。
+首次安装接管的实际超时、所有持久化写入边界，以及 OpenRC／SysVinit 完整网络接管仍需对应验收。
 强杀 QEMU 模拟 guest 丢失内核内存，宿主缓存及物理磁盘仍正常，不等同于存储设备断电。
 Alpine QEMU 覆盖 OpenRC 的 daemon 拉起、崩溃恢复和启动顺序，Debian/SysVinit QEMU
 覆盖 daemon 生命周期与启用/禁用后的重启，均不替代网络接管验收。
