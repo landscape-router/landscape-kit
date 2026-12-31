@@ -18,7 +18,7 @@ on:
         description: Real release compatibility scenario (standard keeps the full network suite)
         type: choice
         default: standard
-        options: [standard, all, '14', '15', '16', '17', '18', '19']
+        options: [standard, all, '14', '15', '16', '17', '18', '19', '21']
 
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         group: >-
-          ${{ fromJSON(inputs.compatibility == 'all' && '["compat-14","compat-15","compat-16","compat-17","compat-18","compat-19"]'
+          ${{ fromJSON(inputs.compatibility == 'all' && '["compat-14","compat-15","compat-16","compat-17","compat-18","compat-19","compat-21"]'
               || inputs.compatibility && inputs.compatibility != 'standard' && format('["compat-{0}"]', inputs.compatibility)
               || inputs.mode == 'custom' && '["custom-faults","custom-bootstrap","custom-offline"]'
               || github.event_name == 'pull_request' && inputs.mode == 'recovery' && '["restore","rollback-upgrade"]'
@@ -68,7 +68,7 @@ jobs:
           LKIT_QEMU_TIMEOUT_SECS: ${{ github.event_name == 'schedule' && '600' || '20' }}
         run: |
           case "$MODE/$GROUP" in
-            full/compat-1[4-9]) args=("--$GROUP") ;;
+            full/compat-1[4-9]|full/compat-21) args=("--$GROUP") ;;
             custom/custom-faults|custom/custom-bootstrap|custom/custom-offline|full/custom-bootstrap) args=("--$GROUP") ;;
             takeover/combined) args=(--takeover-only) ;;
             recovery/restore) args=(--pr-restore) ;;
