@@ -1801,3 +1801,114 @@ fn daemon_readiness_recovers_in_the_same_terminal() {
     term.send(Key::Ctrl('c')).unwrap();
     assert!(term.wait_exit().unwrap().success());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn auth_reset_password_rejects_invalid_input_and_retries() {
+    if !e2e_enabled() {
+        return;
+    }
+    require_fixture_root();
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let h = InstallHarness::new("auth-reset", "healthy", 30_000);
+    assert_success(&h.run());
+    let data = h.install_root.canonicalize().unwrap().join("data");
+    let calls = data.join("fixture-auth.calls");
+    std::fs::write(&calls, "").unwrap();
+    let expect_calls = |expected: &str| {
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected);
+        std::fs::write(&calls, "").unwrap();
+    };
+    let interactive = || {
+        termlens::Terminal::builder()
+            .size(120, 24)
+            .env_clear()
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_LANG", "en")
+            .env("LKIT_FIXTURE_AUTH_DATA", &data)
+            .args(["auth", "reset-password"])
+            .timeout(Duration::from_secs(30))
+    };
+
+    // An older backend advertises only --stdin-file. Do not prompt for input.
+    let mut legacy = interactive()
+        .env("LKIT_FIXTURE_AUTH_LEGACY", "1")
+        .spawn(LKIT)
+        .unwrap();
+    assert_eq!(legacy.wait_exit().unwrap().code(), Some(2));
+    assert!(
+        legacy
+            .screen()
+            .contains("This Landscape release does not support auth reset-password --stdin")
+    );
+    assert!(!legacy.screen().contains("Enter the new password"));
+    expect_calls("help\n");
+
+    let non_interactive = |args: &[&str], code, message: Option<&str>| {
+        let output = h
+            .command()
+            .env("LKIT_LANG", "en")
+            .env("LKIT_FIXTURE_AUTH_DATA", &data)
+            .env_remove("LKIT_FIXTURE_AUTH_LEGACY")
+            .args(["--non-interactive", "auth", "reset-password"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("FixtureFile13"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("FixtureFile13"));
+        assert_eq!(output.status.code(), Some(code), "{stderr}");
+        if let Some(message) = message {
+            assert!(stderr.contains(message), "{stderr}");
+        }
+    };
+    non_interactive(&["--user", " fixture-ops"], 1, Some("admin user must not"));
+    expect_calls("");
+    non_interactive(
+        &[],
+        2,
+        Some("--password-file is required in non-interactive mode"),
+    );
+    expect_calls("help\n");
+
+    std::fs::write(&h.password, "FixtureFile13\r\n").unwrap();
+    let args = [
+        "--user",
+        "fixture-ops",
+        "--password-file",
+        h.password.to_str().unwrap(),
+    ];
+    std::fs::set_permissions(&h.password, std::fs::Permissions::from_mode(0o640)).unwrap();
+    non_interactive(&args, 1, Some("must not grant group or other permissions"));
+    expect_calls("help\n");
+    std::fs::set_permissions(&h.password, std::fs::Permissions::from_mode(0o600)).unwrap();
+    non_interactive(&args, 0, None);
+    expect_calls("help\nnamed\n");
+
+    // A mismatch ends this invocation. Retry from a fresh prompt without --user.
+    for (confirmation, code) in [("FixtureTypo13", 1), ("FixtureTty13", 0)] {
+        let mut term = interactive().spawn(LKIT).unwrap();
+        term.wait_until(|s| s.contains("Enter the new password:"))
+            .unwrap();
+        term.send_str("FixtureTty13").unwrap();
+        term.send(Key::Enter).unwrap();
+        term.wait_until(|s| s.contains("Enter the new password (again):"))
+            .unwrap();
+        assert!(!term.screen().contains("FixtureTty13"));
+        term.send_str(confirmation).unwrap();
+        term.send(Key::Enter).unwrap();
+        assert_eq!(term.wait_exit().unwrap().code(), Some(code));
+        let screen = term.screen();
+        assert!(!screen.contains("FixtureTty13"));
+        assert!(!screen.contains(confirmation));
+        if code == 1 {
+            assert!(screen.contains("password confirmation does not match"));
+            expect_calls("help\n");
+        } else {
+            expect_calls("help\ndefault\n");
+        }
+    }
+}

@@ -86,6 +86,8 @@ class FixtureTests(unittest.TestCase):
         report = selection.fixture_inventory(self.listing, ['console'])
         self.assertEqual(report['matrix'], [{'domain': 'console'}])
         self.assertEqual(report['filters']['console'], ['console::one', 'console_screen::render'])
+        self.assertIn('console_screen::auth_reset_password_rejects_invalid_input_and_retries',
+                      report['filters']['root'])
         self.assertIn('restore::from_console', report['unselected'])
         self.assertEqual(report['selected_count'], 2 + len(report['filters']['root']))
 
