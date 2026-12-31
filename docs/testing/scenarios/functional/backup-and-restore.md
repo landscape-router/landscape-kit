@@ -100,8 +100,9 @@
 
 - 测试层：CLI fixture E2E、Rust workflow
 - 状态：`已覆盖`
-- 证据：[恢复前检查](../../../commands/restore.md#恢复前检查)、`restore_blocks_without_allow_no_backup_when_protection_fails`、`restore_continues_with_allow_no_backup_when_protection_fails`（lkit-cli/src/workflows/restore/mod.rs）
+- 证据：[恢复前检查](../../../commands/restore.md#恢复前检查)、[保护备份阻断与授权单测](../../../../lkit-cli/src/workflows/restore/state.rs)、[`restore_retries_with_protection_after_fixing_export_token_permissions`](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
 - 说明：导出失败时默认阻断且现场不变；`--allow-no-backup` 继续时事务记录 `no_backup: true`、`backup: null`。该授权不跳过目标校验或恢复后的网络确认。
+- 说明：导出令牌权限为 `0600` 时，恢复返回 `1`，操作回执指出权限上限为 `0400`。失败事务记录目标备份，未生成保护备份，安装状态、`current`、数据和服务 PID 不变。改回 `0400` 后按原 ID 重试，新事务经网络确认提交，`backup verify` 校验其保护备份。
 
 ## RST-05
 
@@ -152,12 +153,13 @@
 
 ## RST-10
 
-**非法 `--backup` ID 与 `static.zip` 非普通文件条目被拒绝**
+**备份 ID 格式错误、托管备份已移出或 `static.zip` 非普通文件时拒绝恢复**
 
-- 测试层：Rust 单元
+- 测试层：Rust 单元、CI fixture E2E
 - 状态：`已覆盖`
-- 证据：[`lkit restore` 命令格式](../../../commands/restore.md)、[`.lkb` 校验](../../../backup/lkb-and-rollback.md)、`rejects_malformed_backup_ids_before_creating_a_transaction`（lkit-cli/src/workflows/restore/mod.rs）、`rejects_directory_entry_named_static_zip`（lkit-cli/src/backup/lkb.rs）
+- 证据：[`lkit restore` 命令格式](../../../commands/restore.md)、[`.lkb` 校验](../../../backup/lkb-and-rollback.md)、[`rejects_malformed_backup_ids_before_creating_a_transaction`](../../../../lkit-cli/src/workflows/restore/backup.rs)、[`rejects_directory_entry_named_static_zip`](../../../../lkit-cli/src/backup/lkb/read.rs)、[`moved_backup_rejects_filename_and_stale_id_then_restores_by_file`](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
 - 说明：`--backup` 非 `YYYYMMDD-HHMMSS-8hex` 格式返回参数错误 `2` 且不创建事务；`static.zip` 为目录条目时解包校验拒绝，restore 不会继续。
+- 说明：备份移到托管目录外后，向 `--backup` 传入带 `.lkb` 的文件名返回 `2`，传入原 ID 返回 `1` 并提示无法读取本地备份。两次均不提交任务、不创建事务或保护备份，安装状态、`current`、Geo 缓存和服务 PID 不变。改用 `--file` 并确认网络后，核对提交的备份 ID 和恢复的 Geo 缓存内容。
 
 ## RST-11
 
