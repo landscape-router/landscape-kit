@@ -1,6 +1,6 @@
 use super::support::{
-    E2E_LOCK, InstallHarness, RepositoryServer, TestPorts, e2e_enabled, repository_files, sha256,
-    wait_for_checkpoint,
+    Confirmation, E2E_LOCK, InstallHarness, RepositoryServer, TestPorts, VERSION, e2e_enabled,
+    repository_files, repository_files_for, sha256, wait_for_checkpoint, wait_for_cli,
 };
 use std::{
     os::{
@@ -145,6 +145,88 @@ fn prepare_asset(h: &InstallHarness, target: &str) -> (std::path::PathBuf, Vec<u
         std::fs::write(&path, b"tampered asset").unwrap();
     }
     (path, original)
+}
+
+#[test]
+fn static_repair_restores_deleted_index_after_correcting_the_repository() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("repair-deleted-index", "healthy", 30_000);
+    assert_success(&h.run());
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let index = h.install_root.join("current/static/index.html");
+    let page = std::fs::read(&index).unwrap();
+    std::fs::remove_file(&index).unwrap();
+    let state = std::fs::read(h.state_path()).unwrap();
+    let current = std::fs::read_link(h.install_root.join("current")).unwrap();
+    let archive = h.install_root.join("current/static.zip");
+    let original_zip = std::fs::read(&archive).unwrap();
+    let config = h.install_root.join("data/landscape.toml");
+    let original_config = std::fs::read(&config).unwrap();
+    let pid = h.running_pid();
+    let calls = service_mutations(&h);
+    let backups = std::fs::read_dir(h.backups_dir()).unwrap().count();
+    let assert_preserved = || {
+        assert_eq!(
+            std::fs::read_link(h.install_root.join("current")).unwrap(),
+            current
+        );
+        assert_eq!(std::fs::read(&archive).unwrap(), original_zip);
+        assert_eq!(std::fs::read(&config).unwrap(), original_config);
+        assert_eq!(h.running_pid(), pid);
+        assert_eq!(service_mutations(&h), calls);
+        assert_eq!(std::fs::read_dir(h.backups_dir()).unwrap().count(), backups);
+    };
+
+    // The mirror only retains a newer release. Repair must stay on the installed version.
+    let mirror = RepositoryServer::start(repository_files_for("2.0.0"));
+    let requests = h.repository.request_paths();
+    let reason = format!("version {VERSION} does not exist in this repository");
+    let mut cli = Confirmation::start(&mut repair_command(
+        &h,
+        &runtime,
+        "static",
+        &mirror.base_url,
+    ));
+    cli.expect_message(&reason);
+    cli.expect_exit(1);
+    let failed = records(&h).pop().unwrap();
+    assert_eq!(failed["kind"], "repair_static");
+    assert_eq!(failed["status"], "failed");
+    assert!(
+        failed["message"].as_str().unwrap().contains(&reason),
+        "{failed}"
+    );
+    assert_eq!(transaction(&h, &failed)["phase"], "failed");
+    assert_eq!(h.repository.request_paths(), requests);
+    assert!(!index.exists());
+    assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+    assert_preserved();
+
+    let mut retry = start_repair(&h, &runtime, "static", &h.repository.base_url);
+    assert_eq!(wait_for_cli(&mut retry.0).code(), Some(0));
+    let path = format!("/releases/{VERSION}/static.zip");
+    assert!(h.repository.request_paths()[requests.len()..].contains(&path));
+    let repaired = records(&h)
+        .into_iter()
+        .find(|op| op["id"] != failed["id"])
+        .unwrap();
+    assert_eq!(repaired["status"], "succeeded");
+    assert_eq!(transaction(&h, &repaired)["phase"], "committed");
+    let updated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(updated["active_version"], VERSION);
+    assert_eq!(updated["last_transaction_id"], repaired["transaction_id"]);
+    assert_eq!(updated["frontend"]["location"], h.repository.base_url);
+    assert_eq!(
+        updated["assets"]["static_archive"]["sha256"],
+        sha256(&original_zip).0
+    );
+    assert_eq!(std::fs::read(index).unwrap(), page);
+    assert_preserved();
 }
 
 #[test]
@@ -507,6 +589,25 @@ fn acquire_fixture_install_lock(h: &InstallHarness) -> std::fs::File {
     lock
 }
 
+fn repair_command(
+    h: &InstallHarness,
+    runtime: &std::path::Path,
+    target: &str,
+    repository: &str,
+) -> std::process::Command {
+    let mut command = h.command();
+    command
+        .args([
+            "repair",
+            target,
+            "--repository",
+            repository,
+            "--test-runtime",
+        ])
+        .arg(runtime);
+    command
+}
+
 fn start_repair(
     h: &InstallHarness,
     runtime: &std::path::Path,
@@ -514,15 +615,7 @@ fn start_repair(
     repository: &str,
 ) -> Frontend {
     Frontend(
-        h.command()
-            .args([
-                "repair",
-                target,
-                "--repository",
-                repository,
-                "--test-runtime",
-            ])
-            .arg(runtime)
+        repair_command(h, runtime, target, repository)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
