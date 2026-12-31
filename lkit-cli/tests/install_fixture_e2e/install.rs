@@ -5,6 +5,41 @@ use sha2::Digest;
 
 use super::support::*;
 
+fn first_install_command(
+    h: &InstallHarness,
+    runtime: &Path,
+    dir: &Path,
+    version: &str,
+) -> std::process::Command {
+    let mut command = h.command();
+    command
+        .current_dir(h.world.path(""))
+        .env("LKIT_LANG", "en")
+        .args([
+            "install",
+            "--non-interactive",
+            "--version",
+            version,
+            "--install-dir",
+        ])
+        .arg(dir)
+        .args(["--admin-user", "admin", "--password-file"])
+        .arg(&h.password)
+        .arg("--test-runtime")
+        .arg(runtime);
+    command
+}
+
+#[track_caller]
+fn assert_install_not_started(h: &InstallHarness) {
+    assert!(h.repository.request_paths().is_empty());
+    assert!(!h.state_path().exists());
+    assert!(!h.install_root.exists());
+    if h.transactions_dir().exists() {
+        assert_eq!(transaction_count(&h.territory), 0);
+    }
+}
+
 #[test]
 fn installs_and_verifies_fixture_through_full_cli() {
     if !e2e_enabled() {
@@ -148,6 +183,91 @@ fn invalid_password_files_can_be_corrected_before_first_install() {
     }
     std::fs::write(&h.password, valid).unwrap();
     assert_success(&h.run_with_runtime(&runtime));
+    let records = h.operation_records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["status"], "succeeded");
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(state["active_version"], VERSION);
+}
+
+#[test]
+fn wrong_install_directory_can_be_corrected_without_touching_user_files() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("wrong-dir", "healthy", 30_000);
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let occupied = h.world.path("backups");
+    std::fs::create_dir(&occupied).unwrap();
+    let backup = occupied.join("router.toml");
+    let original = b"hostname = \"office-router\"\n";
+    std::fs::write(&backup, original).unwrap();
+    let assert_backup_intact = || {
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&occupied).unwrap().count(), 1);
+    };
+    let install = |dir: &Path| {
+        first_install_command(&h, &runtime, dir, VERSION)
+            .arg("--repository")
+            .arg(&h.repository.base_url)
+            .output()
+            .unwrap()
+    };
+
+    for (dir, reason) in [
+        (occupied.as_path(), "contains unknown content"),
+        (Path::new("install"), "must be an absolute path"),
+    ] {
+        let output = install(dir);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert_backup_intact();
+        assert_install_not_started(&h);
+        assert!(h.operation_records().is_empty());
+    }
+
+    assert_success(&install(&h.install_root));
+    assert_backup_intact();
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(
+        state["canonical_install_root"],
+        h.install_root.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(state["service"]["verified"], true);
+}
+
+#[test]
+fn unsupported_first_install_version_can_be_corrected_before_submission() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("old-version", "healthy", 30_000);
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let install = |version: &str| {
+        first_install_command(&h, &runtime, &h.install_root, version)
+            .arg("--repository")
+            .arg(&h.repository.base_url)
+            .output()
+            .unwrap()
+    };
+    let output = install("0.25.0");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(
+        error.contains(">= 0.25.1") && error.contains("0.25.0"),
+        "{error}"
+    );
+    assert_install_not_started(&h);
+    assert!(h.operation_records().is_empty());
+
+    assert_success(&install(VERSION));
     let records = h.operation_records();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["status"], "succeeded");
@@ -330,28 +450,30 @@ fn preset_config_drives_first_install_without_writes() {
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let harness = InstallHarness::new("config-preset", "healthy", 10_000);
     let config_path = harness.config_path();
-    let preset = format!(
-        "schema_version = 1\n\n[repository]\nkind = \"http\"\nlocation = \"{}\"\n",
-        harness.repository.base_url
+    let config = |url: &str| {
+        format!("schema_version = 1\n\n[repository]\nkind = \"http\"\nlocation = \"{url}\"\n")
+    };
+    let mut install = first_install_command(
+        &harness,
+        &harness.runtime_config,
+        &harness.install_root,
+        VERSION,
     );
-    std::fs::write(&config_path, &preset).unwrap();
+    let invalid = config(&format!("{}?channel=stable", harness.repository.base_url));
+    std::fs::write(&config_path, &invalid).unwrap();
+    let blocked = install.output().unwrap();
+    let error = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(blocked.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("config.toml") && error.contains("query or fragment"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&config_path).unwrap(), invalid.as_bytes());
+    assert_install_not_started(&harness);
 
-    let output = harness
-        .command()
-        .args([
-            "install",
-            "--non-interactive",
-            "--version",
-            VERSION,
-            "--install-dir",
-        ])
-        .arg(&harness.install_root)
-        .args(["--admin-user", "admin", "--password-file"])
-        .arg(&harness.password)
-        .args(["--test-runtime"])
-        .arg(&harness.runtime_config)
-        .output()
-        .unwrap();
+    let preset = config(&harness.repository.base_url);
+    std::fs::write(&config_path, &preset).unwrap();
+    let output = install.output().unwrap();
     assert!(
         output.status.success(),
         "preset config must drive the first install\nstdout:\n{}\nstderr:\n{}\nservice log:\n{}",

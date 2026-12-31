@@ -76,11 +76,13 @@
 
 ## INS-10
 
-**未知非空目录、危险软链接、已有不可信 release 或 foreign unit 阻断安装**
+**相对路径、含未知内容的目录、危险软链接、已有不可信 release 或 foreign unit 阻断安装**
 
-- 测试层：Rust 单元与 workflow
+- 测试层：Rust 单元与 workflow、CLI fixture E2E
 - 状态：`已覆盖`
-- 证据：[验收标准](../../../acceptance.md#安装状态与路径)
+- 证据：[验收标准](../../../acceptance.md#安装状态与路径)、[安装目录纠错与重试](../../../../lkit-cli/tests/install_fixture_e2e/install.rs)
+- 说明：误选存放路由器备份的目录或输入相对路径时，CLI 分别提示目录含未知内容或需要绝对路径。
+  两次失败均未请求仓库、提交任务或创建安装事务和状态。改用空闲的绝对路径后，安装状态记录正确的根目录，服务通过验证，原备份目录仍只有原文件且内容不变。
 
 ## INS-11
 
@@ -136,8 +138,10 @@
 - 状态：`已覆盖`
 - 证据：[配置文件](../../../deployment/config.md)、[CLI fixture E2E](../../../../lkit-cli/tests/install_fixture_e2e/)
 - 说明：首次安装完成后断言 `install-state.json` 不包含 `repository` 字段且 lkit 地盘顶层
-  不存在 `config.toml`；预置有效配置（HTTP 来源）后不带 `--repository` 执行首次安装，
-  安装使用该来源且配置字节保持不变；网络接管 confirm 前后均不创建配置文件。
+  不存在 `config.toml`。不带 `--repository` 首装时，若用户在配置中粘贴了带查询参数的
+  HTTP 仓库地址，CLI 指明配置文件与地址错误，不请求仓库、不创建安装事务或状态。
+  去掉查询参数后重试同一命令，从该仓库下载指定版本。失败和成功时均按字节核对配置未被改写，
+  见[预置仓库配置纠错](../../../../lkit-cli/tests/install_fixture_e2e/install.rs)。网络接管 confirm 前后均不创建配置文件。
   `config.toml` 只由显式的偏好/通道配置动作写回（`[ui] language` 切换、`lkit self
   install --flare-psk-file`/daemon 管理的 `[flare]`、`lkit flare setup`）。
 - 缺口：缺省官方 GitHub 的首次安装只在配置缺失路径被隐含覆盖，未单独断言请求打到官方
@@ -208,5 +212,7 @@
 - 测试层：Rust 单元、CLI fixture E2E
 - 状态：`部分覆盖`
 - 证据：[版本选择](../../../../lkit-cli/src/deployment/plan.rs)、[参数与边界](../../../../lkit-cli/src/network/config_cli.rs)、[输出校验](../../../../lkit-cli/src/workflows/install/init_config.rs)、[旧版重建](../../../../lkit-cli/src/workflows/reinit.rs)、[首次安装](../../../../lkit-cli/tests/install_fixture_e2e/install.rs)
-- 说明：首次安装最低版本为 `0.25.1`。只传入凭据时不设置网络参数。生成结果必须包含目标版本，账号结构由目标程序决定。
+- 说明：首次安装最低版本为 `0.25.1`。指定 `0.25.0` 时，CLI 返回退出码 `2`，提示请求版本与最低版本，
+  不请求仓库、不提交任务、不创建安装事务或状态。改用受支持版本后只产生一次成功安装，状态记录该版本。
+  只传入凭据时不设置网络参数。生成结果必须包含目标版本，账号结构由目标程序决定。
 - 缺口：真实版本生成的 `[[users]]` 配置与首次登录尚需联调。
