@@ -33,24 +33,28 @@ CLI 级 E2E 使用 landscape fixture 作为运行中的旧实例、fake systemct
 
 ## MIG-04
 
-**非交互确认与源目录校验**
+**非交互确认、源目录校验与误选配置副本后重试**
 
-- 测试层：核心功能（单元测试）
+- 测试层：核心功能（单元测试 + fixture E2E）
 - 状态：`已覆盖`
-- 证据：`migrate_requires_yes_in_non_interactive`、`validates_source_directories`（lkit-cli/src/workflows/migrate/tests.rs）
-- 说明：非交互缺 `--yes` 时拒绝确认；源目录必须含特征文件、必须是真实目录、不能是受管安装的 data。
+- 证据：[迁移单元测试](../../../../lkit-cli/src/workflows/migrate/tests.rs) 的 `migrate_requires_yes_in_non_interactive`、`validates_source_directories`，[迁移 fixture](../../../../lkit-cli/tests/install_fixture_e2e/migrate.rs) 的 `migrates_manual_deployment_through_native_daemon`
+- 说明：非交互模式要求 `--yes`。源目录必须是含特征文件的真实目录，不能是受管安装的 data。
+  `--from` 误指向含 `landscape.toml` 的副本时，CLI 发现监听端口的进程使用其他配置目录，
+  报出冲突 PID 并退出 `1`，不提交 daemon 操作、不创建事务或备份。旧实例保持运行，
+  旧 unit 仍启用。改选实际配置目录后迁移成功。
 
 ## MIG-05
 
-**迁移备份的 static.zip 现场打包**
+**迁移现场打包遇到 static 符号链接，整理文件后重试**
 
-- 测试层：核心功能（单元测试）
+- 测试层：核心功能（fixture E2E + 单元测试）
 - 状态：`已覆盖`
-- 证据：[migrate 命令](../../../commands/migrate.md)、`pack_static_zip`（lkit-cli/src/release/repository/archive.rs）
-- 缺口：打包自校验失败（static 目录含符号链接等非法条目）在 migrate 路径无直接
-  断言（备份通用路径 `backup/lkb/write.rs` 的 `rejects_symlinks_in_source_tree` 覆盖）。
-- 说明：迁移备份的 `static.zip` 由 `create_backup` 从旧部署的 `static/` 现场打包
-  （与备份内 `static/` 树同源同刻），不再从发布仓库下载或复用本地 `static.zip`。
+- 证据：[迁移 fixture](../../../../lkit-cli/tests/install_fixture_e2e/migrate.rs) 的 `migrate_retries_after_replacing_a_static_symlink_with_a_regular_file`、[打包单元测试](../../../../lkit-cli/src/release/repository/archive.rs) 的 `pack_static_zip_rejects_symlink_entry_and_preserves_target`
+- 说明：即使旧目录已有 `static.zip`，迁移也从运行实例的 `static/` 现场打包。遇到
+  `static/assets/theme.css` 符号链接时，CLI 指明出错文件并退出 `1`，事务为 `failed`，
+  未发布 `.lkb`，未创建受管安装。原进程继续运行，旧 unit 内容和启用状态、配置、
+  数据库、原压缩包、符号链接及其目标文件均保持不变。将链接替换为普通文件后，
+  在同一目标目录重试成功，保留一份 `.lkb`，受管实例的静态目录与 `static.zip` 均包含该文件的内容。
 
 ## MIG-08
 
