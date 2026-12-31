@@ -234,6 +234,156 @@ fn restore_retries_a_bad_copy_then_rolls_back_when_the_user_chose_the_wrong_snap
     h.running_pid();
 }
 
+fn retry_restore_and_confirm_network(
+    h: &InstallHarness,
+    runtime: &Path,
+    source: &Path,
+) -> serde_json::Value {
+    assert_success(
+        &command(h, runtime, source)
+            .args(["--yes", "--non-interactive"])
+            .output()
+            .unwrap(),
+    );
+    // A failed protection attempt has its own receipt and transaction.
+    let pending = h
+        .operation_records()
+        .into_iter()
+        .find(|r| r["kind"] == "restore" && r["status"] == "awaiting_confirmation")
+        .expect("retry must reach network confirmation");
+    let id = pending["transaction_id"].as_str().unwrap();
+    assert_success(&confirm_command(h, runtime).output().unwrap());
+    h.wait_for_status(&pending, "succeeded", RESTORE_TIMEOUT);
+    let path = h.transactions_dir().join(format!("{id}.json"));
+    let tx: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(tx["phase"], "committed");
+    let installed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(installed["last_transaction_id"], id);
+    assert_eq!(installed["active_version"], VERSION);
+    h.running_pid();
+    tx
+}
+
+#[test]
+fn moved_backup_rejects_filename_and_stale_id_then_restores_by_file() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("restore-moved", "healthy", 30_000);
+    assert_success(&h.run());
+    let cache = h.install_root.join("data/geo_tmp/geo.dat");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, b"archived").unwrap();
+    let source = backup(&h);
+    let filename = source.file_name().unwrap().to_str().unwrap();
+    let id = source.file_stem().unwrap().to_str().unwrap();
+    let archived = h.host.join(filename);
+    std::fs::rename(&source, &archived).unwrap();
+    std::fs::write(&cache, b"live").unwrap();
+    let state = std::fs::read(h.state_path()).unwrap();
+    let current = std::fs::read_link(h.install_root.join("current")).unwrap();
+    let pid = h.running_pid();
+    let count = transaction_count(&h.territory);
+    let runtime = guarded_runtime(&h);
+    let _daemon = h.spawn_daemon(&runtime);
+    for (input, code, reason) in [
+        (filename, 2, "does not match the backup ID format"),
+        (id, 1, "Cannot read the local backup or backup directory"),
+    ] {
+        let failed = h
+            .command()
+            .env("LKIT_LANG", "en")
+            .args(["restore", "--backup", input])
+            .args(["--yes", "--non-interactive", "--test-runtime"])
+            .arg(&runtime)
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(code), "{failed:?}");
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(error.contains(reason), "{error}");
+        assert!(h.operation_records().is_empty());
+        assert_eq!(transaction_count(&h.territory), count);
+        assert!(managed_backups(&h).is_empty());
+        assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+        assert_eq!(
+            std::fs::read_link(h.install_root.join("current")).unwrap(),
+            current
+        );
+        assert_eq!(std::fs::read(&cache).unwrap(), b"live");
+        assert_eq!(h.running_pid(), pid);
+    }
+
+    let tx = retry_restore_and_confirm_network(&h, &runtime, &archived);
+    assert_eq!(tx["restore_backup"]["backup_id"], id);
+    assert_eq!(std::fs::read(cache).unwrap(), b"archived");
+    assert!(archived.is_file());
+}
+
+#[test]
+fn restore_retries_with_protection_after_fixing_export_token_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("restore-protection", "healthy", 30_000);
+    assert_success(&h.run());
+    let source = backup(&h);
+    let id = source.file_stem().unwrap().to_str().unwrap();
+    let marker = h.install_root.join("data/after-backup");
+    std::fs::write(&marker, b"later changes").unwrap();
+    let state = std::fs::read(h.state_path()).unwrap();
+    let current = std::fs::read_link(h.install_root.join("current")).unwrap();
+    let pid = h.running_pid();
+    let runtime = guarded_runtime(&h);
+    let _daemon = h.spawn_daemon(&runtime);
+    let token = h.install_root.join("data/landscape_api_token");
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let failed = command(&h, &runtime, &source)
+        .args(["--yes", "--non-interactive"])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let receipt = record(&h);
+    assert_eq!(receipt["status"], "failed");
+    let message = receipt["message"].as_str().unwrap();
+    assert!(
+        message.contains("landscape_api_token must not be broader than 0400"),
+        "{message}"
+    );
+    let failed_tx = transaction(&h);
+    assert_eq!(failed_tx["phase"], "failed");
+    assert_eq!(failed_tx["restore_backup"]["backup_id"], id);
+    assert!(failed_tx["backup"].is_null());
+    assert_eq!(managed_backups(&h), std::slice::from_ref(&source));
+    assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+    assert_eq!(
+        std::fs::read_link(h.install_root.join("current")).unwrap(),
+        current
+    );
+    assert_eq!(std::fs::read(&marker).unwrap(), b"later changes");
+    assert_eq!(h.running_pid(), pid);
+
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let tx = retry_restore_and_confirm_network(&h, &runtime, &source);
+    assert_ne!(tx["transaction_id"], failed_tx["transaction_id"]);
+    assert_eq!(tx["restore_backup"]["backup_id"], id);
+    assert_eq!(tx["no_backup"], false);
+    let protection = tx["backup"]["backup_id"].as_str().unwrap();
+    assert_ne!(protection, id);
+    assert_eq!(managed_backups(&h).len(), 2);
+    assert!(source.is_file());
+    assert_success(
+        &h.command()
+            .args(["backup", "verify", "--backup", protection])
+            .output()
+            .unwrap(),
+    );
+    assert!(!marker.exists());
+}
+
 #[test]
 fn native_restore_commits_without_repository_downloads() {
     if !e2e_enabled() {
