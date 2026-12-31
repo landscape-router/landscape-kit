@@ -1,6 +1,13 @@
 {
   "repository": "landscape-router/landscape-kit",
   "asset": "lkit-x86_64",
+  "legacy": {
+    "tag": "v0.6.2",
+    "version": "0.6.2",
+    "commit": "2950b3b94d0b1851e39dccdda72a0b14a13c11c3",
+    "size": 5941440,
+    "sha256": "18cebc3f7688afdd6da87ee69b5e96e64754e01ff50b121adc5c432db5a69782"
+  },
   "source": {
     "tag": "v0.7.1-rc2",
     "version": "0.7.1-rc2",

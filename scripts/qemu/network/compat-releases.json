@@ -1,0 +1,18 @@
+{
+  "0.25.0": {
+    "webserver_sha256": "3ded24180e5a55407d8f7c5a52ff8668fafa6f1ca1b4baa6d2f1597885bf105c",
+    "static_sha256": "3287317d6094ad5cd2d59aab5cbf89b3e7646980e85a76fd68b4102e557a28b0"
+  },
+  "0.25.1": {
+    "webserver_sha256": "57d83dd1d83828a3a68a66b00bbfd4a067d0e5171eb37cb1097b552d713903c6",
+    "static_sha256": "128b78ff611ab7df6c17bc58bad3c2d997a0e62b70fd1a2d1c5eafac3d33a30d"
+  },
+  "0.28.0": {
+    "webserver_sha256": "992ceacb9ee43df7c8a81d55486aa98eac343f8d39fb5bc1b59e22fe0e4a0d57",
+    "static_sha256": "0fe2aaf9310d2ee1ae00807b5a0ea7a835494221a87d055ec945cfa382b067d1"
+  },
+  "0.28.2": {
+    "webserver_sha256": "b4856d8669e6578f5bf3aecde593b7cb51e208a2f92d1931caed77c16371518b",
+    "static_sha256": "a3c6219b9e1055cb3ab6524df4b531739fbeece3054a6dd74b91467e3162da62"
+  }
+}
