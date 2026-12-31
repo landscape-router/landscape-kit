@@ -42,19 +42,48 @@ fn reinit_rebuilds_network_config_and_commits_after_confirmation() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_success(&harness.network_command(&["confirm"]));
-    assert_host_services_masked(
-        &harness,
-        &[
-            "NetworkManager.service",
-            "firewalld.service",
-            "systemd-resolved.service",
-        ],
-    );
+    let units = [
+        "NetworkManager.service",
+        "firewalld.service",
+        "systemd-resolved.service",
+    ];
+    assert_host_services_masked(&harness, &units);
 
     let backups_before = std::fs::read_dir(harness.backups_dir()).unwrap().count();
     let new_password = harness.world.path("reinit-password");
     std::fs::write(&new_password, b"NewSecret456\n").unwrap();
     std::fs::set_permissions(&new_password, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // The proposed LAN falls inside the detected WAN's 198.51.100.0/24.
+    let installed = read_only_transaction(&harness.territory);
+    let state_before = std::fs::read(harness.state_path()).unwrap();
+    let init_path = harness.install_root.join("data/landscape_init.toml");
+    let init_before = std::fs::read(&init_path).unwrap();
+    let pid = harness.running_pid();
+    let mut cli = Confirmation::start(
+        harness
+            .command()
+            .args(["reinit", "--admin-user", "admin", "--password-file"])
+            .arg(&new_password)
+            .arg("--test-runtime")
+            .arg(&harness.runtime_config),
+    );
+    cli.answer("Select an option", "1");
+    cli.answer("Select LAN interfaces", "1");
+    cli.answer("Management IPv4 address", "198.51.100.129/25");
+    cli.answer("LAN DHCP range start", "");
+    cli.answer("LAN DHCP range end", "");
+    cli.expect_message("WAN and LAN subnets must not overlap");
+    cli.expect_exit(2);
+    assert_eq!(read_only_transaction(&harness.territory), installed);
+    assert_eq!(std::fs::read(harness.state_path()).unwrap(), state_before);
+    assert!(std::fs::read(&init_path).unwrap() == init_before);
+    assert_eq!(harness.running_pid(), pid);
+    assert_host_services_masked(&harness, &units);
+    assert_eq!(
+        std::fs::read_dir(harness.backups_dir()).unwrap().count(),
+        backups_before
+    );
 
     let reinit = run_reinit(&harness, &new_password);
     assert!(
@@ -79,11 +108,12 @@ fn reinit_rebuilds_network_config_and_commits_after_confirmation() {
         backups_after > backups_before,
         "reinit must create a protection .lkb backup"
     );
-    let init: toml::Value = toml::from_str(
-        &std::fs::read_to_string(harness.install_root.join("data/landscape_init.toml")).unwrap(),
-    )
-    .unwrap();
+    let init: toml::Value = toml::from_str(&std::fs::read_to_string(init_path).unwrap()).unwrap();
     assert_eq!(init["version"].as_str(), Some(VERSION));
+    assert_eq!(
+        init["dhcpv4_services"][0]["config"]["server_ip_addr"].as_str(),
+        Some("192.168.10.1")
+    );
     assert_eq!(
         init["config"]["auth"]["admin_pass"].as_str(),
         Some("NewSecret456"),
@@ -423,6 +453,122 @@ fn reinit_rollback_restores_previous_data() {
                 .starts_with("lkit-network-")),
         "the rollback must remove the recovery units"
     );
+}
+
+#[test]
+fn stale_install_decisions_leave_reinit_pending_until_rollback_with_current_id() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("reinit-stale-id", "healthy", 30_000);
+    h.seed_host_services();
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&h.runtime_config).unwrap()).unwrap();
+    config["network_confirm_timeout_ms"] = 180_000.into();
+    write_json(&h.runtime_config, &config);
+    assert_success(&h.run_takeover());
+    let install = read_only_transaction(&h.territory);
+    let old_id = install["transaction_id"].as_str().unwrap();
+    std::fs::write(h.config_path(), "[flare]\nenabled = false\n").unwrap();
+    let runtime = h.daemon_runtime();
+    let decide = |action: &str, target: &str| {
+        h.command()
+            .env("LKIT_LANG", "en")
+            .args(["network", action, "--transaction", target, "--test-runtime"])
+            .arg(&runtime)
+            .output()
+            .unwrap()
+    };
+    // Save the receipt a user would see in the first terminal.
+    {
+        let _daemon = h.spawn_daemon(&runtime);
+        assert_success(&decide("confirm", old_id));
+    }
+    let original_records = h.operation_records();
+    assert_eq!(original_records.len(), 1);
+    let receipt = &original_records[0];
+    assert_eq!(receipt["kind"], "network_confirm");
+    assert_eq!(receipt["network_transaction"], old_id);
+    assert_eq!(receipt["status"], "succeeded");
+    let operation_id = receipt["id"].as_str().unwrap();
+    let init = h.install_root.join("data/landscape_init.toml");
+    let original = std::fs::read(&init).unwrap();
+    std::fs::write(&h.password, b"NewSecret456\n").unwrap();
+    assert_success(&run_reinit(&h, &h.password));
+    let pending = transaction_of_operation(&h.territory, "reinit");
+    assert_eq!(pending["phase"], "awaiting_network_confirmation");
+    let id = pending["transaction_id"].as_str().unwrap();
+    assert_ne!(id, old_id);
+    // Read the current terminal's status before daemon recovery polls the install lock.
+    let status = h.network_command(&["status"]);
+    assert_success(&status);
+    assert!(String::from_utf8_lossy(&status.stdout).contains(id));
+    let rebuilt = std::fs::read(&init).unwrap();
+    assert!(rebuilt != original);
+    let state = std::fs::read(h.state_path()).unwrap();
+    let pid = h.running_pid();
+    let units = [
+        "NetworkManager.service",
+        "firewalld.service",
+        "systemd-resolved.service",
+    ];
+    let _daemon = h.spawn_daemon(&runtime);
+    let assert_pending = || {
+        assert_eq!(h.operation_records(), original_records);
+        assert_eq!(transaction_of_operation(&h.territory, "reinit"), pending);
+        assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+        assert!(std::fs::read(&init).unwrap() == rebuilt);
+        assert_eq!(h.running_pid(), pid);
+        assert_host_services_masked(&h, &units);
+    };
+    let replay = decide("confirm", old_id);
+    assert_success(&replay);
+    assert!(
+        String::from_utf8_lossy(&replay.stderr).contains(operation_id),
+        "{replay:?}"
+    );
+    assert_pending();
+
+    let conflict = decide("rollback", old_id);
+    assert_eq!(conflict.status.code(), Some(2), "{conflict:?}");
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        error.contains("Another decision was accepted for this transaction")
+            && error.contains(operation_id),
+        "{conflict:?}"
+    );
+    assert_pending();
+
+    // Copying the operation ID instead of the transaction ID cannot target reinit.
+    let wrong_id = decide("rollback", operation_id);
+    assert_eq!(wrong_id.status.code(), Some(2), "{wrong_id:?}");
+    assert!(
+        String::from_utf8_lossy(&wrong_id.stderr)
+            .contains("The transaction changed or is no longer awaiting confirmation"),
+        "{wrong_id:?}"
+    );
+    assert_pending();
+
+    assert_success(&decide("rollback", id));
+    let records = h.operation_records();
+    assert_eq!(records.len(), 2);
+    assert!(records.contains(receipt));
+    let rollback = records
+        .iter()
+        .find(|r| r["network_transaction"] == id)
+        .unwrap();
+    assert_eq!(rollback["kind"], "network_rollback");
+    assert_eq!(rollback["status"], "succeeded");
+    assert_eq!(
+        transaction_of_operation(&h.territory, "reinit")["phase"],
+        "rolled_back"
+    );
+    assert!(std::fs::read(init).unwrap() == original);
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(restored["last_transaction_id"], id);
+    assert_host_services_masked(&h, &units);
 }
 
 #[test]
