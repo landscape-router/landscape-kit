@@ -1139,6 +1139,258 @@ fn daemon_backup_survives_console_exit_and_other_terminal_observes_one_result() 
 
 #[cfg(target_os = "linux")]
 #[test]
+fn console_restore_rejects_stale_confirmations_then_retries() {
+    if !e2e_enabled() {
+        return;
+    }
+    require_fixture_root();
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("tui-restore-conflicts", "healthy", 30_000);
+    assert_success(&h.run());
+    let runtime = h.daemon_runtime();
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&runtime).unwrap()).unwrap();
+    config["network_confirm_timeout_ms"] = 120_000.into();
+    write_json(&runtime, &config);
+    let _daemon = h.spawn_daemon(&runtime);
+    let cache = h.install_root.join("data/geo_tmp/geo.dat");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    let open = || {
+        let mut term = termlens::Terminal::builder()
+            .size(120, 32)
+            .env_clear()
+            .env(
+                lkit_test_fixture::SYSTEMCTL_CONFIG_ENV,
+                &h.world.systemctl_config,
+            )
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_INSTALL_DIR", &h.install_root)
+            .env("LKIT_TEST_CONSOLE_RUNTIME", &runtime)
+            .env("LKIT_LANG", "en")
+            .timeout(Duration::from_secs(30))
+            .spawn(LKIT)
+            .unwrap();
+        term.wait_until(|s| s.contains("Navigation") && s.contains("Live"))
+            .unwrap();
+        term.send(Key::Down).unwrap();
+        term.send(Key::Enter).unwrap();
+        term.wait_until(|s| s.contains("> Create backup")).unwrap();
+        term
+    };
+    let backups = || {
+        std::fs::read_dir(h.backups_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "lkb"))
+            .collect::<Vec<_>>()
+    };
+    let create = |term: &mut termlens::Terminal, remark: &str| {
+        std::fs::write(&cache, remark).unwrap();
+        term.send(Key::Enter).unwrap();
+        term.wait_until(|s| s.contains("Remark:")).unwrap();
+        for c in remark.chars() {
+            term.send(Key::Char(c)).unwrap();
+        }
+        term.send(Key::Enter).unwrap();
+        term.wait_until_for(
+            |s| s.contains("created") && s.contains(remark) && s.contains("> Create backup"),
+            OPERATION_COMPLETION_TIMEOUT,
+        )
+        .unwrap();
+        let paths = backups();
+        assert_eq!(paths.len(), 1);
+        std::fs::write(&cache, b"live").unwrap();
+        paths.into_iter().next().unwrap()
+    };
+    let review = |id: &str| {
+        let mut term = open();
+        term.wait_until(|s| s.contains(id.rsplit_once('-').unwrap().1))
+            .unwrap();
+        term.send(Key::Down).unwrap();
+        term.send(Key::Enter).unwrap();
+        term.wait_until(|s| {
+            s.contains("Backup details") && s.contains(&format!("backup {id} verified"))
+        })
+        .unwrap();
+        term.send(Key::Char('r')).unwrap();
+        term.wait_until(|s| {
+            s.contains("Confirm restore")
+                && s.contains(id)
+                && s.contains("Data created after the backup will be lost")
+                && s.contains("[ ] B: Continue if the protection backup fails")
+                && s.contains("confirm network access")
+        })
+        .unwrap();
+        term
+    };
+    let reject = |mut term: termlens::Terminal, id: &str, digest: &str, reason: &str| {
+        // Take the baseline after the other terminal has finished its own work.
+        let before = h.operation_records();
+        let state = std::fs::read(h.state_path()).unwrap();
+        let current = std::fs::read_link(h.install_root.join("current")).unwrap();
+        let pid = h.running_pid();
+        let transactions = transaction_count(&h.territory);
+        let files = backups();
+        term.send(Key::Enter).unwrap();
+        term.wait_until(|s| s.contains("Restore failed") && s.contains(reason))
+            .unwrap();
+        term.send(Key::Ctrl('c')).unwrap();
+        assert_eq!(term.wait_exit().unwrap().code(), Some(1));
+        let after = h.operation_records();
+        assert_eq!(after.len(), before.len() + 1);
+        let failed = after
+            .iter()
+            .find(|r| !before.iter().any(|old| old["id"] == r["id"]))
+            .unwrap();
+        assert_eq!(failed["kind"], "restore");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["restore"]["backup_id"], id);
+        assert_eq!(failed["restore"]["backup_sha256"], digest);
+        assert!(failed["message"].as_str().unwrap().contains(reason));
+        assert!(failed["transaction_id"].is_null());
+        assert_eq!(transaction_count(&h.territory), transactions);
+        assert_eq!(backups(), files);
+        assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+        assert_eq!(
+            std::fs::read_link(h.install_root.join("current")).unwrap(),
+            current
+        );
+        assert_eq!(std::fs::read(&cache).unwrap(), b"live");
+        assert_eq!(h.running_pid(), pid);
+        failed["restore"]["state_identity"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Keep a valid copy to simulate putting the wrong file back later.
+    let mut other = open();
+    other
+        .wait_until(|s| s.contains("No backups found"))
+        .unwrap();
+    let first = create(&mut other, "earlier");
+    let first_id = first.file_stem().unwrap().to_str().unwrap();
+    let saved = h.host.join("earlier.lkb");
+    std::fs::copy(&first, &saved).unwrap();
+    let first_sha = sha256(&std::fs::read(&saved).unwrap()).0;
+    let stale = review(first_id);
+    other.send(Key::Down).unwrap();
+    other.send(Key::Char('d')).unwrap();
+    other
+        .wait_until(|s| s.contains("Confirm delete") && s.contains(first_id))
+        .unwrap();
+    other.send(Key::Enter).unwrap();
+    other
+        .wait_until(|s| {
+            s.contains(&format!("backup {first_id} deleted")) && s.contains("No backups found")
+        })
+        .unwrap();
+    assert!(backups().is_empty());
+
+    // The only row now belongs to another backup. The open confirmation
+    // must still reference the deleted ID, even after the catalog changes.
+    let target = create(&mut other, "selected");
+    other.send(Key::Ctrl('c')).unwrap();
+    assert!(other.wait_exit().unwrap().success());
+    let id = target.file_stem().unwrap().to_str().unwrap();
+    let digest = sha256(&std::fs::read(&target).unwrap()).0;
+    assert_ne!(id, first_id);
+    assert_ne!(digest, first_sha);
+    reject(stale, first_id, &first_sha, "os error 2");
+    assert_eq!(sha256(&std::fs::read(&target).unwrap()).0, digest);
+
+    let stale = review(id);
+    let original = h.host.join("selected.lkb");
+    std::fs::rename(&target, &original).unwrap();
+    std::fs::copy(&saved, &target).unwrap();
+    reject(
+        stale,
+        id,
+        &digest,
+        "backup changed since restore confirmation",
+    );
+    assert_eq!(sha256(&std::fs::read(&target).unwrap()).0, first_sha);
+    std::fs::rename(&original, &target).unwrap();
+
+    // A same-version repair commits a new installation identity, even though
+    // the reviewed backup, the current symlink and the running PID still match.
+    let stale = review(id);
+    let old_state = std::fs::read(h.state_path()).unwrap();
+    assert_success(
+        &h.command()
+            .args(["repair", "static", "--repository", &h.repository.base_url])
+            .arg("--test-runtime")
+            .arg(&runtime)
+            .output()
+            .unwrap(),
+    );
+    let repaired = std::fs::read(h.state_path()).unwrap();
+    assert_ne!(repaired, old_state);
+    let old_identity = reject(
+        stale,
+        id,
+        &digest,
+        "installation state changed since restore confirmation",
+    );
+
+    // Review afresh and follow the actual restore transaction through the
+    // separate network decision, including its automatic protection backup.
+    let requests = h.repository.request_paths();
+    let mut retry = review(id);
+    retry.send(Key::Enter).unwrap();
+    retry
+        .wait_until_for(
+            |s| s.contains("Restore awaiting network confirmation"),
+            OPERATION_COMPLETION_TIMEOUT,
+        )
+        .unwrap();
+    let pending = h
+        .operation_records()
+        .into_iter()
+        .find(|r| r["kind"] == "restore" && r["status"] == "awaiting_confirmation")
+        .unwrap();
+    assert_ne!(pending["restore"]["state_identity"], old_identity);
+    assert_eq!(pending["restore"]["allow_no_backup"], false);
+    let tx_id = pending["transaction_id"].as_str().unwrap();
+    let tx_path = h.transactions_dir().join(format!("{tx_id}.json"));
+    let transaction = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&tx_path).unwrap()).unwrap()
+    };
+    let tx = transaction();
+    assert_eq!(tx["phase"], "awaiting_network_confirmation");
+    assert_eq!(tx["restore_backup"]["backup_id"], id);
+    assert_eq!(tx["restore_backup"]["sha256"], digest);
+    assert_eq!(std::fs::read(h.state_path()).unwrap(), repaired);
+    assert_eq!(std::fs::read(&cache).unwrap(), b"selected");
+    retry.send(Key::Enter).unwrap();
+    retry
+        .wait_until(|s| s.contains("Confirm network access and commit this operation?"))
+        .unwrap();
+    retry.send(Key::Enter).unwrap();
+    assert!(retry.wait_exit().unwrap().success());
+    h.wait_for_status(&pending, "succeeded", OPERATION_COMPLETION_TIMEOUT);
+    assert_eq!(transaction()["phase"], "committed");
+    let installed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(installed["last_transaction_id"], tx_id);
+    assert_eq!(installed["active_version"], VERSION);
+    assert_eq!(std::fs::read(&cache).unwrap(), b"selected");
+    h.running_pid();
+    let protection = tx["backup"]["backup_id"].as_str().unwrap();
+    assert_ne!(protection, id);
+    assert_eq!(backups().len(), 2);
+    assert_success(
+        &h.command()
+            .args(["backup", "verify", "--backup", protection])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(h.repository.request_paths(), requests);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn console_redeploy_from_retained_backup_after_uninstall() {
     if !e2e_enabled() {
         return;
@@ -1298,7 +1550,7 @@ fn console_redeploy_from_retained_backup_after_uninstall() {
     term.wait_until(|s| s.contains("Restore awaiting network confirmation"))
         .unwrap();
     term.send(Key::Enter).unwrap();
-    term.wait_until(|s| s.contains("Confirm network access"))
+    term.wait_until(|s| s.contains("Confirm network access and commit this operation?"))
         .unwrap();
     term.send(Key::Enter).unwrap();
     assert!(term.wait_exit().unwrap().success());
