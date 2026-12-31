@@ -84,6 +84,7 @@ impl Hub {
 
     pub async fn publish(&self) {
         let mut live = LIVE.subscribe();
+        let mut download = ops::subscribe_download_progress();
         let mut changes = super::watch_queue().ok();
         loop {
             tokio::select! {
@@ -91,6 +92,7 @@ impl Hub {
                     if changes.is_none() {changes = super::watch_queue().ok();}
                 }
                 _ = live.changed() => {}
+                _ = download.changed() => {}
                 result = async {
                     let Some(fd) = &changes else {return std::future::pending().await};
                     fd.async_io(tokio::io::Interest::READABLE, |fd| rustix::io::read(fd, &mut [0u8;4096][..]).map_err(std::io::Error::from)).await

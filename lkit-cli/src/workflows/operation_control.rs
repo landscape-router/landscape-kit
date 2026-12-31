@@ -49,10 +49,22 @@ pub(crate) async fn download<T>(
     };
     phase(crate::daemon_operations::Stage::Downloading)?;
     tokio::pin!(future);
-    let mut ticks = tokio::time::interval(std::time::Duration::from_millis(100));
+    let mut cancelled = crate::daemon_operations::subscribe_cancel();
+    if crate::daemon_operations::read(&id)?.cancel_requested {
+        return Err(InstallError::UserRefused(
+            "download cancellation requested".into(),
+        ));
+    }
+    let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
+    ticks.tick().await;
     loop {
         tokio::select! {
             biased;
+            Ok(()) = cancelled.changed() => {
+                if cancelled.borrow_and_update().as_deref() == Some(id.as_str()) {
+                    return Err(InstallError::UserRefused("download cancellation requested".into()));
+                }
+            }
             _ = ticks.tick() => {
                 if crate::daemon_operations::read(&id)?.cancel_requested {
                     return Err(InstallError::UserRefused("download cancellation requested".into()));

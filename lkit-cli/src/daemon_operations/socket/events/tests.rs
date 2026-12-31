@@ -636,3 +636,54 @@ async fn step_timeline_updates_push_current_step_over_sse_and_timeline_endpoint(
         serde_json::from_str(status_after.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(status_json["current_step"], Value::Null);
 }
+
+#[tokio::test]
+async fn download_progress_pushes_over_sse_and_global_state_without_disk_writes() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let _reader = crate::daemon::test_queue_reader();
+    let id = queued();
+    let _record = ops::claim().unwrap().unwrap();
+    ops::set_stage(&id, ops::Stage::Downloading).unwrap();
+
+    let mut client = subscribe(&id).await;
+    let initial = event(&mut client).await;
+    assert_eq!(initial["stage"], "downloading");
+    assert_eq!(initial["downloaded_bytes"], 0);
+    let revision_before = initial["revision"].as_u64().unwrap();
+    let disk_before = std::fs::read(ops::directory().join(format!("{id}.json"))).unwrap();
+
+    ops::set_progress(&id, 4096, 8192).unwrap();
+    let pushed = event(&mut client).await;
+    assert_eq!(pushed["revision"], revision_before);
+    assert_eq!(pushed["downloaded_bytes"], 4096);
+    assert_eq!(pushed["total_bytes"], 8192);
+    assert_eq!(
+        std::fs::read(ops::directory().join(format!("{id}.json"))).unwrap(),
+        disk_before
+    );
+
+    // REST status and global /v1/state snapshot both reflect live download bytes.
+    let raw = response(request("GET", &format!("/operations/{id}"), "").await).await;
+    let status_body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(status_body["downloaded_bytes"], 4096);
+    assert_eq!(status_body["total_bytes"], 8192);
+
+    let snap = Hub::new(None).refresh().await.unwrap();
+    let prog = snap
+        .active_operation
+        .as_ref()
+        .and_then(|t| t.progress.as_ref())
+        .unwrap();
+    assert_eq!(prog.phase, "downloading");
+    assert_eq!(prog.done, Some(4096));
+    assert_eq!(prog.total, Some(8192));
+
+    // Leaving Downloading flushes final bytes once and clears transient channel.
+    ops::set_stage(&id, ops::Stage::Preparing).unwrap();
+    let preparing = event(&mut client).await;
+    assert_eq!(preparing["stage"], "preparing");
+    assert_eq!(preparing["downloaded_bytes"], 4096);
+    assert_eq!(preparing["total_bytes"], 8192);
+    assert_eq!(ops::live_download_progress(&id), None);
+}

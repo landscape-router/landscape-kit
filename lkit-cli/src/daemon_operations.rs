@@ -235,6 +235,47 @@ fn request_language() -> Option<crate::i18n::Language> {
         .map(|_| crate::i18n::current())
 }
 
+pub(crate) type DownloadProgress = Option<(String, u64, Option<u64>)>;
+
+// Transient byte progress during downloads and in-process cancel signals.
+// Durable transitions still live in <id>.json; these channels avoid 100ms
+// disk writes and wake SSE/download loops immediately.
+static DOWNLOAD_PROGRESS: std::sync::LazyLock<tokio::sync::watch::Sender<DownloadProgress>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(None).0);
+static CANCEL_NOTIFY: std::sync::LazyLock<tokio::sync::watch::Sender<Option<String>>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(None).0);
+
+pub(crate) fn subscribe_download_progress() -> tokio::sync::watch::Receiver<DownloadProgress> {
+    DOWNLOAD_PROGRESS.subscribe()
+}
+
+pub(crate) fn live_download_progress(id: &str) -> Option<(u64, Option<u64>)> {
+    DOWNLOAD_PROGRESS
+        .borrow()
+        .as_ref()
+        .filter(|(op_id, _, _)| op_id == id)
+        .map(|(_, done, total)| (*done, *total))
+}
+
+fn clear_download_progress(id: &str) -> Option<(u64, Option<u64>)> {
+    let mut taken = None;
+    DOWNLOAD_PROGRESS.send_if_modified(|slot| {
+        if slot.as_ref().is_some_and(|(op_id, _, _)| op_id == id) {
+            if let Some((_, done, total)) = slot.take() {
+                taken = Some((done, total));
+            }
+            true
+        } else {
+            false
+        }
+    });
+    taken
+}
+
+pub(crate) fn subscribe_cancel() -> tokio::sync::watch::Receiver<Option<String>> {
+    CANCEL_NOTIFY.subscribe()
+}
+
 pub(crate) fn directory() -> PathBuf {
     layout::territory_run_dir().join("operations")
 }
@@ -249,14 +290,45 @@ fn path(id: &str) -> Result<PathBuf, InstallError> {
     validate_id(id)?;
     Ok(directory().join(format!("{id}.json")))
 }
-pub(crate) fn queue_lock() -> Result<std::fs::File, InstallError> {
-    let dir = directory();
-    std::fs::create_dir_all(&dir).map_err(InstallError::Io)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(InstallError::Io)?;
+fn ensure_queue_dir(dir: &std::path::Path) -> Result<(), InstallError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() && (meta.permissions().mode() & 0o7777) == 0o700 => {
+            return Ok(());
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(error("operations directory path is not a directory"));
+        }
+        Ok(_) => {
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(dir)
+                .map_err(InstallError::Io)?;
+            handle
+                .set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(InstallError::Io)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir).map_err(InstallError::Io)?;
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(dir)
+                .map_err(InstallError::Io)?;
+            handle
+                .set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(InstallError::Io)?;
+        }
+        Err(e) => return Err(InstallError::Io(e)),
+    }
     std::fs::File::open(layout::territory_run_dir())
         .and_then(|parent| parent.sync_all())
         .map_err(InstallError::Io)?;
+    Ok(())
+}
+pub(crate) fn queue_lock() -> Result<std::fs::File, InstallError> {
+    let dir = directory();
+    ensure_queue_dir(&dir)?;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -293,7 +365,11 @@ fn save(record: &Record) -> Result<(), InstallError> {
         } else {
             error
         }
-    })
+    })?;
+    if record.status == Status::Queued {
+        crate::daemon::wake();
+    }
+    Ok(())
 }
 pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
     let file = std::fs::OpenOptions::new()
@@ -687,6 +763,7 @@ pub(crate) fn cancel(id: &str) -> Result<Record, InstallError> {
                 && record.cancellable =>
         {
             if record.cancel_requested {
+                CANCEL_NOTIFY.send_replace(Some(record.id.clone()));
                 return Ok(record);
             }
         }
@@ -699,10 +776,18 @@ pub(crate) fn cancel(id: &str) -> Result<Record, InstallError> {
     record.cancel_requested = true;
     record.revision += 1;
     save(&record)?;
+    if record.status == Status::Running {
+        CANCEL_NOTIFY.send_replace(Some(record.id.clone()));
+    }
     Ok(record)
 }
 fn claim() -> Result<Option<Record>, InstallError> {
     claim_kind(false)
+}
+#[cfg(test)]
+pub(crate) fn claim_for_test(root: String) -> Record {
+    submit(root).unwrap();
+    claim().unwrap().unwrap()
 }
 fn claim_kind(decision: bool) -> Result<Option<Record>, InstallError> {
     let _guard = queue_lock()?;
@@ -852,24 +937,43 @@ pub(crate) fn set_stage(id: &str, stage: Stage) -> Result<(), InstallError> {
     if record.cancel_requested {
         return Err(error("download cancellation requested"));
     }
+    if stage != Stage::Downloading
+        && let Some((done, total)) = live_download_progress(id)
+    {
+        record.downloaded_bytes = done;
+        record.total_bytes = total;
+    }
     record.stage = stage;
     record.cancellable = stage == Stage::Downloading && record.kind != Kind::Service;
     record.revision += 1;
     save(&record)?;
+    if stage == Stage::Downloading {
+        DOWNLOAD_PROGRESS.send_replace(Some((
+            id.to_owned(),
+            record.downloaded_bytes,
+            record.total_bytes,
+        )));
+    } else {
+        clear_download_progress(id);
+    }
     drop(_guard);
     timeline::record(id, timeline::Event::Stage(stage));
     Ok(())
 }
 pub(crate) fn set_progress(id: &str, position: u64, total: u64) -> Result<(), InstallError> {
-    let _guard = queue_lock()?;
-    let mut record = read(id)?;
-    if record.status != Status::Running || record.stage != Stage::Downloading {
-        return Ok(());
-    }
-    record.downloaded_bytes = position;
-    record.total_bytes = (total != 0).then_some(total);
-    record.revision += 1;
-    save(&record)
+    let total = (total != 0).then_some(total);
+    DOWNLOAD_PROGRESS.send_if_modified(|slot| {
+        let Some((op_id, done, current_total)) = slot.as_mut() else {
+            return false;
+        };
+        if op_id != id || (*done == position && *current_total == total) {
+            return false;
+        }
+        *done = position;
+        *current_total = total;
+        true
+    });
+    Ok(())
 }
 fn read_transaction(record: &Record) -> Result<Option<transaction::TransactionFile>, InstallError> {
     let Some(id) = &record.transaction_id else {
@@ -969,6 +1073,7 @@ pub(crate) fn record_trial_rollback_failure(
 
 /// Reconcile durable evidence, never replay the workflow after a crash.
 fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<(), InstallError> {
+    clear_download_progress(&record.id);
     reinit::remove_input(record)?;
     frontend::remove_pkg(record)?;
     let exit_code = record.exit_code;
@@ -1154,7 +1259,24 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
 }
 
 /// Returns whether an operation was executed or remains blocked on recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessOutcome {
+    Idle,
+    Blocked,
+    Executed,
+}
+
+#[cfg(test)]
 pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError> {
+    Ok(!matches!(
+        process_one_outcome(runtime)?,
+        ProcessOutcome::Idle
+    ))
+}
+
+pub(crate) fn process_one_outcome(
+    runtime: &InstallRuntime,
+) -> Result<ProcessOutcome, InstallError> {
     // A new submission after this read will be picked up on the next poll.
     // Private inputs without a record still require orphan cleanup under lock.
     if let Ok((records, false)) = scan_queue()
@@ -1165,11 +1287,11 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
         if !records.is_empty() {
             crate::workflows::operation_control::checkpoint("terminal-queue")?;
         }
-        return Ok(false);
+        return Ok(ProcessOutcome::Idle);
     }
     let _install_lock = match lock::acquire_install_lock() {
         Ok(lock) => lock,
-        Err(InstallError::LockBusy) => return Ok(false),
+        Err(InstallError::LockBusy) => return Ok(ProcessOutcome::Idle),
         Err(e) => return Err(e),
     };
     reinit::cleanup_orphan_inputs()?;
@@ -1182,7 +1304,8 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
         }
     }
     if let Some(record) = claim_kind(true)? {
-        return execute_record(record, |record| execute_decision(runtime, record));
+        execute_record(record, |record| execute_decision(runtime, record))?;
+        return Ok(ProcessOutcome::Executed);
     }
     {
         let pending = list()?;
@@ -1199,7 +1322,7 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
             {
                 crate::workflows::operation_control::checkpoint("recovery-blocked")?;
             }
-            return Ok(true);
+            return Ok(ProcessOutcome::Blocked);
         }
     }
     let root = match state::discover_landscape_root()? {
@@ -1209,9 +1332,9 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
     if let Some(root) = &root
         && transaction::find_unfinished(root)?.is_some()
     {
-        return Ok(false);
+        return Ok(ProcessOutcome::Idle);
     }
-    execute_next(|record| {
+    let executed = execute_next(|record| {
         if !matches!(
             record.kind,
             Kind::Install | Kind::Bootstrap | Kind::Migrate | Kind::Custom
@@ -1271,6 +1394,11 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
                 format!("operation finished with exit code {code}")
             })))
         }
+    })?;
+    Ok(if executed {
+        ProcessOutcome::Executed
+    } else {
+        ProcessOutcome::Idle
     })
 }
 fn execute_next(
@@ -1647,7 +1775,7 @@ async fn wait_for_result(
     if let Some(screen) = &mut presentation {
         screen.capture_log(&format!("Operation {}", record.id));
     }
-    let mut last_revision = None;
+    let mut last_observed = None;
     #[cfg(not(target_os = "linux"))]
     let mut unavailable_since = None;
     #[cfg(target_os = "linux")]
@@ -1695,9 +1823,14 @@ async fn wait_for_result(
         }
         let mut closed = false;
         if let Some(screen) = &mut presentation {
-            if last_revision != Some(current.revision) {
+            let observed = (
+                current.revision,
+                current.downloaded_bytes,
+                current.total_bytes,
+            );
+            if last_observed != Some(observed) {
                 screen.observe_operation(&current);
-                last_revision = Some(current.revision);
+                last_observed = Some(observed);
             }
             match screen.poll_action().map_err(error)? {
                 Some(PresentationAction::Stop) => match request_cancel(&current.id).await {

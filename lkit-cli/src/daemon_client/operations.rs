@@ -325,6 +325,10 @@ pub(crate) struct Update {
     backup_id: Option<String>,
     pub revision: u64,
     pub status: Status,
+    #[serde(default)]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
     pub progress: Option<Progress>,
 }
 
@@ -418,6 +422,14 @@ pub(crate) async fn refresh(
     };
     if update.revision > record.revision || update.status != record.status {
         *record = ops::read(&record.id)?;
+    }
+    if record.status == Status::Running
+        && record.stage == ops::Stage::Downloading
+        && update.revision == record.revision
+        && let Some(done) = update.downloaded_bytes
+    {
+        record.downloaded_bytes = done;
+        record.total_bytes = update.total_bytes;
     }
     Ok(())
 }
@@ -675,6 +687,67 @@ mod tests {
             missing
                 .to_string()
                 .contains("SHA-256 abc\nlkit service restart --confirm-drift token")
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_overlays_live_download_bytes_only_for_matching_revision_and_present_fields() {
+        let work = crate::package::Work::new().unwrap();
+        let _guard = crate::deployment::layout::test_territory(&work.0.join("territory"));
+        let _reader = crate::daemon::test_queue_reader();
+        let mut record = ops::claim_for_test(work.0.display().to_string());
+        ops::set_stage(&record.id, ops::Stage::Downloading).unwrap();
+        record = ops::read(&record.id).unwrap();
+        let rev = record.revision;
+        let op_id = record.id.clone();
+        let op_kind = record.public_kind();
+
+        let (tx, mut rx) = watch::channel(None);
+        let mk = |revision, status, downloaded_bytes, total_bytes| Update {
+            operation_id: op_id.clone(),
+            kind: op_kind.clone(),
+            backup_id: None,
+            revision,
+            status,
+            downloaded_bytes,
+            total_bytes,
+            progress: None,
+        };
+
+        // Matching revision updates live bytes in memory.
+        tx.send_replace(Some(mk(rev, Status::Running, Some(1024), Some(4096))));
+        refresh(&mut rx, &mut record).await.unwrap();
+        assert_eq!(
+            (record.downloaded_bytes, record.total_bytes),
+            (1024, Some(4096))
+        );
+
+        // Omitted fields (e.g. older daemon) do not clobber existing bytes.
+        tx.send_replace(Some(mk(rev, Status::Running, None, None)));
+        refresh(&mut rx, &mut record).await.unwrap();
+        assert_eq!(
+            (record.downloaded_bytes, record.total_bytes),
+            (1024, Some(4096))
+        );
+
+        // Stale revision does not overwrite newer bytes.
+        tx.send_replace(Some(mk(rev - 1, Status::Running, Some(12), Some(4096))));
+        refresh(&mut rx, &mut record).await.unwrap();
+        assert_eq!(
+            (record.downloaded_bytes, record.total_bytes),
+            (1024, Some(4096))
+        );
+
+        // Transitioning out of Downloading reloads durable state and ignores download updates.
+        ops::set_progress(&record.id, 4096, 4096).unwrap();
+        ops::set_stage(&record.id, ops::Stage::Preparing).unwrap();
+        let next_rev = ops::read(&record.id).unwrap().revision;
+        tx.send_replace(Some(mk(next_rev, Status::Running, Some(1), Some(2))));
+        refresh(&mut rx, &mut record).await.unwrap();
+        assert_eq!(record.stage, ops::Stage::Preparing);
+        assert_eq!(
+            (record.downloaded_bytes, record.total_bytes),
+            (4096, Some(4096))
         );
     }
 }

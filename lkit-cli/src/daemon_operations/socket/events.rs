@@ -47,6 +47,7 @@ struct Subscription {
     current_step: Option<ops::timeline::Step>,
     changes: AsyncFd<OwnedFd>,
     live: watch::Receiver<Progress>,
+    download: watch::Receiver<ops::DownloadProgress>,
 }
 
 impl Subscription {
@@ -59,17 +60,25 @@ impl Subscription {
             _ => error("internal_error"),
         })?;
         let live = LIVE.subscribe();
+        let download = ops::subscribe_download_progress();
         let (record, current_step) = load(id).await.map_err(error)?;
         Ok(Self {
             record,
             current_step,
             changes,
             live,
+            download,
         })
     }
 
     fn snapshot(&mut self) -> Value {
-        let mut body = protocol::status_with_step(&self.record, self.current_step);
+        let live_download = self
+            .download
+            .borrow_and_update()
+            .as_ref()
+            .filter(|(id, _, _)| *id == self.record.id)
+            .map(|(_, done, total)| (*done, *total));
+        let mut body = protocol::status_with_live(&self.record, self.current_step, live_download);
         if let Some((id, value)) = self.live.borrow_and_update().as_ref()
             && self.record.status == Status::Running
             && *id == self.record.id
@@ -98,6 +107,19 @@ impl Subscription {
                     result.map_err(io::Error::other)?;
                     if self.record.status == Status::Running
                         && self.live.borrow().as_ref().is_some_and(|(id, _)| *id == self.record.id)
+                    {
+                        return Ok(());
+                    }
+                }
+                result = self.download.changed() => {
+                    result.map_err(io::Error::other)?;
+                    if self.record.status == Status::Running
+                        && self.record.stage == ops::Stage::Downloading
+                        && self
+                            .download
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| *id == self.record.id)
                     {
                         return Ok(());
                     }

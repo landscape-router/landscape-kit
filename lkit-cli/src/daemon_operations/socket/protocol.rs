@@ -132,9 +132,11 @@ pub(super) fn handle(
         Command::Flare => Ok(json!(crate::flare::status::with_runtime(
             flare_settings::read()?
         ))),
-        Command::PatchFlare(patch) => Ok(json!(crate::flare::status::with_runtime(
-            flare_settings::patch(*patch)?
-        ))),
+        Command::PatchFlare(patch) => {
+            let updated = flare_settings::patch(*patch)?;
+            crate::daemon::wake();
+            Ok(json!(crate::flare::status::with_runtime(updated)))
+        }
         Command::Frontend => Ok(json!(frontend_settings::read()?)),
         Command::PatchFrontend(patch) => Ok(json!(frontend_settings::patch(*patch)?)),
         Command::Sources => Ok(json!(sources::read()?)),
@@ -472,6 +474,17 @@ pub(in crate::daemon_operations) fn status_with_step(
     op: &Record,
     current_step: Option<timeline::Step>,
 ) -> Value {
+    let live_download = (op.status == Status::Running && op.stage == Stage::Downloading)
+        .then(|| live_download_progress(&op.id))
+        .flatten();
+    status_with_live(op, current_step, live_download)
+}
+
+pub(in crate::daemon_operations) fn status_with_live(
+    op: &Record,
+    current_step: Option<timeline::Step>,
+    live_download: Option<(u64, Option<u64>)>,
+) -> Value {
     // Never send raw errors, paths, repository URLs or persisted request payloads.
     let kind = op.public_kind();
     let backup_id = op.public_backup_id();
@@ -485,6 +498,12 @@ pub(in crate::daemon_operations) fn status_with_step(
     } else {
         None
     };
+    let (downloaded_bytes, total_bytes) =
+        if op.status == Status::Running && op.stage == Stage::Downloading {
+            live_download.unwrap_or((op.downloaded_bytes, op.total_bytes))
+        } else {
+            (op.downloaded_bytes, op.total_bytes)
+        };
     json!({
         "operation_id": op.id,
         "revision": op.revision,
@@ -492,8 +511,8 @@ pub(in crate::daemon_operations) fn status_with_step(
         "status": op.status,
         "stage": op.stage,
         "current_step": current_step,
-        "downloaded_bytes": op.downloaded_bytes,
-        "total_bytes": op.total_bytes,
+        "downloaded_bytes": downloaded_bytes,
+        "total_bytes": total_bytes,
         "exit_code": op.exit_code,
         "failure_code": failure_code,
         "backup_id": backup_id,

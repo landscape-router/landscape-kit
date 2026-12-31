@@ -159,10 +159,12 @@ impl Task {
             current_step,
             started_at,
             progress: (op.status == Status::Running && op.stage == Stage::Downloading).then(|| {
+                let (done, total) = crate::daemon_operations::live_download_progress(&op.id)
+                    .unwrap_or((op.downloaded_bytes, op.total_bytes));
                 Progress {
                     phase: "downloading".into(),
-                    done: Some(op.downloaded_bytes),
-                    total: op.total_bytes,
+                    done: Some(done),
+                    total,
                 }
             }),
             available_actions: if cancellable {

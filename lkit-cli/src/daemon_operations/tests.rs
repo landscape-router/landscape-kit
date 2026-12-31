@@ -378,11 +378,21 @@ fn preparation_wins_before_cancel_and_terminal_progress_is_immutable() {
     queued_asset(&f, Kind::Static);
     let mut record = claim().unwrap().unwrap();
     set_stage(&record.id, Stage::Downloading).unwrap();
+    let downloading_bytes = std::fs::read(path(&record.id).unwrap()).unwrap();
     set_progress(&record.id, 5, 10).unwrap();
+    // Transient download bytes stay in memory without rewriting <id>.json.
+    assert_eq!(
+        std::fs::read(path(&record.id).unwrap()).unwrap(),
+        downloading_bytes
+    );
+    assert_eq!(live_download_progress(&record.id), Some((5, Some(10))));
     let downloading = read(&record.id).unwrap();
-    assert_eq!(downloading.downloaded_bytes, 5);
     assert!(downloading.cancellable);
     set_stage(&record.id, Stage::Preparing).unwrap();
+    assert_eq!(live_download_progress(&record.id), None);
+    let prepared = read(&record.id).unwrap();
+    assert_eq!(prepared.downloaded_bytes, 5);
+    assert_eq!(prepared.total_bytes, Some(10));
     assert!(cancel(&record.id).is_err());
     reconcile(
         &mut record,
@@ -391,9 +401,78 @@ fn preparation_wins_before_cancel_and_terminal_progress_is_immutable() {
     .unwrap();
     let before = std::fs::read(path(&record.id).unwrap()).unwrap();
     set_progress(&record.id, 10, 10).unwrap();
+    assert_eq!(live_download_progress(&record.id), None);
     assert!(set_stage(&record.id, Stage::Downloading).is_err());
     assert_eq!(std::fs::read(path(&record.id).unwrap()).unwrap(), before);
     assert!(record.revision > downloading.revision);
+}
+
+#[test]
+fn queue_lock_tightens_broad_permissions_and_rejects_symlinks() {
+    let f = Fixture::new();
+    let dir = directory();
+    // First lock creates directory with 0700.
+    let _guard = queue_lock().unwrap();
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    drop(_guard);
+
+    // Broad permissions are tightened back to 0700.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = queue_lock().unwrap();
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    drop(_guard);
+
+    // Symlink in place of operations directory is rejected.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let outside = f.dir.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &dir).unwrap();
+    assert!(queue_lock().is_err());
+}
+
+#[tokio::test]
+async fn in_memory_cancel_wakes_download_before_disk_fallback_tick() {
+    let f = Fixture::new();
+    queued_asset(&f, Kind::Static);
+    queued_asset(&f, Kind::Static);
+    let running = claim().unwrap().unwrap();
+    let queued_other = list()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id != running.id)
+        .unwrap();
+    let id = running.id.clone();
+
+    let cancel_id = id.clone();
+    let other_id = queued_other.id.clone();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        cancel(&cancel_id).unwrap();
+        // Cancelling a separate queued operation must not clobber the active download's cancel signal.
+        cancel(&other_id).unwrap();
+    });
+
+    let started = std::time::Instant::now();
+    let result = {
+        let _guard = crate::workflows::operation_control::enter(&id);
+        crate::workflows::operation_control::download(std::future::pending::<
+            Result<(), InstallError>,
+        >())
+        .await
+    };
+    canceller.await.unwrap();
+    assert!(matches!(result, Err(InstallError::UserRefused(_))));
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(700),
+        "expected immediate in-memory cancel, took {:?}",
+        started.elapsed()
+    );
 }
 #[test]
 fn interrupted_cancel_retries_cleanup_and_cannot_hide_modified_transactions() {

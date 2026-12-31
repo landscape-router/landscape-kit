@@ -49,6 +49,14 @@ pub struct Daemon {
 }
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static WAKE: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Wake the daemon main loop immediately after in-process queue submissions,
+/// operation completion, or Flare config updates. The 2s timer stays as fallback.
+pub(crate) fn wake() {
+    WAKE.notify_one();
+}
 
 extern "C" fn handle_termination(_signal: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
@@ -155,7 +163,7 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
     // drop shutdown 发送端,task 收到关闭通知后优雅退出。
     let mut flare = initial_flare();
 
-    let mut operation_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut operation_task: Option<tokio::task::JoinHandle<bool>> = None;
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             break;
@@ -170,27 +178,53 @@ async fn run_inner(runtime: InstallRuntime) -> Result<(), InstallError> {
                 let _ = task.await;
             }
             let runtime = runtime.clone();
-            operation_task =
-                Some(tokio::task::spawn_blocking(
-                    move || match crate::daemon_operations::process_one(&runtime) {
-                        Ok(true) => {}
-                        Ok(false) => {}
-                        Err(error) => {
-                            eprintln!("lkit daemon: operation scheduling failed: {error}")
-                        }
-                    },
-                ));
+            operation_task = Some(tokio::task::spawn_blocking(move || {
+                match crate::daemon_operations::process_one_outcome(&runtime) {
+                    Ok(crate::daemon_operations::ProcessOutcome::Executed) => true,
+                    Ok(
+                        crate::daemon_operations::ProcessOutcome::Idle
+                        | crate::daemon_operations::ProcessOutcome::Blocked,
+                    ) => false,
+                    Err(error) => {
+                        eprintln!("lkit daemon: operation scheduling failed: {error}");
+                        false
+                    }
+                }
+            }));
         }
         flare = reload_flare(flare);
-        // 分片睡眠,保证 SIGTERM 及时生效。
+        // 分片睡眠,保证 SIGTERM 及时生效;同时响应任务完成与进程内提交/配置变更唤醒。
         let slices = DAEMON_CYCLE_INTERVAL.as_millis().div_ceil(200).max(1) as u64;
         let mut shutdown = false;
+        let mut pending_wake = false;
         for _ in 0..slices {
             if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                 shutdown = true;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::select! {
+                biased;
+                result = async {
+                    match operation_task.as_mut() {
+                        Some(task) => task.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    operation_task = None;
+                    let executed = result.unwrap_or(false);
+                    if executed || pending_wake {
+                        break;
+                    }
+                }
+                _ = WAKE.notified() => {
+                    flare = reload_flare(flare);
+                    if operation_task.is_none() {
+                        break;
+                    }
+                    pending_wake = true;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+            }
         }
         if shutdown {
             break;
