@@ -47,7 +47,7 @@ pub async fn run(args: &Repair) -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("lkit: {error}");
-            return ExitCode::FAILURE;
+            return super::manage::exit_code(&error);
         }
     };
     if !runtime.inline_fixture() {
@@ -69,7 +69,7 @@ pub async fn run(args: &Repair) -> ExitCode {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("lkit repair: {error}");
-                ExitCode::FAILURE
+                super::manage::exit_code(&error)
             }
         };
     }

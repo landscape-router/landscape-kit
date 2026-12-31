@@ -233,7 +233,7 @@ pub(crate) struct BackupPanel {
     pub(crate) state: BackupListState,
     pub(super) stale: bool,
     pub(super) last_mutation: Option<String>,
-    restore_selection: Option<PathBuf>,
+    pub(super) restore_selection: Option<PathBuf>,
     pub(crate) selected: usize,
     pub(crate) editing: bool,
     pub(crate) remark: String,

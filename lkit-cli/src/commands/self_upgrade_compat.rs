@@ -54,30 +54,57 @@ pub(super) fn ensure_downgrade_compatible(target: &Version) -> Result<(), Instal
     inspect_operations(target)
 }
 
-// Released readers expect CSV strings. Check the persisted representation,
-// since deserializing through the current reader normalizes both formats.
+// Released readers expect CSV strings and have no `enabled` flag. Check the
+// persisted representation, since deserializing through the current reader
+// normalizes both formats.
 pub(super) fn inspect_flare(target: &Version) -> Result<(), InstallError> {
     let path = layout::territory_config_file();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(unverifiable(&path, e)),
     };
+    if !file
+        .metadata()
+        .map_err(|e| unverifiable(&path, e))?
+        .is_file()
+    {
+        return Err(unverifiable(&path, "not a regular config file"));
+    }
+    let text = std::io::read_to_string(file).map_err(|e| unverifiable(&path, e))?;
     #[derive(serde::Deserialize)]
     struct LegacyConfig {
-        #[serde(rename = "flare")]
-        _flare: Option<LegacyFlare>,
+        flare: Option<LegacyFlare>,
     }
     #[derive(serde::Deserialize)]
     struct LegacyFlare {
+        enabled: Option<bool>,
         #[serde(rename = "devices")]
         _devices: Option<String>,
         #[serde(rename = "forward_ports")]
         _forward_ports: Option<String>,
     }
-    toml::from_str::<LegacyConfig>(&text).map_err(|_| {
-        unverifiable(&path, format!("lkit {target} requires a readable config with string flare.devices and flare.forward_ports"))
+    let parsed = toml::from_str::<LegacyConfig>(&text).map_err(|_| {
+        unverifiable(
+            &path,
+            format!(
+                "lkit {target} requires a readable config with string flare.devices and flare.forward_ports"
+            ),
+        )
     })?;
+    if parsed
+        .flare
+        .is_some_and(|flare| flare.enabled == Some(false))
+    {
+        return Err(unverifiable(
+            &path,
+            format!("lkit {target} does not support [flare] enabled = false"),
+        ));
+    }
     Ok(())
 }
 
@@ -645,5 +672,26 @@ mod tests {
             let res = inspect_transactions(&fixture.0, 14);
             assert_eq!(res.is_ok(), allowed, "tx result mismatch: {res:?}");
         }
+    }
+
+    #[test]
+    fn disabled_flare_config_blocks_downgrade() {
+        let fixture = Fixture::new();
+        let _guard = layout::test_territory(&fixture.0);
+        let target = Version::parse("0.8.0-rc2").unwrap();
+        std::fs::write(
+            layout::territory_config_file(),
+            "schema_version = 1\n[flare]\nenabled = false\ndevices = \"eth0\"\nforward_ports = \"22\"\n",
+        )
+        .unwrap();
+        let err = inspect_flare(&target).unwrap_err().to_string();
+        assert!(err.contains("enabled = false"), "{err}");
+
+        std::fs::write(
+            layout::territory_config_file(),
+            "schema_version = 1\n[flare]\nenabled = true\ndevices = \"eth0\"\nforward_ports = \"22\"\n",
+        )
+        .unwrap();
+        assert!(inspect_flare(&target).is_ok());
     }
 }

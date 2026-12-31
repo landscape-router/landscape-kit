@@ -591,5 +591,16 @@ mod tests {
         let uncertain =
             operations::rejected(serde_json::json!({"error": {"code": "internal_error"}}));
         assert!(uncertain.to_string().contains(&unknown), "{uncertain}");
+
+        for reply in [
+            serde_json::json!({"error": {"code": "internal_error"}}),
+            serde_json::json!({"error": {}}),
+        ] {
+            let err = operations::read_rejected(reply);
+            assert!(
+                !err.to_string().contains(&unknown),
+                "read-only GET must not report unknown_receipt: {err}"
+            );
+        }
     }
 }

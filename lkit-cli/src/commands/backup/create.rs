@@ -2,7 +2,7 @@ use super::export::BackupOutput;
 use std::path::Path;
 use std::process::ExitCode;
 
-use crate::backup::lkb::{BackupMetadata, BackupProgress, validate_remark, verify_lkb};
+use crate::backup::lkb::{BackupMetadata, BackupProgress, validate_remark};
 use crate::backup::snapshot::{self, Purpose};
 use crate::deployment::layout;
 use crate::deployment::plan;
@@ -241,7 +241,11 @@ pub(crate) async fn create_manual_backup_locked(
     )
     .await?;
     let final_path = layout::territory_relative(&backup_ref.path);
-    let metadata = verify_lkb(&std::fs::read(&final_path).map_err(plan::InstallError::Io)?)?;
+    let (file, _) = crate::backup::local::BackupDir::open()?.open_id(&backup_ref.backup_id)?;
+    let metadata = crate::backup::lkb::inspect_file(file, false)?.metadata;
+    if metadata.backup_id != backup_ref.backup_id {
+        return Err(InstallError::InvalidBackup("backup ID mismatch".into()));
+    }
     if let Some(output) = output {
         output.publish(&final_path).map_err(|error| {
             InstallError::Io(std::io::Error::other(format!(
@@ -526,7 +530,8 @@ mod tests {
                 .map(|entry| entry.unwrap().path())
                 .find(|path| path.extension().is_some_and(|extension| extension == "lkb"))
                 .unwrap();
-            let metadata = verify_lkb(&std::fs::read(&backup).unwrap()).unwrap();
+            let metadata =
+                crate::backup::lkb::verify_lkb(&std::fs::read(&backup).unwrap()).unwrap();
             let message = error.to_string();
             assert!(message.contains(&metadata.backup_id), "{message}");
             assert!(message.contains(&backup.display().to_string()), "{message}");

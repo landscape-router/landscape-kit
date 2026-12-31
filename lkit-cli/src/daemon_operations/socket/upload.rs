@@ -248,11 +248,21 @@ pub(super) struct Registry {
 }
 
 impl Registry {
+    pub(super) fn drain_expired(&self) -> Vec<Upload> {
+        let now = Instant::now();
+        let mut map = self.reservations.lock().unwrap();
+        let expired_ids: Vec<String> = map
+            .iter()
+            .filter(|(_, (until, _))| *until <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        expired_ids
+            .into_iter()
+            .filter_map(|id| map.remove(&id).map(|(_, upload)| upload))
+            .collect()
+    }
     pub(super) fn expire(&self) {
-        self.reservations
-            .lock()
-            .unwrap()
-            .retain(|_, (until, _)| *until > Instant::now());
+        drop(self.drain_expired());
     }
     pub(super) fn reserve(&self, args: Begin) -> Result<Value> {
         self.expire();

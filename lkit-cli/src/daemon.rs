@@ -286,6 +286,7 @@ fn reload_flare_with(
     // retains the last usable section, including while that task is being retried.
     let current = crate::deployment::config::load_flare();
     if current.as_ref().is_some_and(|s| !s.should_listen()) {
+        crate::flare::status::stopped();
         return None; // Dropping the shutdown sender stops the old listener.
     }
     let current = current

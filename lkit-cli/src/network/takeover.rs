@@ -307,7 +307,9 @@ fn local_exit(args: &Network, result: Result<(), InstallError>) -> ExitCode {
         Err(error) => {
             eprintln!("network: {error}");
             match error {
-                InstallError::ParameterUsage(_) => ExitCode::from(2),
+                InstallError::ParameterUsage(_) | InstallError::UnsupportedPlatform(_) => {
+                    ExitCode::from(2)
+                }
                 _ if matches!(&args.action, NetworkAction::Rollback { .. }) => ExitCode::from(6),
                 _ => ExitCode::FAILURE,
             }

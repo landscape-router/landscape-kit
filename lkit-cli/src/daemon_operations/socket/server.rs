@@ -121,7 +121,12 @@ pub(crate) async fn start(runtime: Arc<InstallRuntime>) -> io::Result<Option<Ser
                 biased;
                 _ = stopped.changed() => break,
                 _ = &mut publisher => break,
-                _ = expire.tick() => api.files.expire(),
+                _ = expire.tick(), if cleanup.len() < 4 => {
+                    let expired = api.files.drain_expired();
+                    if !expired.is_empty() {
+                        cleanup.spawn_blocking(move || drop(expired));
+                    }
+                }
                 _ = sweep.tick(), if cleanup.is_empty() => {
                     let uploads = api.files.uploads.clone();
                     cleanup.spawn_blocking(move || uploads.sweep());

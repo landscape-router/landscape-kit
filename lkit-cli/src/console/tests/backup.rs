@@ -893,3 +893,68 @@ fn paste_works_in_backup_remark_update_and_reinit_inputs() {
     app.handle_paste("ops-admin");
     assert_eq!(app.reinit.admin_user, "ops-admin");
 }
+
+#[test]
+fn snapshot_flip_dismisses_restore_modal_and_preserves_backup_selection() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut second = sample_backup_entry();
+    second.path = PathBuf::from("/root/.lkit/backups/20260808-100000-ef56ab78.lkb");
+    second.metadata.as_mut().unwrap().backup_id = "20260808-100000-ef56ab78".into();
+
+    let mut app = backup_ready_app();
+    app.backup.state = BackupListState::Complete(vec![sample_backup_entry(), second]);
+    app.backup.selected = 1; // Backup A (index 0 in rows, offset +1 when installed)
+    app.backup.restore_confirming = true;
+
+    app.replace_snapshot(Snapshot::NotInstalled);
+    assert!(!app.backup.restore_confirming);
+    assert_eq!(app.backup.selected, 0);
+    assert_eq!(
+        app.backup
+            .selected_entry(false)
+            .and_then(|e| e.metadata.as_ref())
+            .map(|m| m.backup_id.as_str()),
+        Some("20260807-131500-ab12cd34")
+    );
+    assert!(app.notice.contains("Installation state changed"));
+}
+
+#[test]
+fn redeploy_confirm_dialog_shows_verify_error_instead_of_loading() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = ConsoleApp::new();
+    app.menu_index = Menu::ALL.iter().position(|m| *m == Menu::Backup).unwrap();
+    app.focus = Focus::Panel;
+    app.snapshot = Snapshot::NotInstalled;
+    app.backup.state = BackupListState::Complete(vec![sample_backup_entry()]);
+    app.backup.restore_confirming = true;
+    app.backup.verify = BackupVerifyState::Complete(Err("checksum mismatch".into()));
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let screen = terminal_content(&terminal);
+    assert!(screen.contains("checksum mismatch"), "{screen}");
+    assert!(
+        !screen.contains("Verifying backup and reading network plan"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn paste_is_ignored_when_fullscreen_blocking_or_exit_confirm_is_active() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = backup_ready_app();
+    app.backup.editing = true;
+    app.exit_state = ExitState::Confirming;
+    app.handle_paste("blocked");
+    assert!(app.backup.remark.is_empty());
+
+    app.exit_state = ExitState::Idle;
+    app.snapshot = Snapshot::Switching {
+        phase: crate::deployment::transaction::Phase::Activating,
+        from: "1.0.0".into(),
+        target: "2.0.0".into(),
+    };
+    app.handle_paste("blocked-by-switching");
+    assert!(app.backup.remark.is_empty());
+}

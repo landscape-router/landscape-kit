@@ -104,21 +104,30 @@ async fn reset(user: Option<&str>, file: Option<&Path>) -> Result<(), InstallErr
     }
     let missing = || InstallError::ParameterUsage("no managed Landscape installation".into());
     let root = state::discover_landscape_root()?.ok_or_else(missing)?;
-    let installed = state::load_state(&root)?.ok_or_else(missing)?;
-    install::check_initialization(&root, &installed)?;
-    let data = root.canonical.join("data");
-    if !data.join("landscape_init.lock").is_file() {
-        return Err(InstallError::Preflight(
-            "Landscape initialization is pending".into(),
-        ));
-    }
-    let binary = root
-        .canonical
-        .join("releases")
-        .join(&installed.active_version)
-        .join(WEBSERVER_BINARY);
-    install::verify_current_backend(&root, &installed)?;
-    probe(&binary, &data).await?;
+    let (installed, data, binary) = {
+        let _lock = lock::acquire_install_lock()?;
+        if transaction::find_unfinished(&root)?.is_some() {
+            return Err(InstallError::Preflight(
+                "Landscape deployment changed or is busy".into(),
+            ));
+        }
+        let installed = state::load_state(&root)?.ok_or_else(missing)?;
+        install::check_initialization(&root, &installed)?;
+        let data = root.canonical.join("data");
+        if !data.join("landscape_init.lock").is_file() {
+            return Err(InstallError::Preflight(
+                "Landscape initialization is pending".into(),
+            ));
+        }
+        let binary = root
+            .canonical
+            .join("releases")
+            .join(&installed.active_version)
+            .join(WEBSERVER_BINARY);
+        install::verify_current_backend(&root, &installed)?;
+        probe(&binary, &data).await?;
+        (installed, data, binary)
+    };
 
     let mut password = match file {
         Some(path) => credentials::read_password_file(path, 0)?,
@@ -145,6 +154,11 @@ async fn reset(user: Option<&str>, file: Option<&Path>) -> Result<(), InstallErr
     {
         return Err(InstallError::Preflight(
             "Landscape deployment changed or is busy".into(),
+        ));
+    }
+    if !data.join("landscape_init.lock").is_file() {
+        return Err(InstallError::Preflight(
+            "Landscape initialization is pending".into(),
         ));
     }
     install::check_initialization(&root, &installed)?;

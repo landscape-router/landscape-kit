@@ -320,6 +320,53 @@ impl ConsoleApp {
         self.software.poll(&mut self.notice);
     }
 
+    pub(super) fn replace_snapshot(&mut self, fresh: Snapshot) {
+        let was_installed = self.backup_installed();
+        let selected_path = self
+            .backup
+            .selected_entry(was_installed)
+            .map(|row| row.path.clone());
+        self.snapshot = fresh;
+        let now_installed = self.backup_installed();
+        if now_installed != was_installed {
+            let rows = self.backup.rows().len();
+            self.backup.selected = if now_installed {
+                if rows == 0 {
+                    0
+                } else {
+                    self.backup.selected.saturating_add(1).min(rows)
+                }
+            } else {
+                self.backup
+                    .selected
+                    .saturating_sub(1)
+                    .min(rows.saturating_sub(1))
+            };
+            if self.backup.restore_selection.is_none() {
+                self.backup.restore_selection = selected_path;
+            }
+            self.backup.clear_verify();
+            self.backup.stale = true;
+            let invalidated_modal = self.backup.restore_confirming
+                || (!now_installed && (self.backup.delete_confirming || self.backup.editing));
+            if self.backup.restore_confirming {
+                self.backup.restore_confirming = false;
+                self.backup.allow_no_backup = false;
+            }
+            if !now_installed {
+                self.backup.delete_confirming = false;
+                self.backup.delete_target = None;
+                self.backup.editing = false;
+                self.backup.remark.clear();
+            }
+            if invalidated_modal {
+                self.notice = Notice::Error(crate::tr!(
+                    crate::keys::CONSOLE_BACKUP_INSTALL_STATE_CHANGED
+                ));
+            }
+        }
+    }
+
     /// 切换语言并写回 `config.toml` 的 `[ui] language`,下次会话沿用。测试环境不写盘,
     /// 保证单元测试零系统副作用;写回失败(如配置损坏)时显示提示,会话内切换仍然生效。
     pub(super) fn toggle_language(&mut self) {
@@ -335,7 +382,7 @@ impl ConsoleApp {
             ));
         }
         self.takeover_choice = 0;
-        self.snapshot = Snapshot::load();
+        self.replace_snapshot(Snapshot::load());
         if !self.menu_available(self.menu()) {
             self.menu_index = 0;
             self.focus = Focus::Navigation;
@@ -350,7 +397,19 @@ impl ConsoleApp {
 
     pub(super) fn handle_paste(&mut self, value: &str) {
         #[cfg(target_os = "linux")]
-        if self.tasks.open {
+        if self.tasks.open || self.tasks.restart_prompt {
+            return;
+        }
+        if self.takeover_pending()
+            || matches!(
+                self.snapshot,
+                Snapshot::Trial(_) | Snapshot::Switching { .. }
+            )
+            || self.exit_state == ExitState::Confirming
+            || self.deploy_daemon.is_some()
+            || self.backup.create.is_some()
+            || self.backup.deleting.is_some()
+        {
             return;
         }
         if self.menu() == Menu::Backup
@@ -371,12 +430,6 @@ impl ConsoleApp {
         }
         if self.menu() == Menu::Frontend && self.frontend.editing {
             self.frontend.paste(value);
-            return;
-        }
-        if self.exit_state == ExitState::Confirming {
-            return;
-        }
-        if self.deploy_daemon.is_some() {
             return;
         }
         // 查看/修改弹窗:粘贴直接追加到当前聚焦的字段(自动进入编辑态)。

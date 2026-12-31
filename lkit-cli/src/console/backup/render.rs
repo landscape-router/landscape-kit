@@ -659,6 +659,7 @@ fn render_backup_redeploy_confirmation(
                 Err(reason) => Some(Err(reason.as_str())),
                 _ => None,
             },
+            BackupVerifyState::Complete(Err(reason)) => Some(Err(reason.as_str())),
             _ => None,
         }
     } else {

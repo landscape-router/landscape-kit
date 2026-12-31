@@ -127,6 +127,13 @@ fn backup_offline() -> InstallError {
     InstallError::Preflight(crate::tr!("tasks.control_unavailable"))
 }
 
+pub(super) fn read_rejected(reply: Value) -> InstallError {
+    match reply["error"]["code"].as_str() {
+        Some("submission_failed" | "internal_error") | None => backup_offline(),
+        _ => rejected(reply),
+    }
+}
+
 async fn backup_get(route: &str) -> Result<Response, InstallError> {
     let response = work_client()?
         .get(format!("http://localhost/v1/{route}"))
@@ -134,7 +141,9 @@ async fn backup_get(route: &str) -> Result<Response, InstallError> {
         .await
         .map_err(|_| backup_offline())?;
     if response.status() != StatusCode::OK {
-        return Err(rejected(decode(response).await.map_err(offline)?));
+        return Err(read_rejected(
+            decode(response).await.map_err(|_| backup_offline())?,
+        ));
     }
     Ok(response)
 }
@@ -213,8 +222,7 @@ pub(crate) async fn download_backup(id: &str) -> Result<Response, InstallError> 
 }
 
 fn decode_catalog(data: &[u8]) -> Result<Vec<local::BackupRow>, InstallError> {
-    let rows: Vec<local::BackupRow> =
-        serde_json::from_slice(data).map_err(|_| offline(Feed::Offline))?;
+    let rows: Vec<local::BackupRow> = serde_json::from_slice(data).map_err(|_| backup_offline())?;
     for row in &rows {
         if row.name.contains('/')
             || !row.name.ends_with(".lkb")

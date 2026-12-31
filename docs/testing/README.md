@@ -89,9 +89,9 @@ Actions 摘要记录比较范围和回退原因。验证记录保留两天。主
 在仓库根目录运行 `python3 scripts/ci/plan.py --base <旧提交> --head <新提交>` 可以离线查看
 两棵 Git 树之间的主分支选测计划。加 `--pull-request` 查看 PR 模式，首轮可以用合并基点作为旧提交。选择证据写入 Actions 摘要。
 fixture 构建会校验所有已编译的用例，只执行选中的分组。
-发布与手动完整验收不使用增量跳过。默认构建的 CLI 单测受[隔离清单](reliability.md)约束。
-Rust 工作流选中 CLI 时，对 Linux 的 HTTP/SSE 接口、
-状态客户端与多终端交互运行[定向单元测试](scenarios/functional/daemon.md#dae-27)。
+发布与手动完整验收不使用增量跳过。Rust 工作流选中 CLI 时，使用 `--features test-support`
+按[隔离清单](reliability.md)一次性运行 `lkit` 二进制的定向单元测试，覆盖 Linux 的
+HTTP/SSE 接口、状态客户端与[多终端交互](scenarios/functional/daemon.md#dae-27)。
 [fixture 选测脚本](../../scripts/ci/run-test-selection.py)按编译后的完整用例名将普通测试和需要 root 的测试分开。
 普通分组不执行 root 用例。独立任务复用同一批二进制，在只启用回环网卡的网络命名空间中以 root 运行，
 并保存所选用例清单和失败诊断。root 任务使用独立的临时目录，测试步骤结束或超时后收集残留的 fixture 诊断。清单中的名称失效、执行时未设置 `LKIT_E2E=1` 或权限不足都会使检查失败。

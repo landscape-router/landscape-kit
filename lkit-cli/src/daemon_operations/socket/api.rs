@@ -322,7 +322,10 @@ async fn content(
                 Json(protocol::failure("size_mismatch")),
             )
         })?;
-    let input = api.files.take(&id, size).map_err(error)?;
+    let files = api.files.clone();
+    let input = api
+        .blocking(move || files.take(&id, size).map_err(error))
+        .await?;
     let hash = input.receive(request.into_body()).await.map_err(error)?;
     api.blocking(move || input.verify(hash).map(Json).map_err(error))
         .await

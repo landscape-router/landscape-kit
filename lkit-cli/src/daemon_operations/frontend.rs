@@ -327,23 +327,20 @@ pub(crate) fn submit_local_archive(
     expected_sha256: &str,
     expected_size: u64,
 ) -> Result<Record, InstallError> {
-    let (staged_tmp, archive_sha256, archive_size, _lease) =
-        stage_archive_unlocked(source_zip, MAX_STAGED_FRONTEND_ARCHIVE_BYTES)?;
-    if archive_sha256 != expected_sha256 || archive_size != expected_size {
-        std::fs::remove_file(&staged_tmp)?;
-        return Err(InstallError::ArchiveChanged);
-    }
     let args = FrontendOperationRequest {
         version,
         state_identity,
         mode: FrontendOperationMode::LocalArchive {
-            archive_sha256,
-            archive_size,
+            archive_sha256: expected_sha256.to_string(),
+            archive_size: expected_size,
         },
     };
-    if let Err(err) = validate(&args) {
+    validate(&args)?;
+    let (staged_tmp, archive_sha256, archive_size, _lease) =
+        stage_archive_unlocked(source_zip, MAX_STAGED_FRONTEND_ARCHIVE_BYTES)?;
+    if archive_sha256 != expected_sha256 || archive_size != expected_size {
         let _ = std::fs::remove_file(&staged_tmp);
-        return Err(err);
+        return Err(InstallError::ArchiveChanged);
     }
     let _guard = submission_lock(FRONTEND_CAPABILITY).inspect_err(|_| {
         let _ = std::fs::remove_file(&staged_tmp);

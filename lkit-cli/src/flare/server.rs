@@ -300,10 +300,15 @@ fn send_frame(
     }
 }
 
+fn listens_all(devices: &FlareDevices) -> bool {
+    matches!(devices, FlareDevices::All)
+        || matches!(devices, FlareDevices::Exclude { names } if names.is_empty())
+}
+
 // Never pass an empty list to Link::open: that API chooses a default interface.
 // Keep the index too so replacing a device under the same name triggers a rebind.
 fn bindings(devices: &FlareDevices) -> Result<Vec<(String, u32)>, Box<dyn std::error::Error>> {
-    if *devices == FlareDevices::All {
+    if listens_all(devices) {
         return Ok(vec![("any".into(), 0)]);
     }
     let interfaces = landscape_terrain_proto::transport::list_interfaces()?
@@ -399,13 +404,29 @@ pub async fn run(
         let deadline = peers.values().filter_map(|peer| peer.poll_at).min();
         tokio::select! {
             _ = &mut shutdown_rx => break,
-            _ = rescan.tick(), if *cfg.devices != FlareDevices::All => {
-                let next = bindings(cfg.devices)?;
-                if next != bound {
-                    tx = open_link(cfg, &next)?;
-                    bound = next;
-                    if let Some(tx_status)=&report { tx_status.send_replace(tx.names().to_vec()); }
-                    println!("  [server] listening on {}", devs_display(tx.names()));
+            _ = rescan.tick(), if !listens_all(cfg.devices) => {
+                match bindings(cfg.devices) {
+                    Ok(next) if next != bound => match open_link(cfg, &next) {
+                        Ok(link) => {
+                            tx = link;
+                            bound = next;
+                            if let Some(tx_status) = &report {
+                                tx_status.send_replace(tx.names().to_vec());
+                            }
+                            println!("  [server] listening on {}", devs_display(tx.names()));
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "  [server] interface rescan failed, keeping current sockets: {err}"
+                            );
+                        }
+                    },
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "  [server] interface rescan failed, keeping current sockets: {err}"
+                        );
+                    }
                 }
             }
             r = tx.recv_with_meta(cfg.ethertype) => {
@@ -501,13 +522,14 @@ pub async fn run(
                         if !peer.has_active_pending(now)
                             || peer.pending.as_ref().is_none_or(|p| p.sid != l.session_id)
                             || (peer.sid.is_none() && peers.values().filter(|p| p.sid.is_some()).count() >= MAX_SESSIONS)
-                            || !open_rate.allow() {
+                            || !open_rate.has_token() {
                             continue;
                         }
                         let peer = peers.get_mut(&mac).expect("peer checked above");
                         let Some(reply) = peer.pending.as_mut().and_then(|p| p.confirm(&l, cfg.forward_ports)) else {
                             continue;
                         };
+                        open_rate.tokens -= 1.0;
                         let pending = peer.pending.take().expect("confirmed handshake");
                         peer.pending_since = None;
                         teardown_peer(peer, &mut pending_tx_bytes);
@@ -1431,5 +1453,35 @@ mod tests {
             limiter.record(2, t0 + SEND_WARN_INTERVAL + Duration::from_secs(1)),
             None
         );
+    }
+
+    #[test]
+    fn empty_exclude_list_uses_all_fast_path() {
+        assert!(listens_all(&FlareDevices::All));
+        assert!(listens_all(&FlareDevices::Exclude { names: vec![] }));
+        assert!(!listens_all(&FlareDevices::Exclude {
+            names: vec!["wan0".into()]
+        }));
+        assert!(!listens_all(&FlareDevices::Include {
+            names: vec!["eth0".into()]
+        }));
+    }
+
+    #[test]
+    fn bogus_open_does_not_spend_open_rate_before_confirm() {
+        let mut pending = make_pending(42);
+        let mut open_rate = RateBucket::new(1.0);
+        let bogus = landscape_terrain_proto::protocol::frame::Frame {
+            version: v6::VERSION,
+            msg_type: v6::OPEN,
+            session_id: 42,
+            seq: 0,
+            len: 32,
+            payload: &[0u8; 32],
+        };
+        assert!(open_rate.has_token());
+        assert!(pending.confirm(&bogus, &[22]).is_none());
+        // Token must remain available for a legitimate client after unauthenticated OPEN.
+        assert!(open_rate.has_token());
     }
 }

@@ -2,8 +2,8 @@
 
 ## 执行清单
 
-Rust CI 默认构建的 CLI 单元测试由 `scripts/ci/lkit-unit-tests.txt` 指定。
-清单包含 Linux 事件接口、状态客户端与控制台任务测试。清单只纳入已确认
+Rust CI 使用 `--features test-support --bin lkit` 运行的 CLI 单元测试由
+`scripts/ci/lkit-unit-tests.txt` 指定。清单包含 Linux HTTP/SSE 事件接口、状态客户端与控制台任务测试。清单只纳入已确认
 可以在 CI runner 执行的隔离测试；系统服务与网络场景由 fixture 或虚拟机执行。
 `scripts/ci/run-test-selection.py` 首先通过 `--list` 获取实际测试名，再校验所有过滤器。
 过滤器从路径首段开始，匹配完整测试名或模块及其子项。同名嵌套模块需要独立列入清单。

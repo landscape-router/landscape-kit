@@ -19,6 +19,10 @@ pub(crate) fn starting(revision: String) -> watch::Sender<Vec<String>> {
     tx
 }
 
+pub(crate) fn stopped() {
+    *CURRENT.lock().unwrap() = None;
+}
+
 pub(crate) fn with_runtime(mut view: View) -> View {
     view.runtime = Some(snapshot(&view, CURRENT.lock().unwrap().as_ref()));
     view
@@ -97,5 +101,31 @@ mod tests {
         assert!(check(&view).listening.is_empty());
         view.enabled = false;
         assert_eq!(check(&view).state, State::Disabled);
+    }
+
+    #[test]
+    fn re_enabling_after_intentional_stop_reports_pending_not_failed() {
+        let work = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&work.0.join("territory"));
+        let make_view = || {
+            View::from_section(FlareSection {
+                devices: "eth0".parse().unwrap(),
+                ..Default::default()
+            })
+        };
+        let tx = starting(make_view().revision);
+        tx.send_replace(vec!["eth0".into()]);
+        assert_eq!(
+            with_runtime(make_view()).runtime.unwrap().state,
+            State::Running
+        );
+        stopped();
+        drop(tx);
+        // Re-enabling with the exact same revision must report Pending until the
+        // daemon spawns the replacement task, not Failed.
+        assert_eq!(
+            with_runtime(make_view()).runtime.unwrap().state,
+            State::Pending
+        );
     }
 }

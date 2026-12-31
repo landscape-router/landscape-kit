@@ -95,14 +95,18 @@ impl Uploads {
         // A crash before the receipt leaves an orphan .pkg for the normal queue sweep.
         // If atomic_write reports a directory sync error after publication, never
         // remove an input that a visible receipt already owns.
-        if File::open(ops::directory())
-            .and_then(|d| d.sync_all())
-            .is_err()
-            || ops::save(&record).is_err()
-        {
-            if !ops::path(&record.id).is_ok_and(|p| p.exists())
-                && fs::rename(&path, &preview.temp.0).is_ok()
-            {
+        let save_result = match File::open(ops::directory()).and_then(|d| d.sync_all()) {
+            Ok(()) => ops::save(&record),
+            Err(err) => Err(crate::deployment::plan::InstallError::Io(err)),
+        };
+        if let Err(err) = save_result {
+            let receipt_visible = matches!(
+                err,
+                crate::deployment::plan::InstallError::SubmissionUncertain
+            ) || ops::path(&record.id)
+                .map(|p| p.try_exists().unwrap_or(true))
+                .unwrap_or(true);
+            if !receipt_visible && fs::rename(&path, &preview.temp.0).is_ok() {
                 return Err("submission_failed");
             }
             entries.remove(&args.upload_id);

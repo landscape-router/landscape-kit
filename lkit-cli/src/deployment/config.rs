@@ -264,9 +264,9 @@ pub(crate) fn load_repository() -> Result<Option<RepositorySource>, InstallError
     };
     let config: ConfigFile = match toml::from_str(&text) {
         Ok(config) => config,
-        Err(error) => {
+        Err(_) => {
             return Err(InstallError::CorruptedState(format!(
-                "{} is not a valid config file: {error}; fix or delete it to fall back to the official GitHub default",
+                "{} is not a valid config file; fix or delete it to fall back to the official GitHub default",
                 path.display()
             )));
         }
@@ -320,9 +320,9 @@ pub(crate) fn load_frontend() -> Result<Option<FrontendSection>, InstallError> {
 fn frontend_from_text(text: &str, path: &Path) -> Result<Option<FrontendSection>, InstallError> {
     let config: ConfigFile = match toml::from_str(text) {
         Ok(config) => config,
-        Err(error) => {
+        Err(_) => {
             return Err(InstallError::CorruptedState(format!(
-                "{} is not a valid config file: {error}; fix or delete it to fall back to the official frontend",
+                "{} is not a valid config file; fix or delete it to fall back to the official frontend",
                 path.display()
             )));
         }
@@ -649,30 +649,7 @@ pub(crate) fn update_flare(
 
 fn save_flare_locked(section: &FlareSection) -> Result<(), InstallError> {
     let path = layout::territory_config_file();
-    let mut document = match std::fs::read_to_string(&path) {
-        Ok(text) => text.parse::<toml_edit::DocumentMut>().map_err(|error| {
-            InstallError::CorruptedState(format!(
-                "{} is not a valid config file: {error}; fix or delete it to configure flare",
-                path.display()
-            ))
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut document = toml_edit::DocumentMut::new();
-            document["schema_version"] = toml_edit::value(1i64);
-            let mut repository = toml_edit::Table::new();
-            repository["kind"] = toml_edit::value("github");
-            repository["location"] =
-                toml_edit::value(crate::release::repository::github::DEFAULT_REPOSITORY);
-            document["repository"] = toml_edit::Item::Table(repository);
-            document
-        }
-        Err(error) => {
-            return Err(InstallError::Io(std::io::Error::new(
-                error.kind(),
-                format!("failed to read {}: {error}", path.display()),
-            )));
-        }
-    };
+    let mut document = editable_config()?;
     match document.get_mut("flare") {
         Some(item) if !item.is_table() => {
             let table = std::mem::take(item).into_table().unwrap_or_default();
@@ -2241,6 +2218,24 @@ token = "old-token"
         })
         .unwrap_err();
         assert!(matches!(err, InstallError::UserRefused(_)));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn corrupt_config_errors_never_leak_secret_lines() {
+        let (_guard, dir) = setup("no-secret-leak");
+        let secret = "super-secret-proxy-and-psk-token";
+        std::fs::write(
+            layout::territory_config_file(),
+            format!("schema_version = 1\n[flare]\npsk = \"{secret}\n"),
+        )
+        .unwrap();
+        let repo_err = load_repository().unwrap_err().to_string();
+        let fe_err = load_frontend().unwrap_err().to_string();
+        let save_err = update_flare(|_| {}).unwrap_err().to_string();
+        for err in [repo_err, fe_err, save_err] {
+            assert!(!err.contains(secret), "secret leaked in error: {err}");
+        }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

@@ -50,13 +50,17 @@ async fn request<T: DeserializeOwned>(
         StatusCode::BAD_REQUEST
         | StatusCode::UNPROCESSABLE_ENTITY
         | StatusCode::PAYLOAD_TOO_LARGE
-            if section == "flare" =>
+            if section == "flare" || section == "flare/psk" =>
         {
             Err("invalid_flare")
         }
         StatusCode::BAD_REQUEST
         | StatusCode::UNPROCESSABLE_ENTITY
-        | StatusCode::PAYLOAD_TOO_LARGE => Err("invalid_proxy"),
+        | StatusCode::PAYLOAD_TOO_LARGE
+            if section == "proxy" =>
+        {
+            Err("invalid_proxy")
+        }
         StatusCode::INTERNAL_SERVER_ERROR => Err("config_unavailable"),
         _ => Err(UNAVAILABLE),
     }

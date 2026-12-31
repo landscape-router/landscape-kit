@@ -457,12 +457,7 @@ impl ConsoleApp {
                 if self.takeover_pending() || matches!(self.snapshot, Local::Trial(_)) {
                     self.takeover_choice = 0;
                 }
-                let was_installed = self.backup_installed();
-                self.snapshot = fresh;
-                if self.backup_installed() != was_installed {
-                    self.backup.clear_verify();
-                    self.backup.stale = true;
-                }
+                self.replace_snapshot(fresh);
                 if matches!(self.snapshot, Local::Installed { .. }) {
                     self.identity = super::frontend::identity();
                 }

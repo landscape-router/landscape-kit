@@ -126,7 +126,7 @@ Backup 面板在非 root 或安装状态不可读时只显示原因提示，不�
 结构性损坏（magic、header、metadata JSON 等）或权限不安全的条目标记为 invalid 且
 不能打开或恢复，归档体损坏但 metadata 完好的条目在列表内视为可读，完整校验交给
 详情页自动校验与恢复流程。Up/Down 选择，已安装时 Enter 在“创建备份”上打开创建对话框；
-在备份条目上 Enter 打开 metadata 详情（与 `backup show` 相同的字段，**备注排第一**，
+在备份条目上 Enter 打开 metadata 详情（与 `backup show` 相同的字段，**后端状态排第一，其后备注**，
 Up/Down 滚动）。进入详情后，控制台在后台请求 daemon 校验归档并将结果显示在底栏。V 可随时重新校验。
 列表、文件大小和校验结果均来自 daemon。连接失败时控制台提示错误，无法确认恢复或重新部署。
 恢复与重新部署资格单独检查：有效但架构不匹配、缺少网卡映射依据、目标目录残留 `data/` 或当前安装状态不可用的备份仍显示完整性通过，
@@ -278,7 +278,7 @@ Landscape”动作。动作行校验通过后打开居中确认层，说明清�
 在无侧栏全屏重新初始化页显示准备、停止服务、激活与健康检查阶段及结果页，成功进入
 待确认状态后由 `lkit network confirm`/`rollback` 收尾；与 Install 结果页相同，
 reinit 结果页检测到待确认网络接管时同样提供“确认接管”入口（Enter 打开确认层、
-Enter 确认后内联执行 `lkit network confirm`，兜底语句与 Install 一致）；Esc 取消确认层并留在面板。
+Enter 确认后向 daemon 提交 `lkit network confirm`，兜底语句与 Install 一致）；Esc 取消确认层并留在面板。
 
 首次进入 Install 时，控制台在后台调用与 `lkit check` 相同的只读检查并在表单顶部显示
 pass、warning、error 和 unknown 汇总，不阻塞按键与渲染。检查汇总是 Install 的第一个
@@ -324,7 +324,7 @@ v1／混合／只读层级。准备期间防止重复执行和重查，成功后
 ID、阶段、管理地址（DHCP 租约时显示占位）、确认截止时间和自动回滚提示，并提供
 “稍后”、“确认执行”和“立即回滚”选项。自动回滚提示行过长时在弹窗内自动换行，不做截断。阻塞屏不启动环境检查或备份轮询，Install 菜单不可进入；“稍后”
 （默认选项，Enter/Esc/Ctrl+C）退出 TUI 回 shell，重新进入仍显示阻塞屏；“确认执行”
-（上/下 或 Tab 选择后 Enter）退出 TUI 并按现状命令行语义内联运行 `lkit network confirm`
+（上/下 或 Tab 选择后 Enter）退出 TUI 并按现状命令行语义运行 `lkit network confirm`
 （普通终端输出，无全屏页，不限制 SSH 会话来源）。“立即回滚”执行 `lkit network rollback`。
 两种操作都绑定屏幕显示的事务 ID。超过期限、提交中或回滚中只提供“稍后”。
 

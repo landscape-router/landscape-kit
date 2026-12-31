@@ -72,11 +72,25 @@ pub(crate) fn run() -> Result<ConsoleAction, String> {
     });
     loop {
         #[cfg(target_os = "linux")]
-        if let Some(rx) = &mut feed
-            && rx.has_changed().unwrap_or(true)
-        {
-            let value = rx.borrow_and_update().clone();
-            app.apply_feed(value);
+        if let Some(rx) = &mut feed {
+            match rx.has_changed() {
+                Ok(true) => {
+                    let value = rx.borrow_and_update().clone();
+                    app.apply_feed(value);
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    let value = match rx.borrow_and_update().clone() {
+                        crate::daemon_client::Feed::Live(_)
+                        | crate::daemon_client::Feed::Polling(_) => {
+                            crate::daemon_client::Feed::Offline
+                        }
+                        other => other,
+                    };
+                    app.apply_feed(value);
+                    feed = None;
+                }
+            }
         }
         app.update();
         terminal
