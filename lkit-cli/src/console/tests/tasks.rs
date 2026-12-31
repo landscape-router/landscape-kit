@@ -462,3 +462,27 @@ fn apply_feed_moves_focus_off_disabled_menu_when_daemon_blocks_mutations() {
     assert_eq!(app.menu(), Menu::Overview);
     assert_eq!(app.focus, Focus::Navigation);
 }
+
+#[test]
+fn dropped_feed_sender_transitions_live_to_offline_once() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = ConsoleApp::new();
+    let (tx, rx) = tokio::sync::watch::channel(Feed::Connecting);
+    tx.send(Feed::Live(Arc::new(State::default()))).unwrap();
+    let mut feed = Some(rx);
+
+    poll_feed(&mut app, &mut feed);
+    assert!(feed.is_some());
+    assert!(matches!(app.tasks.feed, Some(Feed::Live(_))));
+
+    drop(tx);
+    poll_feed(&mut app, &mut feed);
+    assert!(feed.is_none(), "dropped sender must clear feed receiver");
+    assert_eq!(app.tasks.feed, Some(Feed::Offline));
+
+    // Subsequent ticks must be no-ops rather than re-applying stale Live state.
+    poll_feed(&mut app, &mut feed);
+    assert_eq!(app.tasks.feed, Some(Feed::Offline));
+}

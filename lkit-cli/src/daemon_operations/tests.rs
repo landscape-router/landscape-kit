@@ -1935,3 +1935,41 @@ fn reconcile_noop_awaiting_confirmation_does_not_bump_revision() {
     assert_eq!(record.revision, initial_revision);
     assert_eq!(read(&record.id).unwrap().revision, initial_revision);
 }
+
+#[test]
+fn frontend_submit_local_archive_validates_fields_before_staging() {
+    let f = Fixture::new();
+    // Point at a missing file so any attempt to stage before validation would
+    // fail with Io/ArchiveChanged instead of Preflight validation error.
+    let missing = f.dir.join("missing.zip");
+    let bad_cases = [
+        ("not-a-version", "a".repeat(64), "b".repeat(64), 13u64),
+        ("1.0.0", "short".into(), "b".repeat(64), 13u64),
+        ("1.0.0", "a".repeat(64), "bad-sha".into(), 13u64),
+        ("1.0.0", "a".repeat(64), "b".repeat(64), 0u64),
+    ];
+    for (version, state_id, sha, size) in bad_cases {
+        let err = frontend::submit_local_archive(
+            f.dir.join("landscape").to_string_lossy().into_owned(),
+            version.into(),
+            state_id,
+            &missing,
+            &sha,
+            size,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, InstallError::Preflight(_)),
+            "expected Preflight validation error before staging, got {err:?}"
+        );
+    }
+    assert!(list().unwrap().is_empty());
+    let has_tmp = std::fs::read_dir(directory())
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().contains(".pkg"))
+        })
+        .unwrap_or(false);
+    assert!(!has_tmp, "invalid requests must not stage temp files");
+}

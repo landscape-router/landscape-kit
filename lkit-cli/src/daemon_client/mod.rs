@@ -603,4 +603,48 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn config_client_classifies_http_errors_by_section() {
+        use reqwest::StatusCode;
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ] {
+            assert_eq!(
+                config::classify_status("proxy", status),
+                Err("invalid_proxy")
+            );
+            assert_eq!(
+                config::classify_status("flare", status),
+                Err("invalid_flare")
+            );
+            assert_eq!(
+                config::classify_status("flare/psk", status),
+                Err("invalid_flare")
+            );
+            assert_eq!(
+                config::classify_status("frontend", status),
+                Err("invalid_frontend")
+            );
+            assert_eq!(
+                config::classify_status("sources", status),
+                Err("invalid_repository")
+            );
+            assert_eq!(
+                config::classify_status("ui", status),
+                Err("daemon_unavailable")
+            );
+        }
+        assert_eq!(
+            config::classify_status("ui", StatusCode::CONFLICT),
+            Err("config_changed")
+        );
+        assert_eq!(
+            config::classify_status("ui", StatusCode::INTERNAL_SERVER_ERROR),
+            Err("config_unavailable")
+        );
+        assert_eq!(config::classify_status("ui", StatusCode::OK), Ok(()));
+    }
 }

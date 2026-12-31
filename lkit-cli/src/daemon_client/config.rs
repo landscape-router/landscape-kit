@@ -9,29 +9,9 @@ use std::time::Duration;
 
 const UNAVAILABLE: &str = "daemon_unavailable";
 
-async fn request<T: DeserializeOwned>(
-    method: Method,
-    section: &str,
-    body: Option<Vec<u8>>,
-) -> Result<T, &'static str> {
-    let mut req = client()
-        .map_err(|_| UNAVAILABLE)?
-        .request(method, format!("http://localhost/v1/config/{section}"))
-        .timeout(Duration::from_secs(2));
-    if let Some(data) = body {
-        req = req
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(data);
-    }
-    let response = req.send().await.map_err(|e| {
-        if e.is_connect() && super::operations::unavailable_socket(&e) {
-            "daemon_offline"
-        } else {
-            UNAVAILABLE
-        }
-    })?;
-    match response.status() {
-        StatusCode::OK => decode(response).await.map_err(|_| UNAVAILABLE),
+pub(super) fn classify_status(section: &str, status: StatusCode) -> Result<(), &'static str> {
+    match status {
+        StatusCode::OK => Ok(()),
         StatusCode::CONFLICT => Err("config_changed"),
         StatusCode::BAD_REQUEST
         | StatusCode::UNPROCESSABLE_ENTITY
@@ -64,6 +44,31 @@ async fn request<T: DeserializeOwned>(
         StatusCode::INTERNAL_SERVER_ERROR => Err("config_unavailable"),
         _ => Err(UNAVAILABLE),
     }
+}
+
+async fn request<T: DeserializeOwned>(
+    method: Method,
+    section: &str,
+    body: Option<Vec<u8>>,
+) -> Result<T, &'static str> {
+    let mut req = client()
+        .map_err(|_| UNAVAILABLE)?
+        .request(method, format!("http://localhost/v1/config/{section}"))
+        .timeout(Duration::from_secs(2));
+    if let Some(data) = body {
+        req = req
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(data);
+    }
+    let response = req.send().await.map_err(|e| {
+        if e.is_connect() && super::operations::unavailable_socket(&e) {
+            "daemon_offline"
+        } else {
+            UNAVAILABLE
+        }
+    })?;
+    classify_status(section, response.status())?;
+    decode(response).await.map_err(|_| UNAVAILABLE)
 }
 
 pub(crate) async fn language() -> Result<Ui, &'static str> {

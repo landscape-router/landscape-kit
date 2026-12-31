@@ -335,6 +335,59 @@ fn select_bindings(
     Ok(selected)
 }
 
+fn apply_rescan<L, E: std::fmt::Display>(
+    next: Result<Vec<(String, u32)>, E>,
+    bound: &mut Vec<(String, u32)>,
+    tx: &mut L,
+    open: impl FnOnce(&[(String, u32)]) -> Result<L, E>,
+) -> bool {
+    match next {
+        Ok(next) if next != *bound => match open(&next) {
+            Ok(link) => {
+                *tx = link;
+                *bound = next;
+                true
+            }
+            Err(err) => {
+                eprintln!("  [server] interface rescan failed, keeping current sockets: {err}");
+                false
+            }
+        },
+        Ok(_) => false,
+        Err(err) => {
+            eprintln!("  [server] interface rescan failed, keeping current sockets: {err}");
+            false
+        }
+    }
+}
+
+fn confirm_open(
+    peer: &mut Peer,
+    packet: &landscape_terrain_proto::protocol::frame::Frame<'_>,
+    forward_ports: &[u16],
+    open_rate: &mut RateBucket,
+    now: Instant,
+    has_session_slot: bool,
+) -> Option<(Pending, Ready)> {
+    if !peer.has_active_pending(now)
+        || peer
+            .pending
+            .as_ref()
+            .is_none_or(|p| p.sid != packet.session_id)
+        || (peer.sid.is_none() && !has_session_slot)
+        || !open_rate.has_token()
+    {
+        return None;
+    }
+    let reply = peer
+        .pending
+        .as_mut()
+        .and_then(|p| p.confirm(packet, forward_ports))?;
+    open_rate.tokens -= 1.0;
+    let pending = peer.pending.take().expect("confirmed handshake");
+    Some((pending, reply))
+}
+
 fn open_link(
     cfg: &ServerConfig<'_>,
     bound: &[(String, u32)],
@@ -405,28 +458,13 @@ pub async fn run(
         tokio::select! {
             _ = &mut shutdown_rx => break,
             _ = rescan.tick(), if !listens_all(cfg.devices) => {
-                match bindings(cfg.devices) {
-                    Ok(next) if next != bound => match open_link(cfg, &next) {
-                        Ok(link) => {
-                            tx = link;
-                            bound = next;
-                            if let Some(tx_status) = &report {
-                                tx_status.send_replace(tx.names().to_vec());
-                            }
-                            println!("  [server] listening on {}", devs_display(tx.names()));
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "  [server] interface rescan failed, keeping current sockets: {err}"
-                            );
-                        }
-                    },
-                    Ok(_) => {}
-                    Err(err) => {
-                        eprintln!(
-                            "  [server] interface rescan failed, keeping current sockets: {err}"
-                        );
+                if apply_rescan(bindings(cfg.devices), &mut bound, &mut tx, |next| {
+                    open_link(cfg, next)
+                }) {
+                    if let Some(tx_status) = &report {
+                        tx_status.send_replace(tx.names().to_vec());
                     }
+                    println!("  [server] listening on {}", devs_display(tx.names()));
                 }
             }
             r = tx.recv_with_meta(cfg.ethertype) => {
@@ -519,18 +557,19 @@ pub async fn run(
                             continue;
                         }
                         let now = Instant::now();
-                        if !peer.has_active_pending(now)
-                            || peer.pending.as_ref().is_none_or(|p| p.sid != l.session_id)
-                            || (peer.sid.is_none() && peers.values().filter(|p| p.sid.is_some()).count() >= MAX_SESSIONS)
-                            || !open_rate.has_token() {
-                            continue;
-                        }
+                        let has_session_slot =
+                            peers.values().filter(|p| p.sid.is_some()).count() < MAX_SESSIONS;
                         let peer = peers.get_mut(&mac).expect("peer checked above");
-                        let Some(reply) = peer.pending.as_mut().and_then(|p| p.confirm(&l, cfg.forward_ports)) else {
+                        let Some((pending, reply)) = confirm_open(
+                            peer,
+                            &l,
+                            cfg.forward_ports,
+                            &mut open_rate,
+                            now,
+                            has_session_slot,
+                        ) else {
                             continue;
                         };
-                        open_rate.tokens -= 1.0;
-                        let pending = peer.pending.take().expect("confirmed handshake");
                         peer.pending_since = None;
                         teardown_peer(peer, &mut pending_tx_bytes);
                         let mut stack = IpStack::new(SERVER_ADDR);
@@ -1469,7 +1508,20 @@ mod tests {
 
     #[test]
     fn bogus_open_does_not_spend_open_rate_before_confirm() {
-        let mut pending = make_pending(42);
+        let server_key = [7u8; 32];
+        let mut client = v6::handshake(42, None).unwrap();
+        let hello = v6::write_handshake(&mut client).unwrap();
+        let pending = Pending::new(42, 1, &hello, &server_key).unwrap();
+        let welcome = v6::decode(&pending.welcome).unwrap();
+        v6::read_handshake(&mut client, welcome.payload).unwrap();
+        let mut client_chan = v6::Transport::new(client).unwrap();
+
+        let (tx, _) = mpsc::channel(1);
+        let mut peer = new_peer(tx, Arc::from([22]));
+        let now = Instant::now();
+        peer.pending = Some(pending);
+        peer.pending_since = Some(now);
+
         let mut open_rate = RateBucket::new(1.0);
         let bogus = landscape_terrain_proto::protocol::frame::Frame {
             version: v6::VERSION,
@@ -1479,9 +1531,59 @@ mod tests {
             len: 32,
             payload: &[0u8; 32],
         };
-        assert!(open_rate.has_token());
-        assert!(pending.confirm(&bogus, &[22]).is_none());
-        // Token must remain available for a legitimate client after unauthenticated OPEN.
-        assert!(open_rate.has_token());
+        for _ in 0..10 {
+            assert!(confirm_open(&mut peer, &bogus, &[22], &mut open_rate, now, true).is_none());
+        }
+        assert!(
+            open_rate.has_token(),
+            "unauthenticated OPEN frames must not drain open_rate"
+        );
+
+        let valid_raw = client_chan.seal(v6::OPEN, 42, &[]).unwrap();
+        let valid = v6::decode(&valid_raw).unwrap();
+        assert!(confirm_open(&mut peer, &valid, &[22], &mut open_rate, now, true).is_some());
+        assert!(
+            !open_rate.has_token(),
+            "authenticated OPEN must spend one open_rate token"
+        );
+    }
+
+    #[test]
+    fn rescan_failure_preserves_active_link_and_bindings() {
+        let mut bound = vec![("eth0".to_string(), 2)];
+        let mut active = "link-eth0";
+
+        // Transient bindings() error keeps active link untouched.
+        assert!(!apply_rescan(
+            Err::<_, &str>("no matching Ethernet devices"),
+            &mut bound,
+            &mut active,
+            |_| Ok("should-not-open"),
+        ));
+        assert_eq!(bound, vec![("eth0".to_string(), 2)]);
+        assert_eq!(active, "link-eth0");
+
+        // Transient open_link() error (e.g. veth vanished mid-rescan) keeps active link untouched.
+        assert!(!apply_rescan(
+            Ok(vec![("eth0".to_string(), 2), ("veth9".to_string(), 9)]),
+            &mut bound,
+            &mut active,
+            |_| Err("ENODEV"),
+        ));
+        assert_eq!(bound, vec![("eth0".to_string(), 2)]);
+        assert_eq!(active, "link-eth0");
+
+        // Subsequent clean rescan updates both link and bindings.
+        assert!(apply_rescan(
+            Ok::<_, &str>(vec![("eth0".to_string(), 2), ("eth1".to_string(), 3)]),
+            &mut bound,
+            &mut active,
+            |_| Ok("link-eth0-eth1"),
+        ));
+        assert_eq!(
+            bound,
+            vec![("eth0".to_string(), 2), ("eth1".to_string(), 3)]
+        );
+        assert_eq!(active, "link-eth0-eth1");
     }
 }

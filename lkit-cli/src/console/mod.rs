@@ -57,6 +57,33 @@ pub(crate) enum ConsoleAction {
     Command { command: Commands },
 }
 
+#[cfg(target_os = "linux")]
+fn poll_feed(
+    app: &mut ConsoleApp,
+    feed: &mut Option<tokio::sync::watch::Receiver<crate::daemon_client::Feed>>,
+) {
+    let Some(rx) = feed.as_mut() else {
+        return;
+    };
+    match rx.has_changed() {
+        Ok(true) => {
+            let value = rx.borrow_and_update().clone();
+            app.apply_feed(value);
+        }
+        Ok(false) => {}
+        Err(_) => {
+            let value = match rx.borrow_and_update().clone() {
+                crate::daemon_client::Feed::Live(_) | crate::daemon_client::Feed::Polling(_) => {
+                    crate::daemon_client::Feed::Offline
+                }
+                other => other,
+            };
+            app.apply_feed(value);
+            *feed = None;
+        }
+    }
+}
+
 pub(crate) fn run() -> Result<ConsoleAction, String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(crate::tr!(crate::keys::CONSOLE_TERMINAL_REQUIRED));
@@ -72,26 +99,7 @@ pub(crate) fn run() -> Result<ConsoleAction, String> {
     });
     loop {
         #[cfg(target_os = "linux")]
-        if let Some(rx) = &mut feed {
-            match rx.has_changed() {
-                Ok(true) => {
-                    let value = rx.borrow_and_update().clone();
-                    app.apply_feed(value);
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    let value = match rx.borrow_and_update().clone() {
-                        crate::daemon_client::Feed::Live(_)
-                        | crate::daemon_client::Feed::Polling(_) => {
-                            crate::daemon_client::Feed::Offline
-                        }
-                        other => other,
-                    };
-                    app.apply_feed(value);
-                    feed = None;
-                }
-            }
-        }
+        poll_feed(&mut app, &mut feed);
         app.update();
         terminal
             .terminal

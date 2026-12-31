@@ -1799,3 +1799,36 @@ fn restore_decision_reuses_existing_receipt_after_transaction_commits() {
         json!({"error":{"code":"decision_conflict","operation_id":decision_id}})
     );
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn upload_registry_drain_expired_removes_only_expired_reservations() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0.join("territory"));
+    let root = crate::deployment::root::normalize_install_root(&work.0.join("install")).unwrap();
+    let state = crate::commands::backup::tests::fake_install(&root.canonical);
+    crate::deployment::state::write_state(&root, &state).unwrap();
+    let registry = upload::Registry::default();
+    let begin = |size| {
+        serde_json::from_value::<upload::Begin>(json!({"kind": "package", "size": size})).unwrap()
+    };
+
+    let first = registry.reserve(begin(16)).unwrap()["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tokio::time::advance(download::IDLE_TIMEOUT / 2).await;
+    let second = registry.reserve(begin(16)).unwrap()["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Advance past the first reservation's idle deadline while keeping the second live.
+    tokio::time::advance(download::IDLE_TIMEOUT / 2 + Duration::from_secs(1)).await;
+    let expired = registry.drain_expired();
+    assert_eq!(expired.len(), 1);
+    drop(expired);
+
+    assert_eq!(registry.take(&first, 16).err(), Some("upload_unavailable"));
+    assert!(registry.take(&second, 16).is_ok());
+}

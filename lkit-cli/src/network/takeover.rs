@@ -1613,4 +1613,42 @@ mod eligibility_tests {
             let _ = std::fs::remove_dir_all(temp);
         }
     }
+
+    #[test]
+    fn local_exit_maps_unsupported_platform_to_usage_exit_code() {
+        let auto_rollback = Network {
+            action: NetworkAction::Rollback {
+                automatic: true,
+                transaction: None,
+            },
+            #[cfg(feature = "test-support")]
+            test_runtime: None,
+        };
+        let status = Network {
+            action: NetworkAction::Status,
+            #[cfg(feature = "test-support")]
+            test_runtime: None,
+        };
+        assert_eq!(
+            local_exit(
+                &auto_rollback,
+                Err(InstallError::UnsupportedPlatform("root required".into()))
+            ),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            local_exit(
+                &status,
+                Err(InstallError::UnsupportedPlatform("root required".into()))
+            ),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            local_exit(
+                &auto_rollback,
+                Err(InstallError::Preflight("rollback failed".into()))
+            ),
+            ExitCode::from(6)
+        );
+    }
 }

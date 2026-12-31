@@ -694,4 +694,19 @@ mod tests {
         .unwrap();
         assert!(inspect_flare(&target).is_ok());
     }
+
+    #[test]
+    fn inspect_flare_rejects_symlink_and_directory_config() {
+        let fixture = Fixture::new();
+        let _guard = layout::test_territory(&fixture.0);
+        let target = Version::parse("0.8.0-rc2").unwrap();
+        let real = fixture.0.join("real-config.toml");
+        std::fs::write(&real, "schema_version = 1\n").unwrap();
+        symlink(&real, layout::territory_config_file()).unwrap();
+        assert!(inspect_flare(&target).is_err());
+
+        std::fs::remove_file(layout::territory_config_file()).unwrap();
+        std::fs::create_dir(layout::territory_config_file()).unwrap();
+        assert!(inspect_flare(&target).is_err());
+    }
 }
