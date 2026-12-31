@@ -11,6 +11,7 @@ use crate::network::config::{
 /// `landscape config` 子命令自该版本起提供 lkit 依赖的完整 flag 面
 /// (admin 凭据、可选 LAN、静态 NAT);更早的 release 仅为已有安装保留 reinit。
 /// 按完整 semver 语义比较:0.25.1 的预发布版本(如 0.25.1-rc.1)不算达标。
+// TODO(1.0): Enforce `MIN_CONFIG_CLI_VERSION` for `reinit` too once legacy `LandscapeInit` is removed.
 const MIN_CONFIG_CLI_VERSION: semver::Version = semver::Version::new(0, 25, 1);
 
 /// WAN 管理端口映射(WAN-only 模式下管理通道依赖这两条 TCP 静态映射)。

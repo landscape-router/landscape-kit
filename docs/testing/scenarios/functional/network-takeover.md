@@ -118,8 +118,7 @@
 - 状态：`已覆盖`
 - 证据：[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/)、[接口发现](../../../../lkit-cli/src/network/discovery.rs)
 - 说明：`networking.service` 是受支持的 Debian ifupdown 宿主服务，不属于本场景的未知
-  管理器。已有 `br_lan` 不阻断安装：install 与 reinit 都不检查桥接是否存在，桥接的
-  创建、成员同步与清理由 Landscape 按新配置处理。
+  管理器。已有 `br_lan` 不阻断安装。含 LAN 时，lkit 记录网桥是否已存在，确认时按计划核对管理地址及所选成员。
 
 ## NET-13
 

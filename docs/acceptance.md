@@ -91,15 +91,15 @@
 - 凭据与网络计划在交互中收集,破坏性计划确认先于任何修改;确认被拒或非交互缺少
   `--yes` 时不创建事务、不写任何文件、不停止服务。
 - reinit 默认在停止服务前创建保护 `.lkb`(备注 `reinit 前自动备份`、auto 为 true),
-  失败阻断;`--allow-no-backup` 显式跳过并记录 `no_backup: true`。
+  创建失败时中止。指定 `--allow-no-backup` 后，创建失败时记录 `no_backup: true` 并继续。
 - 新 `landscape_init.toml` 的 `version` 固定为当前活动版本,只包含新凭据与用户选择的
   WAN/LAN 网络实体;其余配置实体全部清空并由 Landscape 重建数据库,release 与静态
   资产逐字节不变,`config.toml` 不读取不修改。
-- install 与 reinit 都不检查 `br_lan` 是否存在;桥接的创建、成员同步与清理由 Landscape
-  按新配置处理。新选 LAN 接口执行地址 flush,WAN 不清理。
-- 健康检查通过后一律进入 `awaiting_network_confirmation`，保存 10 分钟确认期限与
-  主机启动标识，由 daemon 执行到期或重启恢复，不直接提交;`lkit network confirm` 复核接口 MAC、管理地址、
-  `br_lan` 成员、PID 与健康后提交。
+- 新计划含 LAN 时记录 `br_lan` 是否存在，已有网桥不阻止部署。网桥创建、成员同步与清理由 Landscape 负责。
+  启动前只清理所选 LAN 物理接口的 IPv4 和 IPv6 地址。
+- 健康检查通过后进入 `awaiting_network_confirmation`，由 daemon 监测确认期限和主机启动标识。
+  `lkit network confirm` 按[本次网络计划](network/takeover.md#确认与回滚)核对接口、地址及适用的网桥成员，
+  并复查进程和服务健康。检查失败时不提交，确认成功后不再持续核对该计划。
 - 确认前重启、确认期限到达与手工 rollback 走同一幂等回滚:停止服务 → 恢复旧 `data/` →
   重启旧配置并通过健康检查;回滚成功 `rolled_back`，恢复失败保留未完成阶段、现场与保护备份，由 daemon 重试。
 - 激活或健康检查失败但自动回滚成功返回 `5`;回滚失败返回 `6`。

@@ -365,6 +365,8 @@ async fn build_reinit_config(
     if crate::network::config_cli::config_cli_available(version) {
         return pipeline::build_init_config(root, version, credentials, Some(network)).await;
     }
+    // TODO(1.0): Remove this pre-0.25.1 fallback and reject `reinit` below 0.25.1
+    // (directing users to upgrade first, with a warning when restoring older `.lkb` backups).
     // Only existing installations before 0.25.1 need the legacy format.
     let config = crate::network::config::LandscapeInit::new(
         version,

@@ -294,6 +294,8 @@ impl NetworkPlan {
     }
 }
 
+// TODO(1.0): Remove legacy `LandscapeInit` TOML generation and require Landscape >= 0.25.1
+// (`landscape-webserver config --stdout`) for `reinit`, with a pre-restore notice for older backups.
 #[derive(Serialize)]
 pub(crate) struct LandscapeInit<'a> {
     version: String,

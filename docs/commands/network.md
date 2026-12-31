@@ -9,14 +9,15 @@ lkit network rollback [--transaction <ID>]
 ```
 
 - `status` 查询待确认事务时显示事务 ID、阶段与确认截止时间。查询需要取得安装锁，
-  锁被占用时会失败。首次接管和 reinit 显示计划中的管理地址；
-  restore 提示使用备份中的管理地址，不从任意备份配置推测固定地址。
-- `confirm` 在用户验证应用后的网络可达后执行。首次接管和 reinit 复检接口 MAC、
-  目标地址、bridge 成员、Landscape PID 和健康；restore 复核待提交安装身份、活动
+  锁被占用时会失败。首次接管、空机克隆和 `reinit` 显示计划中的管理入口。
+  已有安装恢复提示使用备份中的管理地址。
+- `confirm` 在用户验证应用后的网络可达后执行。首次接管、空机克隆和 `reinit` 按
+  [本次网络计划](../network/takeover.md#确认与回滚)复检接口 MAC、地址及适用的网桥成员，
+  并检查 Landscape PID 和健康状态。已有安装恢复复核待提交安装身份、活动
   二进制、服务后端、PID 和健康。期限及主机启动标识复核通过后，进入 `finalizing`
   并提交状态。restore 的 `--yes` 和本机健康检查均不能代替这一步。
-- `rollback` 恢复未确认变更之前的配置与服务状态；首次安装清理未提交的安装数据，
-  reinit 恢复原 Landscape 数据和状态，restore 恢复原 release、data、state、服务及
+- `rollback` 恢复未确认变更之前的配置与服务状态；首次接管和空机克隆清理未提交的安装数据。
+  `reinit` 恢复原 Landscape 数据和状态，已有安装恢复回滚到原 release、data、state、服务及
   DNS 文件。首次安装接管新建的 `br_lan` 时，同次开机回滚会移除接管配置的管理 IPv4 地址，让内核撤销对应的直连路由。
   失败保留 `rolling_back`，由 daemon 重试。排除故障后也可以执行 `lkit network rollback` 继续回滚。
 - `--transaction` 接受 `network status` 显示的事务 ID。提交新决定时，目标必须与当前事务匹配。

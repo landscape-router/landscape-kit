@@ -43,6 +43,7 @@
 
 - [lkit 自发布与安装入口](release/lkit.md)
 - [安装布局与状态](deployment/layout-and-state.md)
+- [lkit 与 Landscape 职责边界](deployment/landscape-boundary.md)
 - [后端合法性与官方对照](deployment/backend-legality.md)
 - [程序验证与离线包格式（`.lkp` / `tar`）](deployment/package-format.md)
 - [配置文件（`config.toml`）](deployment/config.md)

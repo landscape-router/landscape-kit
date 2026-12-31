@@ -4,7 +4,7 @@
 
 ### 初始化配置生成
 
-首次安装要求 Landscape ≥ `0.25.1`。lkit 在激活前调用目标 release 目录中的
+`install` 和 `custom` 首次安装要求 Landscape ≥ `0.25.1`（不含 `0.25.1-rc.1` 等该版本的预发布版）。lkit 在激活前调用目标 release 目录中的
 `landscape-webserver config --stdout`，将输出以 `0600` 权限写入
 `<landscape-root>/data/landscape_init.toml`。
 
@@ -16,6 +16,8 @@
   `version` 或版本不匹配都会中止安装，不回退到手写配置。
 - 已有旧版部署的[重新初始化](../network/reinit.md)保留旧格式生成逻辑。
   [从备份恢复](../commands/restore.md)使用备份携带的配置。
+
+配置生成、导入与运行数据的分工见[配置与数据所有权](../deployment/landscape-boundary.md#配置与数据所有权)。
 
 `landscape_init.toml` 是一次性初始化输入。Landscape 首次启动成功后生成
 `data/landscape_init.lock` 和持久运行配置 `data/landscape.toml`。

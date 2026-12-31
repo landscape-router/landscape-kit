@@ -6,9 +6,13 @@ lkit daemon 统一管理首次网络接管、reinit 和备份 restore 的确认�
 自动回滚。systemd、OpenRC 和 SysVinit 负责托管 daemon；宿主服务的查询、屏蔽、停止
 和恢复由对应后端执行。事务不创建专属 systemd timer 或回滚 service。
 
-所有新 restore 都需网络确认，因为备份可以改变管理地址与网络配置。restore 使用
-schema v14 的独立确认记录，不重新接管宿主网络服务；首次接管和 reinit 使用
-`network_takeover` 中的网络计划与宿主服务快照。两类记录共用确认期限和恢复决策。
+备份可能改变管理地址与网络配置，两种恢复方式都需要网络确认。
+
+- 首次接管、`reinit` 和[空机克隆](../commands/restore.md#空机首次克隆部署)使用事务
+  `network_takeover` 中的网络计划与宿主服务快照。
+- 已有安装恢复使用 schema v14 的独立确认记录，不重新接管宿主网络服务。
+
+两类记录共用确认期限和恢复决策。
 
 网络接管要求 daemon 已注册、启用且可用。停止宿主网络服务之前，事务必须持久化
 完整恢复依据。NetworkManager 活动连接的 UUID、接口永久身份、地址族与默认网关一并保存。无法读取服务状态、无法保证恢复或存在不受支持的活动网络管理器时，
@@ -20,10 +24,10 @@ runlevel 成员关系，SysVinit 保存启动链接及顺序。回滚恢复原�
 
 ## 确认与恢复
 
-用户通过 `lkit network confirm` 显式确认应用后的网络可达，CLI 将安装根及事务 ID 提交给 daemon，
-不传递任意命令行、会话环境或终端设备。手工回滚使用同一持久化操作通道，
-前端退出不终止执行；结果通过 `operation status/list` 查询。首次接管和 reinit 复核
-网卡身份、网络计划和 Landscape 健康；restore 复核 pending state 的安装根、事务及
+用户通过 `lkit network confirm` 显式确认应用后的网络可达。Linux 上 CLI 提交事务 ID，
+daemon 按事务确定安装根。手工回滚使用同一持久化操作通道，前端退出不终止执行。
+结果通过 `operation status/list` 查询。首次接管、空机克隆和 `reinit` 按[网络计划](takeover.md#确认与回滚)复核
+网卡身份、地址、适用的网桥成员和 Landscape 健康。已有安装恢复复核 pending state 的安装根、事务及
 版本身份、执行后端、活动二进制、PID 和健康。用户从应用后的网络验证访问，本机健康
 检查不能替代这项确认。校验通过后进入 `finalizing`，表示确认决定已持久化；中断恢复
 继续提交，即使期限已到或主机已重启也不撤销决定。`finalizing` 不接受手动回滚。
@@ -35,7 +39,7 @@ runlevel 成员关系，SysVinit 保存启动链接及顺序。回滚恢复原�
 时拒绝确认。确认与回滚在同一安装锁下串行，`finalizing` 持久化后恢复只续做提交。
 
 首次接管、reinit 和 restore 的 `awaiting_network_confirmation` 均保持原确认期限。
-restore 在目标启动并通过健康检查后开始确认窗口，旧已提交 state 保持不变；接受确认
+已有安装恢复在目标启动并通过健康检查后开始确认窗口，旧已提交 state 保持不变；接受确认
 后才提交目标 state。期限到达后 daemon 进入 `rolling_back`，daemon 进程重启不延长
 期限。事务保存主机启动标识，标识变化表示主机重启，daemon 立即回滚尚未确认的目标。
 

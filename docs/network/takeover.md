@@ -7,8 +7,8 @@
 无线、loopback 和虚拟接口不列入选择，网络计划校验同样拒绝 `lo` 与保留桥接名 `br_lan` 作为 WAN/LAN 接口。不受支持的活动网络管理器
 （wicked、connman 或独立 dhcpcd），或 SELinux 已加载/配置为 enabled/permissive
 时，在停止服务前失败。SELinux 加载状态以内核 `enforce` 接口是否存在判定，空的
-`/sys/fs/selinux` 挂载点不表示已加载。已有 `br_lan` 不阻断安装：Landscape 按新配置接管或清理桥接现场，
-lkit 不检查桥接是否存在。
+`/sys/fs/selinux` 挂载点不表示已加载。已有 `br_lan` 不阻断安装。
+Landscape 按配置创建、维护或清理网桥。lkit 在接管事务中记录和核对网络状态，见[确认与回滚](#确认与回滚)。
 
 网络发现和部署运行时通过 PATH 调用完整 iproute2 的 `ip`，不假定它安装在
 `/usr/sbin/ip`。网络向导与后台部署使用同一命令选择；显式测试运行时仍可覆盖命令路径。
@@ -77,19 +77,33 @@ zone type 为 `undefined`，只通过 controller（上游）关联到 `br_lan`�
 停止宿主网络服务后，lkit 只对用户选中的 LAN 物理接口执行 IPv4 和 IPv6 address flush，
 再启动 Landscape；未选择接口不执行地址清理，也不写入 Landscape 初始化配置。
 
-等待确认期间由 Landscape 按计划维护 WAN 静态地址或 DHCP lease。只有确认命令通过接口、
-管理地址和 Landscape 健康校验后，才提交事务。安装结束输出会向用户说明确认命令，并明确
-提醒：未在确认期限内执行 `lkit network confirm`，安装将自动回滚。
-
 ## 确认与回滚
 
-停止宿主网络服务前，lkit 持久化服务状态、NetworkManager 活动连接快照、确认期限与主机启动标识，并检查 daemon
-具备恢复能力。确认窗口为 10 分钟，由 daemon 监测；新事务不创建专属恢复 unit。
+首次接管和 [`reinit`](reinit.md) 以用户确认的网络计划（`NetworkPlan`）为核对依据。
+[空机克隆](../commands/restore.md#空机首次克隆部署)的计划来自备份配置和接口映射。
+lkit 从本次事务的 `network_takeover.plan` 读取预期值，通过 sysfs 和 `ip` 查询宿主机的实际状态。
 
-Landscape 启动并通过健康检查后安装状态仍不提交。用户运行 `lkit network confirm`
-完成接口与健康复检后提交事务。期限内未确认或确认前主机重启触发自动回滚；daemon
-自身重启继续原期限。回滚失败保留 `rolling_back` 并重试。已接受确认的 `finalizing`
-继续提交。旧事务的 systemd 恢复 unit 在处理完成时清理。
+1. **应用计划前**，lkit 核对所选物理接口的名称和 MAC，保存网络计划。含 LAN 时还记录
+   `br_lan` 是否已存在。首次接管在停止宿主网络服务前保存服务状态和 NetworkManager 活动连接快照，
+   并检查 daemon 的恢复能力。
+2. **Landscape 启动并通过健康检查后**，事务进入 `awaiting_network_confirmation`，暂不提交安装状态。
+   用户应从新网络验证管理入口可达，再执行 `lkit network confirm`。
+3. **执行确认时**，lkit 检查期限和主机启动标识，复核接口名称与 MAC，按下表检查地址和桥接成员，
+   再核对 Landscape 主进程和服务健康。检查未通过时不接受确认，用户可在期限内排除问题后重试或手动回滚。
+
+| 网络计划 | 确认时核对的网络状态 |
+| --- | --- |
+| 仅 WAN，静态 IPv4 | WAN 具有计划中的 IPv4 地址和前缀长度 |
+| 仅 WAN，DHCP | WAN 已获得 IPv4 地址 |
+| 含 LAN | `br_lan` 具有计划中的管理 IPv4 地址和前缀长度，所有选定的 LAN 接口均已加入该桥。额外成员不阻止确认 |
+
+仅当计划含 LAN 且未配置 WAN IPv4 时，lkit 在上述检查通过后清理 WAN 继承的 IPv4 地址。
+随后再次检查期限与主机启动标识，持久化 `finalizing` 后提交。提交后 lkit 不再按该计划持续检查或调整网桥。
+
+daemon 监测 10 分钟确认窗口。到期未确认或确认前主机重启会触发自动回滚，daemon 自身重启沿用原期限。
+首次接管前若没有 `br_lan`，同次开机内回滚时 lkit 会尝试移除该桥上本次配置的管理 IPv4 地址，并恢复宿主网络服务。
+回滚失败时保留 `rolling_back` 并重试。已进入 `finalizing` 的事务继续提交。
+新事务不创建专属恢复 unit，旧事务的 systemd 恢复 unit 在处理完成时清理。
 
 ## systemd-networkd 接管
 

@@ -51,13 +51,13 @@
 
 ## REI-05
 
-**reinit 不检查 br_lan,桥接现场由 Landscape 处理**
+**Landscape 管理网桥，lkit 按重配置计划核对接管结果**
 
 - 测试层：CLI fixture E2E、Rust 单元
 - 状态：`部分覆盖`
-- 证据：[网络重配置](../../../network/reinit.md)、[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/)
-- 说明：install 与 reinit 均不检查 `br_lan` 是否存在、不执行成员操作；新选 LAN 接口
-  的地址 flush 保留。E2E 覆盖 reinit 主路径与回滚，真实桥接现场验证待 QEMU 环境。
+- 证据：[网络重配置](../../../network/reinit.md)、[网络确认](../../../../lkit-cli/src/network/discovery.rs)、[地址清理](../../../../lkit-cli/src/network/takeover.rs)、[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/)
+- 说明：已有网桥不阻止重配置。启动前只清理新选 LAN 物理接口的地址。含 LAN 时，确认操作核对管理地址和所选接口的入桥情况。
+- 缺口：fixture 使用模拟的网络状态，无法验证真实内核网桥的成员变化。
 
 ## REI-06
 
