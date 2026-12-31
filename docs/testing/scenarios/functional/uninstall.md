@@ -72,13 +72,17 @@ daemon 不属于卸载范围(见 [`lkit self`](self.md))。
 
 ## UNI-07
 
-**`--keep-data` 保留 landscape 根 `data/`，其余受管内容删除且安装视为已卸载**
+**`--keep-data` 保留 landscape 根 `data/`，排队的重复卸载不得删除保留数据**
 
-- 测试层：Rust workflow
+- 测试层：Rust workflow、CI fixture E2E
 - 状态：`已覆盖`
 - 证据：[`lkit uninstall`](../../../commands/uninstall.md#清理选项)、
-  `keep_data_preserves_data_and_removes_the_rest`（lkit-cli/src/workflows/uninstall/cleanup.rs）
+  `keep_data_preserves_data_and_removes_the_rest`（lkit-cli/src/workflows/uninstall/cleanup.rs）、
+  [双终端卸载](../../../../lkit-cli/tests/install_fixture_e2e/uninstall.rs)
 - 说明：`install-state.json` 被删除；再次 `lkit install` 视为全新首次安装。
+- 说明：终端 A 用 `--keep-data` 卸载，停服前终端 B 确认默认卸载。B 排队期间服务 PID、
+  安装状态和用户数据保持不变。A 提交后 B 提示找不到安装，以 1 退出且没有关联事务。
+  核对两个任务各自的回执、唯一的提交事务和保留数据，再通过原 daemon 按 ID 校验 A 的保护备份。
 
 ## UNI-08
 
@@ -120,8 +124,9 @@ daemon 不属于卸载范围(见 [`lkit self`](self.md))。
 - 测试层：Rust workflow、CLI
 - 状态：`已覆盖`
 - 证据：[`lkit uninstall`](../../../commands/uninstall.md)、[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/uninstall.rs)
-- 说明：无有效 state 返回参数错误 `2` 且不写任何文件；状态损坏按损坏判定阻断
-  （退出码非 0），不触碰 config/安装现场。
+- 说明：发起卸载时缺少安装状态，CLI 返回参数错误 `2`，不提交任务。状态损坏时以非零
+  退出码拒绝卸载，保留配置与安装现场。若安装在任务排队期间被移除，执行时返回 `1`，
+  见 [UNI-07](#uni-07)。
 
 ## UNI-12
 
@@ -129,12 +134,12 @@ daemon 不属于卸载范围(见 [`lkit self`](self.md))。
 
 - 测试层：Rust workflow、CLI E2E
 - 状态：`部分覆盖`
-- 证据：[`lkit self`](self.md)、[安装布局与状态](../../../deployment/layout-and-state.md)、
+- 证据：[`lkit self`](self.md)、[安装布局与状态](../../../deployment/layout-and-state.md)、[双终端卸载](../../../../lkit-cli/tests/install_fixture_e2e/uninstall.rs)、
   `systemd_mode_unregisters_the_unit_but_not_lkit_daemon`（lkit-cli/src/workflows/uninstall/cleanup.rs）
 - 说明：daemon 已注册运行时卸载 landscape：`lkit.service` 保持注册与运行，pidfile 存活；
   daemon 恢复循环在无未完成事务时无动作。移除 daemon 使用 `lkit self remove`。
-- 缺口：daemon **运行中**（pidfile 存活）执行卸载的 CLI 场景无直接断言；lkit 卸载
-  （`self remove`）与 daemon 恢复目标从 lkit 地盘发现的断言。
+- 说明：双终端卸载后检查原 daemon PID 并通过本机接口校验保护备份。
+- 缺口：双终端场景直接启动 daemon，未验证服务管理器中的 daemon 注册及后续 `self remove`。
 
 ## UNI-13
 
