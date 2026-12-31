@@ -97,6 +97,65 @@ fn installs_and_verifies_fixture_through_full_cli() {
     );
 }
 
+#[test]
+fn invalid_password_files_can_be_corrected_before_first_install() {
+    use std::os::unix::fs::PermissionsExt;
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("install-password", "healthy", 30_000);
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let valid = std::fs::read(&h.password).unwrap();
+    std::fs::remove_file(&h.password).unwrap();
+    for (contents, mode, reason) in [
+        (None, 0, "is not a readable regular file"),
+        (
+            Some("FixturePass42\n"),
+            0o644,
+            "must not grant group or other permissions",
+        ),
+        (Some(""), 0o600, "is empty"),
+        (
+            Some("FixturePass42\nSecondLine25\n"),
+            0o600,
+            "must be a single line",
+        ),
+        (Some("Abc42\n"), 0o600, "password must be at least 8 bytes"),
+    ] {
+        if let Some(contents) = contents {
+            std::fs::write(&h.password, contents).unwrap();
+            std::fs::set_permissions(&h.password, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let output = h.run_with_runtime(&runtime);
+        for stream in [&output.stdout, &output.stderr] {
+            for secret in contents.unwrap_or_default().lines() {
+                assert!(!String::from_utf8_lossy(stream).contains(secret));
+            }
+        }
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(reason), "{error}");
+        assert!(h.repository.request_paths().is_empty());
+        assert!(h.operation_records().is_empty());
+        assert!(!h.state_path().exists());
+        assert!(!h.install_root.join("current").exists());
+        assert!(!h.install_root.join("data").exists());
+        if h.transactions_dir().exists() {
+            assert_eq!(transaction_count(&h.territory), 0);
+        }
+    }
+    std::fs::write(&h.password, valid).unwrap();
+    assert_success(&h.run_with_runtime(&runtime));
+    let records = h.operation_records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["status"], "succeeded");
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(state["active_version"], VERSION);
+}
+
 /// 单实例约束(docs/deployment/layout-and-state.md):lkit 地盘已有有效安装状态时,
 /// 再次 `install` 返回参数错误 `2` 并提示先卸载,不创建第二套安装、不改动现场。
 #[test]

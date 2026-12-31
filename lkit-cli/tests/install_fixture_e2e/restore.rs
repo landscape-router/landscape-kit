@@ -12,6 +12,18 @@ impl Drop for Observer {
         let _ = self.0.wait();
     }
 }
+fn managed_backups(h: &InstallHarness) -> Vec<PathBuf> {
+    std::fs::read_dir(h.backups_dir())
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry.file_type().unwrap().is_file()
+                && entry.path().extension().is_some_and(|ext| ext == "lkb")
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
 fn backup(h: &InstallHarness) -> PathBuf {
     assert_success(
         &h.command()
@@ -20,12 +32,7 @@ fn backup(h: &InstallHarness) -> PathBuf {
             .output()
             .unwrap(),
     );
-    std::fs::read_dir(h.backups_dir())
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|e| e == "lkb"))
-        .unwrap()
+    managed_backups(h).into_iter().next().unwrap()
 }
 fn command(h: &InstallHarness, runtime: &Path, backup: &Path) -> std::process::Command {
     let mut command = h.command();
@@ -72,6 +79,159 @@ fn confirm_command(h: &InstallHarness, runtime: &Path) -> std::process::Command 
         .args(["network", "confirm", "--test-runtime"])
         .arg(runtime);
     command
+}
+
+#[test]
+fn backup_create_retries_after_a_long_remark_and_output_path_mistakes() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("backup-input", "healthy", 30_000);
+    assert_success(&h.run());
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let existing = h.host.join("existing.lkb");
+    let long = h.host.join("long.lkb");
+    std::fs::write(&existing, b"keep this file").unwrap();
+    let output = h.host.join("copies/manual.lkb");
+    let create = |path: &Path| {
+        let mut cmd = h.command();
+        cmd.env("LKIT_LANG", "en")
+            .args(["backup", "create", "--output"])
+            .arg(path)
+            .arg("--test-runtime")
+            .arg(&runtime);
+        cmd
+    };
+    let unchanged = || {
+        assert!(h.operation_records().is_empty());
+        assert!(!h.backups_dir().exists() || managed_backups(&h).is_empty());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep this file");
+        assert!(!long.exists());
+        assert!(!output.exists());
+    };
+    let mut cli = Confirmation::start(&mut create(&long));
+    cli.answer("remark (optional", &"x".repeat(257));
+    cli.expect_message("remark must be at most 256 characters");
+    cli.expect_exit(2);
+    unchanged();
+    for (path, reason) in [
+        (&existing, "already exists"),
+        (&output, "existing parent directory"),
+    ] {
+        let failed = create(path)
+            .args(["--remark", "before upgrade", "--non-interactive"])
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(error.contains(reason), "{error}");
+        unchanged();
+    }
+    std::fs::create_dir(output.parent().unwrap()).unwrap();
+    let mut cli = Confirmation::start(&mut create(&output));
+    cli.answer("remark (optional", "before upgrade");
+    cli.expect_exit(0);
+    let show = h
+        .command()
+        .args(["backup", "show", "--file"])
+        .arg(&output)
+        .arg("--test-runtime")
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    assert_success(&show);
+    assert!(
+        String::from_utf8_lossy(&show.stdout)
+            .lines()
+            .any(|line| line == "remark: before upgrade")
+    );
+    assert_eq!(managed_backups(&h).len(), 1);
+    assert_eq!(h.operation_records().len(), 1);
+}
+
+#[test]
+fn restore_retries_a_bad_copy_then_rolls_back_when_the_user_chose_the_wrong_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("restore-copy", "healthy", 30_000);
+    assert_success(&h.run());
+    let source = backup(&h);
+    let copy = h.host.join("copied.lkb");
+    let marker = h.install_root.join("data/after-backup");
+    std::fs::write(&marker, b"later changes").unwrap();
+    let state = std::fs::read(h.state_path()).unwrap();
+    let current = std::fs::read_link(h.install_root.join("current")).unwrap();
+    let pid = h.running_pid();
+    let count = transaction_count(&h.territory);
+    let runtime = guarded_runtime(&h);
+    let _daemon = h.spawn_daemon(&runtime);
+    let attempt = |yes: bool| {
+        let mut cmd = command(&h, &runtime, &copy);
+        if yes {
+            cmd.arg("--yes");
+        }
+        cmd.arg("--non-interactive").output().unwrap()
+    };
+    let reject = |yes, code, reason: &str| {
+        let failed = attempt(yes);
+        assert_eq!(failed.status.code(), Some(code));
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(error.contains(reason), "{error}");
+        assert!(h.operation_records().is_empty());
+        assert_eq!(transaction_count(&h.territory), count);
+        assert_eq!(managed_backups(&h), std::slice::from_ref(&source));
+        assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+        assert_eq!(
+            std::fs::read_link(h.install_root.join("current")).unwrap(),
+            current
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"later changes");
+        assert_eq!(h.running_pid(), pid);
+    };
+    std::fs::copy(&source, &copy).unwrap();
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+    reject(true, 1, "must not be broader than 0600");
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_len(64 * 1024)
+        .unwrap();
+    reject(true, 1, "backup too short");
+    std::fs::copy(&source, &copy).unwrap();
+    reject(false, 2, "--yes is required");
+
+    assert_success(&attempt(true));
+    let pending = record(&h);
+    assert_eq!(pending["status"], "awaiting_confirmation");
+    assert!(!marker.exists());
+    let id = pending["transaction_id"].as_str().unwrap();
+    assert_success(
+        &h.command()
+            .args(["network", "rollback", "--transaction", id, "--test-runtime"])
+            .arg(&runtime)
+            .output()
+            .unwrap(),
+    );
+    h.wait_for_status(&pending, "failed", RESTORE_TIMEOUT);
+    assert_eq!(record(&h)["exit_code"], 5);
+    assert_eq!(transaction(&h)["phase"], "rolled_back");
+    assert_eq!(std::fs::read(&marker).unwrap(), b"later changes");
+    assert_eq!(
+        std::fs::read_link(h.install_root.join("current")).unwrap(),
+        current
+    );
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(restored["last_transaction_id"], id);
+    assert_eq!(restored["active_version"], VERSION);
+    h.running_pid();
 }
 
 #[test]

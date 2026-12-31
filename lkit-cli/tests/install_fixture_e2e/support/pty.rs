@@ -126,9 +126,13 @@ impl Confirmation {
 
     pub(crate) fn answer(&mut self, prompt: &str, answer: &str) {
         use std::io::Write;
-        self.tty
-            .read_until(prompt, super::OPERATION_COMPLETION_TIMEOUT);
+        self.expect_message(prompt);
         writeln!(self.tty.master, "{answer}").unwrap();
+    }
+
+    pub(crate) fn expect_message(&mut self, message: &str) {
+        self.tty
+            .read_until(message, super::OPERATION_COMPLETION_TIMEOUT);
     }
 
     #[track_caller]

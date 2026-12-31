@@ -58,7 +58,8 @@
 
 - 测试层：Rust 单元、CLI fixture E2E、Docker E2E
 - 状态：`已覆盖`
-- 证据：[初始化与凭据](../../../interaction/initialization-and-credentials.md)、[首次安装场景](../lifecycle.md#首次安装)
+- 证据：[初始化与凭据](../../../interaction/initialization-and-credentials.md)、[首次安装场景](../lifecycle.md#首次安装)、[密码文件纠错与重试](../../../../lkit-cli/tests/install_fixture_e2e/install.rs)
+- 说明：首次安装时，密码文件缺失、权限过宽、为空、粘贴多行或密码过短均在下载和提交任务前失败。标准输出和错误输出不回显密码，修正同一路径的文件后只产生一次成功安装。
 - 边界：Ratatui 掩码、确认和 Debug 脱敏由控制台单元测试覆盖；端到端保密扫描单列在
   `SEC-02`。
 

@@ -66,13 +66,13 @@
 **任意可达会话均可确认并提交安装，TUI 以待确认阻塞屏提示**
 
 - 测试层：CLI fixture E2E、QEMU/KVM、Ratatui TestBackend
-- 状态：`部分覆盖`
-- 证据：[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/)、[QEMU 网络接管](../../qemu-network-takeover.md)、[控制台测试](../../../../lkit-cli/src/console/)
+- 状态：`已覆盖`
+- 证据：[接管确认与纠错重试](../../../../lkit-cli/tests/install_fixture_e2e/network.rs)、[QEMU 网络接管](../../qemu-network-takeover.md)、[控制台测试](../../../../lkit-cli/src/console/)
 - 说明：`lkit network confirm` 不校验 SSH 会话来源，在任意可达会话（含本地控制台）均可
   运行。QEMU 在等待确认时中断 daemon，新 LAN SSH 会话按原事务 ID 确认，并核对安装与确认的独立回执。
   双网口在确认前保留 WAN 地址，确认检查通过后按 Static 或 DHCP 计划验证。网络计划校验失败不提交。
   TUI 若存在待确认网络接管，直接显示阻塞屏。“稍后”退出，“确认执行”向 daemon 提交指定事务的确认。
-- 缺口：确认时 `verify_interfaces`/`verify_live` 校验失败不提交的路径无直接断言。
+- 说明：等待确认期间移除或更换 LAN 网卡、移除管理地址或把网口移出网桥，确认均失败。服务进程、待确认事务及截止时间保持不变，恢复现场后可用原事务 ID 提交。
 
 ## NET-07
 

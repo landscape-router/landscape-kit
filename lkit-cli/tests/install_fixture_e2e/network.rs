@@ -5,6 +5,77 @@ use std::time::Duration;
 use super::support::*;
 
 #[test]
+fn network_confirm_can_retry_after_correcting_the_lan_setup() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("network-correct-lan", "healthy", 30_000);
+    h.seed_host_services();
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&h.runtime_config).unwrap()).unwrap();
+    config["network_confirm_timeout_ms"] = 180_000.into();
+    write_json(&h.runtime_config, &config);
+    assert_success(&h.run_takeover());
+    let pending = read_only_transaction(&h.territory);
+    assert_eq!(pending["phase"], "awaiting_network_confirmation");
+    let id = pending["transaction_id"].as_str().unwrap();
+    let pid = h.running_pid();
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let confirm = || {
+        h.command()
+            .args(["network", "confirm", "--transaction", id, "--test-runtime"])
+            .arg(&runtime)
+            .output()
+            .unwrap()
+    };
+    let reject = |reason: &str| {
+        let previous = h.operation_records();
+        let failed = confirm();
+        assert_eq!(failed.status.code(), Some(6), "{failed:?}");
+        let records = h.operation_records();
+        assert_eq!(records.len(), previous.len() + 1);
+        let record = records
+            .iter()
+            .find(|r| !previous.iter().any(|old| old["id"] == r["id"]))
+            .unwrap();
+        assert_eq!(record["kind"], "network_confirm");
+        assert_eq!(record["network_transaction"], id);
+        assert_eq!(record["status"], "failed");
+        assert_eq!(record["exit_code"], 6);
+        let message = record["message"].as_str().unwrap();
+        assert!(message.contains(reason), "expected {reason}, got {message}");
+        assert_eq!(read_only_transaction(&h.territory), pending);
+        assert!(!h.state_path().exists());
+        assert_eq!(h.running_pid(), pid);
+    };
+
+    let lan = h.host.join("sys/class/net/ens4");
+    let unplugged = h.host.join("unplugged");
+    std::fs::rename(&lan, &unplugged).unwrap();
+    reject("selected interface ens4 disappeared");
+    std::fs::rename(&unplugged, &lan).unwrap();
+    let address = lan.join("address");
+    let original = std::fs::read(&address).unwrap();
+    std::fs::write(&address, "52:54:00:12:34:03\n").unwrap();
+    reject("selected interface ens4 changed MAC");
+    std::fs::write(&address, original).unwrap();
+    let original = std::fs::read(&h.ip_state).unwrap();
+    std::fs::write(&h.ip_state, "missing-address\n").unwrap();
+    reject("br_lan does not have expected address");
+    std::fs::write(&h.ip_state, "detached\n").unwrap();
+    reject("ens4 is not attached to br_lan");
+    std::fs::write(&h.ip_state, original).unwrap();
+
+    assert_success(&confirm());
+    assert_eq!(read_only_transaction(&h.territory)["phase"], "committed");
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(state["last_transaction_id"], id);
+}
+
+#[test]
 fn network_takeover_confirms_from_any_ssh_session() {
     if !e2e_enabled() {
         return;

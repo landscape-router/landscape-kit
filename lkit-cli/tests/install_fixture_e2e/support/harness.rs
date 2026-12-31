@@ -67,9 +67,11 @@ case "$*" in
     printf '%s\n' '[{{"ifname":"ens3","addr_info":[{{"family":"inet","local":"198.51.100.20","prefixlen":24,"scope":"global"}}]}}]'
     ;;
   "-j -4 addr show dev br_lan")
+    if [ "$state" = missing-address ]; then printf '%s\n' '[]'; exit 0; fi
     printf '%s\n' '[{{"ifname":"br_lan","addr_info":[{{"family":"inet","local":"192.168.10.1","prefixlen":24,"scope":"global"}}]}}]'
     ;;
   "-j link show master br_lan")
+    if [ "$state" = detached ]; then printf '%s\n' '[]'; exit 0; fi
     printf '%s\n' '[{{"ifname":"ens4"}}]'
     ;;
   "-j -4 addr show")
@@ -339,6 +341,10 @@ esac
     }
 
     pub(crate) fn run(&self) -> Output {
+        self.run_with_runtime(&self.runtime_config)
+    }
+
+    pub(crate) fn run_with_runtime(&self, runtime: &Path) -> Output {
         self.command()
             .args([
                 "install",
@@ -353,7 +359,7 @@ esac
             .args(["--admin-user", "admin", "--password-file"])
             .arg(&self.password)
             .args(["--test-runtime"])
-            .arg(&self.runtime_config)
+            .arg(runtime)
             .output()
             .unwrap()
     }

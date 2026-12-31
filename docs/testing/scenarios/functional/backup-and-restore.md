@@ -37,16 +37,17 @@
 - 证据：[导出规则](../../../commands/backup.md#backup-export)、[创建前检查与冲突处理](../../../../lkit-cli/src/commands/backup/create.rs)、[下载与副本写入](../../../../lkit-cli/src/commands/backup/export.rs)、[多终端导出重试](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
 - 说明：相对路径按工作目录解析，拒绝已有文件、符号链接、托管目录和缺失父目录。长度或摘要不匹配时清理临时文件，写入期间遇到同名文件时保留对方文件。中断下载后按同一备份 ID 重新导出，核对副本内容、`0600` 权限以及托管备份和任务数量。
 - 证据：[Docker S10](../../../../scripts/docker/lifecycle/run-scenarios.sh) 在导出卷空间不足时验证源备份不变、无残留副本，释放空间后按原路径重试并校验。
+- 证据：[创建并导出](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs) 验证输出文件已存在或父目录缺失时不提交任务、不覆盖文件，修正后只创建一份托管备份。
 
 ## BKP-05
 
 **手工备份备注：`--remark`、交互输入与校验**
 
-- 测试层：隔离单元
-- 状态：`部分覆盖`
-- 证据：[backup create](../../../commands/backup.md#backup-create)、`remark_resolution_uses_flag_or_empty_default`、`rejects_invalid_remarks`（lkit-cli/src/backup/lkb.rs）
+- 测试层：隔离单元、CLI fixture E2E
+- 状态：`已覆盖`
+- 证据：[backup create](../../../commands/backup.md#backup-create)、[备注解析](../../../../lkit-cli/src/commands/backup/create.rs)、[备注校验](../../../../lkit-cli/src/backup/lkb/write.rs)、[终端输入和副本检查](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
 - 说明：`--remark` 优先；非交互或无法打开终端时缺省为空；超过 256 字符或含控制字符时返回参数错误 `2`。
-- 缺口：`/dev/tty` 交互提示分支无 pty 测试（flag/非交互默认已有直接断言）。
+- 说明：通过 PTY 输入 257 个字符后拒绝创建。重新输入有效备注，使用 `backup show --file` 核对导出副本中的备注。
 
 ## BKP-06
 
@@ -120,6 +121,7 @@
 - 状态：`已覆盖`
 - 证据：[恢复前检查](../../../commands/restore.md#恢复前检查)、[BackupMetadata Schema v1](../../../backup/lkb-and-rollback.md#backupmetadata-schema-v1)、`rejects_tampered_files`、`rejects_escaping_tar_entries`、`rejects_backups_missing_required_entries`（lkit-cli/src/backup/lkb.rs）
 - 说明：损坏 checksum、header、路径逃逸、符号链接和权限不安全文件不会被误报为有效；架构不匹配与归档缺少必要条目时拒绝，且不停止服务、不改变 current。
+- 证据：[外部副本恢复](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs) 检查权限过宽和未复制完整的文件，拒绝时原数据、服务进程、安装状态及备份数量不变。
 
 ## RST-07
 
@@ -136,7 +138,7 @@
 
 - 测试层：Rust 工作流、CLI fixture E2E
 - 状态：`已覆盖`
-- 证据：[恢复前检查](../../../commands/restore.md#恢复前检查)、[事务 schema](../../../deployment/transactions-and-recovery.md)、`restore_requires_yes_in_non_interactive_mode`（lkit-cli/src/workflows/restore/mod.rs）
+- 证据：[恢复前检查](../../../commands/restore.md#恢复前检查)、[事务 schema](../../../deployment/transactions-and-recovery.md)、[交互拒绝和非交互缺少确认](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
 - 说明：非交互缺 `--yes` 返回参数错误 `2`；`transactions/` 无新增文件，`--file` 不产生暂存拷贝，服务与 current 不变。
 
 ## RST-09
@@ -282,11 +284,12 @@
 
 ## RST-18
 
-**恢复网络确认超时或跨启动回滚，恢复许可仅绑定当前启动**
+**恢复后主动回滚、确认超时或跨启动回滚，恢复许可仅绑定当前启动**
 
 - 测试层：隔离单元、CI Fixture E2E、真实 Debian/systemd QEMU
 - 状态：`部分覆盖`
 - 证据：[确认单元测试](../../../../lkit-cli/src/workflows/restore/confirmation_tests.rs)、[restore fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)、[启动屏障](../../../../lkit-cli/src/network/recovery.rs)
+- 说明：用户在待确认时发现选错备份，可指定原事务 ID 执行 `network rollback`。回滚后核对备份之后写入的数据、当前版本、服务进程及原恢复任务的退出码。
 - 说明：fixture 在等待确认时推进截止时间，断言原 data 恢复、事务 rolled_back、原操作返回 5，之后可正常备份。单元验证 schema14 的事务 ID、boot ID 和 pending state 路径绑定；同启动未超时等待、到期或换启动回滚、finalizing 优先完成；回滚期间没有当前启动的 restored-boot-id 不允许 Landscape 启动。
 - 说明：真实业务回退由 [JNY-04](real-install-recovery.md#jny-04) 验证，包含实际确认超时、
   主动回滚、未确认重启及突然终止 QEMU 后的原配置与外部 LAN 检查。
