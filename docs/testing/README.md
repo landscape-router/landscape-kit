@@ -200,7 +200,23 @@ daemon 生命周期，范围见 [服务管理后端验收矩阵](qemu-service-ma
 `/dev/kvm`，不使用 TCG fallback。Alpine 和 SysVinit 的 daemon 验收不替代完整网络接管；
 Debian 使用 SysVinit 也不代表 Devuan 等其他发行版已经验收。
 
-QEMU 网络接管 check 初期保持 observational。独立工作流最近 20 次已完成运行全部成功后，workflow
+### 正式版本升级与恢复
+
+[QEMU 网络接管工作流](../../.github/workflows/test-qemu-network-takeover.yml) 的手动参数
+`compatibility` 默认为 `standard`，执行常规网络验收。选择 `14` 至 `19` 中的编号可单独运行
+[对应的 JNY 场景](scenarios/README.md#第三部分正式-landscape-用户流程验收)，选择 `all` 在六台独立的
+Debian/systemd 虚拟机中并行验收，单个场景失败不会取消其他场景。
+
+```sh
+gh workflow run test-qemu-network-takeover.yml --ref "$(git branch --show-current)" -f compatibility=all
+```
+
+JNY-14 至 JNY-16 先用正式 lkit v0.6.2 在系统盘安装 Landscape，再原子替换为该分支编译的
+lkit 并执行 `self install`，验证接管已有安装。此路径不覆盖通过发布渠道下载候选 lkit。
+JNY-17 至 JNY-19 使用独立安装盘，验证正式 Landscape 的升级、恢复和断电重试。
+版本兼容性运行单独报告，不计入常规网络接管的连续成功次数。
+
+QEMU 网络接管 check 初期保持 observational。独立工作流最近 20 次常规已完成运行全部成功后，workflow
 会报告达到提升条件，再由仓库管理员将其加入 branch protection required checks。
 
 ## 文档
