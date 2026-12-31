@@ -13,6 +13,8 @@ services:
     build:
       context: .
       dockerfile: scripts/docker/lifecycle/Dockerfile
+    tmpfs:
+      - /exports:size=64m,mode=0700
     depends_on:
       - rustfs
     environment:

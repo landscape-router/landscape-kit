@@ -17,9 +17,9 @@
 
 **显式切换到较低的历史 stable 版本时拒绝且不改变安装**
 
-- 测试层：Rust workflow
+- 测试层：Rust workflow、Docker E2E
 - 状态：`已覆盖`
-- 证据：[版本切换工作流](../../../../lkit-cli/src/workflows/switch.rs)、[`lkit switch`](../../../commands/switch.md)
+- 证据：[保留旧版本时拒绝降级](../../../../scripts/docker/lifecycle/run-scenarios.sh)、[版本切换工作流](../../../../lkit-cli/src/workflows/switch.rs)、[`lkit switch`](../../../commands/switch.md)
 - 说明：使用 `0.22.2 → 0.21.1` 断言返回参数用法错误，`current`、state 和既有事务不变，
   且不下载目标二进制或静态资产。
 
@@ -152,3 +152,12 @@
 - 证据：`switch_requires_authorization_to_upgrade_an_unverified_backend`、`authorized_drift_requires_managed_pid_paths_and_known_digest`、[升级合法性门槛](../../../commands/switch.md#升级合法性门槛与前端兼容提示)、[后端合法性与官方对照](../../../deployment/backend-legality.md)、`rejects_switch_on_non_official_backend_without_accept_flag_zero_side_effects`（`lkit-cli/src/workflows/install/switch_tests.rs`）、`probes_official_sha256_without_downloading_binary`（`lkit-cli/src/deployment/legality.rs`）
 - 缺口：交互终端输入 `yes` 的 PTY 覆盖。
 - 说明：`unverified` 状态默认先按需只读探测官方信任根，一致则免误拦；确认为 `custom`、`unverified` 或 `drifted` 时默认拒绝（退出码 `1`，零副作用），显式 `--accept-custom-backend` 后继续；来自受信官方主线的升级提交后回到 `official`，门槛只生效一次。
+
+## SW-16
+
+**镜像缺少静态包、摘要不符或传输中断后重新切换**
+
+- 测试层：CI fixture E2E
+- 状态：`已覆盖`
+- 证据：[`switch_retries_after_missing_corrupt_and_interrupted_repository_assets`](../../../../lkit-cli/tests/install_fixture_e2e/switch.rs)
+- 说明：同一安装与仓库连续遇到 404、等长错误内容和响应中途断开。逐次核对失败原因、事务终态、暂存目录清理、安装状态、链接、服务 PID 和备份数量。仓库恢复后原命令成功。

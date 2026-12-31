@@ -101,6 +101,7 @@ HTTP/SSE 接口、状态客户端与[多终端交互](scenarios/functional/daemo
 | `console` 或 `network` | [daemon 就绪诊断和终端重连](scenarios/functional/console.md#ui-14)、网络接管提示页、[双终端接管](scenarios/functional/daemon.md#dae-28)、[语言与代理](scenarios/functional/daemon.md#dae-29)、[Flare](scenarios/functional/daemon.md#dae-30)、[版本来源与核验策略](scenarios/functional/daemon.md#dae-31)、[自定义前端](scenarios/functional/frontend.md#fe-14)、[备份](scenarios/functional/daemon.md#dae-32)和[试跑](scenarios/functional/daemon.md#dae-33) |
 | `install` | 配置损坏、显式仓库覆盖和[受管服务定义变更](scenarios/functional/reconcile-and-transactions.md#rec-02)下的 `reconcile` |
 | `self` | 真实启动 daemon 的安装、重复安装失败恢复、Flare 初始配置、socket 就绪检查和在线升级 |
+| `restore` | [等待恢复确认时取消保护备份删除请求](scenarios/functional/backup-and-restore.md#bkp-12) |
 | `daemon` 或全量回归 | 以上所有场景 |
 
 多个分组同时命中时，每个用例只运行一次。

@@ -29,6 +29,7 @@ def inventory(output, filters):
 # These cases exercise the production CLI's UID checks. Validate exact names
 # even on partial runs so a rename cannot silently reduce root coverage.
 ROOT_FIXTURES = {
+    'restore::cancel_queued_protection_backup_deletion_during_restore_confirmation',
     'self_cmd::repeated_self_install_restart_failure_restores_the_original_service',
     'self_cmd::self_install_and_restart_require_a_responsive_control_socket',
     'self_cmd::self_install_provisions_the_flare_psk_before_starting_the_daemon',
@@ -83,7 +84,7 @@ def fixture_inventory(output, requested, mode='matrix'):
     if domains & {'console', 'network', 'daemon'}:
         domains.update({'console', 'network'})
     if 'daemon' in domains:
-        domains.update({'install', 'self'})
+        domains.update({'install', 'self', 'restore'})
     root = sorted(name for name in ROOT_FIXTURES
                   if fixture_domain(name.partition('::')[0]) in domains)
     if mode == 'root':

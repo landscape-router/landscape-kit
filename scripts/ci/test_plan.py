@@ -43,6 +43,8 @@ class SelectionTests(unittest.TestCase):
             ('landscape-flare/src/client/session.rs', {'rust', 'flare', 'rescue', 'alpine'},
              set(), {'landscape-flare'}),
             ('lkit-cli/src/software/base.rs', {'rust', 'alpine', 'software'}, set(), {'lkit-cli'}),
+            ('lkit-cli/src/workflows/uninstall/native.rs', {'rust', 'fixture', 'lifecycle'},
+             {'console', 'uninstall', 'switch'}, {'lkit-cli'}),
             ('lkit-cli/src/commands/reconcile.rs', {'rust', 'fixture', 'lifecycle'},
              {'daemon', 'install'}, {'lkit-cli'}),
             ('lkit-cli/src/commands/service.rs', {'rust', 'fixture'},

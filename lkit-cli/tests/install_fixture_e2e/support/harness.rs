@@ -512,3 +512,31 @@ pub(crate) fn write_valid_state_at(state_path: &Path, install_root: &Path, activ
     });
     write_json(state_path, &state);
 }
+
+impl InstallHarness {
+    pub(crate) fn operation_records(&self) -> Vec<serde_json::Value> {
+        let output = self.command().args(["operation", "list"]).output().unwrap();
+        super::assert_success(&output);
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    pub(crate) fn running_pid(&self) -> u32 {
+        let output = super::systemctl(
+            &self.world,
+            &[
+                "show",
+                "--property=MainPID",
+                "--value",
+                "landscape-router.service",
+            ],
+        );
+        super::assert_success(&output);
+        let pid = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(pid, 0);
+        pid
+    }
+}

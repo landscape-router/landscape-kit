@@ -516,6 +516,17 @@ fn reconcile_accepts_a_modified_service_unit() {
         .unwrap();
     assert_eq!(refused.status.code(), Some(2));
 
+    let baseline = std::fs::read(harness.state_path()).unwrap();
+    let edited = std::fs::read(&origin).unwrap();
+    let pid = harness.running_pid();
+    let mut cli = Confirmation::start(harness.command().arg("reconcile"));
+    cli.answer("the managed service unit changed", "no");
+    cli.expect_exit(1);
+    assert!(harness.operation_records().is_empty());
+    assert_eq!(std::fs::read(harness.state_path()).unwrap(), baseline);
+    assert_eq!(std::fs::read(&origin).unwrap(), edited);
+    assert_eq!(harness.running_pid(), pid);
+
     // Approval belongs to the reviewed bytes, even while queued behind another task.
     use std::os::fd::AsRawFd;
     let lock = std::fs::OpenOptions::new()
@@ -523,7 +534,6 @@ fn reconcile_accepts_a_modified_service_unit() {
         .open(harness.run_dir().join("install.lock"))
         .unwrap();
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-    let baseline = std::fs::read(harness.state_path()).unwrap();
     let mut queued = harness
         .command()
         .args(["reconcile", "--accept-service-change"])

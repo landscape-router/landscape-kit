@@ -69,7 +69,7 @@ CLI = [
     ('commands/service.rs', '', 'console daemon repair-service'),
     ('workflows/repair_service.rs', 'alpine sysvinit recovery', 'manager-backends self'),
     ('workflows/reinit* commands/reinit*.rs', 'recovery', 'console reinit network'),
-    ('workflows/uninstall/* commands/uninstall.rs', 'lifecycle', 'console uninstall'),
+    ('workflows/uninstall/* commands/uninstall.rs', 'lifecycle', 'console uninstall switch'),
     ('workflows/switch* workflows/trial.rs commands/switch.rs commands/update.rs '
      'commands/custom.rs package/* commands/package.rs', 'lifecycle',
      'switch update frontend repair console fault-matrix daemon'),

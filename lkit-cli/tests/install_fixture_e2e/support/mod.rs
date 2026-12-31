@@ -16,7 +16,7 @@ pub(crate) use self::checkpoints::{
 };
 pub(crate) use self::harness::{InstallHarness, write_valid_state_at};
 pub(crate) use self::ports::TestPorts;
-pub(crate) use self::pty::{Pty, attach_pty};
+pub(crate) use self::pty::{Confirmation, Pty, attach_pty};
 pub(crate) use self::repo::{
     RepositoryServer, SelfUpgradeFixture, frontend_files_for, repository_files,
     repository_files_for, sha256, static_zip_for,
@@ -60,6 +60,23 @@ pub(crate) fn systemctl(world: &TestWorld, args: &[&str]) -> Output {
 
 pub(crate) fn write_json(path: &Path, value: &serde_json::Value) {
     std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+/// Callers retain a process guard so a timeout kills and reaps the CLI.
+#[track_caller]
+pub(crate) fn wait_for_cli(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + OPERATION_COMPLETION_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "CLI {} did not exit",
+            child.id()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 pub(crate) fn assert_success(output: &Output) {

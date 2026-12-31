@@ -30,9 +30,9 @@ daemon 不属于卸载范围(见 [`lkit self`](self.md))。
 
 **非交互模式缺少 `--yes` 时返回参数错误 `2`，不创建事务、不写文件**
 
-- 测试层：CLI
+- 测试层：CLI、CI fixture E2E
 - 状态：`已覆盖`
-- 证据：[`lkit uninstall`](../../../commands/uninstall.md)、[输出与退出码](../../../commands/output-and-exit-codes.md)、
+- 证据：[终端确认](../../../../lkit-cli/tests/install_fixture_e2e/uninstall.rs)、[`lkit uninstall`](../../../commands/uninstall.md)、[输出与退出码](../../../commands/output-and-exit-codes.md)、
   `requires_yes_in_non_interactive_mode`（lkit-cli/src/workflows/uninstall/mod.rs）
 - 说明：`--yes` 覆盖卸载计划、数据损失与网络接管警告确认。
 
@@ -40,9 +40,9 @@ daemon 不属于卸载范围(见 [`lkit self`](self.md))。
 
 **保护 `.lkb` 创建失败时阻断卸载，服务与现场保持不变**
 
-- 测试层：Rust workflow
+- 测试层：Rust workflow、CI fixture E2E
 - 状态：`已覆盖`
-- 证据：[`lkit uninstall`](../../../commands/uninstall.md#卸载前检查)、
+- 证据：[移走 API token 后卸载失败，放回后重试成功](../../../../lkit-cli/tests/install_fixture_e2e/uninstall.rs)、[`lkit uninstall`](../../../commands/uninstall.md#卸载前检查)、
   `blocks_without_allow_no_backup_when_protection_fails`（lkit-cli/src/workflows/uninstall/mod.rs）
 - 说明：事务未创建或标记 `failed`，已提交安装不被破坏。
 
@@ -158,3 +158,21 @@ daemon 不属于卸载范围(见 [`lkit self`](self.md))。
 - 证据：[uninstall fixture](../../../../lkit-cli/tests/install_fixture_e2e/uninstall.rs)、[操作回执校验](../../../../lkit-cli/src/daemon_operations/tests.rs)
 - 说明：停止阶段、安装 state 删除后和结果写回前注入 daemon 崩溃。恢复保持 data 内容、原操作 ID 和原事务 ID；committed 回执保留并可查询，领取后的取消被拒绝。
 - 缺口：三种服务后端的恢复失败重试矩阵。
+
+## UNI-15
+
+**卸载中途反悔或确认期间另一终端已升级**
+
+- 测试层：CI fixture E2E
+- 状态：`已覆盖`
+- 证据：[逐步拒绝确认](../../../../lkit-cli/tests/install_fixture_e2e/uninstall.rs)、[升级后提交过期确认](../../../../lkit-cli/tests/install_fixture_e2e/switch.rs)
+- 说明：在卸载计划、数据损失和宿主网络警告任一步拒绝时不入队，保留运行实例、用户数据与接管状态。另一终端完成版本切换后，旧确认提交到 daemon 时失败，不创建卸载事务或停止新服务。
+
+## UNI-16
+
+**卸载后在旧终端继续切换、修复或备份**
+
+- 测试层：Docker E2E
+- 状态：`已覆盖`
+- 证据：[Docker S7](../../../../scripts/docker/lifecycle/run-scenarios.sh)
+- 说明：命令返回 2 并提示缺少安装，保护备份不变，不创建新事务或重建安装状态，随后可正常安装。

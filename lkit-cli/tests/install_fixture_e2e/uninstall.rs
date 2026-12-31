@@ -283,3 +283,129 @@ fn native_uninstall_preserves_keep_data_across_crashes_and_retains_its_receipt()
         );
     }
 }
+
+#[test]
+fn declining_uninstall_at_each_prompt_preserves_the_running_installation() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("uninstall-declined", "healthy", 30_000);
+    h.seed_host_services();
+    assert_success(&h.run_takeover());
+    assert_success(&h.network_command(&["confirm"]));
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let state = std::fs::read(h.state_path()).unwrap();
+    let marker = h.install_root.join("data/keep");
+    std::fs::write(&marker, b"user data").unwrap();
+    let pid = h.running_pid();
+    let tx = transaction_count(&h.territory);
+    let backups = std::fs::read_dir(h.backups_dir()).unwrap().count();
+    let before = h.operation_records();
+    let unchanged = || {
+        assert_eq!(h.operation_records(), before);
+        assert_eq!(transaction_count(&h.territory), tx);
+        assert_eq!(std::fs::read_dir(h.backups_dir()).unwrap().count(), backups);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"user data");
+        assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+        assert_eq!(h.running_pid(), pid);
+        assert_host_services_masked(
+            &h,
+            &[
+                "NetworkManager.service",
+                "firewalld.service",
+                "systemd-resolved.service",
+            ],
+        );
+    };
+    let uninstall = || {
+        let mut cmd = h.command();
+        cmd.args(["uninstall", "--test-runtime"]).arg(&runtime);
+        cmd
+    };
+    let missing = uninstall().arg("--non-interactive").output().unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--yes"));
+    unchanged();
+
+    let prompts = [
+        "type yes to continue",
+        "permanently deleted",
+        "host network services",
+    ];
+    for (i, prompt) in prompts.iter().enumerate() {
+        let mut cli = Confirmation::start(&mut uninstall());
+        for earlier in &prompts[..i] {
+            cli.answer(earlier, "yes");
+        }
+        cli.answer(prompt, "no");
+        cli.expect_exit(1);
+        unchanged();
+    }
+    assert_success(
+        &uninstall()
+            .args(["--non-interactive", "--yes"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!h.state_path().exists());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn missing_export_token_blocks_uninstall_until_restored() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("uninstall-protection", "healthy", 30_000);
+    assert_success(&h.run());
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let uninstall = || {
+        h.command()
+            .args(["uninstall", "--non-interactive", "--yes", "--test-runtime"])
+            .arg(&runtime)
+            .output()
+            .unwrap()
+    };
+    let state = std::fs::read(h.state_path()).unwrap();
+    let pid = h.running_pid();
+    let token = h.install_root.join("data/landscape_api_token");
+    let moved = h.host.join("saved-token");
+    std::fs::rename(&token, &moved).unwrap();
+    let failed = uninstall();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let records = h.operation_records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["status"], "failed");
+    assert!(
+        records[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("landscape_api_token")
+    );
+    assert_eq!(
+        transaction_of_operation(&h.territory, "uninstall")["phase"],
+        "failed"
+    );
+    assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+    assert_eq!(h.running_pid(), pid);
+    assert!(!std::fs::read_dir(h.backups_dir()).unwrap().any(|e| {
+        e.unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "lkb")
+    }));
+
+    std::fs::rename(moved, token).unwrap();
+    assert_success(&uninstall());
+    assert!(!h.state_path().exists());
+    assert!(std::fs::read_dir(h.backups_dir()).unwrap().any(|e| {
+        e.unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "lkb")
+    }));
+}

@@ -805,7 +805,29 @@ fn daemon_backup_survives_console_exit_and_other_terminal_observes_one_result() 
         records
     );
 
-    cli(&["backup", "delete", "--backup", backup, "--yes"]);
+    let delete = ["backup", "delete", "--backup", backup];
+    let missing = h
+        .command()
+        .args(delete)
+        .arg("--non-interactive")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--yes"));
+    let original = std::fs::read(&copy).unwrap();
+    for answer in ["", "y", "no"] {
+        let mut prompt = Confirmation::start(h.command().args(delete));
+        prompt.answer(&format!("delete backup {backup}?"), answer);
+        prompt.expect_exit(1);
+        assert_eq!(h.operation_records(), records);
+        assert_eq!(
+            std::fs::read(h.backups_dir().join(format!("{backup}.lkb"))).unwrap(),
+            original
+        );
+    }
+    let mut prompt = Confirmation::start(h.command().args(delete));
+    prompt.answer(&format!("delete backup {backup}?"), "yes");
+    prompt.expect_exit(0);
     assert!(!h.backups_dir().join(format!("{backup}.lkb")).exists());
 
     browser

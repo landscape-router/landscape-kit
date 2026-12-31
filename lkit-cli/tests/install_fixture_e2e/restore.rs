@@ -144,6 +144,80 @@ fn native_restore_commits_without_repository_downloads() {
 }
 
 #[test]
+fn restore_declined_or_replaced_by_another_valid_backup_leaves_data_intact() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("restore-another-backup", "healthy", 30_000);
+    assert_success(&h.run());
+    let selected = backup(&h);
+    assert_success(
+        &h.command()
+            .args([
+                "backup",
+                "create",
+                "--remark",
+                "second snapshot",
+                "--test-runtime",
+            ])
+            .arg(&h.runtime_config)
+            .output()
+            .unwrap(),
+    );
+    let other = std::fs::read_dir(h.backups_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| *p != selected && p.extension().is_some_and(|ext| ext == "lkb"))
+        .unwrap();
+    let marker = h.install_root.join("data/since-backup");
+    std::fs::write(&marker, b"keep").unwrap();
+    let state = std::fs::read(h.state_path()).unwrap();
+    let pid = h.running_pid();
+    let count = transaction_count(&h.territory);
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let review = || {
+        let mut cli = Confirmation::start(&mut command(&h, &runtime, &selected));
+        cli.answer(
+            &format!(
+                "restore backup {}",
+                selected.file_stem().unwrap().to_str().unwrap()
+            ),
+            "yes",
+        );
+        cli
+    };
+    let unchanged = || {
+        assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+        assert_eq!(transaction_count(&h.territory), count);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"keep");
+        assert_eq!(h.running_pid(), pid);
+    };
+    let mut cli = review();
+    cli.answer("does not contain the SQLite data file", "no");
+    cli.expect_exit(1);
+    assert!(h.operation_records().is_empty());
+    unchanged();
+
+    let mut cli = review();
+    std::fs::copy(other, &selected).unwrap();
+    cli.answer("does not contain the SQLite data file", "yes");
+    cli.expect_exit(1);
+    let result = record(&h);
+    assert_eq!(result["status"], "failed");
+    assert!(result["transaction_id"].is_null());
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("backup changed since restore confirmation"),
+        "{result}"
+    );
+    unchanged();
+}
+
+#[test]
 fn native_restore_rejects_backup_replacement_after_confirmation() {
     if !e2e_enabled() {
         return;
@@ -506,4 +580,73 @@ fn post_uninstall_retained_backup_can_be_inspected_exported_and_redeployed_by_id
         redeploy_root.display().to_string()
     );
     assert_eq!(h.repository.request_paths(), requests);
+}
+
+#[test]
+fn cancel_queued_protection_backup_deletion_during_restore_confirmation() {
+    if !e2e_enabled() {
+        return;
+    }
+    require_fixture_root();
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("restore-cancel-delete", "healthy", 30_000);
+    assert_success(&h.run());
+    let source = backup(&h);
+    let runtime = guarded_runtime(&h);
+    let _daemon = h.spawn_daemon(&runtime);
+    assert_success(
+        &command(&h, &runtime, &source)
+            .args(["--yes", "--non-interactive"])
+            .output()
+            .unwrap(),
+    );
+    let pending = record(&h);
+    assert_eq!(pending["status"], "awaiting_confirmation");
+    let tx = transaction(&h);
+    let id = tx["backup"]["backup_id"].as_str().unwrap();
+    let protection = h.backups_dir().join(format!("{id}.lkb"));
+    let bytes = std::fs::read(&protection).unwrap();
+    let mut cli = Observer(
+        h.command()
+            .args(["backup", "delete", "--backup", id, "--yes"])
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + RESTORE_TIMEOUT;
+    let deletion = loop {
+        if let Some(r) = h
+            .operation_records()
+            .into_iter()
+            .find(|r| r["maintenance"]["action"]["kind"] == "delete")
+        {
+            break r;
+        }
+        assert!(
+            cli.0.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
+            "delete was not queued"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(deletion["status"], "queued");
+    assert_eq!(deletion["maintenance"]["action"]["backup_id"], id);
+    assert_eq!(transaction(&h), tx);
+    assert_success(
+        &h.command()
+            .args(["operation", "cancel", deletion["id"].as_str().unwrap()])
+            .output()
+            .unwrap(),
+    );
+    h.wait_for_status(&deletion, "cancelled", RESTORE_TIMEOUT);
+    assert!(!wait_for_cli(&mut cli.0).success());
+    assert_success(&confirm_command(&h, &runtime).output().unwrap());
+    h.wait_for_status(&pending, "succeeded", RESTORE_TIMEOUT);
+    assert_eq!(std::fs::read(&protection).unwrap(), bytes);
+    assert_success(
+        &h.command()
+            .args(["backup", "delete", "--backup", id, "--yes"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!protection.exists());
+    assert!(source.is_file());
 }

@@ -489,6 +489,20 @@ assert_fixture_export 2.0.0 before-2.0.0
 assert_latest_phase committed
 backup=$(latest_backup)
 assert_backup_metadata "$backup" 1.0.0 "$state_architecture"
+# A user picks the prior release that is still on disk. Only restore can downgrade.
+before_downgrade=$(sha256sum "$territory_root/state/install-state.json")
+before_pid=$(systemctl show --property=MainPID --value landscape-router.service)
+before_tx=$(latest_transaction)
+LKIT_LANG=en run_switch 1.0.0 >"$work_directory/downgrade.log" 2>&1
+cat "$work_directory/downgrade.log"
+grep -Fq 'downgrading from 2.0.0 to 1.0.0 is not supported' "$work_directory/downgrade.log" \
+  || fail "switch did not reject the downgrade for the expected reason"
+[[ $switch_status -eq 2 ]] || fail "downgrade expected exit 2, got $switch_status"
+[[ $(sha256sum "$territory_root/state/install-state.json") == "$before_downgrade" ]] || fail "downgrade changed state"
+[[ $(latest_transaction) == "$before_tx" ]] || fail "downgrade created a transaction"
+[[ $(systemctl show --property=MainPID --value landscape-router.service) == "$before_pid" ]] || fail "downgrade restarted service"
+assert_state_version 2.0.0
+assert_fixture_export 2.0.0 before-2.0.0
 sha_v1=$(sha256sum "$install_root/releases/1.0.0/landscape-webserver" | awk '{print $1}')
 sha_v2=$(sha256sum "$install_root/releases/2.0.0/landscape-webserver" | awk '{print $1}')
 [[ $sha_v1 != "$sha_v2" ]] || fail "1.0.0 and 2.0.0 fixture binaries have the same sha"
@@ -590,6 +604,30 @@ assert_manual_backup_metadata "$manual_backup" 2.0.0 "$state_architecture" "$man
     || fail "backup show does not print the backup id"
   lkit backup verify --backup "$manual_id" \
     || fail "backup verify failed for $manual_id"
+
+  # Fill only the private export mount, leaving room for a partial copy.
+  export_path=/exports/manual.lkb
+  python3 - "$manual_backup" <<'PYSPACE'
+import os, sys
+fs = os.statvfs("/exports")
+free = fs.f_bavail * fs.f_frsize
+assert 65536 < os.stat(sys.argv[1]).st_size < free <= 64 * 1024**2
+with open("/exports/filler", "wb") as f:
+    os.posix_fallocate(f.fileno(), 0, free - 65536)
+PYSPACE
+  source_digest=$(sha256sum "$manual_backup")
+  export_status=0
+  command /usr/local/bin/lkit backup export --backup "$manual_id" --output "$export_path" >"$work_directory/export-full.log" 2>&1 || export_status=$?
+  cat "$work_directory/export-full.log"
+  [[ $export_status -eq 1 ]] || fail "export to full volume returned $export_status"
+  grep -Fq 'os error 28' "$work_directory/export-full.log" || fail "expected ENOSPC"
+  [[ -z $(find /exports -mindepth 1 ! -name filler -print -quit) ]] || fail "partial export left behind"
+  [[ $(sha256sum "$manual_backup") == "$source_digest" ]] || fail "failed export changed managed backup"
+  rm /exports/filler
+  command /usr/local/bin/lkit backup export --backup "$manual_id" --output "$export_path"
+  [[ $(sha256sum "$export_path" | cut -d' ' -f1) == "${source_digest%% *}" ]] || fail "retry exported different bytes"
+  lkit backup verify --file "$export_path"
+  assert_service_identity
 )
 restore_lkb_before=$(lkb_count)
 state_before="$territory_root/state/install-state.json"
@@ -949,8 +987,25 @@ assert_latest_phase committed
 
 # ---------------------------------------------------------------- S7 latest 通道安装
 # 全局 unit 只能属于一个安装根;先 uninstall 主安装根释放注册链接与端口
-# (保留 data、config.toml 与 backups,后续场景不再使用该根)。
+# (保留 config.toml 与 backups)。
 lkit uninstall --yes
+# Old terminal commands must not recreate the installation or disturb its backups.
+saved_backup=$(sha256sum "$(latest_backup)")
+# The inline workflow purges its own transaction. The daemon retains a receipt.
+[[ -z $(latest_transaction) ]] || fail "inline uninstall left transaction records"
+reject_after_uninstall() {
+  local status=0
+  LKIT_LANG=en lkit "$@" --non-interactive >"$work_directory/after-uninstall.log" 2>&1 || status=$?
+  cat "$work_directory/after-uninstall.log"
+  [[ $status -eq 2 ]] || fail "$* after uninstall returned $status"
+  grep -Eq 'no installed landscape|requires an existing installation' "$work_directory/after-uninstall.log" || fail "$* failed for the wrong reason"
+  [[ ! -e "$territory_root/state/install-state.json" && ! -L "$install_root/current" ]] || fail "$* recreated installation"
+  [[ $(sha256sum "$(latest_backup)") == "$saved_backup" ]] || fail "$* changed backup"
+  [[ -z $(latest_transaction) ]] || fail "$* created a transaction after uninstall"
+}
+reject_after_uninstall switch --version 9.0.0 --no-probe
+reject_after_uninstall repair static
+reject_after_uninstall backup create
 config_sha_before=$(sha256sum "$territory_root/config.toml" | awk '{print $1}')
 run_install "$install_root_latest" \
   --repository "$public_base" \

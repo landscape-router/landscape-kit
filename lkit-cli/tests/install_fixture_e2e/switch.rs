@@ -524,3 +524,122 @@ fn queued_switch_rejects_changed_installation_without_downloading() {
     assert!(next.request_paths().is_empty());
     assert!(!h.install_root.join("releases/2.0.0").exists());
 }
+
+#[test]
+fn stale_uninstall_confirmation_cannot_remove_a_newly_switched_version() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("switch-during-uninstall", "healthy", 30_000);
+    assert_success(&h.run());
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let mut cli = Confirmation::start(
+        h.command()
+            .args(["uninstall", "--test-runtime"])
+            .arg(&runtime),
+    );
+    cli.answer(&format!("uninstall Landscape version {VERSION}"), "yes");
+    let next = RepositoryServer::start(repository_files_for("2.0.0"));
+    let mut switch = start_switch(&h, &runtime, &next.base_url, false);
+    assert!(wait_for_cli(&mut switch.0).success());
+    let state = snapshot_state(&h);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&state).unwrap()["active_version"],
+        "2.0.0"
+    );
+    let pid = h.running_pid();
+    let calls = service_mutations(&h);
+    let backups = std::fs::read_dir(h.backups_dir()).unwrap().count();
+    cli.answer("permanently deleted", "yes");
+    cli.expect_exit(1);
+    let failed = h
+        .operation_records()
+        .into_iter()
+        .find(|r| r["kind"] == "uninstall")
+        .unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert!(failed["transaction_id"].is_null());
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap()
+            .contains("state changed since uninstall confirmation")
+    );
+    assert_eq!(snapshot_state(&h), state);
+    assert_eq!(h.running_pid(), pid);
+    assert_eq!(service_mutations(&h), calls);
+    assert_eq!(std::fs::read_dir(h.backups_dir()).unwrap().count(), backups);
+}
+
+#[test]
+fn switch_retries_after_missing_corrupt_and_interrupted_repository_assets() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("switch-bad-mirror", "healthy", 30_000);
+    assert_success(&h.run());
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let state = snapshot_state(&h);
+    let current = std::fs::read_link(h.install_root.join("current")).unwrap();
+    let pid = h.running_pid();
+    let calls = service_mutations(&h);
+    let backups = std::fs::read_dir(h.backups_dir()).unwrap().count();
+    let path = "/releases/2.0.0/static.zip";
+    let mut files = repository_files_for("2.0.0");
+    let archive = files.remove(path).unwrap();
+    let repo = RepositoryServer::start(files);
+    let attempt = || {
+        let mut cli = start_switch(&h, &runtime, &repo.base_url, false);
+        wait_for_cli(&mut cli.0).code()
+    };
+    let expect_failure = |reason: &str| {
+        let previous = h.operation_records();
+        let requests = repo.request_paths().len();
+        assert_eq!(attempt(), Some(1), "{reason}");
+        assert!(repo.request_paths()[requests..].iter().any(|p| p == path));
+        let records = h.operation_records();
+        assert_eq!(records.len(), previous.len() + 1);
+        let failed = records
+            .iter()
+            .find(|r| !previous.iter().any(|old| old["id"] == r["id"]))
+            .unwrap();
+        assert_eq!(failed["status"], "failed", "{reason}: {failed}");
+        let message = failed["message"].as_str().unwrap();
+        assert!(message.contains(reason), "expected {reason}: {message}");
+        assert_eq!(transaction(&h, failed)["phase"], "failed");
+        assert!(
+            !h.transactions_dir()
+                .join(failed["transaction_id"].as_str().unwrap())
+                .join("target")
+                .exists()
+        );
+        assert!(!h.install_root.join("releases/2.0.0").exists());
+        assert_eq!(snapshot_state(&h), state);
+        assert_eq!(
+            std::fs::read_link(h.install_root.join("current")).unwrap(),
+            current
+        );
+        assert_eq!(h.running_pid(), pid);
+        assert_eq!(service_mutations(&h), calls);
+        assert_eq!(std::fs::read_dir(h.backups_dir()).unwrap().count(), backups);
+    };
+    expect_failure("404");
+    let mut bad = archive.clone();
+    bad[0] ^= 1;
+    repo.replace_file(path, bad);
+    expect_failure("SHA-256");
+    repo.replace_file(path, archive);
+    repo.truncate_response(Some(path));
+    expect_failure("request failed");
+    repo.truncate_response(None);
+    assert_eq!(attempt(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&snapshot_state(&h)).unwrap()["active_version"],
+        "2.0.0"
+    );
+    assert_ne!(h.running_pid(), pid);
+}

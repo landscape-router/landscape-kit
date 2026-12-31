@@ -32,10 +32,11 @@
 
 **备份输出原子写入且拒绝覆盖既有文件**
 
-- 测试层：Rust 单元测试、CLI 夹具 E2E
+- 测试层：Rust 单元测试、CLI 夹具 E2E、Docker E2E
 - 状态：`已覆盖`
 - 证据：[导出规则](../../../commands/backup.md#backup-export)、[创建前检查与冲突处理](../../../../lkit-cli/src/commands/backup/create.rs)、[下载与副本写入](../../../../lkit-cli/src/commands/backup/export.rs)、[多终端导出重试](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
 - 说明：相对路径按工作目录解析，拒绝已有文件、符号链接、托管目录和缺失父目录。长度或摘要不匹配时清理临时文件，写入期间遇到同名文件时保留对方文件。中断下载后按同一备份 ID 重新导出，核对副本内容、`0600` 权限以及托管备份和任务数量。
+- 证据：[Docker S10](../../../../scripts/docker/lifecycle/run-scenarios.sh) 在导出卷空间不足时验证源备份不变、无残留副本，释放空间后按原路径重试并校验。
 
 ## BKP-05
 
@@ -241,12 +242,12 @@
 
 **删除备份：CLI 确认语义、文件校验与控制台删除层**
 
-- 测试层：Rust 单元（commands、console）
+- 测试层：Rust 单元（commands、console）、CI fixture E2E
 - 状态：`已覆盖`
 - 证据：[`backup delete`](../../../commands/backup.md#backup-delete)、`deletes_a_valid_backup_file`、`refuses_unsafe_or_missing_backups_on_delete`、`delete_requires_yes_in_non_interactive_mode`、`delete_rejects_malformed_ids_before_submitting`（lkit-cli/src/commands/backup/）、`backup_delete_waits_for_daemon_and_does_not_resubmit_on_enter`、`backup_delete_esc_cancels_confirmation`（lkit-cli/src/console/tests/backup.rs）
 - 说明：`backup delete` 只接受格式合法的备份 ID；目标必须是 root 所有、权限不宽于 `0600` 的普通文件（符号链接与权限不安全条目拒绝删除，不跟随链接）；交互模式要求输入 `yes` 确认、`--yes` 跳过、非交互缺 `--yes` 返回参数错误 `2`，删除前持安装锁。控制台列表/详情按 D 打开删除确认层（展示 ID、版本与永久删除提示），按 Enter 向 daemon 提交删除任务，等待期间再次按 Enter 不会重复提交。任务成功后自动刷新列表。在确认层按 Esc 可取消。
 - 说明：单元测试验证 `rolling_back` 引用的保护备份和准备中的恢复目标均拒绝删除；事务终结后允许删除，事务损坏时保留备份。恢复周期释放安装锁不解除引用保护。
-- 缺口：交互模式经 `/dev/tty` 输入 `yes`/拒绝的路径尚未接入现有 PTY fixture。
+- 证据：[终端删除](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs) 验证非交互缺少授权、空输入、`y`、`no` 与完整 `yes`。拒绝时备份字节和操作清单不变。[恢复等待期间](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs) 从另一终端取消排队的保护备份删除请求，确认恢复后核对文件，再显式删除。
 
 
 ## RST-15
@@ -266,7 +267,7 @@
 - 测试层：隔离单元、CI fixture E2E
 - 状态：`部分覆盖`
 - 证据：[restore fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)、[请求校验](../../../../lkit-cli/src/daemon_operations/tests.rs)
-- 说明：备份被替换时不创建事务、不修改 state；请求校验拒绝缺失摘要和相对路径，排队取消不读取备份。
+- 说明：拒绝数据损失提示时不提交操作。确认期间备份被损坏或替换为同版本的另一份有效快照时不创建事务、不修改 state；请求校验拒绝缺失摘要和相对路径，排队取消不读取备份。
 - 缺口：TUI 确认期间输入备份被替换的端到端场景。
 
 ## RST-17

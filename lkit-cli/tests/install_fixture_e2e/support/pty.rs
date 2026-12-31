@@ -105,3 +105,41 @@ pub(crate) fn attach_pty(command: &mut Command, pty: &Pty) {
         });
     }
 }
+
+/// Drive each confirmation only once its prompt is visible. A missing prompt
+/// or an unexpected extra question must not strand a CLI on the runner.
+pub(crate) struct Confirmation {
+    child: std::process::Child,
+    tty: Pty,
+}
+
+impl Confirmation {
+    pub(crate) fn start(command: &mut Command) -> Self {
+        let tty = Pty::open();
+        command.env("LKIT_LANG", "en");
+        attach_pty(command, &tty);
+        Self {
+            child: command.spawn().unwrap(),
+            tty,
+        }
+    }
+
+    pub(crate) fn answer(&mut self, prompt: &str, answer: &str) {
+        use std::io::Write;
+        self.tty
+            .read_until(prompt, super::OPERATION_COMPLETION_TIMEOUT);
+        writeln!(self.tty.master, "{answer}").unwrap();
+    }
+
+    #[track_caller]
+    pub(crate) fn expect_exit(mut self, code: i32) {
+        assert_eq!(super::wait_for_cli(&mut self.child).code(), Some(code));
+    }
+}
+
+impl Drop for Confirmation {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

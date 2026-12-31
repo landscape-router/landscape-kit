@@ -28,10 +28,10 @@ fake systemctl 隔离外部 service manager，但资产发布与下载、文件�
 | 首次安装 | `INS-01` 至 `INS-05`、`INS-07` 至 `INS-22` | [install.md](functional/install.md) |
 | 手工部署迁移 | `MIG-01` 至 `MIG-13` | [migrate.md](functional/migrate.md) |
 | 版本更新 | `UP-01` 至 `UP-12` | [update.md](functional/update.md) |
-| 版本升级与切换 | `SW-01` 至 `SW-15` | [switch.md](functional/switch.md) |
+| 版本升级与切换 | `SW-01` 至 `SW-16` | [switch.md](functional/switch.md) |
 | 自定义验证包与后端合法性 | `CUS-01` 至 `CUS-25` | [custom.md](functional/custom.md) |
 | 备份与恢复 | `BKP-01` 至 `BKP-14`、`RST-01` 至 `RST-20` | [backup-and-restore.md](functional/backup-and-restore.md) |
-| 卸载 | `UNI-01` 至 `UNI-14` | [uninstall.md](functional/uninstall.md) |
+| 卸载 | `UNI-01` 至 `UNI-16` | [uninstall.md](functional/uninstall.md) |
 | 重新初始化 | `REI-01` 至 `REI-13` | [reinit.md](functional/reinit.md) |
 | 自动备份与回滚 | `RB-01` 至 `RB-08` | [rollback.md](functional/rollback.md) |
 | 修复 | `REP-01` 至 `REP-11` | [repair.md](functional/repair.md) |
@@ -84,8 +84,7 @@ systemd smoke 只验证 fake systemctl 无法证明的真实 manager 契约，�
 3. [`TX-03`](functional/reconcile-and-transactions.md#tx-03) 的 migrate/repair 恢复档、
    [`SEC-03`](functional/security-and-environment.md#sec-03) 的通用退出码 `6`、
    [`ENV-02`](functional/security-and-environment.md#env-02) 的命令级阻断级别、
-   [`REC-02`](functional/reconcile-and-transactions.md#rec-02) 无
-   `--accept-service-change` 时的交互确认路径、[`REI-08`](functional/reinit.md#rei-08)
+   [`REI-08`](functional/reinit.md#rei-08)
    回滚失败（`6`）分支。
 
 **原生操作与真实 systemd 兼容性**由 systemd-nspawn smoke 覆盖提交及回执、

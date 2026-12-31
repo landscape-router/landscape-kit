@@ -12,6 +12,7 @@ pub(crate) struct RepositoryServer {
     pub(crate) base_url: String,
     requests: Arc<Mutex<Vec<String>>>,
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    truncate: Arc<Mutex<Option<String>>>,
     shutdown: Arc<AtomicBool>,
     active_stream: Arc<Mutex<Option<TcpStream>>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -28,6 +29,8 @@ impl RepositoryServer {
     ) -> Self {
         let files = Arc::new(Mutex::new(files));
         let response_files = files.clone();
+        let truncate = Arc::new(Mutex::new(None::<String>));
+        let truncated_path = truncate.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let request_log = requests.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -85,7 +88,13 @@ impl RepositoryServer {
                         body.len()
                     );
                     if stream.write_all(head.as_bytes()).is_ok() {
-                        let _ = stream.write_all(&body);
+                        // Close halfway through the advertised body on every retry.
+                        let length = if truncated_path.lock().unwrap().as_deref() == Some(path) {
+                            body.len() / 2
+                        } else {
+                            body.len()
+                        };
+                        let _ = stream.write_all(&body[..length]);
                         let _ = stream.flush();
                     }
                 };
@@ -97,10 +106,15 @@ impl RepositoryServer {
             base_url: format!("http://{address}/"),
             requests,
             files,
+            truncate,
             shutdown,
             active_stream,
             worker: Some(worker),
         }
+    }
+
+    pub(crate) fn truncate_response(&self, path: Option<&str>) {
+        *self.truncate.lock().unwrap() = path.map(str::to_owned);
     }
 
     pub(crate) fn replace_file(&self, path: &str, bytes: Vec<u8>) {

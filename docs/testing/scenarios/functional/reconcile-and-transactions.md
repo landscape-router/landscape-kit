@@ -13,10 +13,10 @@
 **接受受管 unit 内容变化并更新 service metadata**
 
 - 测试层：Rust workflow/CLI E2E
-- 状态：`部分覆盖`
+- 状态：`已覆盖`
 - 证据：[服务定义核对](../../../../lkit-cli/tests/install_fixture_e2e/install.rs)、[`lkit reconcile`](../../../commands/reconcile.md)
 - 说明：非交互模式缺少授权时拒绝。排队期间服务定义再次变化时，daemon 保留原安装状态，CLI 只输出一次失败原因。重新核对并批准后，更新 `definition_sha256`，服务保持运行。
-- 缺口：交互模式下手动拒绝确认尚未覆盖。
+- 说明：在终端拒绝保留修改时不提交任务，服务定义、安装记录及运行 PID 保持原样。
 
 ## REC-03
 
