@@ -1064,15 +1064,23 @@ fn console_redeploy_from_retained_backup_after_uninstall() {
     let before = h.operation_records();
     term.send(Key::Enter).unwrap();
     term.wait_until(|s| {
-        s.contains("Backup details") && s.contains(&format!("backup {backup_id} verified"))
+        s.contains("Backup details")
+            && s.contains(&backup_id)
+            && s.contains("cannot restore here")
+            && s.contains("data already exists")
     })
     .unwrap();
     term.send(Key::Char('r')).unwrap();
-    term.wait_until(|s| s.contains("Confirm redeploy") && s.contains("data already exists"))
+    term.wait_until(|s| s.contains("Confirm redeploy") && s.contains(&backup_id))
         .unwrap();
     term.send(Key::Enter).unwrap();
-    term.wait_until(|s| s.contains("Backup details") && s.contains("cannot restore here"))
-        .unwrap();
+    term.wait_until(|s| {
+        !s.contains("Confirm redeploy")
+            && s.contains("Backup details")
+            && s.contains("cannot restore here")
+            && s.contains("data already exists")
+    })
+    .unwrap();
     let assert_not_submitted = || {
         assert_eq!(h.operation_records(), before);
         assert!(!h.state_path().exists());
