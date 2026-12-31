@@ -107,6 +107,78 @@ fn uninstalls_an_existing_installation_through_full_cli() {
     );
 }
 
+#[test]
+fn queued_uninstall_cannot_delete_data_retained_by_the_first_terminal() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("uninstall-queued", "healthy", 30_000);
+    assert_success(&h.run());
+    let marker = h.install_root.join("data/keep-me");
+    std::fs::write(&marker, b"user data").unwrap();
+    let state = std::fs::read(h.state_path()).unwrap();
+    let pid = h.running_pid();
+    let runtime = h.daemon_runtime();
+    let point = "uninstall-stopping";
+    let gate = h.run_dir().join(format!("test-repair-{point}.gate"));
+    std::fs::write(&gate, b"pause").unwrap();
+    let daemon = h.spawn_daemon_at_checkpoint(&runtime, point);
+    let uninstall = || {
+        let mut cmd = h.command();
+        cmd.args(["uninstall", "--test-runtime"]).arg(&runtime);
+        cmd
+    };
+    let mut keep_data = uninstall();
+    keep_data.args(["--keep-data", "--yes", "--non-interactive"]);
+    let first = Confirmation::start(&mut keep_data);
+    wait_for_checkpoint(&h, point, "uninstall");
+    let tx = transaction_of_operation(&h.territory, "uninstall");
+    assert_eq!(tx["uninstall_keep_data"], true);
+    let backup = tx["backup"]["backup_id"].as_str().unwrap();
+
+    // Both terminals see the same installation, but only the first keeps data.
+    let mut second = Confirmation::start(&mut uninstall());
+    second.answer("type yes to continue", "yes");
+    second.answer("permanently deleted", "yes");
+    second.expect_message("Queued");
+    let records = h.operation_records();
+    assert_eq!(records.len(), 2);
+    let active = records.iter().find(|r| r["status"] == "running").unwrap();
+    let queued = records.iter().find(|r| r["status"] == "queued").unwrap();
+    assert_eq!(active["transaction_id"], tx["transaction_id"]);
+    assert_eq!(queued["uninstall"]["keep_data"], false);
+    assert!(queued["transaction_id"].is_null());
+    assert_eq!(h.running_pid(), pid);
+    assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+    assert_eq!(std::fs::read(&marker).unwrap(), b"user data");
+
+    std::fs::remove_file(gate).unwrap();
+    first.expect_exit(0);
+    second.expect_message("no Landscape installation");
+    second.expect_exit(1);
+    let results = h.operation_records();
+    assert_eq!(results.len(), 2);
+    let result = |id: &serde_json::Value| results.iter().find(|r| &r["id"] == id).unwrap();
+    assert_eq!(result(&active["id"])["status"], "succeeded");
+    let rejected = result(&queued["id"]);
+    assert_eq!(rejected["status"], "failed");
+    assert!(rejected["transaction_id"].is_null());
+    let committed = read_only_transaction(&h.territory);
+    assert_eq!(committed["transaction_id"], tx["transaction_id"]);
+    assert_eq!(committed["phase"], "committed");
+    assert_eq!(committed["backup"], tx["backup"]);
+    assert!(!h.state_path().exists());
+    assert!(!h.install_root.join("releases").exists());
+    assert_eq!(std::fs::read(&marker).unwrap(), b"user data");
+    let daemon_pid = std::fs::read_to_string(h.run_dir().join("lkit.pid")).unwrap();
+    assert_eq!(daemon_pid.trim(), daemon.id().to_string());
+    let args = ["backup", "verify", "--backup", backup];
+    let mut verify = Confirmation::start(h.command().args(args));
+    verify.expect_message(backup);
+    verify.expect_exit(0);
+}
+
 /// UNI-08:网络接管特征(宿主网络服务被 stop/disable/mask)时交互确认警告,
 /// 确认后继续卸载,服务停止、状态删除。
 #[test]

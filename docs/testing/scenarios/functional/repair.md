@@ -41,9 +41,13 @@
 
 - 测试层：隔离工作流单元测试、本地 HTTP fixture、CI fixture e2e
 - 状态：`部分覆盖`
-- 证据：[`lkit repair`](../../../commands/repair.md)、`repairs_static_from_a_repository_with_different_assets`（lkit-cli/src/workflows/repair.rs）、[FE-06](frontend.md#fe-06)
+- 证据：[`lkit repair`](../../../commands/repair.md)、[`static_repair_restores_deleted_index_after_correcting_the_repository`](../../../../lkit-cli/tests/install_fixture_e2e/repair.rs)、`repairs_static_from_a_repository_with_different_assets`（lkit-cli/src/workflows/repair.rs）、[FE-06](frontend.md#fe-06)
 - 缺口：执行期间来源配置变化的端到端验证。
-- 说明：state 记录的 static 身份与仓库元数据不一致时，以下载来源的元数据校验包，
+- 说明：误删 `current/static/index.html` 后选择仅保留新版的镜像，修复指出仓库缺少活动版本，
+  以退出码 `1` 结束，事务标为 `failed`，安装状态不变。改回安装时的仓库后，下载活动版本的
+  `static.zip`，恢复原首页并提交事务，核对前端来源和归档摘要。两次操作均保持
+  `current`、原归档内容、运行配置、服务 PID 和备份数量不变。
+  state 记录的 static 身份与仓库元数据不一致时，以下载来源的元数据校验包，
   恢复官方页面并更新 state 身份及 `static.zip`。一次操作中来源与校验身份保持固定。
   自定义源和显式官方修复的行为由 FE-06 验证。
 

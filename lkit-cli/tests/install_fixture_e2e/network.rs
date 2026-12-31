@@ -5,6 +5,90 @@ use std::time::Duration;
 use super::support::*;
 
 #[test]
+fn takeover_can_retry_after_wrong_wan_and_lan_numbers() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("network-interface-numbers", "healthy", 30_000);
+    h.seed_host_services();
+    let units = [
+        "NetworkManager.service",
+        "firewalld.service",
+        "systemd-resolved.service",
+    ];
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon_with_timeout(&runtime, 180, None);
+    // ens4 is number 2 in the WAN list, but number 1 once ens3 is the WAN.
+    for (wan, lan, reason) in [
+        ("3", None, "selection must be between 1 and 2"),
+        (
+            "1",
+            Some("2"),
+            "LAN interface selection must be between 1 and 1",
+        ),
+    ] {
+        let mut cli = Confirmation::start(
+            h.command()
+                .args([
+                    "install",
+                    "--takeover-network",
+                    "--version",
+                    VERSION,
+                    "--repository",
+                    &h.repository.base_url,
+                    "--install-dir",
+                ])
+                .arg(&h.install_root)
+                .args(["--admin-user", "admin", "--password-file"])
+                .arg(&h.password)
+                .arg("--test-runtime")
+                .arg(&runtime),
+        );
+        cli.answer("Select an option", wan);
+        if let Some(lan) = lan {
+            cli.answer("Select LAN interfaces", lan);
+        }
+        cli.expect_message(reason);
+        cli.expect_exit(2);
+        assert!(h.operation_records().is_empty());
+        if h.transactions_dir().exists() {
+            assert_eq!(transaction_count(&h.territory), 0);
+        }
+        assert!(!h.state_path().exists());
+        assert!(!h.install_root.join("data").exists());
+        assert_host_services_restored(&h, &units);
+    }
+
+    assert_success(&h.run_takeover_with_runtime(&runtime));
+    let pending = read_only_transaction(&h.territory);
+    assert_eq!(pending["phase"], "awaiting_network_confirmation");
+    let plan = &pending["network_takeover"]["plan"];
+    assert_eq!(plan["mode"]["wan"], "ens3");
+    assert_eq!(plan["mode"]["lan"], serde_json::json!(["ens4"]));
+    assert_eq!(
+        plan["selected_macs"],
+        serde_json::json!([
+            {"name": "ens3", "mac": "52:54:00:12:34:01"},
+            {"name": "ens4", "mac": "52:54:00:12:34:02"}
+        ])
+    );
+    let id = pending["transaction_id"].as_str().unwrap();
+    assert_success(
+        &h.command()
+            .args(["network", "confirm", "--transaction", id, "--test-runtime"])
+            .arg(&runtime)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(read_only_transaction(&h.territory)["phase"], "committed");
+    assert_host_services_masked(&h, &units);
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(state["last_transaction_id"], id);
+}
+
+#[test]
 fn network_confirm_can_retry_after_correcting_the_lan_setup() {
     if !e2e_enabled() {
         return;

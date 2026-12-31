@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::support::{
-    E2E_LOCK, InstallHarness, LKIT, VERSION, e2e_enabled, read_only_transaction,
+    Confirmation, E2E_LOCK, InstallHarness, LKIT, VERSION, e2e_enabled, read_only_transaction,
     wait_for_checkpoint, write_valid_state_at,
 };
 
@@ -53,6 +53,52 @@ fn daemon_recovers_an_interrupted_install_transaction() {
         !harness.run_dir().join("lkit.pid").exists(),
         "daemon must remove its pidfile on shutdown"
     );
+}
+
+#[test]
+fn duplicate_daemon_during_startup_leaves_recovery_to_the_original_process() {
+    if !e2e_enabled() {
+        return;
+    }
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("daemon-duplicate", "healthy", 30_000);
+    let root = prepare_interrupted_install(&h);
+    let pending = read_only_transaction(&h.territory);
+    let current = root.join("current");
+    let target = std::fs::read_link(&current).unwrap();
+    let runtime = h.daemon_runtime();
+    let point = "daemon-starting";
+    std::fs::create_dir_all(h.run_dir()).unwrap();
+    let gate = h.run_dir().join(format!("test-repair-{point}.gate"));
+    std::fs::write(&gate, b"pause").unwrap();
+    let mut owner = h.spawn_daemon_at_checkpoint(&runtime, point);
+    wait_for_checkpoint(&h, point, "daemon");
+
+    let mut command = h.command();
+    command.args(["daemon", "--test-runtime"]).arg(&runtime);
+    let mut duplicate = Confirmation::start(&mut command);
+    let busy = std::io::Error::from_raw_os_error(libc::EWOULDBLOCK);
+    duplicate.expect_message(&busy.to_string());
+    duplicate.expect_exit(1);
+    let pid = |name: &str| std::fs::read_to_string(h.run_dir().join(name)).unwrap();
+    assert_eq!(pid("lkit.pid").trim(), owner.id().to_string());
+    assert_eq!(pid("network-recovery-v1.pid"), pid("lkit.pid"));
+    assert_eq!(read_only_transaction(&h.territory), pending);
+    assert_eq!(std::fs::read_link(&current).unwrap(), target);
+    assert!(current.exists());
+
+    std::fs::remove_file(gate).unwrap();
+    wait_for(
+        || read_only_transaction(&h.territory)["phase"] == "failed",
+        "the original daemon must recover the interrupted install",
+    );
+    assert!(!current.is_symlink());
+    assert!(!root.join("releases").join(VERSION).exists());
+    terminate(owner.child_mut());
+    assert!(!h.run_dir().join("lkit.pid").exists());
+    assert!(!h.run_dir().join("network-recovery-v1.pid").exists());
+    let replacement = h.spawn_daemon(&runtime);
+    assert_eq!(pid("lkit.pid").trim(), replacement.id().to_string());
 }
 
 /// daemon 尊重安装锁:CLI 命令持有锁期间,daemon 不触碰事务;

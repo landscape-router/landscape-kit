@@ -474,6 +474,9 @@ impl DaemonGuard {
     pub(crate) fn id(&self) -> u32 {
         self.child.id()
     }
+    pub(crate) fn child_mut(&mut self) -> &mut std::process::Child {
+        &mut self.child
+    }
     pub(crate) fn crash(&mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();

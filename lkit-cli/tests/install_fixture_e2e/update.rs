@@ -2,42 +2,58 @@ use std::io::Write;
 
 use super::support::*;
 
-/// Hold the terminal and repository until the command finishes.
-fn update_with_confirmation(harness: &InstallHarness, args: &[&str]) -> std::process::ExitStatus {
-    let next = RepositoryServer::start(repository_files_for("2.0.0"));
-    let runtime = harness.daemon_runtime();
-    let _daemon = harness.spawn_daemon(&runtime);
-    let mut pty = Pty::open();
-    pty.master.write_all(b"yes\n").unwrap();
-    let mut command = harness.command();
-    command
-        .args(["update", "--accept-custom-backend", "--no-probe"])
-        .args(args)
-        .arg("--repository")
-        .arg(&next.base_url)
-        .arg("--test-runtime")
-        .arg(&runtime);
-    attach_pty(&mut command, &pty);
-    let status = command.spawn().unwrap().wait().unwrap();
-    if status.success() {
-        let operation = records(harness).pop().unwrap();
-        assert_eq!(operation["kind"], "switch");
-        assert_eq!(operation["schema_version"], 3);
-        assert_eq!(operation["status"], "succeeded");
-        assert_eq!(operation["switch"]["target"], "2.0.0");
-        assert_eq!(operation["switch"]["repository"]["http"], next.base_url);
-        let tx: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(harness.transactions_dir().join(format!(
-                "{}.json",
-                operation["transaction_id"].as_str().unwrap()
-            )))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(tx["schema_version"], 8);
-        assert_eq!(tx["phase"], "committed");
-    }
-    status
+fn update_prompt(
+    h: &InstallHarness,
+    runtime: &std::path::Path,
+    next: &RepositoryServer,
+    args: &[&str],
+) -> Confirmation {
+    Confirmation::start(
+        h.command()
+            .args(["update", "--accept-custom-backend", "--no-probe"])
+            .args(args)
+            .arg("--repository")
+            .arg(&next.base_url)
+            .arg("--test-runtime")
+            .arg(runtime),
+    )
+}
+
+fn confirm_update(h: &InstallHarness, next: &RepositoryServer, mut cli: Confirmation) {
+    cli.answer(&format!("update {VERSION} -> 2.0.0"), "yes");
+    cli.expect_exit(0);
+    let operations = records(h);
+    assert_eq!(operations.len(), 1);
+    let operation = &operations[0];
+    assert_eq!(operation["kind"], "switch");
+    assert_eq!(operation["schema_version"], 3);
+    assert_eq!(operation["status"], "succeeded");
+    assert_eq!(operation["switch"]["target"], "2.0.0");
+    assert_eq!(operation["switch"]["repository"]["http"], next.base_url);
+    let tx: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(h.transactions_dir().join(format!(
+            "{}.json",
+            operation["transaction_id"].as_str().unwrap()
+        )))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tx["schema_version"], 8);
+    assert_eq!(tx["phase"], "committed");
+    let backup = h.territory.join(tx["backup"]["path"].as_str().unwrap());
+    assert!(backup.is_file(), "missing protection backup {backup:?}");
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(state["active_version"], "2.0.0");
+    assert_eq!(
+        h.install_root.join("current").canonicalize().unwrap(),
+        h.install_root
+            .join("releases/2.0.0")
+            .canonicalize()
+            .unwrap()
+    );
+    let active = systemctl(&h.world, &["is-active", "landscape-router.service"]);
+    assert_eq!(String::from_utf8_lossy(&active.stdout).trim(), "active");
 }
 
 /// UP-02:确认后执行 latest 目标的实际升级,新版本进入 active。
@@ -50,38 +66,62 @@ fn update_upgrades_to_latest_after_confirmation() {
     let harness = InstallHarness::new("update-latest", "healthy", 10_000);
     assert_success(&harness.run());
 
-    let status = update_with_confirmation(&harness, &[]);
-    assert!(
-        status.success(),
-        "update failed with {status:?}\nservice log:\n{}",
-        harness.service_log()
-    );
-    let state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(harness.state_path()).unwrap()).unwrap();
-    assert_eq!(state["active_version"], "2.0.0");
-    let active = systemctl(&harness.world, &["is-active", "landscape-router.service"]);
-    assert_eq!(String::from_utf8_lossy(&active.stdout).trim(), "active");
+    let next = RepositoryServer::start(repository_files_for("2.0.0"));
+    let runtime = harness.daemon_runtime();
+    let _daemon = harness.spawn_daemon(&runtime);
+    let cli = update_prompt(&harness, &runtime, &next, &[]);
+    confirm_update(&harness, &next, cli);
 }
 
-/// UP-03:确认后执行固定版本目标的实际升级。
+/// UP-03: 指定不存在的版本后，改正版本号并确认升级。
 #[test]
-fn update_upgrades_to_a_pinned_version_after_confirmation() {
+fn update_retries_with_an_available_pinned_version_after_a_typo() {
     if !e2e_enabled() {
         return;
     }
     let _guard = E2E_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let harness = InstallHarness::new("update-pinned", "healthy", 10_000);
-    assert_success(&harness.run());
+    let h = InstallHarness::new("update-pinned", "healthy", 30_000);
+    assert_success(&h.run());
+    let next = RepositoryServer::start(repository_files_for("2.0.0"));
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let state = std::fs::read(h.state_path()).unwrap();
+    let current = std::fs::read_link(h.install_root.join("current")).unwrap();
+    let index = h.install_root.join("current/static/index.html");
+    let page = std::fs::read(&index).unwrap();
+    let pid = h.running_pid();
+    let transactions = transaction_count(&h.territory);
+    let backups = std::fs::read_dir(h.backups_dir()).unwrap().count();
 
-    let status = update_with_confirmation(&harness, &["--version", "2.0.0"]);
-    assert!(
-        status.success(),
-        "update failed with {status:?}\nservice log:\n{}",
-        harness.service_log()
+    let mut cli = update_prompt(&h, &runtime, &next, &["--version", "2.0.1"]);
+    cli.expect_message("version 2.0.1 does not exist in this repository");
+    cli.expect_exit(1);
+    assert!(records(&h).is_empty());
+    assert_eq!(transaction_count(&h.territory), transactions);
+    assert_eq!(std::fs::read_dir(h.backups_dir()).unwrap().count(), backups);
+    assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+    assert_eq!(
+        std::fs::read_link(h.install_root.join("current")).unwrap(),
+        current
     );
-    let state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(harness.state_path()).unwrap()).unwrap();
-    assert_eq!(state["active_version"], "2.0.0");
+    assert_eq!(std::fs::read(index).unwrap(), page);
+    assert_eq!(h.running_pid(), pid);
+    assert!(
+        !next
+            .request_paths()
+            .iter()
+            .any(|path| path.ends_with(".zst") || path.ends_with("static.zip"))
+    );
+
+    let retry = update_prompt(&h, &runtime, &next, &["--version", "2.0.0"]);
+    confirm_update(&h, &next, retry);
+    assert_ne!(h.running_pid(), pid);
+    assert!(
+        !next
+            .request_paths()
+            .iter()
+            .any(|p| p == "/channels/stable.json")
+    );
 }
 
 /// update 确认被拒时返回退出码 1,不创建事务、版本不变。

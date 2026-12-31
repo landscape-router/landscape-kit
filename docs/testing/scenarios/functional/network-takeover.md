@@ -42,7 +42,9 @@
 
 - 测试层：Rust 单元、CLI fixture E2E
 - 状态：`已覆盖`
-- 证据：[接口发现](../../../../lkit-cli/src/network/discovery.rs)、[完整 CLI E2E](../../../../lkit-cli/tests/install_fixture_e2e/)
+- 证据：[接口发现](../../../../lkit-cli/src/network/discovery.rs)、[网口编号纠错](../../../../lkit-cli/tests/install_fixture_e2e/network.rs)、[重配置网段校验](../../../../lkit-cli/tests/install_fixture_e2e/reinit.rs)
+- 说明：双网口首装时，WAN 编号越界或在 LAN 列表中沿用 WAN 列表的编号，CLI 提示各自的有效范围并以 `2` 退出。宿主服务保持运行，不创建操作、事务或安装数据。按两份列表分别选对编号后，核对事务中的 WAN、LAN 和 MAC，再确认提交。
+- 说明：重配置时，管理地址 `198.51.100.129/25` 所在网段与 WAN 的 `198.51.100.0/24` 重叠，CLI 拒绝计划。原事务、安装状态、初始化配置、进程和备份数量保持不变。改用 `192.168.10.1/24` 后，核对 DHCP 服务地址并确认提交。
 
 ## NET-04
 
@@ -126,7 +128,8 @@
 
 - 测试层：Rust 单元、CLI fixture E2E
 - 状态：`已覆盖`
-- 证据：[操作队列测试](../../../../lkit-cli/src/daemon_operations/tests.rs)、[网络 fixture](../../../../lkit-cli/tests/install_fixture_e2e/network.rs)、[网络命令](../../../commands/network.md)
+- 证据：[操作队列测试](../../../../lkit-cli/src/daemon_operations/tests.rs)、[网络 fixture](../../../../lkit-cli/tests/install_fixture_e2e/network.rs)、[旧事务 ID 纠错](../../../../lkit-cli/tests/install_fixture_e2e/reinit.rs)、[网络命令](../../../commands/network.md)
+- 说明：重配置等待确认时，旧终端重复确认首装事务会返回原成功回执，尝试回滚同一事务会提示决定冲突并显示原操作 ID。误将操作 ID 当作事务 ID 时提示事务已变更或不再等待确认。两种错误均以 `2` 退出。三次请求均不新增操作，待确认事务、截止时间、安装状态、配置和服务保持不变。使用 `network status` 显示的当前 ID 回滚后，原配置逐字节恢复，宿主网络服务继续保持屏蔽。
 - 说明：验证网络操作可处理阻挡普通队列的事务、拒绝事务 ID 不匹配、只允许排队取消。
   确认与回滚分别在接受动作后及事务终结但结果尚未写入时强杀 daemon，重启后检查
   原操作 ID 的持久化成功结果。再次启动并等待调度器检查终态队列后，回执内容保持不变。
