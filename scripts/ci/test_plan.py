@@ -10,6 +10,41 @@ import plan
 
 
 class SelectionTests(unittest.TestCase):
+    def test_compatibility_matrix_tracks_only_affected_scenarios(self):
+        for files, expected in [
+            (['README.md', 'lkit-cli/src/workflows/restore/confirmation_tests.rs'], set()),
+            (['lkit-cli/src/workflows/reinit.rs'], {15, 16, 21}),
+            (['lkit-cli/src/daemon_operations/reinit.rs'], {15, 21}),
+            (['lkit-cli/src/deployment/transaction/recovery.rs'], {18, 19, 20, 22, 23}),
+            (['lkit-cli/src/network/takeover.rs'], {15, 18, 20, 21, 24}),
+            (['lkit-cli/src/commands/self.rs', 'lkit-cli/src/commands/restore.rs'], {14, 18, 20, 24}),
+            (['lkit-cli/src/workflows/switch/mod.rs'], {16, 17, 18, 19, 21, 22, 23, 24, 25}),
+            (['lkit-cli/src/backup/rollback.rs'], {14, 17, 18, 19, 20, 23, 24}),
+            (['scripts/qemu/network/compat_19.py', 'scripts/qemu/network/compat-22.sh'], {19, 22, 23}),
+            (['scripts/qemu/network/compat_15.py'], {15, 21}),
+            (['scripts/qemu/network/compat.sh'], plan.COMPATIBILITY),
+            (['scripts/qemu/network/setup.sh'], plan.COMPATIBILITY),
+            (['scripts/qemu/network/install.sh'], plan.COMPATIBILITY),
+            (['scripts/qemu/network/build-rootfs.sh'], plan.COMPATIBILITY),
+            (['.github/actions/prepare-vm/action.yml'], plan.COMPATIBILITY),
+            (['Cargo.lock'], plan.COMPATIBILITY),
+        ]:
+            with self.subTest(files=files):
+                output = plan.select(files).outputs(pull_request=True)
+                self.assertEqual(output['compatibility'], [f'compat-{i}' for i in sorted(expected)])
+                self.assertEqual('compatibility' in output['suites'], bool(expected))
+
+    def test_weekly_and_manual_compatibility_cover_the_same_scripts(self):
+        root = Path(__file__).resolve().parents[2]
+        scripts = {p.stem for p in (root / 'scripts/qemu/network').glob('compat-*.sh')}
+        workflow = (root / '.github/workflows/test-qemu-network-takeover.yml').read_text()
+        weekly = plan.event_plan('schedule', {'schedule': '17 20 * * 3'})[0].outputs()
+        daily = plan.event_plan('schedule', {'schedule': '17 20 * * 0-2,4-6'})[0].outputs()
+        self.assertEqual(set(weekly['compatibility']), scripts)
+        self.assertIn('["' + '","'.join(sorted(scripts)) + '"]', workflow)
+        self.assertEqual(daily['compatibility'], [])
+        self.assertEqual(set(weekly['suites']) - {'compatibility'}, set(daily['suites']))
+
     def test_flare_matrix_runs_each_linux_scenario_once(self):
         directory = Path(__file__).resolve().parents[1] / 'flare'
         expected = [file.stem.removeprefix('e2e-') for file in directory.glob('e2e-*.sh')]

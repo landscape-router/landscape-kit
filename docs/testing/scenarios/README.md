@@ -78,6 +78,12 @@ systemd smoke 只验证 fake systemctl 无法证明的真实 manager 契约，�
 | Landscape 连续两次升级 | `JNY-17` | [compat-17.md](functional/compat-17.md) |
 | 拒绝直接降级与保护备份恢复 | `JNY-18` | [compat-18.md](functional/compat-18.md) |
 | 升级断电、自动回滚与重试 | `JNY-19` | [compat-19.md](functional/compat-19.md) |
+| 用候选版还原 lkit v0.6.2 旧备份 | `JNY-20` | [compat-20.md](functional/compat-20.md) |
+| 直升 0.25.1 后用新版配置重新初始化 | `JNY-21` | [compat-21.md](functional/compat-21.md) |
+| 升级下载期间断网与重试 | `JNY-22` | [compat-22.md](functional/compat-22.md) |
+| 安装盘空间不足与重试 | `JNY-23` | [compat-23.md](functional/compat-23.md) |
+| 升级和恢复期间 DHCPv4 获租与续租 | `JNY-24` | [compat-24.md](functional/compat-24.md) |
+| 0.25.0 直接升级至 0.28.3 | `JNY-25` | [compat-25.md](functional/compat-25.md) |
 
 ## 当前优先缺口
 

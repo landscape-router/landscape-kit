@@ -63,7 +63,7 @@ fixture 会启动真实进程，只能在 CI 或隔离容器中显式设置 `LKI
 
 ## CI 调度与验证范围
 
-[CI](../../.github/workflows/ci.yml) 统一处理 PR、`main` 和 `dev`。`ci-custom-deployment-e2e` 每次推送固定运行[自定义部署三组验收](qemu-network-takeover.md#自定义部署专用分支)，全部成功才能通过 `CI Result`。其他开发分支推送不另开一轮系统验收。每天 UTC 20:17 和手动执行 `CI` 时运行完整矩阵。独立手动、发布、私有 Windows 镜像、
+[CI](../../.github/workflows/ci.yml) 统一处理 PR、`main` 和 `dev`。`ci-custom-deployment-e2e` 每次推送固定运行[自定义部署三组验收](qemu-network-takeover.md#自定义部署专用分支)，全部成功才能通过 `CI Result`。其他开发分支推送不另开一轮系统验收。每天 UTC 20:17 运行常规回归，周三和手动执行 `CI` 时还会运行完整的正式版本兼容性矩阵。独立手动、发布、私有 Windows 镜像、
 nspawn 和 `ci-mirror` 入口保留各自权限和触发边界。普通 CI 的完整矩阵不授权公共换源流量。
 
 [选测规则](../../scripts/ci/plan.py) 合并所有命中文件的影响范围。按 Cargo 包边界和
@@ -107,7 +107,7 @@ HTTP/SSE 接口、状态客户端与[多终端交互](scenarios/functional/daemo
 多个分组同时命中时，每个用例只运行一次。
 
 选中的任务按触发时机分配长场景。PR 即使选中整个矩阵也采用下表的 PR 范围。
-合到 `main` 或 `dev` 后仍按影响范围选测。每日和手动完整 CI 覆盖所有长场景。
+合到 `main` 或 `dev` 后仍按影响范围选测。每日和手动完整 CI 覆盖常规网络接管的长场景。
 
 | 场景 | 相关 PR | 相关主分支推送、完整验收 |
 | --- | --- | --- |
@@ -203,18 +203,24 @@ Debian 使用 SysVinit 也不代表 Devuan 等其他发行版已经验收。
 ### 正式版本升级与恢复
 
 [QEMU 网络接管工作流](../../.github/workflows/test-qemu-network-takeover.yml) 的手动参数
-`compatibility` 默认为 `standard`，执行常规网络验收。选择 `14` 至 `19` 中的编号可单独运行
-[对应的 JNY 场景](scenarios/README.md#第三部分正式-landscape-用户流程验收)，选择 `all` 在六台独立的
+`compatibility` 默认为 `standard`，执行常规网络验收。选择 `14` 至 `25` 中的编号可单独运行
+[对应的 JNY 场景](scenarios/README.md#第三部分正式-landscape-用户流程验收)，选择 `all` 在十二台独立的
 Debian/systemd 虚拟机中并行验收，单个场景失败不会取消其他场景。
 
 ```sh
 gh workflow run test-qemu-network-takeover.yml --ref "$(git branch --show-current)" -f compatibility=all
 ```
 
-JNY-14 至 JNY-16 先用正式 lkit v0.6.2 在系统盘安装 Landscape，再原子替换为该分支编译的
+JNY-14 至 JNY-16、JNY-20、JNY-21、JNY-25 先用正式 lkit v0.6.2 在系统盘安装 Landscape，再原子替换为该分支编译的
 lkit 并执行 `self install`，验证接管已有安装。此路径不覆盖通过发布渠道下载候选 lkit。
-JNY-17 至 JNY-19 使用独立安装盘，验证正式 Landscape 的升级、恢复和断电重试。
-版本兼容性运行单独报告，不计入常规网络接管的连续成功次数。
+JNY-17 至 JNY-19 和 JNY-22 至 JNY-24 使用独立安装盘，验证连续升级、保护备份恢复、
+断电、下载断网、空间不足以及 LAN 客户端获租和主动续租。
+
+PR 和主分支按[选测规则](../../scripts/ci/plan.py)合并相关编号。修改自升级、重新初始化、
+版本切换、下载、备份或恢复时，运行对应的兼容性场景。单个场景文件变动也会选中直接复用
+该文件的场景。公共入口和完整回归选择全部编号。选中的兼容性任务纳入 `CI Result`，
+与其他虚拟机共用本次 CI 的生产程序和 Debian 系统镜像。独立手动 `all` 和发布前验收也分别
+只构建一次这两项产物。兼容性运行不计入常规网络接管的连续成功次数。
 
 QEMU 网络接管 check 初期保持 observational。独立工作流最近 20 次常规已完成运行全部成功后，workflow
 会报告达到提升条件，再由仓库管理员将其加入 branch protection required checks。

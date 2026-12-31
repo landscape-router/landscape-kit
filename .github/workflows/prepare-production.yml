@@ -1,0 +1,23 @@
+name: Build VM programs
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  production:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/prepare-vm
+      - run: tar -C target/release -cf "$RUNNER_TEMP/vm.tar" lkit lflare
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vm-programs
+          path: ${{ runner.temp }}/vm.tar
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
