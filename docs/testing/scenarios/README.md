@@ -80,12 +80,9 @@ systemd smoke 只验证 fake systemctl 无法证明的真实 manager 契约，�
 1. [`SS-07`](functional/self.md#ss-07)：`lkit self upgrade` 的目标文件 rename 失败
    分支仍只有单元覆盖，尚未接入完整 fixture 场景；SS-05、SS-06、SS-08 已有本地
    Release fixture 的 e2e 覆盖；
-2. [`MIG-05`](functional/migrate.md#mig-05)：迁移现场 static 打包失败的直接断言；
-3. [`TX-03`](functional/reconcile-and-transactions.md#tx-03) 的 migrate/repair 恢复档、
+2. [`TX-03`](functional/reconcile-and-transactions.md#tx-03) 的 migrate/repair 恢复档、
    [`SEC-03`](functional/security-and-environment.md#sec-03) 的通用退出码 `6`、
-   [`ENV-02`](functional/security-and-environment.md#env-02) 的命令级阻断级别、
-   [`REI-08`](functional/reinit.md#rei-08)
-   回滚失败（`6`）分支。
+   [`ENV-02`](functional/security-and-environment.md#env-02) 的命令级阻断级别。
 
 **原生操作与真实 systemd 兼容性**由 systemd-nspawn smoke 覆盖提交及回执、
 前端断开、拒绝运行中取消、daemon 崩溃后的前向恢复、daemon 不可用、可执行文件路径
