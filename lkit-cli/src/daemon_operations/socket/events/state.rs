@@ -146,11 +146,17 @@ fn deployment_state(
     deployment: &mut Deployment,
 ) -> Result<Option<Pending>, InstallError> {
     let installed = state::read_state()?;
-    deployment.version = installed.as_ref().map(|s| s.active_version.clone());
     let root = match installed {
-        Some(s) => crate::deployment::root::normalize_install_root(std::path::Path::new(
-            &s.canonical_install_root,
-        ))?,
+        Some(s) => {
+            let root = crate::deployment::root::normalize_install_root(std::path::Path::new(
+                &s.canonical_install_root,
+            ))?;
+            deployment.version = Some(s.active_version);
+            deployment.install_root_sha256 = Some(crate::release::artifacts::hash_str(
+                &root.canonical.to_string_lossy(),
+            ));
+            root
+        }
         None => match state::discover_landscape_root_from_unfinished_transaction()? {
             Some(root) => root,
             None => return Ok(None),

@@ -23,6 +23,8 @@ pub(crate) struct Snapshot {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Deployment {
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_root_sha256: Option<String>,
     pub service_active: Option<bool>,
     pub phase: Option<Phase>,
     pub unavailable: bool,

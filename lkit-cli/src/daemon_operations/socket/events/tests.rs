@@ -509,10 +509,15 @@ async fn completed_service_repair_invalidates_both_cached_snapshot_and_service_p
     let manager = TestInitManager::new(ServiceManagerKind::Openrc, &work.0.join("etc"));
     let runtime = Arc::new(InstallRuntime::with_test_manager(Box::new(manager)));
     let hub = Hub::new(Some(runtime.clone()));
+    let initial = hub.refresh().await.unwrap();
+    assert_eq!(initial.deployment.service_active, Some(false));
+    let expected_hash = crate::release::artifacts::hash_str(&root.canonical.to_string_lossy());
     assert_eq!(
-        hub.refresh().await.unwrap().deployment.service_active,
-        Some(false)
+        initial.deployment.install_root_sha256.as_deref(),
+        Some(expected_hash.as_str())
     );
+    let serialized = serde_json::to_string(&*initial).unwrap();
+    assert!(!serialized.contains(&root.canonical.display().to_string()));
     let repair = ops::submit(root.canonical.display().to_string()).unwrap();
     ops::execute_next(|_| {
         runtime
@@ -584,6 +589,7 @@ async fn step_timeline_updates_push_current_step_over_sse_and_timeline_endpoint(
     // Global state snapshot also surfaces active_operation.current_step.
     let hub = Hub::new(None);
     let snap = hub.refresh().await.unwrap();
+    assert_eq!(snap.deployment.install_root_sha256, None);
     assert_eq!(
         snap.active_operation.as_ref().and_then(|t| t.current_step),
         Some(Step::ActivatingRelease)
