@@ -40,6 +40,7 @@ ROOT_FIXTURES = {
     'network::terminals::concurrent_clients_cannot_commit_opposite_network_decisions',
     'network::terminals::another_terminal_can_cancel_a_queued_confirmation_then_roll_back',
     'console_screen::daemon_preferences',
+    'console_screen::auth_reset_password_rejects_invalid_input_and_retries',
     'console_screen::daemon_readiness_recovers_in_the_same_terminal',
     'console_screen::daemon_flare_preferences',
     'console_screen::daemon_source_preferences',
