@@ -28,7 +28,7 @@ CLI 级 E2E 使用 landscape fixture 作为运行中的旧实例、fake systemct
 
 - 测试层：核心功能（E2E，fake systemctl）
 - 状态：`已覆盖`
-- 证据：[migrate 命令](../../../commands/migrate.md#失败与恢复)、`migrate_rolls_back_and_restores_legacy_unit_on_activation_failure`（lkit-cli/tests/install_fixture_e2e/migrate.rs）
+- 证据：[migrate 命令](../../../commands/migrate.md)、`migrate_rolls_back_and_restores_legacy_unit_on_activation_failure`（lkit-cli/tests/install_fixture_e2e/migrate.rs）
 - 说明：新实例启动即退出 → 自动回滚：注销新 unit、旧 unit 文件放回原位、清理新根、事务 `rolled_back`，CLI 退出码 `5`。
 
 ## MIG-04

@@ -128,7 +128,14 @@ async fn run_command(command: Commands, from_console: bool) -> ExitCode {
     // A direct SIGINT handler exits immediately, skipping the temporary file's
     // destructor. Cancel the download future instead so an interrupted copy is removed.
     if let Commands::Backup(args) = &command
-        && matches!(args.action, commands::backup::BackupAction::Export(_))
+        && matches!(
+            &args.action,
+            commands::backup::BackupAction::Export(_)
+                | commands::backup::BackupAction::Create(commands::backup::BackupCreate {
+                    output: Some(_),
+                    ..
+                })
+        )
     {
         return tokio::select! {
             biased;

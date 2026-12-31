@@ -975,6 +975,10 @@ fn console_redeploy_from_retained_backup_after_uninstall() {
     let mut term = termlens::Terminal::builder()
         .size(120, 32)
         .env_clear()
+        .env(
+            lkit_test_fixture::SYSTEMCTL_CONFIG_ENV,
+            &h.world.systemctl_config,
+        )
         .env("LKIT_TERRITORY", &h.territory)
         .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
         .env("LKIT_INSTALL_DIR", &h.install_root)

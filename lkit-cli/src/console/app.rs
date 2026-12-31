@@ -240,6 +240,9 @@ impl ConsoleApp {
                 Snapshot::Trial(_) | Snapshot::Switching { .. }
             )
         {
+            if self.takeover_pending() && !self.takeover_confirm_allowed() {
+                self.takeover_choice = 0;
+            }
             return;
         }
         if self.menu() == Menu::Frontend && !matches!(self.snapshot, Snapshot::RootRequired) {
@@ -356,6 +359,16 @@ impl ConsoleApp {
             dialog.paste(value);
             return;
         }
+        if self.menu() == Menu::Backup && self.backup.editing {
+            let remaining = 256_usize.saturating_sub(self.backup.remark.chars().count());
+            self.backup.remark.extend(
+                value
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .take(remaining),
+            );
+            return;
+        }
         if self.menu() == Menu::Frontend && self.frontend.editing {
             self.frontend.paste(value);
             return;
@@ -431,6 +444,30 @@ impl ConsoleApp {
             self.proxy.paste(value);
             return;
         }
+        if self.menu() == Menu::Update && self.focus == Focus::Panel && self.update.editing {
+            if let Some(target) = self.update.editable_value_mut() {
+                let remaining = 1024_usize.saturating_sub(target.chars().count());
+                target.extend(
+                    value
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(remaining),
+                );
+            }
+            return;
+        }
+        if self.menu() == Menu::Reinit && self.focus == Focus::Panel && self.reinit.editing {
+            if let Some(target) = self.reinit.editable_value_mut() {
+                let remaining = 1024_usize.saturating_sub(target.chars().count());
+                target.extend(
+                    value
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(remaining),
+                );
+            }
+            return;
+        }
         if !self.install.editing || self.menu() != Menu::Install || self.focus != Focus::Panel {
             return;
         }
@@ -467,6 +504,10 @@ impl ConsoleApp {
             crate::tr!(crate::keys::CONSOLE_SHOW_PSK_HINT)
         } else if self.flare.open && self.flare.picker.is_some() {
             crate::tr!(crate::keys::CONSOLE_FLARE_DEVICES_HINT)
+        } else if self.flare.open
+            && (self.flare.port_edit.is_some() || self.flare.psk_edit.is_some())
+        {
+            crate::tr!(crate::keys::CONSOLE_PROXY_EDIT_HINT)
         } else if self.flare.open {
             crate::tr!(crate::keys::CONSOLE_FLARE_DIALOG_HINT)
         } else if self.backup.corrupt_dialog {
@@ -509,7 +550,13 @@ impl ConsoleApp {
         {
             crate::tr!(crate::keys::CONSOLE_HINT_CTRL_C_EXIT_EDIT)
         } else if self.menu() == Menu::Frontend && self.focus == Focus::Panel {
-            crate::tr!(crate::keys::CONSOLE_FRONTEND_HINT)
+            if self.frontend.confirming() {
+                crate::tr!(crate::keys::CONSOLE_HINT_CTRL_C_EXIT_ENTER_CONFIRM_ESC_CANCEL)
+            } else if self.frontend.editing {
+                crate::tr!(crate::keys::CONSOLE_HINT_CTRL_C_EXIT_EDIT)
+            } else {
+                crate::tr!(crate::keys::CONSOLE_FRONTEND_HINT)
+            }
         } else if self.menu() == Menu::Update && self.focus == Focus::Panel {
             if let Some(plan) = &self.update.confirming {
                 if plan.needs_frontend_choice() {

@@ -63,6 +63,14 @@ impl FlareDevices {
         })
     }
 
+    pub(super) fn normalize(self) -> Result<Self, String> {
+        match self {
+            Self::All => Ok(Self::All),
+            Self::Include { names } => Self::selected(names, false),
+            Self::Exclude { names } => Self::selected(names, true),
+        }
+    }
+
     pub(crate) fn exclude(value: &str) -> Result<Self, String> {
         Self::selected(landscape_terrain_proto::cli::parse_devs(value)?, true)
     }
@@ -120,8 +128,10 @@ impl Policy {
 // Accept shorthand only in configuration files. In particular, a bare empty
 // array must never expand an API request into a wildcard listener.
 pub(super) fn policy<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FlareDevices>, D::Error> {
-    Policy::deserialize(d)?
-        .validated()
-        .map(Some)
-        .map_err(D::Error::custom)
+    let parsed = match Policy::deserialize(d)? {
+        Policy::All {} => FlareDevices::All,
+        Policy::Include { names } => FlareDevices::Include { names },
+        Policy::Exclude { names } => FlareDevices::Exclude { names },
+    };
+    Ok(Some(parsed))
 }

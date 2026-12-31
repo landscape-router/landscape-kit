@@ -244,3 +244,16 @@ fn same_names_without_unique_matching_hardware_are_refused() {
     });
     assert!(verify_mapping(&p, &target).is_err());
 }
+
+#[test]
+fn validate_root_rejects_retained_data_with_empty_host_error() {
+    let work = Work::new().unwrap();
+    let root_dir = work.0.join("landscape");
+    fs::create_dir_all(root_dir.join("data")).unwrap();
+    let root = crate::deployment::root::normalize_install_root(&root_dir).unwrap();
+    let err = validate_root(&root).unwrap_err();
+    assert!(
+        matches!(&err, InstallError::DangerousDirectory(msg) if msg.contains("data already exists")),
+        "unexpected error: {err:?}"
+    );
+}

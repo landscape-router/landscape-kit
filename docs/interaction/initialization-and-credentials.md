@@ -33,9 +33,10 @@
 - lkit 不接受明文密码命令行参数；
 - 不把密码写入日志、状态或事务文件。
 
-安装与 reinit 的前端在确认后，将密码写入 lkit 地盘内
-`run/operations/<id>.password`，目录权限为 `0700`、文件权限为 `0600`。
-daemon 按操作 ID 读取一次并删除输入文件，密码不进入操作 JSON 或会话环境。
+安装与 reinit 的前端在确认后，通过本机 Unix 域 socket（`POST /v1/local/operations`）
+提交密码与结构化请求；daemon 在落盘操作记录前将密码写入 lkit 地盘内
+`run/operations/<id>.password`（目录权限 `0700`、文件权限 `0600`），按操作 ID 读取一次
+并删除输入文件，密码不进入操作记录 JSON 或会话环境。
 排队取消、提交失败和遗留输入清理同样删除该文件；恢复依赖事务与现场，不重放密码输入。
 
 生成配置时 Landscape 的 `config` 接口通过子进程参数 `--admin-pass` 接收密码，

@@ -6,7 +6,7 @@ The workspace also includes `lflare`, a separate client for the Landscape Terrai
 
 ## Quick Start
 
-Linux releases are fully static musl binaries for `x86_64`, `aarch64`, `riscv64`, and `loongarch64`, named `lkit-<arch>` without a libc suffix. They run on glibc and musl hosts; Landscape services and optional software retain their own platform requirements. The installer needs `curl` or `wget`, plus `sudo` access:
+`lkit` supports Linux only: Landscape relies on Linux kernel-exclusive eBPF capabilities, so non-Linux operating systems (such as macOS, FreeBSD, and Windows) are not supported. Linux releases are fully static musl binaries for `x86_64`, `aarch64`, `riscv64`, and `loongarch64`, named `lkit-<arch>` without a libc suffix. They run on glibc and musl hosts; Landscape services and optional software retain their own platform requirements. The installer needs `curl` or `wget`, plus `sudo` access:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/landscape-router/landscape-kit/releases/latest/download/install.sh | sudo sh

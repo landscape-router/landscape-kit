@@ -134,7 +134,7 @@ pub(crate) fn reinit_eligible(app: &ConsoleApp) -> bool {
 }
 
 impl ReinitPanel {
-    fn editable_value_mut(&mut self) -> Option<&mut String> {
+    pub(crate) fn editable_value_mut(&mut self) -> Option<&mut String> {
         match self.selected {
             ReinitField::AdminUser => Some(&mut self.admin_user),
             ReinitField::Password => Some(&mut self.password),

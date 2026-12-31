@@ -311,30 +311,49 @@ pub(in crate::daemon_operations) fn restore_decision(
     confirm: bool,
     boot: impl FnOnce() -> Result<String, InstallError>,
 ) -> Reply {
-    if op.kind != Kind::Restore || op.status != Status::AwaitingConfirmation {
+    if op.kind != Kind::Restore {
         return Err("not_awaiting_confirmation");
     }
-    let tx = read_transaction(&op)
-        .map_err(|_| "internal_error")?
+    let tx_id = op
+        .transaction_id
+        .clone()
         .ok_or("not_awaiting_confirmation")?;
-    let guard = tx
-        .restore_confirmation
-        .as_ref()
-        .ok_or("not_awaiting_confirmation")?;
-    if tx.phase != transaction::Phase::AwaitingNetworkConfirmation {
-        return Err("not_awaiting_confirmation");
-    }
     let kind = if confirm {
-        crate::workflows::restore::confirmation::check_window_in_boot(guard, boot)
-            .map_err(|_| "not_awaiting_confirmation")?;
         Kind::NetworkConfirm
     } else {
         Kind::NetworkRollback
     };
-    match enqueue_decision(kind, tx.transaction_id, || Ok(op.install_root)) {
+    let op_id = op.id.clone();
+    match enqueue_decision(kind, tx_id, || {
+        let current = read(&op_id)?;
+        if current.kind != Kind::Restore || current.status != Status::AwaitingConfirmation {
+            return Err(InstallError::ParameterUsage(
+                "not awaiting confirmation".into(),
+            ));
+        }
+        let tx = read_transaction(&current)?
+            .ok_or_else(|| InstallError::ParameterUsage("not awaiting confirmation".into()))?;
+        let guard = tx
+            .restore_confirmation
+            .as_ref()
+            .ok_or_else(|| InstallError::ParameterUsage("not awaiting confirmation".into()))?;
+        if tx.phase != transaction::Phase::AwaitingNetworkConfirmation {
+            return Err(InstallError::ParameterUsage(
+                "not awaiting confirmation".into(),
+            ));
+        }
+        if confirm {
+            crate::workflows::restore::confirmation::check_window_in_boot(guard, boot)
+                .map_err(|_| InstallError::ParameterUsage("confirmation window closed".into()))?;
+        }
+        Ok(current.install_root)
+    }) {
         Ok(record) => submitted(Ok(record)),
         Err(DecisionError::Conflict(id)) => {
             Ok(json!({"error":{"code":"decision_conflict","operation_id":id}}))
+        }
+        Err(DecisionError::Other(InstallError::ParameterUsage(_))) => {
+            Err("not_awaiting_confirmation")
         }
         Err(DecisionError::Other(e)) => Err(submission_error(e)),
     }

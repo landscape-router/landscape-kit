@@ -491,7 +491,7 @@ mod tests {
         let result = build_port_result("port.test", "test port", 6300, listeners);
         assert_eq!(result.status, Status::Warning);
         assert_eq!(result.value, "6300 held by the lkit-managed instance");
-        assert!(result.suggestion.contains("lkit repair --repair-binary"));
+        assert!(result.suggestion.contains("lkit repair binary"));
     }
 
     #[test]

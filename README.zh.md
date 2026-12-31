@@ -6,7 +6,7 @@ Landscape Kit 提供用于安装和运维 [Landscape](https://github.com/ThisSea
 
 ## 快速开始
 
-Linux 发布统一使用 musl 全静态二进制，支持 `x86_64`、`aarch64`、`riscv64` 和 `loongarch64`，文件名为 `lkit-<arch>`，不带 libc 后缀。二进制可在 glibc 和 musl 主机运行；Landscape 服务及可选软件仍有各自的平台要求。安装器需要主机提供 `curl` 或 `wget`，并具备 `sudo` 权限：
+`lkit` 仅支持 Linux：Landscape 依赖 Linux 内核独有的 eBPF 能力，因此不支持 macOS、FreeBSD 或 Windows 等其他操作系统。Linux 发布统一使用 musl 全静态二进制，支持 `x86_64`、`aarch64`、`riscv64` 和 `loongarch64`，文件名为 `lkit-<arch>`，不带 libc 后缀。二进制可在 glibc 和 musl 主机运行；Landscape 服务及可选软件仍有各自的平台要求。安装器需要主机提供 `curl` 或 `wget`，并具备 `sudo` 权限：
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/landscape-router/landscape-kit/releases/latest/download/install.sh | sudo sh

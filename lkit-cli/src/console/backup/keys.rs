@@ -75,20 +75,21 @@ impl ConsoleApp {
                                 }
                                 _ => {
                                     self.backup.restore_confirming = false;
-                                    self.backup.verify = BackupVerifyState::Idle;
-                                    self.notice = Notice::Error(
-                                        "Installation state changed; verify and confirm again"
-                                            .into(),
-                                    );
+                                    self.backup.clear_verify();
+                                    self.notice = Notice::Error(crate::tr!(
+                                        crate::keys::CONSOLE_BACKUP_INSTALL_STATE_CHANGED
+                                    ));
                                     return Some(None);
                                 }
                             };
-                            if !matches_selection {
+                            if !self.backup.verify_matches(&metadata.backup_id)
+                                || !matches_selection
+                            {
                                 self.backup.restore_confirming = false;
-                                self.backup.verify = BackupVerifyState::Idle;
-                                self.notice = Notice::Error(
-                                    "Backup selection changed; verify and confirm again".into(),
-                                );
+                                self.backup.clear_verify();
+                                self.notice = Notice::Error(crate::tr!(
+                                    crate::keys::CONSOLE_BACKUP_SELECTION_CHANGED
+                                ));
                                 return Some(None);
                             }
                             let backup_id = metadata.backup_id.clone();
@@ -189,7 +190,7 @@ impl ConsoleApp {
                 KeyCode::Esc => {
                     self.backup.details = None;
                     self.backup.details_scroll = 0;
-                    self.backup.verify = BackupVerifyState::Idle;
+                    self.backup.clear_verify();
                     self.backup.corrupt_dialog = false;
                 }
                 KeyCode::Up => {
@@ -226,7 +227,11 @@ impl ConsoleApp {
         }
         match key.code {
             KeyCode::Up => {
-                self.backup.selected = self.backup.selected.saturating_sub(1);
+                let next = self.backup.selected.saturating_sub(1);
+                if next != self.backup.selected {
+                    self.backup.selected = next;
+                    self.backup.clear_verify();
+                }
             }
             KeyCode::Down => {
                 let rows = self.backup.rows().len();
@@ -235,7 +240,11 @@ impl ConsoleApp {
                 } else {
                     rows.saturating_sub(1)
                 };
-                self.backup.selected = (self.backup.selected + 1).min(limit);
+                let next = (self.backup.selected + 1).min(limit);
+                if next != self.backup.selected {
+                    self.backup.selected = next;
+                    self.backup.clear_verify();
+                }
             }
             KeyCode::Enter => {
                 if installed && self.backup.selected == 0 {
@@ -249,7 +258,7 @@ impl ConsoleApp {
                         self.backup.details_scroll = 0;
                         // 进入详情即请求 daemon 校验完整性和恢复/重新部署资格,
                         // 结果写底栏,不阻塞查看;V 键可随时手动重校验。
-                        self.backup.verify = BackupVerifyState::Idle;
+                        self.backup.clear_verify();
                         self.start_backup_verify();
                     } else {
                         self.notice = Notice::Error(crate::tr!(
@@ -293,20 +302,35 @@ impl ConsoleApp {
 
 impl ConsoleApp {
     fn open_restore_or_redeploy_confirm(&mut self) {
+        let installed = self.backup_installed();
+        if let Some(id) = self
+            .backup
+            .active_entry(installed)
+            .and_then(|entry| entry.metadata.as_ref())
+            .map(|metadata| metadata.backup_id.as_str())
+            && !self.backup.verify_matches(id)
+        {
+            self.backup.clear_verify();
+        }
         if self.backup_corrupt() {
             self.backup.corrupt_dialog = true;
             return;
         }
         self.backup.allow_no_backup = false;
         self.backup.restore_confirming = true;
-        if !self.backup_installed() && matches!(self.backup.verify, BackupVerifyState::Idle) {
+        if !installed && matches!(self.backup.verify, BackupVerifyState::Idle) {
             self.start_backup_verify();
         }
     }
 
     /// 最近一次校验已完成且失败:备份损坏,恢复前(R 键/恢复 Enter)弹框提示。
     fn backup_corrupt(&self) -> bool {
-        matches!(&self.backup.verify, BackupVerifyState::Complete(Err(_)))
+        let matches = self
+            .backup
+            .active_entry(self.backup_installed())
+            .and_then(|entry| entry.metadata.as_ref())
+            .is_none_or(|metadata| self.backup.verify_matches(&metadata.backup_id));
+        matches && matches!(&self.backup.verify, BackupVerifyState::Complete(Err(_)))
     }
 
     /// 校验选中的备份:详情页校验详情条目,列表页校验选中条目。
@@ -322,11 +346,10 @@ impl ConsoleApp {
             return;
         };
         let install_dir = (!installed).then(|| PathBuf::from(&self.install.install_dir));
-        self.backup.verify = BackupVerifyState::Running(
-            self.backup
-                .ops
-                .verify(metadata.backup_id.clone(), install_dir),
-        );
+        let backup_id = metadata.backup_id.clone();
+        self.backup.verify_target = Some(backup_id.clone());
+        self.backup.verify =
+            BackupVerifyState::Running(self.backup.ops.verify(backup_id, install_dir));
         self.notice = Notice::Info(crate::tr!(crate::keys::CONSOLE_BACKUP_VERIFY_RUNNING));
     }
 

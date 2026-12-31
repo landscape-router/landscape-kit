@@ -50,7 +50,7 @@ daemon 或 `/usr/local/bin/lkit`），`upgrade` 输出目标版本与校验结�
 
 `uninstall` 没有自动回滚语义；恢复尚未完成时操作回执使用 `6`，不定义 `5`。卸载中断
 恢复采用前向完成，失败时保护 `.lkb` 与事务现场保留在 lkit 地盘，见
-[`lkit uninstall`](../commands/uninstall.md#失败语义)。`self` 系列不创建事务、不定义
+[`lkit uninstall`](../commands/uninstall.md#中断恢复)。`self` 系列不创建事务、不定义
 `5` 和 `6`；`upgrade` 与目标版本相同或已是最新时返回 `0`，版本参数非法返回 `2`。
 
 除业务码 `0/1/2/5/6` 和信号取消状态 `130` 外，v1 不定义其他 `lkit` 管理命令退出码。

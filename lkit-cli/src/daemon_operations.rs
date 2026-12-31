@@ -975,10 +975,21 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
     {
         let _guard = queue_lock()?;
         *record = read(&record.id)?;
-        record.cancellable = false;
-        record.revision += 1;
-        save(record)?;
+        if record.cancellable {
+            record.cancellable = false;
+            record.revision += 1;
+            save(record)?;
+        }
     }
+    let before = (
+        record.status,
+        record.stage,
+        record.cancellable,
+        record.cancel_cleaned,
+        record.transaction_id.clone(),
+        record.message.clone(),
+        record.exit_code,
+    );
     record.exit_code = exit_code.or(record.exit_code);
     let previous_status = record.status;
     let recovered = result.is_none();
@@ -1119,10 +1130,23 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
             ));
         }
     }
-    record.revision += 1;
-    let _guard = queue_lock()?;
-    save(record)?;
-    drop(_guard);
+    let changed = (
+        record.status,
+        record.stage,
+        record.cancellable,
+        record.cancel_cleaned,
+        &record.transaction_id,
+        &record.message,
+        record.exit_code,
+    ) != (
+        before.0, before.1, before.2, before.3, &before.4, &before.5, before.6,
+    );
+    if changed {
+        record.revision += 1;
+        let _guard = queue_lock()?;
+        save(record)?;
+        drop(_guard);
+    }
     if record.status != previous_status {
         timeline::record(&record.id, timeline::Event::Status(record.status));
     }

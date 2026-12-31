@@ -18,9 +18,14 @@ impl ConsoleApp {
                     self.takeover_choice = (self.takeover_choice + 1).min(2);
                 }
             }
-            KeyCode::Tab | KeyCode::BackTab => {
+            KeyCode::Tab => {
                 if self.takeover_confirm_allowed() {
                     self.takeover_choice = (self.takeover_choice + 1) % 3;
+                }
+            }
+            KeyCode::BackTab => {
+                if self.takeover_confirm_allowed() {
+                    self.takeover_choice = (self.takeover_choice + 2) % 3;
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -237,13 +242,9 @@ impl ConsoleApp {
         }
         if self.menu() == Menu::Frontend
             && self.focus == Focus::Panel
-            && matches!(
-                self.snapshot,
-                super::network_wizard::Snapshot::Installed { .. }
-                    | super::network_wizard::Snapshot::NotInstalled
-            )
+            && !matches!(self.snapshot, super::network_wizard::Snapshot::RootRequired)
             && let Some(action) = self.frontend.handle(
-                key.code,
+                key,
                 matches!(
                     self.snapshot,
                     super::network_wizard::Snapshot::Installed { .. }
@@ -607,7 +608,15 @@ impl ConsoleApp {
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     input.clear()
                 }
-                KeyCode::Char(c) if !c.is_control() && input.len() < 4096 => input.push(c),
+                KeyCode::Char(c)
+                    if !c.is_control()
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && input.len() < 4096 =>
+                {
+                    input.push(c);
+                }
                 _ => {}
             }
             return None;
@@ -626,7 +635,9 @@ impl ConsoleApp {
                     input.clear()
                 }
                 KeyCode::Char(character)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                         && input.chars().count() < 1024 =>
                 {
                     input.push(character);

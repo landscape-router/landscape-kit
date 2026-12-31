@@ -1922,3 +1922,16 @@ fn accepted_trial_rollback_observes_recovery_before_claim() {
     assert_eq!(done.status, Status::Succeeded);
     assert_eq!(done.exit_code, Some(0));
 }
+
+#[test]
+fn reconcile_noop_awaiting_confirmation_does_not_bump_revision() {
+    let (_fixture, mut record) = pending_socket_restore();
+    assert_eq!(record.status, Status::AwaitingConfirmation);
+    assert!(!record.cancellable);
+    let initial_revision = record.revision;
+
+    reconcile(&mut record, None).unwrap();
+    assert_eq!(record.status, Status::AwaitingConfirmation);
+    assert_eq!(record.revision, initial_revision);
+    assert_eq!(read(&record.id).unwrap().revision, initial_revision);
+}

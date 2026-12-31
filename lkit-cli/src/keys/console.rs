@@ -445,3 +445,7 @@ pub(crate) const CONSOLE_SOURCES_INVALID: &str = "console.sources_invalid";
 pub(crate) const CONSOLE_FRONTEND_CHANGED: &str = "console.frontend_changed";
 pub(crate) const CONSOLE_FRONTEND_INVALID: &str = "console.frontend_invalid";
 pub(crate) const CONSOLE_FRONTEND_HINT: &str = "console.frontend_hint";
+pub(crate) const CONSOLE_BACKUP_BACKEND_LABEL: &str = "console.backup_backend_label";
+pub(crate) const CONSOLE_BACKUP_INSTALL_STATE_CHANGED: &str =
+    "console.backup_install_state_changed";
+pub(crate) const CONSOLE_BACKUP_SELECTION_CHANGED: &str = "console.backup_selection_changed";

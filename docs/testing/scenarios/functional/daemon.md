@@ -46,7 +46,7 @@
 
 - 测试层：Rust 单元测试（`network::ifup`，临时 sysfs 目录 + 假 `ip` 命令）
 - 状态：`部分覆盖`
-- 证据：[flare 协议](../../../flare/protocol.md#部署形态)、`lkit-cli/src/network/ifup.rs`
+- 证据：[flare 协议](../../../flare/protocol.md#配置入口)、`lkit-cli/src/network/ifup.rs`
 - 缺口：真实网卡上的行为（对 DOWN 的物理网卡执行 `ip link set dev <name> up`）
   未纳入 fixture E2E
 - 说明：网卡 DOWN 时 flare 服务端即使运行也无法收发帧，恢复通道失效。daemon

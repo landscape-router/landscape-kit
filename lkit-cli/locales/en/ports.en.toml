@@ -15,6 +15,6 @@ ports.listener_owner_unreadable = "%{protocol} %{address}:%{port} is listening, 
 ports.port_held_by_managed_instance = "%{port} held by the lkit-managed instance"
 ports.managed_instance_expected = "Already installed; the port is held by the lkit-managed instance and this is expected"
 ports.managed_instance_digest_drift = "Already installed; the running binary does not match the recorded asset (digest drift)"
-ports.run_repair_binary = "Run `lkit repair --repair-binary` to repair the running binary"
+ports.run_repair_binary = "Run `lkit repair binary` to repair the running binary"
 ports.external_instance_listening = "The port is held by a Landscape instance that is not managed by lkit"
 ports.takeover_or_stop_instance = "Run `lkit migrate` to take over the instance, or stop it"

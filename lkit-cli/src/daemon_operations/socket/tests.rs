@@ -1300,8 +1300,12 @@ async fn config_flare_rejects_invalid_edits_without_writing() {
         (json!({"forward_ports":vec![80;651]}), 422),
         (
             json!({"devices":{"mode":"include","names":["bad/name"]}}),
-            400,
+            422,
         ),
+        (json!({"token":""}), 422),
+        (json!({"token":"   "}), 422),
+        (json!({"token":"bad\ntoken"}), 422),
+        (json!({"token":"x".repeat(257)}), 422),
         (json!({"ethertype":42}), 422),
         (json!({"mac":"secret"}), 422),
     ] {
@@ -1765,4 +1769,33 @@ fn only_the_private_legacy_operations_layout_is_migrated() {
         assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
         assert_eq!(fs::read(child.join("keep")).unwrap(), b"unchanged");
     }
+}
+
+#[test]
+fn restore_decision_reuses_existing_receipt_after_transaction_commits() {
+    let (_fixture, mut op) = ops::tests::pending_socket_restore();
+    let tx_id = op.transaction_id.clone().unwrap();
+    let tx_path = layout::territory_transactions_dir().join(format!("{tx_id}.json"));
+    let mut tx: crate::deployment::transaction::TransactionFile =
+        serde_json::from_slice(&fs::read(&tx_path).unwrap()).unwrap();
+    let boot_id = tx.restore_confirmation.as_ref().unwrap().boot_id.clone();
+
+    let first = protocol::restore_decision(op.clone(), true, || Ok(boot_id.clone())).unwrap();
+    let decision_id = first["operation_id"].as_str().unwrap().to_string();
+
+    // Even after the worker commits the transaction and moves phase out of
+    // AwaitingNetworkConfirmation, retrying the same decision returns the same
+    // receipt and the opposite decision still reports a conflict.
+    tx.phase = crate::deployment::transaction::Phase::Committed;
+    fs::write(&tx_path, serde_json::to_vec(&tx).unwrap()).unwrap();
+    op.status = ops::Status::Succeeded;
+    ops::save(&op).unwrap();
+
+    let retry = protocol::restore_decision(op.clone(), true, || Ok(boot_id.clone())).unwrap();
+    assert_eq!(retry["operation_id"], json!(decision_id));
+    let conflict = protocol::restore_decision(op, false, || Ok(boot_id)).unwrap();
+    assert_eq!(
+        conflict,
+        json!({"error":{"code":"decision_conflict","operation_id":decision_id}})
+    );
 }

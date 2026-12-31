@@ -172,7 +172,7 @@ pub(crate) fn patch(p: Patch) -> Result<View, &'static str> {
         s.enabled = v;
     }
     if let Some(v) = p.devices {
-        s.devices = v;
+        s.devices = v.normalize().map_err(|_| "invalid_flare")?;
     }
     if let Some(v) = p.device_name {
         s.device_name = v;
@@ -184,6 +184,11 @@ pub(crate) fn patch(p: Patch) -> Result<View, &'static str> {
         s.mac = v;
     }
     if let Some(v) = p.token {
+        if v.as_ref().is_some_and(|token| {
+            token.trim().is_empty() || token.len() > 256 || token.chars().any(char::is_control)
+        }) {
+            return Err("invalid_flare");
+        }
         s.token = v;
     }
     if let Some(v) = p.forward_ports {

@@ -14,7 +14,7 @@ use crate::deployment::{
     plan::InstallError,
     state::{self, FrontendState},
 };
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -309,25 +309,30 @@ impl Panel {
         }
         Ok(())
     }
-    pub fn handle(&mut self, key: KeyCode, installed: bool) -> Option<Option<ConsoleAction>> {
+    pub(super) fn confirming(&self) -> bool {
+        self.preview.is_some() || self.pending.is_some()
+    }
+
+    pub fn handle(&mut self, key: KeyEvent, installed: bool) -> Option<Option<ConsoleAction>> {
+        let code = key.code;
         if self.job.is_some() {
-            if key == KeyCode::Esc {
+            if code == KeyCode::Esc {
                 self.job = None
             }
             return Some(None);
         }
         if let Some(p) = &self.preview {
-            match key {
+            match code {
                 KeyCode::Down => {
                     self.scroll = self.scroll.saturating_add(1).min(p.text.len() as u16)
                 }
                 KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
                 _ => {}
             }
-            if key == KeyCode::Esc {
+            if code == KeyCode::Esc {
                 self.preview = None
             }
-            if key == KeyCode::Enter {
+            if code == KeyCode::Enter {
                 let request = self.preview.take().unwrap().request;
                 return Some(Some(ConsoleAction::Command {
                     command: Commands::Frontend(Frontend {
@@ -339,7 +344,7 @@ impl Panel {
         }
         self.saved = false;
         if self.pending.is_some() {
-            match key {
+            match code {
                 KeyCode::Enter => {
                     let edit = self.pending.take().unwrap();
                     self.error = self.save(edit).err().map(|e| e.to_string());
@@ -351,7 +356,7 @@ impl Panel {
             }
             return Some(None);
         }
-        if key == KeyCode::F(5) {
+        if code == KeyCode::F(5) {
             self.loaded = false;
             self.view = View::default();
             self.deployed = None;
@@ -360,7 +365,7 @@ impl Panel {
             return Some(None);
         }
         if self.loaded && self.view.revision.is_empty() {
-            return match key {
+            return match code {
                 KeyCode::Esc if self.editing => {
                     self.editing = false;
                     Some(None)
@@ -370,7 +375,7 @@ impl Panel {
             };
         }
         self.error = None;
-        match key {
+        match code {
             KeyCode::Enter => {
                 if let Err(e) = self.enter(installed) {
                     self.error = Some(e.to_string())
@@ -393,7 +398,14 @@ impl Panel {
                     self.prerelease = !self.prerelease
                 }
             }
-            KeyCode::Char(c) if self.editing => self.paste(&c.to_string()),
+            KeyCode::Char(c)
+                if self.editing
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.paste(&c.to_string())
+            }
             KeyCode::Backspace if self.editing => {
                 if self.fields[self.field].pop() == Some('@') && self.field == 0 {
                     self.fields[0].clear();

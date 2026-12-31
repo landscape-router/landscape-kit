@@ -294,7 +294,7 @@ pub(crate) async fn run_command(args: &Network) -> ExitCode {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("network: {error}");
-                ExitCode::from(2)
+                ExitCode::from(error.management_exit_code())
             }
         };
     }

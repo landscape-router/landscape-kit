@@ -403,3 +403,6 @@ console.sources_invalid = "请填写 owner/repo 或不含凭据、查询参数�
 console.frontend_changed = "前端配置已变更，请重新读取并核对后再试。"
 console.frontend_invalid = "请检查前端来源和发布选项。"
 console.frontend_hint = "↑↓ 选择  Enter 预览  S 设为默认  D 删除  F5 刷新  Esc 返回"
+console.backup_backend_label = "后端"
+console.backup_install_state_changed = "安装状态已变化，请重新校验后再确认"
+console.backup_selection_changed = "备份选择已变化，请重新校验后再确认"

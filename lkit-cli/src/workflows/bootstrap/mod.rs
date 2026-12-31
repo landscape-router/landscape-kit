@@ -42,7 +42,6 @@ fn invalid(message: &str) -> InstallError {
 }
 
 pub(crate) fn validate_root(root: &InstallRoot) -> Result<(), InstallError> {
-    super::install::native::validate_root(root)?;
     for name in ["data", "current"] {
         match fs::symlink_metadata(root.canonical.join(name)) {
             Ok(_) => {
@@ -54,6 +53,7 @@ pub(crate) fn validate_root(root: &InstallRoot) -> Result<(), InstallError> {
             Err(e) => return Err(e.into()),
         }
     }
+    super::install::native::validate_root(root)?;
     Ok(())
 }
 impl Backup {

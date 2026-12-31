@@ -150,7 +150,7 @@ fn append_backup_table(
         crate::tr!(crate::keys::CONSOLE_BACKUP_SIZE_LABEL),
         crate::tr!(crate::keys::CONSOLE_BACKUP_ID_LABEL),
         crate::tr!(crate::keys::CONSOLE_BACKUP_VERSION_LABEL),
-        "Backend".to_string(),
+        crate::tr!(crate::keys::CONSOLE_BACKUP_BACKEND_LABEL),
         crate::tr!(crate::keys::CONSOLE_BACKUP_REMARK_LABEL),
     ];
     let cells: Vec<Option<[String; 5]>> = rows
@@ -273,7 +273,11 @@ fn render_backup_details(frame: &mut Frame<'_>, app: &ConsoleApp, focused: bool,
             Style::default().add_modifier(Modifier::BOLD),
         ),
         Line::raw(""),
-        Line::raw(format!("Backend  {}", metadata.backend_status_label())),
+        Line::raw(format!(
+            "{}  {}",
+            crate::tr!(crate::keys::CONSOLE_BACKUP_BACKEND_LABEL),
+            metadata.backend_status_label()
+        )),
         // 备注排第一:列表行超长被截断,完整内容在这里查看。
         Line::raw(format!(
             "{}  {}",
@@ -644,13 +648,21 @@ fn render_backup_redeploy_confirmation(
     metadata: &crate::backup::lkb::BackupMetadata,
     area: Rect,
 ) {
-    let verified_bootstrap = match &app.backup.verify {
-        BackupVerifyState::Complete(Ok(verified)) => match &verified.confirmation {
-            Ok(ConfirmedRestore::Bootstrap { root, request }) => Some(Ok((root, request))),
-            Err(reason) => Some(Err(reason.as_str())),
-            Ok(ConfirmedRestore::Installed(_)) => None,
-        },
-        _ => None,
+    let verified_bootstrap = if app.backup.verify_matches(&metadata.backup_id) {
+        match &app.backup.verify {
+            BackupVerifyState::Complete(Ok(verified)) => match &verified.confirmation {
+                Ok(ConfirmedRestore::Bootstrap { root, request })
+                    if request.version == metadata.landscape_version =>
+                {
+                    Some(Ok((root, request)))
+                }
+                Err(reason) => Some(Err(reason.as_str())),
+                _ => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
     };
     let target_root = match verified_bootstrap {
         Some(Ok((root, _))) => root.as_str(),

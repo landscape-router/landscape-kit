@@ -127,6 +127,17 @@ fn inspect_directory(
     Ok(())
 }
 
+fn has_exclusive_dhcp_end(plan: &crate::network::config::NetworkPlan) -> bool {
+    matches!(
+        &plan.mode,
+        crate::network::config::NetworkMode::RoutedLan {
+            management,
+            dhcp_end,
+            ..
+        } if !management.contains_usable(*dhcp_end) || *dhcp_end == management.address
+    )
+}
+
 fn inspect_transactions(directory: &Path, limit: u64) -> Result<(), InstallError> {
     inspect_directory(directory, |path, value| {
         if value
@@ -154,6 +165,16 @@ fn inspect_transactions(directory: &Path, limit: u64) -> Result<(), InstallError
                     "transaction v{} is unsupported by the requested release",
                     transaction.schema_version
                 ),
+            ));
+        }
+        if transaction
+            .network_takeover
+            .as_ref()
+            .is_some_and(|takeover| has_exclusive_dhcp_end(&takeover.plan))
+        {
+            return Err(unverifiable(
+                path,
+                "network plan uses an exclusive DHCP range end unsupported by the requested release",
             ));
         }
         Ok(())
@@ -217,6 +238,21 @@ pub(super) fn inspect_operations(target: &Version) -> Result<(), InstallError> {
             return Err(unverifiable(
                 path,
                 "unsupported deployment version in operation",
+            ));
+        }
+        if record
+            .install
+            .as_ref()
+            .and_then(|a| a.network.as_ref())
+            .is_some_and(has_exclusive_dhcp_end)
+            || record
+                .reinit
+                .as_ref()
+                .is_some_and(|a| has_exclusive_dhcp_end(&a.network))
+        {
+            return Err(unverifiable(
+                path,
+                format!("lkit {target} cannot read exclusive DHCP range end in operation"),
             ));
         }
         Ok(())
@@ -529,5 +565,85 @@ mod tests {
         let redirected = fixture.0.join("redirected");
         symlink(target, &redirected).unwrap();
         assert!(inspect_transactions(&redirected, 14).is_err());
+    }
+
+    #[test]
+    fn exclusive_dhcp_end_blocks_downgrade_in_transactions_and_operations() {
+        use crate::network::config::{Ipv4Cidr, NetworkMode, NetworkPlan, SelectedInterface};
+        use std::net::Ipv4Addr;
+
+        let make_plan =
+            |management: Ipv4Addr, dhcp_start: Ipv4Addr, dhcp_end: Ipv4Addr| NetworkPlan {
+                mode: NetworkMode::RoutedLan {
+                    wan: "eth0".into(),
+                    wan_ipv4: None,
+                    lan: vec!["eth1".into()],
+                    management: Ipv4Cidr {
+                        address: management,
+                        prefix: 24,
+                    },
+                    dhcp_start,
+                    dhcp_end,
+                },
+                selected_macs: vec![
+                    SelectedInterface {
+                        name: "eth0".into(),
+                        mac: "02:00:00:00:00:01".into(),
+                    },
+                    SelectedInterface {
+                        name: "eth1".into(),
+                        mac: "02:00:00:00:00:02".into(),
+                    },
+                ],
+            };
+
+        let broadcast_end = make_plan(
+            Ipv4Addr::new(192, 168, 10, 1),
+            Ipv4Addr::new(192, 168, 10, 100),
+            Ipv4Addr::new(192, 168, 10, 255),
+        );
+        let mgmt_end = make_plan(
+            Ipv4Addr::new(192, 168, 10, 254),
+            Ipv4Addr::new(192, 168, 10, 100),
+            Ipv4Addr::new(192, 168, 10, 254),
+        );
+        let legacy_end = make_plan(
+            Ipv4Addr::new(192, 168, 10, 1),
+            Ipv4Addr::new(192, 168, 10, 100),
+            Ipv4Addr::new(192, 168, 10, 250),
+        );
+
+        assert!(has_exclusive_dhcp_end(&broadcast_end));
+        assert!(has_exclusive_dhcp_end(&mgmt_end));
+        assert!(!has_exclusive_dhcp_end(&legacy_end));
+
+        let fixture = Fixture::new();
+        for (plan, allowed) in [
+            (&broadcast_end, false),
+            (&mgmt_end, false),
+            (&legacy_end, true),
+        ] {
+            let mut tx = fixture.transaction();
+            tx["phase"] = "committed".into();
+            tx["network_takeover"] =
+                serde_json::to_value(crate::deployment::transaction::NetworkTakeoverTransaction {
+                    boot_id: Some(uuid::Uuid::now_v7().to_string()),
+                    plan: plan.clone(),
+                    host_services: vec![],
+                    network_manager: None,
+                    management_bridge_was_absent: false,
+                    preserve_startup_links: false,
+                    confirmation_deadline: chrono::Utc::now(),
+                    rollback_service: "landscape-rollback.service".into(),
+                    rollback_timer: "landscape-rollback.timer".into(),
+                    boot_rollback_service: "landscape-boot-rollback.service".into(),
+                    recovery_binary: "service/lkit-network-recovery".into(),
+                    pending_state: "transactions/tx/pending-install-state.json".into(),
+                })
+                .unwrap();
+            fixture.write(&tx);
+            let res = inspect_transactions(&fixture.0, 14);
+            assert_eq!(res.is_ok(), allowed, "tx result mismatch: {res:?}");
+        }
     }
 }

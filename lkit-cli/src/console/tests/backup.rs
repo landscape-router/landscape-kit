@@ -316,12 +316,12 @@ fn backup_create_runs_in_console_with_progress_dialog() {
 fn backup_restore_flow_builds_restore_command() {
     let _language = LanguageGuard::set(Language::En);
     let mut app = backup_ready_app();
-    // 恢复 Enter 前必须校验通过:注入校验结果。
-    app.backup.verify =
-        BackupVerifyState::Complete(Ok(crate::console::backup::sample_verified_backup()));
 
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(app.backup.selected, 1);
+    // 恢复 Enter 前必须校验通过:注入校验结果。
+    app.backup.verify =
+        BackupVerifyState::Complete(Ok(crate::console::backup::sample_verified_backup()));
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
     assert!(app.backup.restore_confirming);
 
@@ -465,8 +465,8 @@ fn valid_foreign_architecture_backup_is_not_reported_as_corrupt() {
             .contains("architecture")
     );
     let mut app = backup_ready_app();
-    app.backup.verify = BackupVerifyState::Complete(Ok(verified));
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.backup.verify = BackupVerifyState::Complete(Ok(verified));
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
     assert!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -609,9 +609,9 @@ fn restore_enter_verifies_before_submitting() {
 fn restore_enter_rejects_when_verify_failed_and_dialog_closes() {
     let _language = LanguageGuard::set(Language::En);
     let mut app = backup_ready_app();
-    app.backup.verify = BackupVerifyState::Complete(Err("backup is corrupt".into()));
 
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.backup.verify = BackupVerifyState::Complete(Err("backup is corrupt".into()));
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
     assert!(
         !app.backup.restore_confirming,
@@ -845,4 +845,51 @@ fn quitting_the_tui_signals_a_running_export_to_stop() {
     drop(done);
     drop(app);
     assert_eq!(stop.try_recv(), Ok(()));
+}
+
+#[test]
+fn switching_backup_rows_clears_stale_verify_state() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut second = sample_backup_entry();
+    second.path = PathBuf::from("/root/.lkit/backups/20260808-100000-ef56ab78.lkb");
+    second.metadata.as_mut().unwrap().backup_id = "20260808-100000-ef56ab78".into();
+
+    let mut app = backup_ready_app();
+    app.backup.state = BackupListState::Complete(vec![sample_backup_entry(), second]);
+    app.backup.selected = 1;
+    app.backup.verify_target = Some("20260807-131500-ab12cd34".into());
+    app.backup.verify = BackupVerifyState::Complete(Err("backup A is corrupt".into()));
+
+    // Moving to Backup B must clear Backup A's failed verification so R does not
+    // falsely open the corrupt dialog for Backup B.
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.backup.selected, 2);
+    assert!(matches!(app.backup.verify, BackupVerifyState::Idle));
+    assert!(app.backup.verify_target.is_none());
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(!app.backup.corrupt_dialog);
+    assert!(app.backup.restore_confirming);
+}
+
+#[test]
+fn paste_works_in_backup_remark_update_and_reinit_inputs() {
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = backup_ready_app();
+    app.backup.editing = true;
+    app.handle_paste("pasted-remark\nline2");
+    assert_eq!(app.backup.remark, "pasted-remarkline2");
+
+    app.menu_index = Menu::ALL.iter().position(|m| *m == Menu::Update).unwrap();
+    app.focus = Focus::Panel;
+    app.update.editing = true;
+    app.update.version.clear();
+    app.handle_paste("1.5.0");
+    assert_eq!(app.update.version, "1.5.0");
+
+    app.menu_index = Menu::ALL.iter().position(|m| *m == Menu::Reinit).unwrap();
+    app.reinit.editing = true;
+    app.reinit.admin_user.clear();
+    app.handle_paste("ops-admin");
+    assert_eq!(app.reinit.admin_user, "ops-admin");
 }

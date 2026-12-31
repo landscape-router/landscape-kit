@@ -10,6 +10,7 @@
 
 ## 适用范围
 
+- Landscape 依赖 Linux 内核独有的 eBPF 能力，`lkit` 仅支持 Linux，不支持 macOS、FreeBSD 或 Windows 等其他操作系统。
 - `lkit` 静态发布产物可在 glibc 或 musl Linux 主机运行；Landscape 服务及可选软件的发行版兼容性仍取决于对应资产和系统后端。
 - 内核版本要求为 `6.9` 或更高版本。
 - 命令必须以 `root` 身份运行。
@@ -58,8 +59,8 @@
 发布产物支持 `x86_64`、`aarch64`、`riscv64` 和 `loongarch64`。检测到这四种架构时报告 `pass`；其他架构不直接判定为无法运行，但报告 `warning`，提示安装包或 eBPF 产物可能不可用。无法读取架构时报告 `unknown`。
 
 发行版及其版本不使用白名单。兼容性由 Linux、架构、内核版本和后续运行能力检查决定；
-`/etc/os-release` 无法读取时只报告 `warning`。发布安装脚本在能够识别 musl 时提前拒绝，
-避免安装当前 glibc 动态链接产物后才执行失败。
+`/etc/os-release` 无法读取时只报告 `warning`。`lkit` 本身以 musl 全静态二进制发布，
+可在 glibc 和 musl Linux 主机直接运行。
 
 ### 2. 内核版本与配置
 
@@ -167,7 +168,7 @@ DNS `53` 端口是硬性冲突，Landscape DNS 服务无法在端口被占用时
 | 端口监听者 | 结果 |
 | --- | --- |
 | lkit 受管实例（执行文件摘要、`releases/<active-version>` 路径与运行参数均与安装状态一致） | `pass`，文案「已安装；端口由 lkit 受管实例监听」，`details` 列出监听套接字 |
-| 安装路径与参数指向受管安装、但运行二进制摘要与安装记录不一致（摘要漂移） | `warning`，提示运行 `lkit repair --repair-binary` 修复，不引导用户执行 `migrate` |
+| 安装路径与参数指向受管安装、但运行二进制摘要与安装记录不一致（摘要漂移） | `warning`，提示运行 `lkit repair binary` 修复，不引导用户执行 `migrate` |
 | 非 lkit 管理的 Landscape 实例（外部或遗留部署） | `error`，文案提示「如需接管请运行 `lkit migrate`，或停止该实例」 |
 | 其他外部进程、混合占用、属主不可读 | `error`，维持现有冲突文案与建议 |
 

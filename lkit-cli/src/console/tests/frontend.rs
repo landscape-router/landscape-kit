@@ -196,3 +196,26 @@ fn managed_frontend_unavailable_does_not_display_official_or_allow_edits() {
     assert!(text.contains("Cannot reach the lkit configuration service"));
     assert!(!territory.path().join("config.toml").exists());
 }
+
+#[test]
+fn frontend_panel_handles_keys_when_snapshot_unavailable_and_ignores_ctrl_chars() {
+    let _language = LanguageGuard::set(Language::En);
+    let _territory = DaemonTerritory::new("frontend-unavailable", false);
+    let mut app = ConsoleApp::new();
+    app.menu_index = Menu::ALL.iter().position(|m| *m == Menu::Frontend).unwrap();
+    app.snapshot = Snapshot::Unavailable("corrupt state".into());
+    app.focus = Focus::Panel;
+    app.update();
+
+    // Enter must open the edit form even under Snapshot::Unavailable (matching render/update gates).
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.frontend.editing);
+
+    // Ctrl+A / Alt+X must not leak printable characters into the input field.
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+    assert!(app.frontend.fields[0].is_empty());
+
+    app.handle_key(key(KeyCode::Char('v')));
+    assert_eq!(app.frontend.fields[0], "v");
+}

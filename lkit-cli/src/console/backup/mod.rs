@@ -240,6 +240,7 @@ pub(crate) struct BackupPanel {
     pub(crate) details: Option<usize>,
     pub(crate) details_scroll: u16,
     pub(crate) verify: BackupVerifyState,
+    pub(crate) verify_target: Option<String>,
     /// 校验结果显示的损坏提示弹框（备份损坏时 R/恢复 Enter 触发）。
     pub(crate) corrupt_dialog: bool,
     pub(crate) create: Option<BackupCreateRun>,
@@ -265,6 +266,7 @@ impl Default for BackupPanel {
             details: None,
             details_scroll: 0,
             verify: BackupVerifyState::Idle,
+            verify_target: None,
             corrupt_dialog: false,
             create: None,
             export: None,
@@ -292,7 +294,7 @@ impl BackupPanel {
         self.remark.clear();
         self.details = None;
         self.details_scroll = 0;
-        self.verify = BackupVerifyState::Idle;
+        self.clear_verify();
         self.corrupt_dialog = false;
         self.create = None;
         self.restore_confirming = false;
@@ -346,7 +348,7 @@ impl BackupPanel {
                     self.last_mutation = operation;
                     self.state = BackupListState::NotRun;
                     self.details = None;
-                    self.verify = BackupVerifyState::Idle;
+                    self.clear_verify();
                     *notice = Notice::Success(crate::tr!(
                         crate::keys::CONSOLE_BACKUP_DELETED,
                         backup_id = id
@@ -470,6 +472,17 @@ impl BackupPanel {
     pub(crate) fn active_entry(&self, installed: bool) -> Option<&BackupEntry> {
         self.details_entry()
             .or_else(|| self.selected_entry(installed))
+    }
+
+    pub(crate) fn clear_verify(&mut self) {
+        self.verify = BackupVerifyState::Idle;
+        self.verify_target = None;
+    }
+
+    pub(crate) fn verify_matches(&self, backup_id: &str) -> bool {
+        self.verify_target
+            .as_deref()
+            .is_none_or(|target| target == backup_id)
     }
 }
 

@@ -35,11 +35,11 @@ daemon 重启后，F4 面板按原 ID 查找任务。已展开但尚未提交的
 - Install：首次安装表单；
 - Backup：备份列表、创建、导出、删除与恢复；
 - Update：版本更新表单（仅已安装时可用）；
-- Frontend：自定义前端源管理与一键切换（见[`lkit frontend`](../commands/frontend.md)）；
 - Mirror：主机软件源换源面板（见[`lkit set-mirror`](../commands/mirror.md)）；
 - Software：常用软件安装面板（见[`lkit software`](../commands/software.md)）；
 - Reinit：重新初始化面板（仅已安装、后端为 systemd／OpenRC／SysVinit 且宿主网络服务已被接管时可用）；
-- Download proxy：下载代理设置，可在首次安装前配置。
+- Download proxy：下载代理设置，可在首次安装前配置；
+- Frontend：自定义前端源管理与一键切换（见[`lkit frontend`](../commands/frontend.md)）；
 - Release source：Landscape 默认版本仓库与自动核验策略，可在首次安装前配置。
 
 检测到 Landscape 已安装时，Install 菜单（首次安装表单）在侧栏中置灰且不可选中，
@@ -187,8 +187,8 @@ Update 面板提供与命令模式 `lkit update` 相同的交互语义：选择�
 接口，仅排队和下载阶段接受；进入 preparing 后拒绝取消。daemon 不可用或缺少
 switch 能力时显示错误，不回退到子进程或前台执行。详见 [`lkit update`](../commands/update.md)。
 
-Uninstall 面板暂未在 TUI 中启用：侧栏只显示 Overview、Install、Backup、Update、Mirror、
-Software 与 Reinit，`Menu::ALL` 中 `Self::Uninstall` 以注释保留，面板渲染、键处理与确认层
+Uninstall 面板暂未在 TUI 中启用：侧栏显示 Overview、Install、Backup、Update、Mirror、
+Software、Reinit、Download proxy、Frontend 与 Release source，`Menu::ALL` 中 `Self::Uninstall` 以注释保留，面板渲染、键处理与确认层
 代码完整保留供重新启用（`TODO(uninstall-console)`）。卸载当前只能通过命令模式
 `lkit uninstall` 使用；本段描述的是面板重新启用后的行为：面板在已安装、root 且安装
 状态可读时可用。进入面板后展示当前版本、服务 manager 与运行状态摘要，并列出卸载数据
@@ -260,7 +260,7 @@ TUNA、中科大 USTC，默认官方仓库），Space/Left/Right 循环切换来
 （Enter 确认终止、Esc 继续等待），完成后结果写入底栏。
 非 root 或发行版检测失败时确认 Enter 不启动安装，底栏显示权限或检测错误。
 
-Reinit 面板只对已安装、`service.manager == systemd` 且宿主网络服务已被接管
+Reinit 面板只对已安装、后端为 systemd／OpenRC／SysVinit 且宿主网络服务已被接管
 （NetworkManager、`networking.service`、firewalld、systemd-resolved 被 stop/disable/mask）
 的安装可用，其余情况面板显示不可用原因且菜单被导航跳过；CLI `lkit reinit` 与
 [`lkit install --takeover-network`](../commands/install.md) 的前置条件一致。面板顶部展示当前版本与
@@ -272,8 +272,9 @@ Reinit 面板只对已安装、`service.manager == systemd` 且宿主网络服�
 无）与“重新初始化
 Landscape”动作。动作行校验通过后打开居中确认层，说明清空范围、保护 `.lkb` 备份与
 确认窗口（提交等待 `lkit network confirm`，会话可能断开）；Enter 确认后控制台把结构化
-`Reinit` 请求（标记 `--console-confirmed` 与 `--yes`，密码与网络计划经凭据文件和计划
-独立受限文件传入 daemon）交给共享命令分发并退出 alternate screen，由 daemon 原生执行，
+`Reinit` 请求（标记 `--console-confirmed` 与 `--yes`）交给共享命令分发，经本机
+`POST /v1/local/operations` 提交给 daemon（密码由 daemon 写入 `0600` 凭据文件并消费清理，
+网络计划作为结构化载荷传递）并退出 alternate screen，由 daemon 原生执行，
 在无侧栏全屏重新初始化页显示准备、停止服务、激活与健康检查阶段及结果页，成功进入
 待确认状态后由 `lkit network confirm`/`rollback` 收尾；与 Install 结果页相同，
 reinit 结果页检测到待确认网络接管时同样提供“确认接管”入口（Enter 打开确认层、
@@ -348,8 +349,9 @@ ID、阶段、管理地址（DHCP 租约时显示占位）、确认截止时间�
 操作需要不同布局时只改它自己的文件。restore 等没有字节下载的操作使用步骤进度条：
 daemon 记录准备、停止服务、激活、初始化与健康检查阶段（如 `2/4`），
 全屏页以百分比 Gauge 显示；下载型操作（install）仍显示字节进度条。
-Install/Reinit 的密码从表单提交到操作专属的 `0600` 文件，由 daemon 领取并删除；
-取消排队请求或中断恢复也会清理。密码不进入请求 JSON、lkit 启动参数、环境或进度记录。
+Install/Reinit 的密码经本机 `POST /v1/local/operations` 提交给 daemon，由 daemon 写入
+操作专属的 `0600` 文件并在领取后删除；
+取消排队请求或中断恢复也会清理。密码不进入操作记录 JSON、lkit 启动参数、环境或进度记录。
 网络计划直接使用结构化载荷，daemon 无需跨进程凭据参数或终端设备路径。
 
 ## 输入与恢复

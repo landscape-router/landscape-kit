@@ -198,7 +198,7 @@ pub(crate) async fn submit(request: Request) -> Result<String, InstallError> {
         Some("not_cancellable") => crate::tr!("tasks.not_cancellable"),
         Some("operation_not_found") => crate::tr!("tasks.not_found"),
         Some("invalid_params") => crate::tr!("tasks.invalid_id"),
-        _ => return Err(unknown()),
+        _ => return Err(operations::rejected(value)),
     };
     Err(InstallError::ParameterUsage(msg))
 }
@@ -569,5 +569,27 @@ mod tests {
         };
         timeout(Duration::from_secs(15), exercise).await.unwrap();
         follow.abort();
+    }
+
+    #[test]
+    fn explicit_daemon_rejections_do_not_report_unknown_receipt() {
+        let unknown = crate::tr!("tasks.unknown_receipt");
+        for code in [
+            "busy",
+            "daemon_changed",
+            "not_found",
+            "method_not_allowed",
+            "invalid_request",
+            "timeout",
+        ] {
+            let err = operations::rejected(serde_json::json!({"error": {"code": code}}));
+            assert!(
+                !err.to_string().contains(&unknown),
+                "explicit rejection {code} must not report unknown_receipt: {err}"
+            );
+        }
+        let uncertain =
+            operations::rejected(serde_json::json!({"error": {"code": "internal_error"}}));
+        assert!(uncertain.to_string().contains(&unknown), "{uncertain}");
     }
 }

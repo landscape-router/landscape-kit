@@ -460,13 +460,17 @@ impl ConsoleApp {
                 let was_installed = self.backup_installed();
                 self.snapshot = fresh;
                 if self.backup_installed() != was_installed {
-                    self.backup.verify = super::backup::BackupVerifyState::Idle;
+                    self.backup.clear_verify();
                     self.backup.stale = true;
                 }
                 if matches!(self.snapshot, Local::Installed { .. }) {
                     self.identity = super::frontend::identity();
                 }
             }
+        }
+        if !self.menu_available(self.menu()) && !self.editing_any_field() {
+            self.menu_index = 0;
+            self.focus = super::widgets::Focus::Navigation;
         }
         if (self.takeover_pending() && !self.takeover_confirm_allowed())
             || (matches!(self.snapshot, Local::Trial(_)) && self.trial_actions().next().is_none())

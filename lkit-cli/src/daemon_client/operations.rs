@@ -13,7 +13,7 @@ fn unknown() -> InstallError {
     InstallError::Preflight(crate::tr!("tasks.unknown_receipt"))
 }
 
-fn rejected(reply: Value) -> InstallError {
+pub(super) fn rejected(reply: Value) -> InstallError {
     match reply["error"]["code"].as_str() {
         Some("not_installed") => InstallError::ParameterUsage(crate::tr!("tasks.absent")),
         Some("transaction_pending") => {
@@ -41,7 +41,9 @@ fn rejected(reply: Value) -> InstallError {
             InstallError::ParameterUsage(crate::tr!("tasks.invalid_params"))
         }
         Some("busy") => InstallError::Preflight(crate::tr!("tasks.busy")),
-        Some("not_found") => InstallError::Preflight(crate::tr!("tasks.upgrade_daemon")),
+        Some("not_found" | "method_not_allowed") => {
+            InstallError::Preflight(crate::tr!("tasks.upgrade_daemon"))
+        }
         Some("submission_failed" | "internal_error") | None => unknown(),
         Some(code) => InstallError::Preflight(format!("lkit daemon: {code}")),
     }

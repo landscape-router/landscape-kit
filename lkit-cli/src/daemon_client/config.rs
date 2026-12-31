@@ -33,20 +33,30 @@ async fn request<T: DeserializeOwned>(
     match response.status() {
         StatusCode::OK => decode(response).await.map_err(|_| UNAVAILABLE),
         StatusCode::CONFLICT => Err("config_changed"),
-        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE
+        StatusCode::BAD_REQUEST
+        | StatusCode::UNPROCESSABLE_ENTITY
+        | StatusCode::PAYLOAD_TOO_LARGE
             if section == "frontend" =>
         {
             Err("invalid_frontend")
         }
-        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE
+        StatusCode::BAD_REQUEST
+        | StatusCode::UNPROCESSABLE_ENTITY
+        | StatusCode::PAYLOAD_TOO_LARGE
             if section == "sources" =>
         {
             Err("invalid_repository")
         }
-        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE if section == "flare" => {
+        StatusCode::BAD_REQUEST
+        | StatusCode::UNPROCESSABLE_ENTITY
+        | StatusCode::PAYLOAD_TOO_LARGE
+            if section == "flare" =>
+        {
             Err("invalid_flare")
         }
-        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::PAYLOAD_TOO_LARGE => Err("invalid_proxy"),
+        StatusCode::BAD_REQUEST
+        | StatusCode::UNPROCESSABLE_ENTITY
+        | StatusCode::PAYLOAD_TOO_LARGE => Err("invalid_proxy"),
         StatusCode::INTERNAL_SERVER_ERROR => Err("config_unavailable"),
         _ => Err(UNAVAILABLE),
     }

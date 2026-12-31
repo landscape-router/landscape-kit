@@ -140,7 +140,7 @@
 
 - 测试层：flare e2e
 - 状态：`已覆盖`
-- 证据：[flare e2e 脚本](../../scripts/flare/e2e-ratelimit.sh)（ratelimit 场景）、[服务端防护](protocol.md#服务端防护)
+- 证据：[flare e2e 脚本](../../scripts/flare/e2e-ratelimit.sh)（ratelimit 场景）、[发现与选机](protocol.md#发现与选机)
 
 ## FLR-17
 

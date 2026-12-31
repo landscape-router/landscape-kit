@@ -444,3 +444,21 @@ fn overview_distinguishes_service_and_api_failures_and_recovers_in_place() {
     assert!(view.contains("daemon: running"), "{view}");
     assert!(!view.contains("lkit self restart"));
 }
+
+#[test]
+fn apply_feed_moves_focus_off_disabled_menu_when_daemon_blocks_mutations() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let _language = LanguageGuard::set(Language::En);
+    let mut app = ConsoleApp::new();
+    app.snapshot = Snapshot::NotInstalled;
+    app.menu_index = Menu::ALL.iter().position(|m| *m == Menu::Install).unwrap();
+    app.focus = Focus::Panel;
+
+    // When daemon reports a pending confirmation, Install becomes disabled; apply_feed
+    // must pull cursor and focus back to Overview/Navigation instead of leaving
+    // the user stranded on a disabled panel.
+    app.apply_feed(pending("network-a"));
+    assert_eq!(app.menu(), Menu::Overview);
+    assert_eq!(app.focus, Focus::Navigation);
+}
