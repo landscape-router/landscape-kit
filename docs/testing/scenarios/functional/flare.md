@@ -136,3 +136,14 @@
 - 证据：[配置读写](../../../../lkit-cli/src/deployment/config.rs)、[控制台](../../../../lkit-cli/src/console/tests/daemon.rs)、[绑定选择](../../../../lkit-cli/src/flare/server.rs)、[daemon 热加载](../../../../lkit-cli/src/daemon.rs)、[缺失网卡](../../../../scripts/flare/e2e-daemon.sh)、[同网段发现](../../../../scripts/flare/e2e-containerlab.sh)
 - 说明：验证空列表简写、显式包含和排除、停用与重新启用、保留缺失的网卡以及同名接口索引变化。隔离网络中排除 B 的内网接口后只能发现 A，重新指定该接口并配置私有发现后可使用密钥连接 B，daemon PID 不变。
 - 缺口：完整模式通过容器内的 veth 验证热插拔和同名重建，物理网卡仍待实机验证。
+
+## FLR-44
+
+**Landscape 异常退出并留下 WAN TC 过滤器时，通过 LAN 上的 Flare 回滚待确认安装并重启**
+
+- 测试层：Debian 双网卡 KVM、systemd、真实 Landscape、lflare 和 OpenSSH
+- 状态：`QEMU 验收`
+- 证据：[救援作业](../../../../.github/workflows/test-flare-rescue-vm.yml)、[客户端编排](../../../../scripts/qemu/network/flare-rescue.sh)、[来宾观察和回滚](../../../../scripts/qemu/network/flare_crash.py)
+- 说明：首次安装等待接管确认时，临时关闭服务自动重启并发送 SIGKILL。核对 WAN 双向 BPF 程序 ID 保持不变、普通 WAN SSH 失联。通过独立 LAN TAP 重新发现设备、按指纹建立映射并使用 SSH 密钥登录，核对原 daemon 实例。
+- 说明：通过映射提交一次来宾任务，按事务 ID 执行 `lkit network rollback`。必须在确认截止前核对同一事务及显式回滚成功记录，随后重启虚拟机。测试不手动清理 TC。核对启动 ID 已变、原 LAN 与 WAN SSH 可用、原网络连接和默认路由恢复、DNS 可解析且无接管网桥和物理口 clsact 残留。
+- 缺口：仅验证待确认安装且 daemon 和 SSH 服务可用的场景，不覆盖已确认安装或 LAN 二层不可达。

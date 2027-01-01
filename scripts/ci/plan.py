@@ -38,13 +38,14 @@ TAKEOVER_GUESTS = {'initial-timeout', 'ubuntu-2404', 'ubuntu-2604', 'wan-only'}
 HOST_GUESTS = TAKEOVER_GUESTS | {'migrate', 'redeploy'}
 HOST_SCRIPTS = {
     'ubuntu-networkd.sh ubuntu-networkd-guest.sh build-ubuntu-rootfs.sh': 'ubuntu-2404 ubuntu-2604',
-    'initial-timeout.sh initial_timeout.py': 'initial-timeout',
+    'initial-timeout.sh': 'initial-timeout',
+    'initial_timeout.py': 'initial-timeout rescue',
     'wan-only.sh wan_only.py': 'wan-only',
     'migrate.sh migrate_guest.py': 'migrate',
     'redeploy.sh redeploy_guest.py': 'redeploy',
 }
 # Existing release helpers imported by the independent whole-host guests.
-HOST_COMPAT_IMPORTS = {14: 'migrate', 15: 'initial-timeout redeploy', 16: 'redeploy',
+HOST_COMPAT_IMPORTS = {14: 'migrate', 15: 'initial-timeout redeploy rescue', 16: 'redeploy',
                        18: 'redeploy', 25: 'redeploy', 30: 'redeploy'}
 COMPATIBILITY = set(range(14, 32))
 # Scenarios that source or import another scenario's helpers.

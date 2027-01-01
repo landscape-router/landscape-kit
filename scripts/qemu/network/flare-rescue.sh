@@ -40,10 +40,7 @@ close_flare_ssh() {
 run_flare_rollback() {
   local original=192.168.10.99 transaction deadline
   local daemon_instance router_id mapped_port
-  boot_vm flare-rollback
-  wan_ssh 'nmcli con mod lkit-lan-unconfigured ipv4.method manual ipv4.addresses 192.168.10.99/24 connection.autoconnect yes && nmcli con up lkit-lan-unconfigured'
-  ssh "${ssh_common[@]}" "root@$original" 'test -f /etc/lkit-qemu-network'
-  prepare_flare_router
+  prepare_flare_lan flare-rollback "$original"
   start_takeover flare-rollback
   if ssh "${ssh_common[@]}" "root@$original" true >/dev/null 2>&1; then
     echo 'Takeover left the original management address accessible' >&2; return 1
@@ -80,6 +77,71 @@ exit 1
 GUEST
   close_flare_ssh
   echo 'PASS: lost management IP restored by explicit rollback over Flare before the deadline'
+}
+
+prepare_flare_lan() {
+  boot_vm "$1"
+  wan_ssh "nmcli con mod lkit-lan-unconfigured ipv4.method manual ipv4.addresses $2/24 connection.autoconnect yes && nmcli con up lkit-lan-unconfigured"
+  ssh "${ssh_common[@]}" "root@$2" 'test -f /etc/lkit-qemu-network'
+  prepare_flare_router
+}
+
+run_flare_crash() {
+  local original=192.168.10.99 daemon_instance router_id mapped_port status=0
+  local guest=/var/lib/lkit-qemu/flare_crash.py
+  local serial=$artifact_dir/flare-crash-boot-1-serial.log
+  ssh_common+=(-o ControlPath=none)
+  prepare_flare_lan flare-crash "$original"
+  wan_ssh "python3 -B $guest baseline"
+  start_takeover flare-crash
+  if wan_ssh true; then
+    echo 'WAN SSH reachable during pending takeover before SIGKILL'
+  else
+    echo 'WAN SSH already unavailable during pending takeover before SIGKILL'
+  fi
+  lan_ssh "python3 -B $guest crash"
+
+  # Require two transport failures on the WAN port that worked at baseline.
+  local attempt
+  for attempt in 1 2; do
+    status=0
+    wan_ssh true 2>"$artifact_dir/flare-crash-wan-$attempt.log" || status=$?
+    if [[ $status != 255 ]] || ! grep -Eiq 'timed out|reset by peer|connection closed' "$artifact_dir/flare-crash-wan-$attempt.log"; then
+      echo "Expected WAN SSH transport loss after SIGKILL (status $status)" >&2
+      return 1
+    fi
+  done
+  echo 'PASS: WAN SSH unreachable with the Landscape process gone'
+  discover_flare_router
+  open_flare_ssh
+  local -a tunnel=(ssh "${ssh_common[@]}" -p "$mapped_port" root@127.0.0.1)
+  [[ $("${tunnel[@]}" 'systemctl show lkit.service -p InvocationID --value') == "$daemon_instance" ]]
+  # The bridge may disappear during rollback. Submit once through the new mapping.
+  status=0
+  "${tunnel[@]}" "systemd-run --unit=flare-crash-rescue --property=RuntimeMaxSec=240 python3 -B $guest rescue" || status=$?
+  (( status == 0 || status == 255 )) || return "$status"
+  close_flare_ssh
+  local limit=$((SECONDS + 245))
+  until grep -aFq 'FLR-44 REBOOT' "$serial"; do
+    if grep -aFq 'FLR-44 FAILED' "$serial" || (( SECONDS >= limit )); then
+      grep -aF 'FLR-44 ' "$serial" >&2 || true
+      echo 'Flare rescue did not complete explicit rollback before reboot' >&2
+      return 1
+    fi
+    kill -0 "$active_qemu_pid" || return 1
+    sleep 1
+  done
+  grep -aF 'FLR-44 ' "$serial"
+  limit=$((SECONDS + 240))
+  until wan_ssh "python3 -B $guest verify"; do
+    status=$?
+    (( (status == 75 || status == 255) && SECONDS < limit )) || return 1
+    sleep 2
+  done
+  ssh "${ssh_common[@]}" "root@$original" 'test -f /etc/lkit-qemu-network'
+  wan_ssh 'resolvectl flush-caches'
+  verify_guest_github_dns flare-crash-recovered
+  echo 'PASS: Flare SSH rollback and reboot restored original LAN and WAN SSH and DNS'
 }
 
 run_flare_offline() {

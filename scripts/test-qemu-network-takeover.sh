@@ -966,13 +966,14 @@ upgrade_guest_async() {
   return 1
 }
 
-if [[ ${1:-} == --flare-rollback || ${1:-} == --flare-offline ]]; then
+if [[ ${1:-} == --flare-rollback || ${1:-} == --flare-offline || ${1:-} == --flare-crash ]]; then
   lflare_binary=${LKIT_QEMU_LFLARE:?provide the lflare binary built from this checkout}
   # shellcheck source=scripts/qemu/network/flare-rescue.sh
   source "$repo_root/scripts/qemu/network/flare-rescue.sh"
   case $1 in
     --flare-rollback) run_flare_rollback ;;
     --flare-offline) run_flare_offline ;;
+    --flare-crash) run_flare_crash ;;
   esac
   exit 0
 fi
