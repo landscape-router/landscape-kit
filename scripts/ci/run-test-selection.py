@@ -30,6 +30,7 @@ def inventory(output, filters):
 # even on partial runs so a rename cannot silently reduce root coverage.
 ROOT_FIXTURES = {
     'restore::cancel_queued_protection_backup_deletion_during_restore_confirmation',
+    'restore::native_restore_retries_rollback_after_service_start_failure',
     'self_cmd::repeated_self_install_restart_failure_restores_the_original_service',
     'self_cmd::self_install_and_restart_require_a_responsive_control_socket',
     'self_cmd::self_install_provisions_the_flare_psk_before_starting_the_daemon',

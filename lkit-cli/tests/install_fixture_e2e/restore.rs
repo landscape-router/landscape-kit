@@ -629,6 +629,142 @@ fn native_restore_recovers_after_activation_and_pending_result_loss() {
     }
 }
 
+fn assert_restore_recovery_files(h: &InstallHarness, tx: &serde_json::Value, state: &[u8]) {
+    let id = tx["transaction_id"].as_str().unwrap();
+    let snapshot = h.backups_dir().join(id).join("previous-state.json");
+    assert_eq!(std::fs::read(snapshot).unwrap(), state);
+    let relative = tx["install_workspace"].as_str().unwrap();
+    let workspace = h.install_root.join(relative);
+    assert!(!workspace.join("previous-data").exists());
+    let progress = h.transactions_dir().join(id).join("data-recovery.json");
+    let bytes = std::fs::read(progress).unwrap();
+    let stage: String = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(stage, "restoring");
+    for reference in [&tx["restore_backup"], &tx["backup"]] {
+        let path = h.territory.join(reference["path"].as_str().unwrap());
+        let (digest, _) = sha256(&std::fs::read(path).unwrap());
+        assert_eq!(reference["sha256"], digest);
+    }
+}
+
+#[test]
+fn native_restore_retries_rollback_after_service_start_failure() {
+    if !e2e_enabled() {
+        return;
+    }
+    require_fixture_root();
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = InstallHarness::new("restore-rollback", "healthy", 30_000);
+    assert_success(&h.run());
+    let source = backup(&h);
+    let state = std::fs::read(h.state_path()).unwrap();
+    let current = std::fs::read_link(h.install_root.join("current")).unwrap();
+    // Neither snapshot contains the database. Only moving the original data back
+    // and keeping it through every retry can preserve these writes.
+    let data = h.install_root.join("data");
+    let database = data.join(lkit_test_fixture::contract::DATABASE);
+    std::fs::write(&database, b"changes since backup").unwrap();
+    let assert_original = || {
+        assert_eq!(std::fs::read(&database).unwrap(), b"changes since backup");
+        assert_eq!(
+            std::fs::read_link(h.install_root.join("current")).unwrap(),
+            current
+        );
+    };
+
+    // A bad log destination prevents the fake manager from spawning either
+    // service, even as root. The running instance can still export its config.
+    let log = h.world.path("landscape.log");
+    std::fs::rename(&log, h.world.path("landscape-install.log")).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let starts = || {
+        std::fs::read_to_string(h.world.path("systemctl-calls.jsonl"))
+            .unwrap()
+            .matches(r#"["start","landscape-router.service"]"#)
+            .count()
+    };
+    let before = starts();
+    let runtime = guarded_runtime(&h);
+    let _daemon = h.spawn_daemon_at_checkpoint(&runtime, "recovery-blocked");
+    let mut cli = Observer(
+        command(&h, &runtime, &source)
+            .args(["--yes", "--non-interactive"])
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(wait_for_cli(&mut cli.0).code(), Some(6));
+    let recovering = record(&h);
+    assert_eq!(recovering["status"], "recovering");
+    assert_eq!(recovering["exit_code"], 6);
+    let reason = recovering["message"].as_str().unwrap();
+    assert!(reason.contains("open fixture log"), "{reason}");
+    let attempts = starts();
+    assert!(attempts >= before + 2, "expected target and rollback starts");
+    let inactive = systemctl(&h.world, &["is-active", "landscape-router.service"]);
+    assert_eq!(inactive.status.code(), Some(3));
+    let id = recovering["transaction_id"].as_str().unwrap();
+    let tx = transaction(&h);
+    assert_eq!(tx["transaction_id"], id);
+    assert_eq!(tx["phase"], "rolling_back");
+    let source_id = source.file_stem().unwrap().to_str().unwrap();
+    assert_eq!(tx["restore_backup"]["backup_id"], source_id);
+    assert_original();
+
+    let protection = tx["backup"]["backup_id"].as_str().unwrap();
+    assert_ne!(protection, source_id);
+    assert_eq!(managed_backups(&h).len(), 2);
+    let mut delete = Observer(
+        h.command()
+            .args(["backup", "delete", "--backup", protection, "--yes"])
+            .spawn()
+            .unwrap(),
+    );
+    let operation = recovering["id"].as_str().unwrap();
+    let queued = h.wait_for_blocked_request(operation, "maintenance");
+    assert!(starts() > attempts, "daemon did not retry the failed start");
+    assert_eq!(transaction(&h)["phase"], "rolling_back");
+    assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+    assert_restore_recovery_files(&h, &tx, &state);
+    assert_original();
+    assert_success(
+        &h.command()
+            .args(["operation", "cancel", &queued])
+            .output()
+            .unwrap(),
+    );
+    assert!(!wait_for_cli(&mut delete.0).success());
+
+    std::fs::remove_dir(log).unwrap();
+    h.wait_for_status(&recovering, "failed", RESTORE_TIMEOUT);
+    let result = record(&h);
+    assert_eq!(result["id"], operation);
+    assert_eq!(result["transaction_id"], id);
+    assert_eq!(result["exit_code"], 5);
+    let finished = transaction(&h);
+    assert_eq!(finished["transaction_id"], id);
+    assert_eq!(finished["phase"], "rolled_back");
+    assert_eq!(finished["backup"], tx["backup"]);
+    assert_eq!(finished["restore_backup"], tx["restore_backup"]);
+    assert_eq!(managed_backups(&h).len(), 2);
+    assert!(source.is_file());
+    assert!(h.backups_dir().join(format!("{protection}.lkb")).is_file());
+    assert_original();
+    let installed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.state_path()).unwrap()).unwrap();
+    assert_eq!(installed["last_transaction_id"], id);
+    assert_eq!(installed["active_version"], VERSION);
+    h.running_pid();
+    let mut create = Observer(
+        h.command()
+            .args(["backup", "create", "--non-interactive", "--test-runtime"])
+            .arg(&runtime)
+            .spawn()
+            .unwrap(),
+    );
+    assert!(wait_for_cli(&mut create.0).success());
+    assert_eq!(managed_backups(&h).len(), 3);
+}
+
 #[test]
 fn unconfirmed_restore_timeout_restores_original_data_and_committed_state() {
     if !e2e_enabled() {
