@@ -1,5 +1,6 @@
 """JNY-36. Stop the real router during a backup installation's stability check."""
 
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -109,17 +110,35 @@ def fault():
 
     receipt = read(OPS / (op['id'] + '.json'))
     tx = bootstrap(receipt, sha)
+    report(f"CLI exit={code} phase={tx['phase']} status={receipt['status']}")
+    check(code in (5, 6), 'expected rollback or background recovery')
+    if code == 6:
+        # systemctl can report deactivating while the original PID is still
+        # alive. The daemon must retry cleanup without a second submission.
+        check(tx['phase'] in ('rolling_back', 'rolled_back')
+              and receipt['status'] in ('recovering', 'failed'), 'unexpected recovery state')
+        if receipt['status'] == 'recovering':
+            check(receipt['exit_code'] == 6 and 'live Landscape router process' in (receipt.get('message') or ''),
+                  'unexpected reason for deferring rollback')
+        wait(op['id'], 'bootstrap', 'failed', 5)
+        receipt = read(OPS / (op['id'] + '.json'))
+        tx = bootstrap(receipt, sha)
+    else:
+        check('during observation' in (receipt.get('message') or ''), 'wrong startup failure')
     guard = tx['network_takeover']
-    rollback_bridge(f'after CLI exit={code}', index, guard)
+    rollback_bridge('after terminal rollback', index, guard)
     phases = [line[7:] for line in (TX.parent / tx['log_path']).read_text().splitlines()
               if line.startswith('phase: ')]
     report(f"phase={tx['phase']} status={receipt['status']} tracked={bool(guard.get('backup_bridge'))}")
     check(receipt['id'] == op['id'] and receipt['transaction_id'] == op['transaction_id']
           and receipt['status'] == 'failed'
-          and receipt['stage'] == 'finished' and code == receipt['exit_code'] == 5
-          and 'during observation' in (receipt.get('message') or ''),
-          'expected a stability check failure and automatic rollback exit 5')
-    check(tx['phase'] == 'rolled_back' and phases[-3:] == ['verifying', 'rolling_back', 'rolled_back']
+          and receipt['stage'] == 'finished' and receipt['exit_code'] == 5
+          and not any(item.get('network_transaction') == op['transaction_id'] for item in map(read, OPS.glob('*.json'))),
+          'expected automatic rollback with terminal exit 5 and no manual decision')
+    # The install and network recovery paths can journal the same phase.
+    transitions = [phase for phase, _ in groupby(phases)]
+    check(tx['phase'] == 'rolled_back'
+          and transitions[transitions.index('verifying'):] == ['verifying', 'rolling_back', 'rolled_back']
           and 'awaiting_network_confirmation' not in phases and 'committed' not in phases,
           'startup failure did not roll back directly from verification')
     durable_save(EVIDENCE, dict(network=network, operation=op['id'], transaction=tx['transaction_id'],
