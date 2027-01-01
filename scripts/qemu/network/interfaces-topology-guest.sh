@@ -15,17 +15,23 @@ esac
 trap 'echo "FAIL $kind $stage at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 networkd_ready() {
-  networkctl --json=short list | jq -e '
-    [.Interfaces[] | select(.Name == "wan0" or .Name == "lan0" or .Name == "spare0")] |
-    length == 3 and all(.[];
+  local names='["wan0","lan0","spare0"]'
+  if [[ $kind == bond ]]; then names='["wan0","lan0","spare0","bond27"]'; fi
+  networkctl --json=short list | jq -e --argjson names "$names" '
+    [.Interfaces[] | select(.Name as $n | $names | index($n))] |
+    length == ($names | length) and all(.[];
       .AdministrativeState == "configured" and
-      .NetworkFile == ("/etc/systemd/network/20-" + .Name + ".network"))' >/dev/null &&
+      .NetworkFile == ("/etc/systemd/network/20-" + .Name + ".network"))' >/dev/null || return 1
+  if [[ $kind == bond ]]; then
+    [[ /sys/class/net/lan0/master -ef /sys/class/net/bond27 && -z $(ip -4 -o address show dev lan0) ]]
+  else
     ip -j -4 address show dev lan0 | jq -e '
       any(.[].addr_info[]; .local == "192.0.2.1" and .prefixlen == 24)' >/dev/null
+  fi
 }
 
 check_manager() {
-  # Enslaving and releasing a bond member cycles its carrier.
+  # Let networkd finish moving the address to the bond.
   until networkd_ready; do
     if (( SECONDS >= 30 )); then
       networkctl --no-pager list
@@ -66,7 +72,6 @@ check_topology() {
 case $stage in
   setup)
     check_clean
-    sha256sum /etc/systemd/network/20-{lan0,spare0,wan0}.network >topology.sha256
     case $kind in
       bridge)
         ip link add name "$dev" type bridge
@@ -76,17 +81,48 @@ case $stage in
         ip link add link lan0 name "$dev" type vlan id 27
         ;;
       bond)
-        # Suppress the module's implicit bond0 and retain the physical MAC.
+        # Give networkd the actual member relationship. A standalone IP
+        # profile on an enslaved port leaves it permanently configuring.
         modprobe bonding max_bonds=0
-        ip link add name "$dev" address 52:54:00:12:34:02 type bond mode active-backup
-        ip link set dev lan0 down
-        ip link set dev lan0 master "$dev"
+        cat >/etc/systemd/network/10-bond27.netdev <<'EOF'
+[NetDev]
+Name=bond27
+Kind=bond
+MACAddress=52:54:00:12:34:02
+
+[Bond]
+Mode=active-backup
+EOF
+        cat >/etc/systemd/network/20-bond27.network <<'EOF'
+[Match]
+Name=bond27
+
+[Network]
+Address=198.51.100.27/24
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+EOF
+        cat >/etc/systemd/network/20-lan0.network <<'EOF'
+[Match]
+Name=lan0
+
+[Network]
+Bond=bond27
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+EOF
+        networkctl reload
         ;;
     esac
-    ip link set dev "$dev" up
-    ip address add 198.51.100.27/24 dev "$dev"
-    cp "/sys/class/net/$dev/ifindex" topology.ifindex
+    if [[ $kind != bond ]]; then
+      ip link set dev "$dev" up
+      ip address add 198.51.100.27/24 dev "$dev"
+    fi
+    files=(/etc/systemd/network/20-*.network)
+    if [[ $kind == bond ]]; then files+=(/etc/systemd/network/10-bond27.netdev); fi
+    sha256sum "${files[@]}" >topology.sha256
     check_manager
+    cp "/sys/class/net/$dev/ifindex" topology.ifindex
     check_topology
     ;;
   verify)
