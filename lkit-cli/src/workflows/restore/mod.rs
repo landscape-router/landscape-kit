@@ -309,22 +309,7 @@ async fn restore_prepared<P: DocsProbe>(
     }
     let restore_dir = tx_dir.join("restore");
     let _ = std::fs::remove_dir_all(&restore_dir);
-    if let Err(error) = prepared.extract(&restore_dir).and_then(|_| {
-        if let Some(network) = crate::network::interfaces::committed(root)?
-            && let Some(lease) = &network.interface_lease
-        {
-            lease.verify(manager)?;
-            let init = std::fs::read_to_string(restore_dir.join("landscape_init.toml"))
-                .map_err(InstallError::Io)?;
-            let restored = super::bootstrap::backup_network_plan(
-                &init,
-                &metadata.landscape_version,
-                network.plan.selected_macs.clone(),
-            )?;
-            crate::network::interfaces::ensure_same_ports(&network.plan, &restored)?;
-        }
-        Ok(())
-    }) {
+    if let Err(error) = prepared.extract(&restore_dir) {
         let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
         return Err(error);
     }

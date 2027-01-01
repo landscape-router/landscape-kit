@@ -7,4 +7,3 @@ uninstall.confirm_stop_with_own_manager = "请用你自己的进程管理器停�
 uninstall.warning_no_protection_backup = "警告：无法创建当前实例的保护备份，将继续但不带可移植配置快照：%{error}"
 uninstall.committed = "已卸载 Landscape 版本 %{version}；保护备份：%{backup_id}"
 uninstall.retained_note = "已保留 config.toml、backups/ 与 transactions/；请取走保护备份并在确认不需要后自行删除"
-uninstall.return_interfaces = "卸载会将所选网卡交还原管理器，并恢复宿主 DNS 和防火墙服务状态。连接可能中断，是否继续？"

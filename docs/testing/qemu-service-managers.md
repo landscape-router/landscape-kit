@@ -8,7 +8,7 @@
 
 | 发行版与后端 | 入口 | 直接验证的行为 | 验证边界 |
 | --- | --- | --- | --- |
-| Debian trixie / systemd | [QEMU 网络接管](../../scripts/test-qemu-network-takeover.sh) | 正式 Landscape、NetworkManager 整机接管与未确认重启回滚、原连接恢复重试；NetworkManager、networkd、传统 ifupdown 按接口接管、LAN 确认、重启和显式回滚 | 按接口接管限单管理器，未覆盖该模式的自然超时或断电 |
+| Debian trixie / systemd | [QEMU 网络接管](../../scripts/test-qemu-network-takeover.sh) | 正式 provider 下载真实 Landscape；NetworkManager、firewalld、resolved 网络接管；新 LAN SSH 确认；未确认重启回滚；恢复失败重试及原连接激活 | 仅 NetworkManager 管理真实网卡；未覆盖 networkd 的真实网卡接管、确认超时、提交后重启或断电 |
 | Alpine 3.22.2 / OpenRC | [Alpine QEMU](../../scripts/test-qemu-alpine.sh) | 生产 musl daemon 注册、重复安装、崩溃拉起、真实重启、bpffs 及 cgroup、真实 L2 恢复通道、OpenRC 启动顺序、自移除和 Docker 服务 | Landscape 是最小进程 fixture；没有执行真实 Landscape 网络接管；没有禁用 daemon 后重启保持停机的直接断言 |
 | Debian trixie / SysVinit | [SysVinit QEMU](../../scripts/test-qemu-sysvinit.sh) | 真实 PID 1 与后端识别；daemon 注册、启停、崩溃拉起；启用和禁用后的真实重启；自移除 | daemon 生命周期基线；没有部署 Landscape 或执行网络接管；不能外推为 Devuan 等其他发行版验收 |
 
@@ -59,7 +59,7 @@ Alpine 和 SysVinit 的管理 SSH 绑定宿主随机回环端口，QEMU user net
 通信只在 guest 内部的 namespace/veth 中进行。rootfs 构建阶段需要访问发行版签名仓库；
 guest 的离线运行不代表构建过程离线。
 
-Debian/systemd 网络接管使用两张 virtio 网卡和宿主 TAP，按接口接管另有第三张管理网卡。宿主 TAP 配置 `192.168.10.2/24`，来宾从正式 provider
+Debian/systemd 网络接管需要双网卡和宿主 TAP，配置 `192.168.10.2/24`，并从正式 provider
 下载 Landscape。执行隔离及预编译入口见 [QEMU 网络接管](qemu-network-takeover.md)。
 使用容器运行时，不共享宿主网络或 PID 命名空间；仓库和预编译二进制只读挂载，日志单独
 可写。Alpine 的 rootfs 构建使用 Docker，所需构建环境由其 CI workflow 准备。
@@ -83,6 +83,5 @@ Debian/systemd 网络接管使用两张 virtio 网卡和宿主 TAP，按接口�
 | 原本停止或禁用的服务 | 回滚保持原来的运行与启用设置，不把原本停机的服务自动启动 |
 
 当前 Debian/systemd QEMU 直接覆盖其中的 NetworkManager 接管、确认、未确认重启及
-恢复失败重试，以及[按接口接管三组](qemu-network-takeover.md#按接口接管)的确认后重启和显式回滚。
-OpenRC/SysVinit 的完整网络接管、其他发行版、其他架构与不同网络栈仍需
+恢复失败重试。OpenRC/SysVinit 的完整网络接管、其他发行版、其他架构与不同网络栈仍需
 分别建立真实系统证据，不能由后端单元测试或 daemon 生命周期基线推断已通过。

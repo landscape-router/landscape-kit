@@ -7,14 +7,6 @@ on:
         description: JSON array of network scenario groups
         type: string
         required: true
-      lanes:
-        description: JSON array of scenario subsets per interface manager
-        type: string
-        default: '["all"]'
-      extra_cases:
-        description: JSON array of additional manager-specific group and lane pairs
-        type: string
-        default: '[]'
       prebuilt:
         description: Use the caller's vm-programs and network-rootfs artifacts
         type: boolean
@@ -43,14 +35,12 @@ jobs:
     if: >-
       ${{ !cancelled() && (inputs.prebuilt ||
           (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
-    name: QEMU/KVM (${{ matrix.group }}${{ matrix.lane != 'all' && format(' / {0}', matrix.lane) || '' }})
+    name: QEMU/KVM (${{ matrix.group }})
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.max_parallel }}
       matrix:
         group: ${{ fromJSON(inputs.groups) }}
-        lane: ${{ fromJSON(inputs.lanes) }}
-        include: ${{ fromJSON(inputs.extra_cases) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -65,12 +55,11 @@ jobs:
       - uses: ./.github/actions/prepare-vm
         with:
           prebuilt: 'true'
-          network-rootfs: ${{ (matrix.group == 'interfaces-ifupdown' || startsWith(matrix.lane, 'netplan')) && 'private' || 'true' }}
+          network-rootfs: 'true'
 
       - name: Run selected network acceptance scenarios
         env:
           GROUP: ${{ matrix.group }}
-          LANE: ${{ matrix.lane }}
           GITHUB_TOKEN: ${{ github.token }}
           LKIT_QEMU_PREBUILT: ${{ github.workspace }}/target/release/lkit
           LKIT_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/qemu-network-artifacts
@@ -81,7 +70,6 @@ jobs:
             compat-1[4-9]|compat-2[0-9]|compat-3[01]) args=("--$GROUP") ;;
             custom-faults|custom-bootstrap|custom-offline) args=("--$GROUP") ;;
             takeover-only|restore-normal|restore-rollback|restore-recovery|restore-explicit) args=("--$GROUP") ;;
-            interfaces-nm|interfaces-networkd|interfaces-ifupdown) args=("--$GROUP" "$LANE") ;;
             takeover-upgrade) args=(--pr-rollback-upgrade) ;;
             combined) args=() ;;
             *) echo "Unknown network group $GROUP" >&2; exit 2 ;;
@@ -93,7 +81,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-network-diagnostics-${{ github.run_id }}-${{ matrix.group }}${{ matrix.lane != 'all' && format('-{0}', matrix.lane) || '' }}
+          name: qemu-network-diagnostics-${{ github.run_id }}-${{ matrix.group }}
           path: ${{ runner.temp }}/qemu-network-artifacts
           if-no-files-found: ignore
           retention-days: 7

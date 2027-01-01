@@ -22,9 +22,7 @@ lkit [--non-interactive] reinit
   canonical 根的已提交 install/reinit 网络接管事务作为依据；更新或修复不撤销该依据，
   后续已提交的普通安装、迁移或卸载使更早的接管记录失效。损坏或缺失的依据不能靠
   “某个网络服务已停止”推断补齐；未接管的安装不隐式接管；
-- 按接口安装复核原管理器、排除规则和整机服务状态，要求维持 WAN 和 LAN 的分工及网卡身份，可修改地址和 DHCP 设置。
-  中断或回滚时恢复上次 Landscape 配置，卸载时才交还网卡。
-- 整机接管逐一复核当前后端全部已安装宿主网络服务及 networkd 配套 socket、wait-online 实例。
+- 逐一复核当前后端全部已安装宿主网络服务及 networkd 配套 socket、wait-online 实例。
   它们必须停止，systemd 保持 persistent mask，OpenRC/SysVinit 无开机链接；仅停用
   一个服务、临时 mask 或重新启用任一服务均不能通过。没有已安装宿主网络服务时，
   有效的已提交接管依据仍允许 reinit；
@@ -88,7 +86,7 @@ reinit 不隐式改写服务定义。
    [`--takeover-network`](install.md),见[网络重配置](../network/reinit.md));
 3. 显示破坏性计划摘要并确认(非交互模式由 `--yes` 代替);
 4. 提交绑定安装根、安装状态摘要、当前版本与网络计划的操作；daemon 取得安装锁后
-   重新校验安装、接管依据和对应模式的宿主服务状态，创建 `preparing` 事务和状态快照；
+   重新校验安装、接管依据和全部宿主服务停用状态，创建 `preparing` 事务和状态快照；
 5. 创建保护 `.lkb`（`auto: true`，备注 `reinit 前自动备份`），校验导出版本、
    非空 TOML 与漂移现场的运行身份，并记录后端和可用网卡依据。保护备份失败时，
    显式 `--allow-no-backup` 允许继续并记录 `no_backup: true`。停止服务前生成新的初始化

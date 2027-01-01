@@ -4,7 +4,6 @@ use super::super::plan::InstallError;
 use super::{Operation, Phase, Protocol, RegistrationKind, TransactionFile};
 
 pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), InstallError> {
-    crate::network::interfaces::validate_transaction(transaction)?;
     if let Some(boot) = &transaction.pending_start_boot_id
         && (uuid::Uuid::parse_str(boot).is_err()
             || transaction.install_workspace.is_none()
@@ -852,7 +851,6 @@ mod tests {
             host_services: Vec::new(),
             network_manager: Some(Vec::new()),
             management_bridge_was_absent: false,
-            interface_lease: None,
             preserve_startup_links: true,
             confirmation_deadline: chrono::Utc::now(),
             rollback_service: "lkit-network-tx-rollback.service".into(),

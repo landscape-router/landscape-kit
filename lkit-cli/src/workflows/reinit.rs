@@ -90,7 +90,6 @@ pub(crate) async fn reinit_installation<P: DocsProbe>(
     }
     // 确认与建事务前先校验 data 布局，避免符号链接 data 把未触碰的安装卡死在 Preparing。
     validate_data_dir_preflight(root)?;
-    let scoped = crate::network::interfaces::inherited(root, network)?;
     // 确认先于事务创建:拒绝或缺少 `--yes` 时不创建事务、不写任何文件。
     confirm_reinit(options.confirm, args, state, network)?;
 
@@ -160,15 +159,11 @@ pub(crate) async fn reinit_installation<P: DocsProbe>(
     };
 
     prepare_data_recovery(root, &transaction)?;
-    let takeover = crate::network::takeover::prepare_scoped(
+    let takeover = crate::network::takeover::prepare_transaction(
         &transaction.transaction_id,
         network,
         runtime,
-        scoped,
     )?;
-    if takeover.interface_lease.is_some() {
-        transaction.select_protocol(Protocol::InterfaceReinit);
-    }
     transaction.network_takeover = Some(takeover);
     super::transaction::persist(root, &transaction)?;
     super::transaction::mark_phase(root, &transaction, Phase::Prepared)?;
@@ -498,7 +493,7 @@ async fn rollback_reinit_inner_with_boot_id<P: DocsProbe>(
             snapshot.active_version
         )));
     }
-    if transaction.is_native_reinit() && snapshot.service.manager != manager.kind() {
+    if transaction.uses(Protocol::Reinit) && snapshot.service.manager != manager.kind() {
         return Err(InstallError::Preflight(
             "reinit recovery backend mismatch".into(),
         ));
@@ -1158,7 +1153,6 @@ mod tests {
             host_services: Vec::new(),
             network_manager: Some(Vec::new()),
             management_bridge_was_absent: false,
-            interface_lease: None,
             preserve_startup_links: true,
             confirmation_deadline: Utc::now() + chrono::Duration::minutes(10),
             rollback_service: format!("lkit-network-{}-rollback.service", tx.transaction_id),
