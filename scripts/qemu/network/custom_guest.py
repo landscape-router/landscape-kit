@@ -310,6 +310,7 @@ def bootstrap_pending(expected_window):
     guard = tx['network_takeover']
     deadline = guard['confirmation_deadline']
     check_confirmation_window(tx, deadline, int(expected_window))
+    assert_bootstrap_wan(guard['plan']['mode'], 'pending')
     running(PIN['webserver_sha256'])
     durable_save(EVIDENCE, dict(transaction=tx['transaction_id'], boot=BOOT.read_text(),
                                 fault='timeout', deadline=deadline))
@@ -332,6 +333,30 @@ def validate_wan(wan, mac, addresses, routes):
           'QEMU WAN default route missing after reboot')
 
 
+def assert_bootstrap_wan(mode, stage):
+    wan = mode['wan']
+    expected = dict(mode='static', address=dict(address='10.0.2.15', prefix=24), gateway='10.0.2.2')
+    check(mode.get('wan_ipv4') == expected, f'{stage} backup lost its static WAN plan')
+    mac = (Path('/sys/class/net') / wan / 'address').read_text().strip()
+    # During confirmation the address and route must remain usable. Only a
+    # fresh boot can report service readiness before installing both.
+    deadline = time.monotonic() + 45
+    while True:
+        addresses = json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show', 'dev', wan]))
+        routes = json.loads(subprocess.check_output(['ip', '-j', '-4', 'route', 'show', 'default']))
+        ipv4 = {(a['local'], a['prefixlen']) for dev in addresses for a in dev['addr_info']}
+        gateways = {(r.get('dev'), r.get('gateway')) for r in routes}
+        check(ipv4 <= {('10.0.2.15', 24)} and gateways <= {(wan, '10.0.2.2')},
+              f'unexpected {stage} WAN addresses or routes: {ipv4}, {gateways}')
+        if ipv4 and gateways:
+            validate_wan(wan, mac, addresses, routes)
+            print(f'PASS: {stage} static WAN plan, live address and default gateway')
+            return
+        check(stage == 'rebooted' and time.monotonic() < deadline,
+              f'{stage} missing WAN address or route: {ipv4}, {gateways}')
+        time.sleep(1)
+
+
 def bootstrap_committed(stage):
     evidence = read(EVIDENCE)
     tx, = (read(path) for path in TX.glob('*.json'))
@@ -341,23 +366,7 @@ def bootstrap_committed(stage):
         subprocess.run(['systemctl', 'is-active', '--quiet', service], check=True)
     running(PIN['webserver_sha256'])
     cli('network', 'startup-check')
-    if stage == 'rebooted':
-        # Landscape restores wan_links even when the takeover plan omits wan_ipv4.
-        wan = tx['network_takeover']['plan']['mode']['wan']
-        # Service readiness can precede the first DHCP lease on a slow runner.
-        limit = time.monotonic() + 45
-        while True:
-            addresses = subprocess.check_output(['ip', '-j', '-4', 'addr', 'show', 'dev', wan])
-            routes = subprocess.check_output(['ip', '-j', '-4', 'route', 'show', 'default'])
-            try:
-                validate_wan(wan, (Path('/sys/class/net') / wan / 'address').read_text().strip(),
-                             json.loads(addresses), json.loads(routes))
-                break
-            except AssertionError:
-                if time.monotonic() >= limit:
-                    raise
-                time.sleep(1)
-        print('PASS: confirmed bootstrap retained WAN identity, address and default route')
+    assert_bootstrap_wan(tx['network_takeover']['plan']['mode'], stage)
     print(f'PASS: bootstrap {stage} retained committed transaction, enabled services and running build')
 
 
