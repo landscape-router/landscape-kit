@@ -42,6 +42,7 @@ fake systemctl 隔离外部 service manager，但资产发布与下载、文件�
 | 首次接管失联、超时回滚与重装 | `NET-17` | [initial-timeout.md](functional/initial-timeout.md) |
 | Ubuntu Netplan 与 networkd 整机接管 | `NET-18` | [ubuntu-networkd.md](functional/ubuntu-networkd.md) |
 | 单网卡 WAN 接管 | `NET-19` | [wan-only.md](functional/wan-only.md) |
+| 整机接管与独立恢复实验 | `NET-20`、`NET-21` | [host-probe.md](functional/host-probe.md) |
 | 宿主网络适配 | `HNET-01` 至 `HNET-08` | [hostnet.md](functional/hostnet.md) |
 | 主机换源 | `MIR-01` 至 `MIR-13` | [mirror.md](functional/mirror.md) |
 | 常用软件安装 | `SFT-01` 至 `SFT-07` | [software.md](functional/software.md) |

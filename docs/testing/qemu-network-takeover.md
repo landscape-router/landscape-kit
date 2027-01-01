@@ -85,6 +85,9 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 计划任务的 `full` 与无参数脚本使用 `combined` 连续流程，在同一台恢复虚拟机依次执行三组，
 复用前一步提交的状态。定时任务等待 600 秒自然到期。
 
+手动选择 `probe=true` 时只运行[整机接管与独立恢复实验](scenarios/functional/host-probe.md)。
+该选项优先于 `compatibility`。实验不纳入常规验收的连续成功次数。
+
 独立运行常规网络验收时，同时调度 `custom-bootstrap`。
 [网络接管工作流](../../.github/workflows/test-qemu-network-takeover.yml) 的手动选项
 `compatibility` 默认为 `standard`，指定批次或 `all` 时只转发到[正式版本兼容性工作流](README.md#正式版本升级与恢复)。
