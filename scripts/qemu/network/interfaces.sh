@@ -116,7 +116,7 @@ EOF
     netplan|netplan-2604)
       # shellcheck source=scripts/qemu/network/interfaces-netplan.sh
       source "$repo_root/scripts/qemu/network/interfaces-netplan.sh"
-      configure_netplan_guest
+      configure_netplan_guest explicit
       ;;
     ports|all)
       if [[ $interface_backend == networkd ]]; then
