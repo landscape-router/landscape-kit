@@ -26,7 +26,10 @@ def live_plan():
     iface, = json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "dev", wan.name]))
     address, = [addr for addr in iface["addr_info"] if addr["scope"] == "global"]
     routes = json.loads(subprocess.check_output(["ip", "-j", "-4", "route", "show", "default"]))
-    gateway, = [route["gateway"] for route in routes if route.get("dev") == wan.name]
+    # The inherited DHCP route and the new static route can coexist at different metrics.
+    gateways = {route.get("gateway") for route in routes if route.get("dev") == wan.name}
+    check(len(gateways) == 1 and None not in gateways, f"missing or conflicting WAN gateways: {routes}")
+    gateway, = gateways
     return {
         "mode": {"mode": "wan_only", "wan": wan.name, "gateway": gateway,
                  "address": {"address": address["local"], "prefix": address["prefixlen"]}},

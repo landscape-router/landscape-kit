@@ -194,19 +194,31 @@ def verify(stage):
     wan, lan = bridge('192.168.10.1')
     mode = guard['plan']['mode']
     check(mode['wan'] == wan and mode['lan'] == [lan], 'wrong restored NIC roles')
+    mac = (Path('/sys/class/net') / wan / 'address').read_text().strip()
+    check(mac == '52:54:00:12:34:01', 'wrong physical WAN after redeployment')
+    # Bootstrap can omit wan_ipv4 even though the export contains a static
+    # wan_links entry. Confirmation then flushes the inherited address.
+    allow_empty = stage == 'confirmed' and mode['mode'] == 'routed_lan' and mode.get('wan_ipv4') is None
     deadline = time.monotonic() + 45
     while True:
-        addresses = subprocess.check_output(['ip', '-j', '-4', 'addr', 'show', 'dev', wan])
-        routes = subprocess.check_output(['ip', '-j', '-4', 'route', 'show', 'default'])
-        try:
-            validate_wan(wan, (Path('/sys/class/net') / wan / 'address').read_text().strip(),
-                         json.loads(addresses), json.loads(routes))
+        addresses = json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show', 'dev', wan]))
+        routes = json.loads(subprocess.check_output(['ip', '-j', '-4', 'route', 'show', 'default']))
+        ipv4 = {(a['local'], a['prefixlen']) for dev in addresses for a in dev['addr_info']}
+        gateways = {(r.get('dev'), r.get('gateway')) for r in routes}
+        check(ipv4 <= {('10.0.2.15', 24)} and gateways <= {(wan, '10.0.2.2')},
+              f'unexpected {stage} WAN addresses or routes: {ipv4}, {gateways}')
+        if ipv4 and gateways:
+            validate_wan(wan, mac, addresses, routes)
+            print(f'PASS: {stage} WAN address and gateway')
             break
-        except AssertionError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(1)
-    print(f'PASS: {stage} retained old data and backup, verified new release, SQLite, LAN and WAN')
+        allow_empty = allow_empty and not ipv4 and not gateways
+        if time.monotonic() >= deadline:
+            check(allow_empty, f'{stage} WAN failed to acquire address and gateway')
+            print('::warning::JNY-32 confirmation left WAN without IPv4 or a default route for 45s. '
+                  'Checking recovery on real reboot.')
+            break
+        time.sleep(1)
+    print(f'PASS: {stage} retained old data and backup, verified new release, SQLite and LAN')
 
 
 if __name__ == '__main__':

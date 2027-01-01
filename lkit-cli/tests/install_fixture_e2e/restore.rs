@@ -699,7 +699,10 @@ fn native_restore_retries_rollback_after_service_start_failure() {
     let reason = recovering["message"].as_str().unwrap();
     assert!(reason.contains("open fixture log"), "{reason}");
     let attempts = starts();
-    assert!(attempts >= before + 2, "expected target and rollback starts");
+    assert!(
+        attempts >= before + 2,
+        "expected target and rollback starts"
+    );
     let inactive = systemctl(&h.world, &["is-active", "landscape-router.service"]);
     assert_eq!(inactive.status.code(), Some(3));
     let id = recovering["transaction_id"].as_str().unwrap();
