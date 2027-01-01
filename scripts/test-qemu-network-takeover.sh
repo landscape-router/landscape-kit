@@ -1094,7 +1094,7 @@ case ${1:-} in
     source "$repo_root/scripts/qemu/network/migrate.sh"
     run_migrate
     ;;
-  --compat-1[4-9]|--compat-2[0-9]|--compat-3[014-9])
+  --compat-1[4-9]|--compat-2[0-9]|--compat-3[014-9]|--compat-4[0-5])
     # shellcheck source=scripts/qemu/network/compat.sh
     source "$repo_root/scripts/qemu/network/compat.sh"
     batch=${1#--compat-}

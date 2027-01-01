@@ -169,10 +169,12 @@ def check_config(content, version, api=None, services=ORIGINAL):
     return original_wan(wan, version == OLD), key
 
 
-def lan(phase, password_file, tap, services=ORIGINAL):
+def lan(phase, password_file, tap, services=ORIGINAL, *, version=None):
     from compat_25 import check_lease
 
-    version = OLD if phase == "seed" else NEW
+    # An old release restored from a backup needs read-only checks before switching.
+    if version is None:
+        version = OLD if phase == "seed" else NEW
     deadline = time.monotonic() + 60
     while True:
         try:
@@ -369,7 +371,8 @@ def guest(phase, services=ORIGINAL, *, imported=ORIGINAL):
     for name in ("landscape_init.toml", "landscape_init.lock"):
         path = data / name
         files[name] = [path.stat().st_ino, path.stat().st_mtime_ns, digest(path)]
-    rows, applied, ids = database(db, phase == "seed", services)
+    baseline = phase in ("seed", "baseline")
+    rows, applied, ids = database(db, baseline, services)
     if phase in ("pending", "restored"):
         from custom_guest import BOOT, TX, assert_bootstrap_wan
         tx, = map(read, TX.glob("*.json"))
@@ -393,7 +396,7 @@ def guest(phase, services=ORIGINAL, *, imported=ORIGINAL):
         assert_bootstrap_wan(guard["plan"], "pending" if pending else "rebooted")
         print(f"PASS: {phase} 0.29.2 bootstrap, unchanged init and restored LAN UUID")
         return rows, ids, inputs.get("lkit-interfaces.json")
-    if phase == "seed":
+    if baseline:
         check("m20261031_053957_ddns_per_record_limit" in applied and MIGRATIONS.isdisjoint(applied),
               "expected the 0.28.3 migration baseline")
         durable_save(before, {"rows": rows, "applied": applied, "files": files, "state": digest(STATE),

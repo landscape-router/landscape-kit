@@ -72,11 +72,18 @@ bootstrap_source() {
   cleanup_vm
 }
 
-run_custom_bootstrap() {
+# Keep the restored guest running so the next user operation uses its
+# committed backup installation, including the original physical NICs.
+bootstrap_confirmed() {
   bootstrap_source
-  restore_blank_vm bootstrap-confirm
+  restore_blank_vm "$1" 600
   lan_ssh 'lkit network confirm'
   custom_guest bootstrap-committed confirmed
+  journey_api assert
+}
+
+run_custom_bootstrap() {
+  bootstrap_confirmed bootstrap-confirm
   reboot_restored_vm present
   custom_guest bootstrap-committed rebooted
   journey_api assert
@@ -102,7 +109,9 @@ restore_blank_vm() {
   wan_ssh 'test ! -e /root/.lkit/state/install-state.json && test ! -e /srv/landscape/current && lkit self install'
   # shellcheck disable=SC2154
   scp "${ssh_common[@]}" -P "$active_ssh_port" "$test_root/journey/original.lkb" root@127.0.0.1:/var/lib/lkit-qemu/import.lkb
-  wan_ssh 'systemd-run --unit=bootstrap bash /var/lib/lkit-qemu/journey-guest.sh bootstrap'
+  # A successful network takeover can close the submitting SSH connection.
+  # Do not resubmit. Require the original CLI receipt over the restored LAN.
+  wan_ssh 'systemd-run --unit=bootstrap bash /var/lib/lkit-qemu/journey-guest.sh bootstrap' || [[ $? == 255 ]]
   wait_for_ssh lan
   wait_for_restore_cli bootstrap
   custom_guest bootstrap-pending "${2:-600}"

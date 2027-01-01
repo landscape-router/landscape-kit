@@ -1,4 +1,4 @@
-"""JNY-36. Stop the real router during a backup installation's stability check."""
+"""JNY-36 and JNY-40. Stop the real router during a backup installation's stability check."""
 
 from itertools import groupby
 import json
@@ -15,7 +15,8 @@ from journey import PIN, VERSION, check, check_confirmation_window, durable_save
 from socket_guest import OPS, wait
 
 ARCHIVE = BASE / 'import.lkb'
-EVIDENCE = BASE / 'compat-36.json'
+NUMBER = sys.argv[2] if __name__ == '__main__' and len(sys.argv) == 3 else '36'
+EVIDENCE = BASE / f'compat-{NUMBER}.json'
 BRIDGE = NET / 'br_lan'
 ADDRESS = '192.168.10.1'
 EXPECTED = [('br_lan', ADDRESS, 24)]
@@ -24,7 +25,12 @@ OBSERVING = {'step': 'observing_stability'}
 
 def report(message):
     with open('/dev/ttyS0', 'wb', buffering=0) as serial:
-        serial.write(f'\nJNY-36 {message}\n'.encode())
+        serial.write(f'\nJNY-{NUMBER} {message}\n'.encode())
+
+
+def disks():
+    return dict(system=BASE.stat().st_dev, installation=ROOT.parent.stat().st_dev,
+                archive_inode=ARCHIVE.stat().st_ino)
 
 
 def bridge(stage=None):
@@ -50,7 +56,7 @@ def rollback_bridge(stage, original_index, guard):
     return index, ipv4
 
 
-def bootstrap(op, sha):
+def bootstrap(op, sha, *, bridge_absent=True):
     tx = read(TX / (op['transaction_id'] + '.json'))
     guard = tx['network_takeover']
     request = op['bootstrap']
@@ -58,7 +64,8 @@ def bootstrap(op, sha):
           and tx['transaction_id'] == op['transaction_id'] and tx['operation'] == 'install'
           and tx['target_version'] == request['version'] == VERSION and request['source'] == str(ARCHIVE)
           and request['sha256'] == sha and request['network'] == guard['plan']
-          and guard['plan']['mode'] == {'mode': 'backup'} and guard['management_bridge_was_absent']
+          and guard['plan']['mode'] == {'mode': 'backup'}
+          and guard['management_bridge_was_absent'] is bridge_absent
           and guard['boot_id'] == BOOT.read_text().strip(), 'wrong backup, installation or boot')
     return tx
 
@@ -101,6 +108,7 @@ def fault():
     check(not any(TX.glob('*.json')) and not any(os.path.lexists(p) for p in (ROOT, STATE, UNIT, BRIDGE)),
           'expected a blank target')
     network = original_network()
+    target = disks()
     sha = digest(ARCHIVE)
     args = [*CLI, '--lang', 'en', 'restore', '--file', ARCHIVE, '--install-dir', ROOT,
             '--yes', '--accept-network-config']
@@ -126,7 +134,7 @@ def fault():
     else:
         check('during observation' in (receipt.get('message') or ''), 'wrong startup failure')
     guard = tx['network_takeover']
-    rollback_bridge('after terminal rollback', index, guard)
+    remaining, ipv4 = rollback_bridge('after terminal rollback', index, guard)
     phases = [line[7:] for line in (TX.parent / tx['log_path']).read_text().splitlines()
               if line.startswith('phase: ')]
     report(f"phase={tx['phase']} status={receipt['status']} tracked={bool(guard.get('backup_bridge'))}")
@@ -141,7 +149,8 @@ def fault():
           and transitions[transitions.index('verifying'):] == ['verifying', 'rolling_back', 'rolled_back']
           and 'awaiting_network_confirmation' not in phases and 'committed' not in phases,
           'startup failure did not roll back directly from verification')
-    durable_save(EVIDENCE, dict(network=network, operation=op['id'], transaction=tx['transaction_id'],
+    durable_save(EVIDENCE, dict(network=network, disks=target, remaining=remaining, residue=bool(ipv4),
+                                operation=op['id'], transaction=tx['transaction_id'],
                                 sha=sha, index=index, receipt=digest(TX / (tx['transaction_id'] + '.json'))))
     report('ROLLED_BACK')
 
@@ -184,11 +193,10 @@ def recovered(rebooted):
           f'br_lan ifindex={index}, IPv4={ipv4}')
 
 
-def confirm():
-    saved = read(EVIDENCE)
+def pending_retry(saved, *, bridge_absent):
     op, = (item for item in map(read, OPS.glob('*.json'))
            if item['kind'] == 'bootstrap' and item['id'] != saved['operation'])
-    tx = bootstrap(op, saved['sha'])
+    tx = bootstrap(op, saved['sha'], bridge_absent=bridge_absent)
     identifier = tx['transaction_id']
     guard = tx['network_takeover']
     check(op['status'] == 'awaiting_confirmation' and op['exit_code'] == 0
@@ -199,6 +207,11 @@ def confirm():
     check_confirmation_window(tx, guard['confirmation_deadline'], 600)
     assert_bootstrap_wan(guard['plan'], 'pending')
     running(PIN['webserver_sha256'])
+    return op, tx
+
+
+def confirm_retry(saved, op):
+    identifier = op['transaction_id']
     cli('network', 'confirm', '--transaction', identifier)
     wait(op['id'], 'bootstrap', 'succeeded')
     check(read(TX / (identifier + '.json'))['phase'] == 'committed'
@@ -213,7 +226,8 @@ if __name__ == '__main__':
     check(os.geteuid() == 0 and Path('/etc/lkit-qemu-network').is_file()
           and Path('/etc/hostname').read_text().strip() == 'lkit-qemu' and Path('/srv').is_mount(),
           'requires a disposable QEMU router with an installation disk')
-    action, = sys.argv[1:]
+    check(len(sys.argv) in (2, 3) and NUMBER in ('36', '40'), 'invalid startup failure scenario')
+    action = sys.argv[1]
     if action == 'fault':
         try:
             fault()
@@ -222,7 +236,9 @@ if __name__ == '__main__':
             raise
     elif action in ('recovered', 'rebooted'):
         recovered(action == 'rebooted')
-    elif action == 'confirm':
-        confirm()
+    elif action == 'confirm' and NUMBER == '36':
+        saved = read(EVIDENCE)
+        op, _ = pending_retry(saved, bridge_absent=True)
+        confirm_retry(saved, op)
     else:
-        raise SystemExit('unknown JNY-36 action')
+        raise SystemExit(f'unknown JNY-{NUMBER} action')

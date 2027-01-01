@@ -67,7 +67,7 @@ jobs:
           LKIT_QEMU_TIMEOUT_SECS: ${{ github.event_name == 'schedule' && '600' || '20' }}
         run: |
           case "$GROUP" in
-            compat-1[4-9]|compat-2[0-9]|compat-3[014-9]) args=("--$GROUP") ;;
+            compat-1[4-9]|compat-2[0-9]|compat-3[014-9]|compat-4[0-5]) args=("--$GROUP") ;;
             custom-faults|custom-bootstrap|custom-offline) args=("--$GROUP") ;;
             takeover-only|restore-normal|restore-rollback|restore-recovery|restore-explicit) args=("--$GROUP") ;;
             initial-timeout|ubuntu-2404|ubuntu-2604|wan-only|redeploy|migrate) args=("--$GROUP") ;;
