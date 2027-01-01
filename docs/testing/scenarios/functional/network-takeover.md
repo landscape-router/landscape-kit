@@ -183,3 +183,57 @@
 - 状态：`已覆盖`
 - 证据：[回滚入口](../../../../scripts/qemu/network/interfaces.sh)、[来宾断言](../../../../scripts/qemu/network/interfaces-guest.sh)
 - 说明：三组各使用独立的空机，从第三口执行一次 `lkit network rollback`，从原 WAN SSH 验证同一事务的成功回执、原 WAN 地址和网关、LAN 静态地址、服务状态与安装清理。分别检查原连接 UUID、networkd 的设备状态或 ifupdown 的原文件摘要。
+
+## NET-19
+
+**用户未确认安装，超时自动回滚**
+
+- 测试层：QEMU/KVM、Debian systemd、正式 Landscape
+- 状态：`已覆盖`
+- 证据：[场景入口](../../../../scripts/qemu/network/interfaces-timeout.sh)、[来宾断言](../../../../scripts/qemu/network/interfaces-guest.sh)
+- 说明：在第三口观察同一安装事务的确认期限和回滚开始时间，核对失败回执、临时状态清理和原 WAN 登录，全程无显式确认或回滚。
+
+## NET-20
+
+**等待确认时断电，重启后在原期限内自动回滚**
+
+- 测试层：QEMU/KVM、Debian systemd、正式 Landscape
+- 状态：`已覆盖`
+- 证据：[场景入口](../../../../scripts/qemu/network/interfaces-powercut.sh)、[来宾断言](../../../../scripts/qemu/network/interfaces-powercut-guest.py)
+- 说明：记录待确认事务、启动 ID 和期限，直接终止 QEMU，保留系统盘和安装盘重启。通过原 WAN 和第三口检查启动 ID 改变、同一事务在到期前回滚及原网络恢复。
+
+## NET-21
+
+**升级正式版本后使用保护备份回退**
+
+- 测试层：QEMU/KVM、Debian systemd、正式 Landscape
+- 状态：`已覆盖`
+- 证据：[场景入口](../../../../scripts/qemu/network/interfaces-switch.sh)、[来宾断言](../../../../scripts/qemu/network/interfaces-guest.sh)
+- 说明：从 Landscape 0.28.2 升级到 0.28.3，核实直接降级被拒绝，通过升级前的自动备份恢复 0.28.2 并确认。检查运行二进制、DNS 业务数据和原接口租约，最后卸载。
+
+## NET-22
+
+**重新初始化允许修改管理地址，拒绝更换 LAN 口**
+
+- 测试层：QEMU/KVM、Debian systemd、正式 Landscape
+- 状态：`已覆盖`
+- 证据：[场景入口](../../../../scripts/qemu/network/interfaces-reinit.sh)、[来宾断言](../../../../scripts/qemu/network/interfaces-guest.sh)
+- 说明：尝试选择 spare0 时在停服前拒绝，服务实例、状态、数据和事务保持不变。保留原角色将管理地址改为 192.168.10.3，从新地址确认后核对原接口租约和卸载恢复。
+
+## NET-23
+
+**恢复真实备份后拒绝包含额外 LAN 口的备份**
+
+- 测试层：QEMU/KVM、Debian systemd、正式 Landscape
+- 状态：`已覆盖`
+- 证据：[场景入口](../../../../scripts/qemu/network/interfaces-restore.sh)、[来宾断言](../../../../scripts/qemu/network/interfaces-restore-guest.py)
+- 说明：导出备份、修改 DNS 记录并恢复，确认业务和原网口可用。基于该备份构造通过完整性校验、同时包含 spare0 的外部备份，验证在准备阶段被拒绝，服务实例和原数据保持不变。
+
+## NET-24
+
+**接管后原网络配置被修改，卸载拒绝覆盖用户改动**
+
+- 测试层：QEMU/KVM、Debian systemd、正式 Landscape
+- 状态：`已覆盖`
+- 证据：[场景入口](../../../../scripts/qemu/network/interfaces-conflict.sh)、[来宾断言](../../../../scripts/qemu/network/interfaces-conflict-guest.sh)
+- 说明：分别删除 NetworkManager 的 LAN 连接、修改 networkd 的 LAN 地址或将 LAN 加回 ifupdown 自动启动列表。核对拒绝原因、用户改动和 LAN 连通性，恢复原配置后重新卸载。

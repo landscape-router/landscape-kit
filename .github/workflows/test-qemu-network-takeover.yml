@@ -51,10 +51,11 @@ jobs:
     if: >-
       ${{ !cancelled() && (inputs.prebuilt || inputs.compatibility != 'all' ||
           (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
-    name: QEMU/KVM (${{ matrix.group }})
+    name: QEMU/KVM (${{ matrix.group }}${{ matrix.lane != 'all' && format(' / {0}', matrix.lane) || '' }})
     strategy:
       fail-fast: false
       matrix:
+        lane: ${{ fromJSON(inputs.mode == 'interfaces' && '["core","recovery","lifecycle"]' || '["all"]') }}
         group: >-
           ${{ fromJSON(inputs.compatibility == 'all' && '["compat-14","compat-15","compat-16","compat-17","compat-18","compat-19","compat-20","compat-21","compat-22","compat-23","compat-24","compat-25","compat-26","compat-27","compat-28","compat-29","compat-30","compat-31"]'
               || inputs.compatibility == 'selected' && inputs.groups
@@ -84,6 +85,7 @@ jobs:
         env:
           MODE: ${{ inputs.mode || 'full' }}
           GROUP: ${{ matrix.group }}
+          LANE: ${{ matrix.lane }}
           GITHUB_TOKEN: ${{ github.token }}
           LKIT_QEMU_PREBUILT: ${{ github.workspace }}/target/release/lkit
           LKIT_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/qemu-network-artifacts
@@ -93,7 +95,7 @@ jobs:
           case "$MODE/$GROUP" in
             full/compat-1[4-9]|full/compat-2[0-9]|full/compat-3[01]) args=("--$GROUP") ;;
             custom/custom-faults|custom/custom-bootstrap|custom/custom-offline|full/custom-bootstrap) args=("--$GROUP") ;;
-            interfaces/interfaces-*|full/interfaces-*) args=("--$GROUP") ;;
+            interfaces/interfaces-*|full/interfaces-*) args=("--$GROUP" "$LANE") ;;
             takeover/combined) args=(--takeover-only) ;;
             recovery/restore) args=(--pr-restore) ;;
             recovery/rollback-upgrade) args=(--pr-rollback-upgrade) ;;
@@ -108,7 +110,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-network-diagnostics-${{ github.run_id }}-${{ matrix.group }}
+          name: qemu-network-diagnostics-${{ github.run_id }}-${{ matrix.group }}${{ matrix.lane != 'all' && format('-{0}', matrix.lane) || '' }}
           path: ${{ runner.temp }}/qemu-network-artifacts
           if-no-files-found: ignore
           retention-days: 7

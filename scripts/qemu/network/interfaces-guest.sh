@@ -5,6 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 backend=${1:?expected manager}
 stage=${2:?expected stage}
+management=${3:-192.168.10.1}
 base=/var/lib/lkit-qemu
 case $backend in
   nm) manager=NetworkManager.service ;;
@@ -13,7 +14,7 @@ case $backend in
   *) exit 2 ;;
 esac
 case $stage in
-  baseline|rollback|uninstalled) taken=false ;;
+  baseline|rollback|uninstalled|expired|recovered) taken=false ;;
   pending|committed|rebooted) taken=true ;;
   *) exit 2 ;;
 esac
@@ -33,7 +34,7 @@ ready() {
       address_present wan0 10.0.2.15 && address_present lan0 192.0.2.1
   else
     systemctl is-active --quiet landscape-router.service &&
-      address_present br_lan 192.168.10.1 && address_present wan0 10.0.2.15
+      address_present br_lan "$management" && address_present wan0 10.0.2.15
   fi
 }
 until ready; do
@@ -60,7 +61,7 @@ if [[ $stage == baseline ]]; then
     if [[ -e $path/device && $(<"$path/type") == 1 ]]; then physical+=("${path##*/}"); fi
   done
   [[ ${physical[*]} == 'lan0 spare0 wan0' ]]
-elif [[ $stage == rebooted ]]; then
+elif [[ $stage == rebooted || $stage == recovered ]]; then
   [[ $invocation != "$(<"$base/manager-invocation")" ]]
   printf '%s\n' "$invocation" >"$base/manager-invocation"
 else
@@ -127,11 +128,16 @@ if [[ $taken == true ]]; then
   if [[ $stage == pending ]]; then phase=awaiting_network_confirmation; fi
   lease_backend=$backend
   if [[ $backend == nm ]]; then lease_backend=network_manager; fi
-  jq -e --arg phase "$phase" --arg backend "$lease_backend" '.phase == $phase and
+  # Switch, reinit and restore create their own transactions. The original
+  # install must still carry its intact manager snapshot.
+  jq -se --arg phase "$phase" --arg backend "$lease_backend" '
+    map(select(.operation == "install")) | length == 1 and (.[0] |
+    .schema_version == 17 and .phase == $phase and
+    .network_takeover.interface_lease.origin == .transaction_id and
     .network_takeover.interface_lease.stage == "acquired" and
     (.network_takeover.interface_lease.snapshot.backend | keys == [$backend]) and
     .network_takeover.plan.mode.wan == "wan0" and
-    .network_takeover.plan.mode.lan == ["lan0"]' /root/.lkit/transactions/*.json >/dev/null
+    .network_takeover.plan.mode.lan == ["lan0"])' /root/.lkit/transactions/*.json >/dev/null
   ip -j link show master br_lan | jq -e 'map(.ifname) == ["lan0"]' >/dev/null
   ip -j -4 address show dev lan0 | jq -e '[.[].addr_info[]] == []' >/dev/null
   if [[ $stage != pending ]]; then
@@ -141,13 +147,15 @@ else
   ip -j -4 route show default | jq -e \
     'length == 1 and .[0].dev == "wan0" and .[0].gateway == "10.0.2.2"' >/dev/null
   [[ ! -e /sys/class/net/lan0/master && ! -e /sys/class/net/br_lan ]]
-  if [[ $stage == uninstalled ]]; then
+  if [[ $stage != baseline ]]; then
     [[ ! -e /root/.lkit/state/install-state.json && ! -e /srv/landscape/data ]]
-  elif [[ $stage == rollback ]]; then
+    if systemctl is-active --quiet landscape-router.service; then echo 'Router still active' >&2; exit 1; fi
+  fi
+  if [[ $stage == rollback ]]; then
     tx=$(jq -er 'select(.phase == "rolled_back") | .transaction_id' /root/.lkit/transactions/*.json)
     jq -se --arg id "$tx" 'any(.[]; .kind == "network_rollback" and .network_transaction == $id
       and .status == "succeeded" and .exit_code == 0)' /root/.lkit/run/operations/*.json >/dev/null
-    [[ ! -e /root/.lkit/state/install-state.json && ! -e /srv/landscape/data ]]
   fi
 fi
+if [[ $stage == baseline ]]; then sync -f "$base"; fi
 echo "PASS $backend $stage manager=$invocation"

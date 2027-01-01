@@ -15,7 +15,7 @@ systemd 只承担协议与进程托管的薄集成验证。
 | flare 协议 E2E | `scripts/flare/e2e-*.sh` | 普通 Docker 容器、L2 bridge 网络、`NET_RAW`/`NET_ADMIN` | 相关 PR、`dev`、`main`、手动 | Terrain 隧道握手/传输/丢包/白名单/令牌/错误 psk/teardown/重放/重启、多客户端、限速与锁死、daemon 托管连接 |
 | systemd-nspawn 兼容性 smoke | `scripts/test-nspawn-systemd.sh` | root、真实 systemd PID 1 | 低频、手动或 systemd 契约变化时 | unit 注册启停、MainPID、daemon 原生操作、前端断连与崩溃恢复 |
 | QEMU 网络接管 | `scripts/test-qemu-network-takeover.sh` | GitHub-hosted x86_64 KVM、双 virtio 网卡 | 相关 PR、`dev`/`main`、定时、手动 | 真实宿主网络服务、br_lan SSH 确认、未确认重启回滚 |
-| [QEMU 按接口接管](qemu-network-takeover.md#按接口接管) | 同一入口的 `--interfaces-nm`、`--interfaces-networkd`、`--interfaces-ifupdown` | Debian systemd、三张 virtio 网卡 | 相关 PR、`dev`/`main`、定时、手动 | 三种管理器并行，保留第三口、确认后重启与卸载、显式回滚 |
+| [QEMU 按接口接管](qemu-network-takeover.md#按接口接管) | 同一入口的 `--interfaces-nm`、`--interfaces-networkd`、`--interfaces-ifupdown` | Debian systemd、三张 virtio 网卡 | 相关 PR、`dev`/`main`、定时、手动 | 三种管理器并行，验证第三口、卸载冲突、超时与断电回滚、升级回退、重新初始化及备份恢复 |
 | QEMU SysVinit | `scripts/test-qemu-sysvinit.sh` | Debian trixie、真实 SysVinit PID 1、x86_64 KVM | 相关 PR、主分支、定时、手动 | daemon 注册启停、崩溃拉起、启用/禁用后重启、自移除 |
 | 真实 ifupdown 兼容 | `cargo test -p lkit-hostnet --test ifupdown_real` | Debian ifupdown 容器 | 相关 PR、`dev`/`main`、手动 | ifup/ifquery 脚本生成、备份恢复、命令失败回滚 |
 
@@ -121,9 +121,9 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 场景，整组判为失败。完整验收按场景独立调度，手动执行可指定单个场景。
 
 普通的纯界面和独立发布器改动无需运行网络虚拟机。按接口接管使用独立的 `interfaces` 任务，
-由 hostnet 源码、安装、卸载、网络、系统预检、systemd 服务管理、daemon、事务及共用虚拟机入口等改动触发。
-仅修改 `scripts/qemu/network/interfaces*.sh` 时只选三组按接口接管。普通回归和完整回归都包含
-这三组。它们与双网卡的 `network` 任务分别报告观察结果。
+由 hostnet 源码、安装、卸载、切换版本、重新初始化、备份恢复、网络、系统预检、systemd 服务管理、daemon、事务及共用虚拟机入口等改动触发。
+仅修改 `scripts/qemu/network/` 中的 `interfaces*.sh` 或 `interfaces*.py` 时只选按接口接管。
+普通回归和完整回归均按三种管理器和三组场景拆成九项任务。它们与双网卡的 `network` 任务分别报告观察结果。
 hostnet 包的验证包含库单测、`ifupdown_flow` 流程和 Debian 的 `ifupdown_real`，
 其源码改动还选中 CLI 检查和 `network` fixture。
 仅改动 [fixture 发布包生成器](fixture.md#release-生成器) 时，运行 fixture 工具的 Rust 检查和

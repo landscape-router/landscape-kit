@@ -1133,7 +1133,7 @@ run_legacy_upgrade() {
 source "$repo_root/scripts/qemu/network/custom.sh"
 
 case ${1:-} in
-  --interfaces-nm|--interfaces-networkd|--interfaces-ifupdown) run_interface_takeover ;;
+  --interfaces-nm|--interfaces-networkd|--interfaces-ifupdown) run_interface_takeover "${2:-all}" ;;
   --compat-1[4-9]|--compat-2[0-9]|--compat-3[01])
     # shellcheck source=scripts/qemu/network/compat.sh
     source "$repo_root/scripts/qemu/network/compat.sh"

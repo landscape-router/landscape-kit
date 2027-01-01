@@ -72,14 +72,15 @@ class SelectionTests(unittest.TestCase):
 
     def test_interface_takeover_is_independent_of_recovery_and_compatibility(self):
         for source in ('network/takeover.rs', 'commands/install.rs', 'workflows/install/mod.rs', 'workflows/uninstall/mod.rs',
-                       'service/host_systemd.rs', 'deployment/transaction/recovery.rs'):
+                       'service/host_systemd.rs', 'deployment/transaction/recovery.rs', 'workflows/switch.rs',
+                       'workflows/reinit.rs', 'workflows/restore/mod.rs'):
             with self.subTest(source=source):
                 self.assertIn('interfaces', plan.select(['lkit-cli/src/' + source]).suites)
-        for source in ('interfaces.sh', 'interfaces-guest.sh'):
+        for source in ('interfaces.sh', 'interfaces-guest.sh', 'interfaces-powercut-guest.py'):
             self.assertEqual(plan.select(['scripts/qemu/network/' + source]),
                              plan.Plan(suites={'interfaces'}))
+        self.assertIn('interfaces', plan.select(['scripts/qemu/network/compat_18.py']).suites)
         self.assertNotIn('interfaces', plan.select(['scripts/qemu/network/compat-29.sh']).suites)
-        self.assertNotIn('interfaces', plan.select(['lkit-cli/src/workflows/restore/mod.rs']).suites)
         self.assertIn('interfaces', plan.Plan.full().suites)
         self.assertIn('interfaces', plan.event_plan('schedule', {'schedule': '17 20 * * 0-2,4-6'})[0].suites)
 

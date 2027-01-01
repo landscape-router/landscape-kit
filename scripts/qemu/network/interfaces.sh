@@ -24,7 +24,10 @@ configure_interface_guest() {
   "${ctl[@]}" mask "${inactive[@]}"
   "${ctl[@]}" enable "$manager"
 
-  install -m 0755 "$repo_root"/scripts/qemu/network/{install,interfaces-guest}.sh "$rootfs/var/lib/lkit-qemu/"
+  # Stage helpers before boot. A power loss must not discard the recovery probe.
+  cp "$repo_root"/scripts/qemu/network/{install,interfaces-guest,interfaces-conflict-guest,journey-guest}.sh \
+    "$repo_root"/scripts/qemu/network/{interfaces-*-guest,journey,socket_guest,custom_guest,compat_18}.py \
+    "$repo_root"/scripts/qemu/network/{landscape-release,compat-releases}.json "$rootfs/var/lib/lkit-qemu/"
   install -d "$rootfs/etc/udev/rules.d" "$rootfs/etc/systemd/network"
   # Pin names to MACs so LAN is choice 1 after removing WAN from the menu.
   for dev in wan0 lan0 spare0; do
@@ -116,7 +119,7 @@ spare_ssh() {
 
 check_interface_guest() {
   local stage=$1 log=$artifact_dir/$active_scenario-assertions.log
-  local command="bash /var/lib/lkit-qemu/interfaces-guest.sh $interface_backend $stage"
+  local command="bash /var/lib/lkit-qemu/interfaces-guest.sh $interface_backend $stage ${2:-192.168.10.1}"
   echo "Checking $active_scenario $stage" | tee -a "$log"
   # SSH and the DHCP client on the independent NIC may start after WAN/LAN.
   local deadline=$((SECONDS + 90))
@@ -127,16 +130,32 @@ check_interface_guest() {
   spare_ssh "$command" 2>&1 | tee -a "$log"
 }
 
-run_interface_takeover() {
-  local scenario=interfaces-$interface_backend-confirm
+begin_interface_case() {
+  local scenario=interfaces-$interface_backend-$1
+  # start_takeover reads the selected release from this dynamic scope.
+  # shellcheck disable=SC2034
+  local landscape_version=${3:-$landscape_version}
   boot_vm "$scenario"
+  [[ $2 != baseline ]] || return 0
   start_takeover "$scenario"
+  [[ $2 != pending ]] || return 0
+  [[ $2 == committed ]] || return 2
   lan_ssh 'lkit network confirm' | tee -a "$artifact_dir/$scenario-assertions.log"
   assert_confirmed_wan_plan "$scenario"
   check_interface_guest committed
+}
+
+finish_interface_case() {
+  spare_ssh 'lkit --non-interactive uninstall --yes' | tee -a "$artifact_dir/$active_scenario-assertions.log"
+  check_interface_guest uninstalled
+  wait_for_ssh wan
+}
+
+run_interfaces_confirm() {
+  begin_interface_case confirm committed
   reboot_restored_vm present
   check_interface_guest rebooted
-  assert_confirmed_wan_plan "$scenario"
+  assert_confirmed_wan_plan "$active_scenario"
   if [[ $interface_backend == ifupdown ]]; then
     # A user editing the shared file must not lose their changes or their LAN.
     # shellcheck disable=SC2016
@@ -151,19 +170,59 @@ run_interface_takeover() {
       cat /var/lib/lkit-qemu/before-edit >"$file"'
     lan_ssh true
   fi
-  spare_ssh 'lkit --non-interactive uninstall --yes' | tee -a "$artifact_dir/$scenario-assertions.log"
-  check_interface_guest uninstalled
-  wait_for_ssh wan
-  cleanup_vm
+  finish_interface_case
+}
 
-  scenario=interfaces-$interface_backend-rollback
-  boot_vm "$scenario"
-  start_takeover "$scenario"
+run_interfaces_rollback() {
+  begin_interface_case rollback pending
+  local scenario=$active_scenario
   # The command runs exactly once. Check its receipt independently over WAN.
   spare_ssh 'lkit network rollback' | tee -a "$artifact_dir/$scenario-assertions.log"
   wait_for_ssh wan
   wan_ssh "bash /var/lib/lkit-qemu/interfaces-guest.sh $interface_backend rollback" 2>&1 \
     | tee -a "$artifact_dir/$scenario-assertions.log"
   spare_ssh true
+}
+
+run_interface_takeover() {
+  local lane=$1 task status failed=0
+  local -a cases=()
+  case "$lane" in
+    core|recovery|lifecycle|all) ;;
+    *) echo "Unknown interface lane $lane" >&2; return 2 ;;
+  esac
+  if [[ $lane == core || $lane == all ]]; then cases+=(confirm rollback conflict); fi
+  if [[ $lane == recovery || $lane == all ]]; then cases+=(powercut timeout); fi
+  if [[ $lane == lifecycle || $lane == all ]]; then cases+=(switch reinit restore); fi
+  for task in "${cases[@]}"; do
+    if [[ $task != confirm && $task != rollback ]]; then
+      # shellcheck disable=SC1090
+      source "$repo_root/scripts/qemu/network/interfaces-$task.sh"
+    fi
+    echo "Running $interface_backend interface scenario $task"
+    # Run all independent cases even after a failure. Using an if/|| around
+    # the subshell would suppress errexit inside the scenario functions.
+    set +e
+    (
+      set -e
+      trap 'finish_interface_vm "$?"' EXIT
+      "run_interfaces_$task"
+    )
+    status=$?
+    set -e
+    if (( status != 0 )); then
+      echo "Failed $interface_backend interface scenario $task (exit $status)" >&2
+      failed=1
+    fi
+  done
+  return "$failed"
+}
+
+finish_interface_vm() {
+  if [[ $1 != 0 && -n $active_qemu_pid ]]; then
+    collect_guest_diagnostics "failure-$task" || true
+  fi
   cleanup_vm
+  rm -f "$active_disk" "$active_installation_disk"
+  rm -rf "${test_root:?}/journey"
 }
