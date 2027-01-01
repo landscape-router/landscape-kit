@@ -10,7 +10,7 @@
 | 运行中的管理器 | 交接与恢复 |
 | --- | --- |
 | NetworkManager 1.46+ | 使用 nmcli 断开原连接并退出管理，按 MAC 和桥名设置 udev 规则。要求活动连接有唯一、持久且绑定设备的以太网 profile。恢复时按 UUID 激活。依赖 busctl、udevadm。 |
-| systemd-networkd | 需要 networkctl 支持包含接口、地址和路由信息的 JSON 输出。逐口 down，通过独立的 Unmanaged 配置排除选中接口，重载后核对旧地址和默认路由。恢复时撤销该文件并逐口重配。 |
+| systemd-networkd | 需要 networkctl 支持包含接口、地址和路由信息的 JSON 输出。逐口 down，通过独立的 Unmanaged 配置排除选中接口，重载后核对旧地址和默认路由。恢复时先放下选中接口、撤销该文件并重载，仅对尚未恢复的接口重新配置。 |
 | Debian ifupdown 0.8 | 使用 ifquery、ifdown 和 ifup，仅改写主配置和 interfaces.d 直接子文件中的选中口。核对原始备份和改写后摘要，恢复时保留未选中口的运行状态。 |
 
 DNS 和防火墙属于整机变更。已安装的 systemd-resolved 和 firewalld 会停止并持久屏蔽。

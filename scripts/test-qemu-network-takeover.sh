@@ -444,7 +444,11 @@ resolvectl status || true
 resolvectl statistics || true
 echo "== host network manager =="
 if systemctl is-active --quiet NetworkManager; then nmcli device status; nmcli connection show --active; fi
-if systemctl is-active --quiet systemd-networkd; then networkctl --no-pager; fi
+if systemctl is-active --quiet systemd-networkd; then
+  networkctl --no-pager
+  networkctl --no-pager status --all
+  ip -6 address show
+fi
 if systemctl is-active --quiet networking; then ifquery --list; cat /run/network/ifstate; fi
 echo "== landscape journal =="
 journalctl -b --no-pager -o short-precise -u landscape-router.service
