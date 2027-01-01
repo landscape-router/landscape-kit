@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by the network harness. Only these guests have a third NIC.
+# Sourced by the network harness. Every guest has an independent SSH link.
 # shellcheck disable=SC2154
 [[ ${BASH_SOURCE[0]} != "$0" ]] || exit 2
 
@@ -25,7 +25,7 @@ configure_interface_guest() {
   "${ctl[@]}" enable "$manager"
 
   # Stage helpers before boot. A power loss must not discard the recovery probe.
-  cp "$repo_root"/scripts/qemu/network/{install,interfaces-guest,interfaces-conflict-guest,journey-guest}.sh \
+  cp "$repo_root"/scripts/qemu/network/{install,interfaces-guest,interfaces-*-guest,journey-guest}.sh \
     "$repo_root"/scripts/qemu/network/{interfaces-*-guest,journey,socket_guest,custom_guest,compat_18}.py \
     "$repo_root"/scripts/qemu/network/{landscape-release,compat-releases}.json "$rootfs/var/lib/lkit-qemu/"
   install -d "$rootfs/etc/udev/rules.d" "$rootfs/etc/systemd/network"
@@ -38,6 +38,8 @@ configure_interface_guest() {
     esac
     printf 'SUBSYSTEM=="net", ACTION=="add", KERNEL=="eth*", ATTR{address}=="52:54:00:12:34:%s", NAME="%s"\n' \
       "$suffix" "$dev" >>"$rootfs/etc/udev/rules.d/70-lkit-net.rules"
+    # Ubuntu must obtain its profiles exclusively from the Netplan generator.
+    if [[ $interface_lane == netplan ]]; then continue; fi
     case $interface_backend in
       nm)
         install -d "$rootfs/etc/NetworkManager/conf.d"
@@ -110,6 +112,20 @@ EOF
     chmod 0755 "$rootfs/etc/dhcp/dhclient-enter-hooks.d/lkit-spare"
     printf '[Resolve]\nDNS=10.0.2.3\n' >"$rootfs/etc/systemd/resolved.conf.d/lkit-wan.conf"
   fi
+  case $interface_lane in
+    netplan)
+      # shellcheck source=scripts/qemu/network/interfaces-netplan.sh
+      source "$repo_root/scripts/qemu/network/interfaces-netplan.sh"
+      configure_netplan_guest
+      ;;
+    ports|all)
+      if [[ $interface_backend == networkd ]]; then
+        # shellcheck source=scripts/qemu/network/interfaces-ports.sh
+        source "$repo_root/scripts/qemu/network/interfaces-ports.sh"
+        configure_interface_ports
+      fi
+      ;;
+  esac
 }
 
 spare_ssh() {
@@ -120,6 +136,9 @@ spare_ssh() {
 check_interface_guest() {
   local stage=$1 log=$artifact_dir/$active_scenario-assertions.log
   local command="bash /var/lib/lkit-qemu/interfaces-guest.sh $interface_backend $stage ${2:-192.168.10.1}"
+  case $active_scenario in
+    interfaces-networkd-wanonly|interfaces-networkd-multilan) command+=" ${active_scenario##*-}" ;;
+  esac
   echo "Checking $active_scenario $stage" | tee -a "$log"
   # SSH and the DHCP client on the independent NIC may start after WAN/LAN.
   local deadline=$((SECONDS + 90))
@@ -149,6 +168,48 @@ finish_interface_case() {
   spare_ssh 'lkit --non-interactive uninstall --yes' | tee -a "$artifact_dir/$active_scenario-assertions.log"
   check_interface_guest uninstalled
   wait_for_ssh wan
+}
+
+# Keep the PTY on the unselected NIC to distinguish a CLI rejection from a lost session.
+interface_install_pty() {
+  local choices=${1:-$'3\n1\n\n\n\n'} mode=${2:-interfaces}
+  printf '%s' "$choices" | timeout 900 ssh "${ssh_common[@]}" -tt -p "$spare_ssh_port" \
+    root@127.0.0.1 bash /var/lib/lkit-qemu/install.sh --lang en --network-takeover "$mode" \
+    --install-dir /srv/landscape --admin-user admin --password-file /var/lib/lkit-qemu/password \
+    --version "$landscape_version"
+}
+
+interface_preflight_state() {
+  spare_ssh 'bash -se' <<'GUEST'
+set -o pipefail
+test -f /etc/lkit-qemu-network
+test ! -e /root/.lkit/state/install-state.json
+test ! -e /srv/landscape/data
+if compgen -G '/root/.lkit/transactions/*.json' >/dev/null; then exit 1; fi
+systemctl show -p Id -p UnitFileState -p ActiveState -p InvocationID \
+  NetworkManager.service systemd-networkd.service systemd-networkd.socket \
+  firewalld.service systemd-resolved.service
+ip -j -4 address | jq -c '[.[] | {ifname, addresses: [.addr_info[] | {local, prefixlen}]}]'
+ip -j -4 route | jq -c 'map(del(.expires)) | sort'
+GUEST
+}
+
+expect_interface_refusal() {
+  local reason=$1 mode=${2:-interfaces} before after result status=0
+  local log=$artifact_dir/$active_scenario-assertions.log
+  spare_ssh 'systemctl is-active --quiet lkit.service || /usr/local/bin/lkit self install'
+  before=$(interface_preflight_state)
+  # Only physical Ethernet ports are offered in the menu, even with virtual links present.
+  result=$(interface_install_pty '' "$mode" 2>&1) || status=$?
+  printf '%s\n' "$result" >>"$log"
+  if [[ $status != 1 || $result != *"$reason"* ]]; then
+    echo "Expected refusal '$reason', got exit $status. See $log" >&2
+    return 1
+  fi
+  after=$(interface_preflight_state)
+  diff -u <(echo "$before") <(echo "$after") | tee -a "$log"
+  wan_ssh true
+  echo "PASS: $mode refused before changing service or network state: $reason" | tee -a "$log"
 }
 
 run_interfaces_confirm() {
@@ -187,18 +248,29 @@ run_interfaces_rollback() {
 run_interface_takeover() {
   local lane=$1 task status failed=0
   local -a cases=()
-  case "$lane" in
-    core|recovery|lifecycle|all) ;;
-    *) echo "Unknown interface lane $lane" >&2; return 2 ;;
-  esac
   if [[ $lane == core || $lane == all ]]; then cases+=(confirm rollback conflict); fi
   if [[ $lane == recovery || $lane == all ]]; then cases+=(powercut timeout); fi
   if [[ $lane == lifecycle || $lane == all ]]; then cases+=(switch reinit restore); fi
+  if [[ $lane == mistake || $lane == all ]]; then cases+=(mistake); fi
+  if [[ $lane == preflight || $lane == all ]]; then
+    case $interface_backend in
+      nm) cases+=(auto managers) ;;
+      networkd) cases+=(topology) ;;
+    esac
+  fi
+  if [[ $interface_backend == networkd && ( $lane == ports || $lane == all ) ]]; then
+    cases+=(wanonly multilan)
+  fi
+  if [[ $lane == netplan && $interface_backend != ifupdown ]]; then cases+=(netplan); fi
+  if (( ${#cases[@]} == 0 )); then echo "Unsupported lane $lane for $interface_backend" >&2; return 2; fi
   for task in "${cases[@]}"; do
-    if [[ $task != confirm && $task != rollback ]]; then
-      # shellcheck disable=SC1090
-      source "$repo_root/scripts/qemu/network/interfaces-$task.sh"
-    fi
+    case $task in
+      confirm|rollback|netplan|wanonly|multilan) ;; # Already loaded at image preparation.
+      *)
+        # shellcheck disable=SC1090
+        source "$repo_root/scripts/qemu/network/interfaces-$task.sh"
+        ;;
+    esac
     echo "Running $interface_backend interface scenario $task"
     # Run all independent cases even after a failure. Using an if/|| around
     # the subshell would suppress errexit inside the scenario functions.

@@ -5,13 +5,13 @@ inputs:
     description: Restore the calling workflow's VM artifact
     default: 'false'
   network-rootfs:
-    description: Use true for the shared network base or ifupdown for its private package set
+    description: Use true for the shared Debian base or private for ifupdown and Ubuntu Netplan
     default: 'false'
 runs:
   using: composite
   steps:
     - name: Prepare the network VM host
-      if: inputs.network-rootfs == 'true' || inputs.network-rootfs == 'ifupdown'
+      if: inputs.network-rootfs == 'true' || inputs.network-rootfs == 'private'
       shell: bash
       env:
         PREBUILT: ${{ inputs.prebuilt }}
@@ -21,7 +21,7 @@ runs:
         sudo test -r /dev/kvm
         sudo test -w /dev/kvm
         packages=(e2fsprogs jq openssh-client python3 qemu-system-x86 qemu-utils ipxe-qemu seabios shellcheck zstd)
-        if [[ $PREBUILT != true || $NETWORK_ROOTFS == ifupdown ]]; then packages+=(mmdebstrap); fi
+        if [[ $PREBUILT != true || $NETWORK_ROOTFS == private ]]; then packages+=(mmdebstrap ubuntu-keyring); fi
         bash scripts/ci/install-runner-tools.sh "${packages[@]}"
     - uses: actions/download-artifact@v8
       if: inputs.prebuilt == 'true'

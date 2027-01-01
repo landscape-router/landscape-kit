@@ -329,6 +329,10 @@ fn run_ip_with(
 }
 
 pub(crate) fn is_physical_ethernet(name: &str, path: &Path) -> Result<bool, InstallError> {
+    // sysfs exposes class attributes such as bonding_masters alongside device symlinks.
+    if !path.metadata().map_err(InstallError::Io)?.is_dir() {
+        return Ok(false);
+    }
     if name == "lo" || path.join("wireless").exists() || path.join("phy80211").exists() {
         return Ok(false);
     }
@@ -434,6 +438,21 @@ fn network_error(reason: impl Into<String>) -> InstallError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_skips_class_attributes_and_follows_device_links() {
+        let dir = std::env::temp_dir().join(format!("lkit-net-{}", uuid::Uuid::now_v7()));
+        let device = dir.join("device");
+        let link = dir.join("lan0");
+        let attribute = dir.join("bonding_masters");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("type"), "1\n").unwrap();
+        std::os::unix::fs::symlink(&device, &link).unwrap();
+        std::fs::write(&attribute, "bond0\n").unwrap();
+        assert!(!is_physical_ethernet("bonding_masters", &attribute).unwrap());
+        assert!(is_physical_ethernet("lan0", &link).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn rollback_removes_only_the_configured_address_without_shared_prefixes() {

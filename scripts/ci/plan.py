@@ -308,12 +308,14 @@ def select(paths):
             if path == 'scripts/qemu/network/restore-journey.sh':
                 plan.add('network', '', '')
                 continue
-            if matches(path, 'scripts/qemu/network/interfaces*.sh scripts/qemu/network/interfaces*.py'):
+            if matches(path, 'scripts/qemu/network/interfaces*.sh scripts/qemu/network/interfaces*.py '
+                       'scripts/qemu/network/build-ubuntu-rootfs.sh'):
                 plan.add('interfaces', '', '')
                 continue
             compat = re.fullmatch(r'scripts/qemu/network/compat[-_](\d+)\.(?:sh|py)', path)
             if compat and int(compat[1]) in COMPATIBILITY:
-                if path == 'scripts/qemu/network/compat_18.py':
+                # NET-28 imports the JNY-30 LAN probes and their Python dependencies.
+                if path.endswith('.py') and int(compat[1]) in {15, 16, 18, 25, 30}:
                     plan.add('interfaces', '', '')
                 plan.add_compat_script(int(compat[1]))
                 continue

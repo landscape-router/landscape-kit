@@ -29,5 +29,14 @@ jobs:
       groups: >-
         ${{ inputs.manager == 'all' && '["interfaces-nm","interfaces-networkd","interfaces-ifupdown"]'
             || format('[{0}]', toJSON(format('interfaces-{0}', inputs.manager))) }}
-      lanes: '["core","recovery","lifecycle"]'
+      lanes: '["core","recovery","lifecycle","mistake"]'
+      # Keep private Ubuntu images and backend-specific scenarios out of the cross product.
+      extra_cases: >-
+        ${{ inputs.manager == 'ifupdown' && '[]' ||
+            format('[{0}{1}{2}]',
+              (inputs.manager == 'all' || inputs.manager == 'nm') &&
+                '{"group":"interfaces-nm","lane":"preflight"},{"group":"interfaces-nm","lane":"netplan"}' || '',
+              inputs.manager == 'all' && ',' || '',
+              (inputs.manager == 'all' || inputs.manager == 'networkd') &&
+                '{"group":"interfaces-networkd","lane":"preflight"},{"group":"interfaces-networkd","lane":"netplan"},{"group":"interfaces-networkd","lane":"ports"}' || '') }}
       prebuilt: ${{ inputs.prebuilt || false }}

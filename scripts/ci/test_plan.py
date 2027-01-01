@@ -112,10 +112,12 @@ class SelectionTests(unittest.TestCase):
                        'workflows/reinit.rs', 'workflows/restore/mod.rs'):
             with self.subTest(source=source):
                 self.assertIn('interfaces', plan.select(['lkit-cli/src/' + source]).suites)
-        for source in ('interfaces.sh', 'interfaces-guest.sh', 'interfaces-powercut-guest.py'):
+        for source in ('interfaces.sh', 'interfaces-guest.sh', 'interfaces-powercut-guest.py',
+                       'build-ubuntu-rootfs.sh'):
             self.assertEqual(plan.select(['scripts/qemu/network/' + source]),
                              plan.Plan(suites={'interfaces'}))
-        self.assertIn('interfaces', plan.select(['scripts/qemu/network/compat_18.py']).suites)
+        for helper in (15, 16, 18, 25, 30):
+            self.assertIn('interfaces', plan.select([f'scripts/qemu/network/compat_{helper}.py']).suites)
         self.assertNotIn('interfaces', plan.select(['scripts/qemu/network/compat-29.sh']).suites)
         self.assertIn('interfaces', plan.Plan.full().suites)
         self.assertIn('interfaces', plan.event_plan('schedule', {'schedule': '17 20 * * 0-2,4-6'})[0].suites)

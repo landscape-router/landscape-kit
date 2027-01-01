@@ -237,3 +237,57 @@
 - 状态：`已覆盖`
 - 证据：[场景入口](../../../../scripts/qemu/network/interfaces-conflict.sh)、[来宾断言](../../../../scripts/qemu/network/interfaces-conflict-guest.sh)
 - 说明：分别删除 NetworkManager 的 LAN 连接、修改 networkd 的 LAN 地址或将 LAN 加回 ifupdown 自动启动列表。核对拒绝原因、用户改动和 LAN 连通性，恢复原配置后重新卸载。
+
+## NET-25
+
+**自动模式遇到所选 LAN 上的 VLAN 时拒绝安装，保留原管理权**
+
+- 测试层：QEMU/KVM、Debian NetworkManager
+- 状态：`已覆盖`
+- 证据：[自动模式](../../../../scripts/qemu/network/interfaces-auto.sh)、[VLAN 配置检查](../../../../scripts/qemu/network/interfaces-auto-guest.sh)
+- 说明：用户在 lan0 上启用 VLAN 25 后仍选中 lan0，要求 `--network-takeover auto` 明确指出接口依赖，不能自行切换为整机接管。核对原连接 UUID、配置摘要、VLAN 地址和管理权。
+
+## NET-26
+
+**第二个网络管理器已运行或可由 socket 激活时拒绝接管**
+
+- 测试层：QEMU/KVM、Debian systemd
+- 状态：`已覆盖`
+- 证据：[冲突场景](../../../../scripts/qemu/network/interfaces-managers.sh)、[服务状态](../../../../scripts/qemu/network/interfaces-managers-guest.sh)
+- 说明：NetworkManager 管理原网络时，分别启用但不启动 systemd-networkd.socket、同时运行两个管理器。检查两种拒绝原因及原服务实例、活动连接和 WAN 登录。
+
+## NET-27
+
+**已有同名网桥、VLAN 子口或 Bond 成员时拒绝接管**
+
+- 测试层：QEMU/KVM、Debian systemd-networkd
+- 状态：`已覆盖`
+- 证据：[选口和拒绝检查](../../../../scripts/qemu/network/interfaces-topology.sh)、[来宾拓扑](../../../../scripts/qemu/network/interfaces-topology-guest.sh)
+- 说明：逐一创建 br_lan、lan0.27 和 bond27，选中 lan0 后检查错误原因，核对虚拟接口索引、地址、成员关系和原配置文件。
+
+## NET-28
+
+**重新初始化时误填管理网段，超时回到已确认的 Landscape**
+
+- 测试层：QEMU/KVM、Debian 三种管理器、正式 Landscape
+- 状态：`已覆盖`
+- 证据：[LAN 探测](../../../../scripts/qemu/network/interfaces-mistake.sh)、[事务与数据检查](../../../../scripts/qemu/network/interfaces-mistake-guest.py)
+- 说明：在已确认的安装中写入业务数据，将管理地址误设为 192.168.30.1/24。验证原 LAN 的 SSH 和 HTTPS 失联，通过 spare0 观察同一事务到期。核对原数据、接口租约、192.168.10.1、DHCP 和业务配置，最后卸载并交还网口。
+
+## NET-29
+
+**Ubuntu Netplan 生成的实际配置符合接管条件时完成交接，否则保留原网络**
+
+- 测试层：QEMU/KVM、Ubuntu 24.04、Netplan、NetworkManager 和 systemd-networkd
+- 状态：`已覆盖`
+- 证据：[Ubuntu 系统](../../../../scripts/qemu/network/build-ubuntu-rootfs.sh)、[接管流程](../../../../scripts/qemu/network/interfaces-netplan.sh)、[生成文件及事务](../../../../scripts/qemu/network/interfaces-netplan-guest.sh)
+- 说明：仅写 Netplan YAML，核对开机生成的配置和活动连接。NetworkManager 的运行时连接不满足持久化要求。networkd 按安装前的默认路由 JSON 判断，缺少 TOS 时应拒绝，字段符合要求时验证确认、重启和卸载。拒绝必须命中预期错误，原连接、服务实例、配置摘要和管理通道保持可用。
+
+## NET-30
+
+**只选择 WAN 或同时选择两个 LAN**
+
+- 测试层：QEMU/KVM、Debian systemd-networkd、正式 Landscape
+- 状态：`已覆盖`
+- 证据：[两种选口流程](../../../../scripts/qemu/network/interfaces-ports.sh)、[租约与管理权](../../../../scripts/qemu/network/interfaces-ports-guest.py)、[网口断言](../../../../scripts/qemu/network/interfaces-guest.sh)
+- 说明：只选 wan0 时通过 WAN 确认，lan0 保留原地址且不生成 LAN 桥和 DHCP 服务。双 LAN 来宾增加第四口 lan1，确认 br_lan 只含 lan0、lan1。两种场景都检查 spare0 的 SSH、租约选口和卸载后的 networkd 管理权。
