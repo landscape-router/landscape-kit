@@ -89,6 +89,37 @@ GUEST
   netplan_lifecycle persistent
 }
 
+run_interfaces_regenerate() {
+  # Probe the OS in a fresh VM. Real lkit still rejects these runtime profiles.
+  begin_interface_case regenerate baseline
+  local log=$artifact_dir/$active_scenario-assertions.log
+  local probe='bash /var/lib/lkit-qemu/interfaces-regenerate-guest.sh'
+  local before after deadline status
+  check_netplan_guest baseline probe
+  before=$(spare_ssh 'cat /proc/sys/kernel/random/boot_id')
+  [[ -n $before ]]
+  spare_ssh "$probe reserve" 2>&1 | tee -a "$log"
+  # Only the unselected management NIC should return autonomously.
+  spare_ssh 'systemctl reboot' >/dev/null 2>&1 || { status=$?; [[ $status == 255 ]]; }
+  deadline=$((SECONDS + 240))
+  until after=$(spare_ssh 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) &&
+      [[ -n $after && $after != "$before" ]]; do
+    kill -0 "$active_qemu_pid" || return 1
+    if (( SECONDS >= deadline )); then echo 'No new boot on spare0' >&2; return 1; fi
+    sleep 2
+  done
+  echo "Netplan boot ID $before -> $after" | tee -a "$log"
+  spare_ssh "$probe recover" 2>&1 | tee -a "$log"
+  check_interface_guest recovered
+  check_netplan_guest recovered probe
+  ip address add 192.0.2.2/24 dev "$active_tap"
+  local wan_boot lan_boot
+  wan_boot=$(wan_ssh 'cat /proc/sys/kernel/random/boot_id')
+  lan_boot=$(ssh "${ssh_common[@]}" -b 192.0.2.2 root@192.0.2.1 'cat /proc/sys/kernel/random/boot_id')
+  [[ $wan_boot == "$after" && $lan_boot == "$after" ]]
+  echo 'PASS Netplan runtime recovery over WAN and LAN SSH' | tee -a "$log"
+}
+
 netplan_lifecycle() {
   local profiles=${1:-runtime}
   start_takeover "$active_scenario"
