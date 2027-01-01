@@ -451,13 +451,38 @@ pub(super) fn check_restore(snap: &Snapshot) -> Result<()> {
 pub fn restore(sel: &Selection, snap: &Snapshot, _backup: &Path) -> Result<()> {
     // A crash may have happened after down but before file creation, or
     // after unlink but before reload. Absence alone is not proof of recovery.
-    if absent(Path::new(FILE)).is_ok() && check_restored(snap).is_ok() {
+    let rule = Path::new(FILE);
+    if absent(rule).is_ok() {
+        if check_restored(snap).is_ok() {
+            return Ok(());
+        }
+    } else {
+        let content = config(sel);
+        check_owned(rule, content.as_bytes())?;
+        // A former bridge member can be UP with an inherited link-local
+        // address. Return the link down so networkd sees a fresh carrier
+        // transition and can finish IPv6LL as it reapplies the .network.
+        for port in &sel.ports {
+            run("ip", &["link", "set", "dev", &port.name, "down"])?;
+        }
+        remove_owned(rule, content.as_bytes())?;
+    }
+    run("networkctl", &["reload"])?;
+    // Reload already starts matching links. Do not race that configuration
+    // or renew a recovered WAN lease just because another link is pending.
+    if wait_for(5, || check_restored(snap)).is_ok() {
         return Ok(());
     }
-    remove_owned(Path::new(FILE), config(sel).as_bytes())?;
-    run("networkctl", &["reload"])?;
+    let status = Status::read()?;
     let mut failures = Vec::new();
-    for port in &sel.ports {
+    for port in &snap.ports {
+        if status
+            .link(&port.name)
+            .and_then(|link| original(&port.name, link))
+            .is_ok_and(|current| port.restored(&current))
+        {
+            continue;
+        }
         for action in ["reconfigure", "up"] {
             if let Err(err) = run("networkctl", &[action, "--", &port.name]) {
                 failures.push(err);

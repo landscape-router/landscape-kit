@@ -110,7 +110,6 @@ pub(crate) async fn run_with_runtime(runtime: InstallRuntime) -> ExitCode {
 
 const CAPABILITIES: &[&str] = &[
     "network-recovery-v1.pid",
-    "service-repair-v1.pid",
     "operations-v1.pid",
     "operations-v2.pid",
     "operations-v3.pid",
@@ -131,6 +130,9 @@ const CAPABILITIES: &[&str] = &[
     crate::daemon_operations::MIGRATE_CAPABILITY,
     crate::daemon_operations::ASSET_CAPABILITY,
     crate::daemon_operations::BINARY_CAPABILITY,
+    // self install/restart and older clients use this as the ready marker.
+    // Publish it only once the queue can accept the very next command.
+    "service-repair-v1.pid",
 ];
 
 fn publish_capabilities() -> Result<(), InstallError> {
@@ -828,11 +830,18 @@ mod tests {
                 .is_file()
         );
         assert!(!signal.exists());
+        assert!(!run.join("service-repair-v1.pid").exists());
 
         std::fs::remove_dir(&binary).unwrap();
         publish_capabilities().unwrap();
         let pid = std::process::id().to_string();
         assert_eq!(std::fs::read_to_string(binary).unwrap().trim(), pid);
+        assert_eq!(
+            std::fs::read_to_string(run.join("service-repair-v1.pid"))
+                .unwrap()
+                .trim(),
+            pid
+        );
         assert_eq!(std::fs::read_to_string(signal).unwrap().trim(), pid);
         std::fs::remove_dir_all(temp).unwrap();
     }

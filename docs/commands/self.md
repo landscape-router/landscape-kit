@@ -40,7 +40,7 @@ daemon 进程写 pidfile 到
 
 5. 注册、启用并启动服务：systemd 注册链接为 `/etc/systemd/system/lkit.service`，
    OpenRC/SysVinit 为 `/etc/init.d/lkit.service`，均指向全局原件；检查监管进程存在，且实际 daemon 的新 PID 与恢复能力标识匹配。
-   服务启动后在 3 秒等待窗口内核验进程和能力标识。Linux 上还要通过 [管理接口探测](../service/socks/README.md#能力发现)。
+   daemon 完成各命令能力标识的发布后，最后写入服务修复就绪标识。服务启动后在 3 秒等待窗口内核验进程和能力标识。Linux 上还要通过 [管理接口探测](../service/socks/README.md#能力发现)。
    接口不可用或不兼容时按安装失败处理。就绪检查不等待 bpffs 准备成功。
 
 重复执行时，旧 daemon 正在运行则重启或替换运行态（OpenRC/SysVinit 在定义内容变更前先按既有定义停止运行中的旧进程，再写入新监管定义并启动；失败恢复同样先停止新定义下的运行进程再还原旧定义）；原本停止则启动。修改前保存定义内容、
