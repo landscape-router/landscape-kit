@@ -7,3 +7,4 @@ uninstall.confirm_stop_with_own_manager = "stop your Landscape instance with you
 uninstall.warning_no_protection_backup = "warning: could not create a protection backup of the current instance; continuing without it: %{error}"
 uninstall.committed = "uninstalled Landscape version %{version}; protection backup: %{backup_id}"
 uninstall.retained_note = "config.toml, backups/, and transactions/ were kept; copy any protection backup out and remove them when no longer needed"
+uninstall.return_interfaces = "Return selected interfaces to the original network manager and restore host DNS and firewall service state. Your connection may drop. Continue?"

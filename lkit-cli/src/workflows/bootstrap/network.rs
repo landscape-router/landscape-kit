@@ -91,7 +91,7 @@ fn check_references(value: &toml::Value, names: &HashSet<&str>) -> Result<(), In
     Ok(())
 }
 
-pub(super) fn plan(
+pub(in crate::workflows) fn plan(
     text: &str,
     version: &str,
     evidence: Vec<SelectedInterface>,

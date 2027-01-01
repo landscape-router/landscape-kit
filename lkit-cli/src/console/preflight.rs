@@ -232,13 +232,25 @@ pub(crate) enum GateState {
 }
 
 impl ConsoleApp {
+    // An explicitly disabled takeover can itself cause the only conflicts.
+    // Keep the selector reachable while still enforcing the gate on Start.
+    pub(crate) fn can_resolve_with_takeover(&self) -> bool {
+        self.install.network_takeover.is_none()
+            && self.install.backend.is_some()
+            && matches!(&self.preflight.state, PreflightState::Complete(report)
+                if !has_blocking_checks(report, true, self.install.backend))
+    }
+
     pub(crate) fn preflight_gate(&self) -> GateState {
         match &self.preflight.state {
             PreflightState::NotRun | PreflightState::Running(_) => GateState::Waiting,
             PreflightState::Failed(_) => GateState::Dialog,
             PreflightState::Complete(report) => {
-                if has_blocking_checks(report, self.install.takeover_network, self.install.backend)
-                {
+                if has_blocking_checks(
+                    report,
+                    self.install.network_takeover.is_some(),
+                    self.install.backend,
+                ) {
                     GateState::Dialog
                 } else {
                     GateState::None
@@ -272,7 +284,11 @@ pub(crate) fn render_preflight_dialog(frame: &mut Frame<'_>, app: &mut ConsoleAp
         ],
         PreflightState::Complete(report) => {
             let mut lines = Vec::new();
-            let items = blocking_items(report, app.install.takeover_network, app.install.backend);
+            let items = blocking_items(
+                report,
+                app.install.network_takeover.is_some(),
+                app.install.backend,
+            );
             if items.is_empty() {
                 lines.push(Line::raw(crate::tr!(
                     crate::keys::CONSOLE_CHECKS_DID_NOT_PASS

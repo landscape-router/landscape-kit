@@ -68,6 +68,7 @@ commands::manage::tests
 deployment::runtime::tests
 commands::lkit_self::upgrade_tests
 network::discovery::tests
+network::interfaces::tests
 network::recovery::tests
 commands::update::tests
 commands::custom::tests::parses_trial_decisions_and_rejects_unprotected_swaps
@@ -83,6 +84,7 @@ workflows::migrate::rollback::recovery_tests
 commands::migrate::tests
 interaction::interactive::tests::durable_workflows_cannot_open_a_terminal
 commands::install::tests
+commands::install::native::tests
 workflows::install::native::tests
 workflows::install::init_config::activation_tests
 workflows::install::switch_tests::rejects_switch_on_non_official_backend_without_accept_flag_zero_side_effects
@@ -115,6 +117,7 @@ workflows::trial::tests
 workflows::status::tests
 console::tests::app::trial_screen_shows_both_builds_and_requires_an_explicit_unexpired_choice
 daemon_operations::tests
+daemon_operations::install::tests
 daemon_operations::custom::tests
 daemon_operations::bootstrap::tests
 daemon_operations::socket::server::tests

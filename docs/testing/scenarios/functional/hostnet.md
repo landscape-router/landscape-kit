@@ -1,10 +1,11 @@
 # 宿主网络适配场景
 
 [CI 选测](../../README.md#ci-调度与验证范围)将本页、[适配器设计](../../../network/hostnet.md)
-和 `lkit-hostnet` 的变更关联到两个任务。[Rust 检查](../../../../.github/workflows/test-rust.yml)
+和 `lkit-hostnet` 的变更关联到以下检查。[Rust 检查](../../../../.github/workflows/test-rust.yml)
 执行库单测。[Debian 容器](../../../../.github/workflows/test-hostnet-ifupdown.yml)先用
 `ifupdown_flow` 验证临时配置的编辑与回滚，再显式运行默认忽略的 `ifupdown_real`，
-用真实的 `ifup` 和 `ifquery` 校验临时配置。
+用真实的 `ifup` 和 `ifquery` 校验临时配置。库源码改动还会运行 CLI 检查、网络 fixture 和
+[三网卡 QEMU 验收](network-takeover.md#net-17)。
 
 ## HNET-01
 

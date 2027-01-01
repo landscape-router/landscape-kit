@@ -62,6 +62,7 @@ jobs:
       contains(fromJSON(needs.plan.outputs.suites), 'compatibility') ||
       contains(fromJSON(needs.plan.outputs.suites), 'custom') ||
       contains(fromJSON(needs.plan.outputs.suites), 'rescue') ||
+      contains(fromJSON(needs.plan.outputs.suites), 'interfaces') ||
       contains(fromJSON(needs.plan.outputs.suites), 'sysvinit') ||
       contains(fromJSON(needs.plan.outputs.suites), 'network')
     uses: ./.github/workflows/prepare-production.yml
@@ -72,6 +73,7 @@ jobs:
       contains(fromJSON(needs.plan.outputs.suites), 'compatibility') ||
       contains(fromJSON(needs.plan.outputs.suites), 'custom') ||
       contains(fromJSON(needs.plan.outputs.suites), 'rescue') ||
+      contains(fromJSON(needs.plan.outputs.suites), 'interfaces') ||
       contains(fromJSON(needs.plan.outputs.suites), 'network')
     uses: ./.github/workflows/prepare-network-base.yml
 
@@ -156,6 +158,14 @@ jobs:
       prebuilt: true
       mode: ${{ fromJSON(needs.plan.outputs.network_mode) }}
 
+  interfaces:
+    needs: [plan, production, network-base]
+    if: contains(fromJSON(needs.plan.outputs.suites), 'interfaces')
+    uses: ./.github/workflows/test-qemu-network-takeover.yml
+    with:
+      prebuilt: true
+      mode: interfaces
+
   compatibility:
     needs: [plan, production, network-base]
     if: contains(fromJSON(needs.plan.outputs.suites), 'compatibility')
@@ -184,13 +194,14 @@ jobs:
           if jobs['plan']['result'] != 'success':
               raise SystemExit('Test selection did not complete')
           selected = set(json.loads(jobs['plan']['outputs']['suites']))
-          if selected & {'compatibility', 'custom', 'network', 'rescue', 'sysvinit'}:
+          if selected & {'compatibility', 'custom', 'network', 'interfaces', 'rescue', 'sysvinit'}:
               selected.add('production')
-          if selected & {'compatibility', 'custom', 'network', 'rescue'}:
+          if selected & {'compatibility', 'custom', 'network', 'interfaces', 'rescue'}:
               selected.add('network-base')
-          if 'network' in selected:
-              print('Network takeover reports separately as an observational check.')
-              selected.remove('network')
+          for suite in ('network', 'interfaces'):
+              if suite in selected:
+                  print(f'{suite} reports separately as an observational check.')
+                  selected.remove(suite)
           for name in sorted(selected):
               result = jobs[name]['result']
               print(name, result)

@@ -325,7 +325,56 @@ fn wizard_render_shows_gateway_and_confirm_summary() {
     assert!(content.contains("00:0c:29:a4:09:08"));
     assert!(content.contains("10.1.1.105/24"));
     assert!(content.contains("WAN-only"));
-    assert!(content.contains("will have their IPv4/IPv6 addresses flushed"));
+    assert!(content.contains("Exclusive stops host network managers"));
+    assert!(content.contains("systemd-resolved and firewalld"));
+    assert!(!content.contains("Selected LAN interfaces"));
+}
+
+#[test]
+fn confirm_shows_the_scope_and_dispatches_the_same_plan_and_mode() {
+    use crate::commands::install::NetworkTakeover;
+    let _language = LanguageGuard::set(Language::En);
+    let territory = DaemonTerritory::new("wizard-scope", true);
+    for (mode, description) in [
+        (
+            NetworkTakeover::Auto,
+            "Auto takes over selected interfaces only",
+        ),
+        (
+            NetworkTakeover::Interfaces,
+            "Interfaces mode leaves unselected interfaces",
+        ),
+        (
+            NetworkTakeover::Exclusive,
+            "Exclusive stops host network managers",
+        ),
+    ] {
+        let mut app = ConsoleApp::new();
+        app.install.network_takeover = Some(mode);
+        app.install.install_dir = territory.path().join("landscape").display().to_string();
+        app.install.password = "Secret123".into();
+        app.install.password_confirmation = app.install.password.clone();
+        let mut wizard = sample_network_wizard();
+        wizard.apply_wan_selection();
+        wizard.step = WizardStep::Confirm;
+        let expected = wizard.plan().unwrap();
+        app.network_wizard = Some(wizard);
+
+        let mut terminal = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let content = terminal_content(&terminal);
+        assert!(content.contains(description));
+        assert!(content.contains("systemd-resolved and firewalld"));
+        let Some(ConsoleAction::Command {
+            command: Commands::Install(install),
+        }) = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("confirmation must dispatch an install");
+        };
+        assert_eq!(install.network_takeover, Some(mode));
+        assert!(!install.takeover_network);
+        assert_eq!(install.network_plan.as_ref(), Some(&expected));
+    }
 }
 
 #[test]

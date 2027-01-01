@@ -70,6 +70,19 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.flare_matrix('unknown')
 
+    def test_interface_takeover_is_independent_of_recovery_and_compatibility(self):
+        for source in ('network/takeover.rs', 'commands/install.rs', 'workflows/install/mod.rs', 'workflows/uninstall/mod.rs',
+                       'service/host_systemd.rs', 'deployment/transaction/recovery.rs'):
+            with self.subTest(source=source):
+                self.assertIn('interfaces', plan.select(['lkit-cli/src/' + source]).suites)
+        for source in ('interfaces.sh', 'interfaces-guest.sh'):
+            self.assertEqual(plan.select(['scripts/qemu/network/' + source]),
+                             plan.Plan(suites={'interfaces'}))
+        self.assertNotIn('interfaces', plan.select(['scripts/qemu/network/compat-29.sh']).suites)
+        self.assertNotIn('interfaces', plan.select(['lkit-cli/src/workflows/restore/mod.rs']).suites)
+        self.assertIn('interfaces', plan.Plan.full().suites)
+        self.assertIn('interfaces', plan.event_plan('schedule', {'schedule': '17 20 * * 0-2,4-6'})[0].suites)
+
     def test_only_affected_crates_and_scenarios_run(self):
         for path, suites, shards, packages in [
             ('docs/service/socks/README.md', set(), set(), set()),
@@ -77,7 +90,9 @@ class SelectionTests(unittest.TestCase):
             ('.gitignore', set(), set(), set()),
             ('.github/ISSUE_TEMPLATE/bug-report.en.yml', set(), set(), set()),
             ('scripts/ci/test_plan.py', set(), set(), set()),
-            ('crates/lkit-hostnet/src/ifupdown/edit.rs', {'rust', 'hostnet'}, set(), {'lkit-hostnet'}),
+            ('crates/lkit-hostnet/src/ifupdown/edit.rs', {'rust', 'hostnet', 'interfaces', 'fixture'},
+             {'network'}, {'lkit-hostnet', 'lkit-cli'}),
+            ('crates/lkit-hostnet/tests/ifupdown_real.rs', {'rust', 'hostnet'}, set(), {'lkit-hostnet'}),
             ('crates/lkit-publish/src/lib.rs', {'rust', 'publish', 'lifecycle'}, set(), {'lkit-publish'}),
             ('crates/lkit-test-fixture/src/bin/lkit-fixture-release.rs',
              {'rust', 'lifecycle'}, set(), {'lkit-test-fixture'}),
@@ -88,7 +103,7 @@ class SelectionTests(unittest.TestCase):
             ('landscape-flare/src/client/session.rs', {'rust', 'flare', 'rescue', 'alpine'},
              set(), {'landscape-flare'}),
             ('lkit-cli/src/software/base.rs', {'rust', 'alpine', 'software'}, set(), {'lkit-cli'}),
-            ('lkit-cli/src/workflows/uninstall/native.rs', {'rust', 'fixture', 'lifecycle'},
+            ('lkit-cli/src/workflows/uninstall/native.rs', {'rust', 'fixture', 'lifecycle', 'interfaces'},
              {'console', 'uninstall', 'switch'}, {'lkit-cli'}),
             ('lkit-cli/src/commands/reconcile.rs', {'rust', 'fixture', 'lifecycle'},
              {'daemon', 'install'}, {'lkit-cli'}),
@@ -101,9 +116,9 @@ class SelectionTests(unittest.TestCase):
             ('lkit-cli/src/daemon_operations/tests.rs', {'rust'}, set(), {'lkit-cli'}),
             ('lkit-cli/tests/install_fixture_e2e/self_cmd.rs', {'fixture'}, {'self'}, set()),
             ('lkit-cli/tests/install_fixture_e2e/support/repo.rs', {'fixture'}, plan.SHARDS, set()),
-            ('scripts/test-qemu-network-takeover.sh', {'network', 'rescue'}, set(), set()),
+            ('scripts/test-qemu-network-takeover.sh', {'network', 'interfaces', 'rescue'}, set(), set()),
             ('scripts/lib/qemu-boot.sh', {'alpine', 'sysvinit'}, set(), set()),
-            ('scripts/ci/install-runner-tools.sh', {'musl', 'alpine', 'sysvinit', 'network', 'rescue'},
+            ('scripts/ci/install-runner-tools.sh', {'musl', 'alpine', 'sysvinit', 'network', 'interfaces', 'rescue'},
              set(), set()),
         ]:
             with self.subTest(path=path):
@@ -183,7 +198,7 @@ class SelectionTests(unittest.TestCase):
         paths = plan.changes('old', 'new')
         git.assert_called_once_with('diff', '--no-renames', '--name-only', '-z', 'old', 'new', '--')
         self.assertEqual(paths[-1], 'docs/name with\nnewline.md')
-        self.assertEqual(plan.select(paths).suites, {'rust', 'hostnet'})
+        self.assertEqual(plan.select(paths).suites, {'rust', 'hostnet', 'interfaces', 'fixture'})
 
 
 class BaselineTests(unittest.TestCase):

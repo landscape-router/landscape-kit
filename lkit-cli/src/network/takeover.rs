@@ -1,4 +1,3 @@
-use crate::deployment::transaction::Protocol;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -18,13 +17,6 @@ use crate::service::{health, host_network, systemd};
 
 use super::config::{NetworkMode, NetworkPlan};
 
-const UNKNOWN_NETWORK_MANAGERS: [&str; 4] = [
-    "systemd-networkd.service",
-    "wicked.service",
-    "connman.service",
-    "dhcpcd.service",
-];
-
 pub(crate) fn preflight(runtime: &InstallRuntime) -> Result<(), InstallError> {
     let manager = runtime.service_manager.as_ref();
     if !matches!(
@@ -41,7 +33,9 @@ pub(crate) fn preflight(runtime: &InstallRuntime) -> Result<(), InstallError> {
             "network takeover does not support systems where SELinux is loaded or enabled".into(),
         ));
     }
-    for unit in UNKNOWN_NETWORK_MANAGERS {
+    for unit in std::iter::once("systemd-networkd.service")
+        .chain(lkit_hostnet::discovery::UNSUPPORTED.iter().copied())
+    {
         if unit == "systemd-networkd.service"
             && manager.kind() == crate::service::manager::ServiceManagerKind::Systemd
         {
@@ -67,8 +61,26 @@ pub(crate) fn prepare_transaction(
     plan: &NetworkPlan,
     runtime: &InstallRuntime,
 ) -> Result<transaction::NetworkTakeoverTransaction, InstallError> {
-    let manager = runtime.service_manager.as_ref();
-    let host_services = host_network::inspect_all(manager)?;
+    prepare_scoped(transaction_id, plan, runtime, None)
+}
+
+pub(crate) fn prepare_scoped(
+    transaction_id: &str,
+    plan: &NetworkPlan,
+    runtime: &InstallRuntime,
+    scoped: Option<(
+        super::interfaces::Lease,
+        Vec<transaction::HostServiceBefore>,
+    )>,
+) -> Result<transaction::NetworkTakeoverTransaction, InstallError> {
+    let (interface_lease, host_services, network_manager) = match scoped {
+        Some((lease, services)) => (Some(lease), services, None),
+        None => {
+            let services = host_network::inspect_all(runtime.service_manager.as_ref())?;
+            let connections = super::network_manager::capture(runtime, &services)?;
+            (None, services, Some(connections))
+        }
+    };
 
     let stem = format!("lkit-network-{}", transaction_id);
     let timeout = ChronoDuration::from_std(runtime.network_confirm_timeout).map_err(|_| {
@@ -77,7 +89,7 @@ pub(crate) fn prepare_transaction(
     Ok(transaction::NetworkTakeoverTransaction {
         boot_id: Some(current_boot_id()?),
         plan: plan.clone(),
-        network_manager: Some(super::network_manager::capture(runtime, &host_services)?),
+        network_manager,
         management_bridge_was_absent: matches!(plan.mode, NetworkMode::RoutedLan { .. })
             && runtime.test_runtime_path.is_none()
             && !runtime
@@ -85,6 +97,7 @@ pub(crate) fn prepare_transaction(
                 .join(super::config::MANAGEMENT_BRIDGE)
                 .try_exists()
                 .map_err(InstallError::Io)?,
+        interface_lease,
         preserve_startup_links: true,
         host_services,
         confirmation_deadline: Utc::now() + timeout,
@@ -102,6 +115,9 @@ pub(crate) fn require_existing_takeover(
     manager: &dyn ServiceManager,
 ) -> Result<(), InstallError> {
     require_takeover_identity(root, installed, manager.kind())?;
+    if let Some(lease) = super::interfaces::committed(root)?.and_then(|n| n.interface_lease) {
+        return lease.verify(manager);
+    }
     host_network::require_taken_over(manager, &host_network::inspect_all(manager)?)
 }
 
@@ -208,10 +224,14 @@ pub(crate) fn stop_host_services(
     manager: &dyn ServiceManager,
 ) -> Result<(), InstallError> {
     if manager.kind() == crate::service::manager::ServiceManagerKind::Systemd {
-        return crate::service::host_systemd::stop(
+        crate::service::host_systemd::stop(
             crate::service::systemd::downcast(manager)?,
             &network.host_services,
-        );
+        )?;
+        if let Some(lease) = &network.interface_lease {
+            lease.apply(manager)?;
+        }
+        return Ok(());
     }
     for before in network.host_services.iter().rev() {
         host_network::stop(manager, before)?;
@@ -232,6 +252,9 @@ fn restore_host_network(
     network: &transaction::NetworkTakeoverTransaction,
     manager: &dyn ServiceManager,
 ) -> Result<(), InstallError> {
+    if let Some(lease) = &network.interface_lease {
+        return lease.restore(network, manager);
+    }
     // Restore the host profiles even when the bridge needs a cleanup retry.
     let address_cleanup = remove_takeover_address(network);
     host_network::restore_all(
@@ -404,7 +427,13 @@ fn status(root: &InstallRoot) -> Result<(), InstallError> {
             crate::tr!(crate::keys::TAKEOVER_CONFIRMATION_DEADLINE),
             network.confirmation_deadline.to_rfc3339()
         );
+        if let Some(lease) = network.interface_lease.as_ref() {
+            println!("network: interfaces ({:?})", lease.manager());
+        }
     } else if state::load_state(root)?.is_some() {
+        if let Some(lease) = super::interfaces::committed(root)?.and_then(|n| n.interface_lease) {
+            println!("network: interfaces ({:?})", lease.manager());
+        }
         println!(
             "network: {}",
             crate::tr!(crate::keys::TAKEOVER_NO_TAKEOVER_AWAITING_CONFIRMATION)
@@ -459,6 +488,9 @@ pub(crate) async fn confirm(
     if pending.phase == transaction::Phase::AwaitingNetworkConfirmation {
         check_confirmation_window(&network, Utc::now(), current_boot_id())?;
         verify_interfaces(&network.plan, runtime)?;
+        if let Some(lease) = &network.interface_lease {
+            lease.verify(manager)?;
+        }
         super::discovery::verify_live(&network.plan, &runtime.ip_command)?;
         let pid = manager.main_pid(ManagedService::LandscapeRouter)?;
         if pid == 0 {
@@ -626,7 +658,7 @@ pub(crate) async fn rollback(
         )));
     }
     let health = runtime.health_options()?;
-    if pending.uses(Protocol::Install) {
+    if pending.is_native_install() {
         crate::workflows::install::native::validate_rollback_preconditions(
             root,
             &pending,
@@ -638,7 +670,7 @@ pub(crate) async fn rollback(
     crate::workflows::operation_control::checkpoint("network-rolling-back")?;
     let result: Result<(), InstallError> = async {
         match pending.operation {
-            transaction::Operation::Install if pending.uses(Protocol::Install) => {
+            transaction::Operation::Install if pending.is_native_install() => {
                 crate::workflows::install::native::recover(
                     root,
                     &pending,
@@ -671,8 +703,7 @@ pub(crate) async fn rollback(
                 )));
             }
         }
-        if pending.operation == transaction::Operation::Install && !pending.uses(Protocol::Install)
-        {
+        if pending.operation == transaction::Operation::Install && !pending.is_native_install() {
             transaction::cleanup_uncommitted_network_install(root, &pending)?;
         }
         Ok(())
@@ -1010,6 +1041,7 @@ mod tests {
             host_services: Vec::new(),
             network_manager: Some(Vec::new()),
             management_bridge_was_absent: false,
+            interface_lease: None,
             preserve_startup_links: true,
             confirmation_deadline: Utc::now() + chrono::Duration::minutes(3),
             rollback_service: format!("lkit-network-{}-rollback.service", tx.transaction_id),
@@ -1198,6 +1230,7 @@ mod eligibility_tests {
                 host_services: Vec::new(),
                 network_manager: Some(Vec::new()),
                 management_bridge_was_absent: false,
+                interface_lease: None,
                 preserve_startup_links: true,
                 confirmation_deadline: Utc::now(),
                 rollback_service: "test-rollback.service".into(),

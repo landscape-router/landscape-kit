@@ -14,6 +14,7 @@ use crate::release::{
     artifacts::{BuiltRelease, WEBSERVER_BINARY},
     repository::{Architecture, archive::extract_frontend_archive},
 };
+pub(super) use network::plan as backup_network_plan;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,

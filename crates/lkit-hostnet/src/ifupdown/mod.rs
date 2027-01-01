@@ -5,6 +5,7 @@
 mod backup;
 mod collect;
 mod edit;
+pub(crate) use edit::capture_metadata;
 mod parse;
 mod validate;
 

@@ -90,6 +90,19 @@ pub(crate) fn run_preflight(
         return Ok(());
     }
     let report = crate::check::run_all();
+    let mut managed_nm = false;
+    if !network_takeover && state.is_some() {
+        let root = crate::deployment::root::InstallRoot {
+            install_root: canonical_root.to_path_buf(),
+            canonical: canonical_root.to_path_buf(),
+        };
+        if let Some(lease) = crate::network::interfaces::committed(&root)?
+            .and_then(|network| network.interface_lease)
+        {
+            lease.verify(runtime.service_manager.as_ref())?;
+            managed_nm = lease.manager() == lkit_hostnet::ownership::Manager::NetworkManager;
+        }
+    }
     evaluate_preflight_report(
         &report,
         &runtime.os_release_path,
@@ -102,7 +115,10 @@ pub(crate) fn run_preflight(
                     service,
                 )
         },
-        |result| managed_occupancy_ok(canonical_root, state, result, allow_sha_drift),
+        |result| {
+            (managed_nm && result.id == "service.network_manager" && result.status == Status::Error)
+                || managed_occupancy_ok(canonical_root, state, result, allow_sha_drift)
+        },
         |result| {
             crate::interaction::presentation::warning(
                 result.id,

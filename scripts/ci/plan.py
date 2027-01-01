@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 # build settings) deliberately select every suite. Globs match across '/'.
 SUITES = {
     'rust', 'fixture', 'lifecycle', 'software', 'hostnet', 'publish', 'musl',
-    'flare', 'rescue', 'network', 'alpine', 'sysvinit',
+    'flare', 'rescue', 'network', 'interfaces', 'alpine', 'sysvinit',
 }
 # Long domains run alone. Pack short domains into the same runner while
 # keeping separate libtest processes and selecting only the affected domains.
@@ -99,31 +99,31 @@ CLI = [
     ('commands/service.rs', '', 'console daemon repair-service'),
     ('workflows/repair_service.rs', 'alpine sysvinit recovery', 'manager-backends self'),
     ('workflows/reinit* commands/reinit*.rs', 'recovery', 'console reinit network'),
-    ('workflows/uninstall/* commands/uninstall.rs', 'lifecycle', 'console uninstall switch'),
+    ('workflows/uninstall/* commands/uninstall.rs', 'lifecycle interfaces', 'console uninstall switch'),
     ('workflows/switch* workflows/trial.rs commands/switch.rs commands/update.rs '
      'commands/custom.rs package/* commands/package.rs', 'lifecycle',
      'switch update frontend repair console fault-matrix daemon'),
     ('backup/* commands/backup/* commands/restore.rs workflows/restore/* strict_tar.rs',
      'lifecycle network musl', '*'),
-    ('network/* commands/network.rs', 'network rescue', 'network install reinit restore daemon console'),
-    ('check/* commands/check.rs', 'takeover alpine sysvinit', 'install reinit console manager-backends'),
+    ('network/* commands/network.rs', 'network interfaces rescue', 'network install reinit restore daemon console'),
+    ('check/* commands/check.rs', 'takeover interfaces alpine sysvinit', 'install reinit console manager-backends'),
     ('service/openrc*.rs', 'alpine lifecycle', 'manager-backends self repair-service'),
     ('service/sysvinit.rs', 'sysvinit lifecycle', 'manager-backends self repair-service'),
-    ('service/resolv.rs service/networkd.rs service/host_network.rs', 'takeover rescue',
+    ('service/resolv.rs service/networkd.rs service/host_network.rs', 'takeover interfaces rescue',
      'network install reinit restore'),
-    ('service/preflight.rs', 'takeover alpine sysvinit', 'install reinit console manager-backends'),
+    ('service/preflight.rs', 'takeover interfaces alpine sysvinit', 'install reinit console manager-backends'),
     ('service/manager*.rs service/process.rs service/systemd*.rs',
-     'lifecycle recovery rescue alpine sysvinit', '*'),
+     'lifecycle recovery interfaces rescue alpine sysvinit', '*'),
     ('commands/self*.rs', 'recovery rescue alpine sysvinit', 'self repair-service manager-backends'),
     ('release/* proxy.rs', 'lifecycle recovery musl', '*'),
-    ('workflows/install/* commands/install*.rs', 'lifecycle takeover rescue alpine sysvinit', '*'),
+    ('workflows/install/* commands/install*.rs', 'lifecycle takeover interfaces rescue alpine sysvinit', '*'),
     ('daemon* deployment/* commands/manage.rs commands/existing.rs workflows/bootstrap/*',
-     'lifecycle network rescue flare alpine sysvinit software musl', '*'),
+     'lifecycle network interfaces rescue flare alpine sysvinit software musl', '*'),
     ('bin/* fixture_diagnostics_tests.rs', '', '*'),
 ]
-# Cargo-only crates and system adapters are separate inputs. The publisher and
-# CLI both depend on lkit-repository, but neither depends on lkit-hostnet.
+# The CLI consumes hostnet. Adapter tests and contract docs can run on their own.
 RULES = [
+    ('crates/lkit-hostnet/src/*', 'interfaces', 'network', 'lkit-cli'),
     ('crates/lkit-hostnet/* docs/network/hostnet.md docs/testing/scenarios/functional/hostnet.md',
      'hostnet', '', 'lkit-hostnet'),
     ('crates/lkit-publish/*', 'publish lifecycle', '', 'lkit-publish'),
@@ -142,6 +142,8 @@ RULES = [
     ('scripts/docker/software/* scripts/test-docker-software.sh', 'software', '', ''),
     ('scripts/flare/*', 'flare', '', ''),
     ('scripts/qemu/network/* scripts/test-qemu-network-takeover.sh', 'network rescue', '', ''),
+    ('scripts/test-qemu-network-takeover.sh scripts/qemu/network/build-rootfs.sh '
+     'scripts/qemu/network/install.sh scripts/qemu/network/landscape-release.json', 'interfaces', '', ''),
     ('scripts/qemu/sysvinit/* scripts/test-qemu-sysvinit.sh', 'sysvinit', '', ''),
     ('scripts/qemu/alpine/* scripts/docker/alpine/* scripts/test-qemu-alpine.sh '
      'scripts/install-lkit.sh scripts/test-install-lkit.sh', 'alpine', '', ''),
@@ -149,13 +151,13 @@ RULES = [
      'musl alpine', '', ''),
     ('scripts/test-publish-http-repository.sh', 'publish', '', ''),
     ('scripts/ci/lkit-unit-tests.txt', '', '', 'lkit-cli'),
-    ('scripts/ci/install-runner-tools.sh', 'musl alpine sysvinit network rescue', '', ''),
+    ('scripts/ci/install-runner-tools.sh', 'musl alpine sysvinit network interfaces rescue', '', ''),
     ('scripts/lib/mirror-network-guard.sh scripts/test-mirror-network-guard.sh', 'alpine', '', ''),
     ('.github/workflows/test-flare-rescue-vm.yml', 'rescue', '', ''),
-    ('.github/workflows/test-qemu-network-takeover.yml', 'network', '', ''),
+    ('.github/workflows/test-qemu-network-takeover.yml', 'network interfaces', '', ''),
     ('.github/workflows/test-qemu-alpine.yml', 'alpine', '', ''),
     ('.github/workflows/test-qemu-sysvinit.yml', 'sysvinit', '', ''),
-    ('.github/actions/prepare-vm/*', 'network rescue sysvinit', '', ''),
+    ('.github/actions/prepare-vm/*', 'network interfaces rescue sysvinit', '', ''),
     ('.github/actions/build-test-image/*', 'lifecycle software', '', ''),
     ('.github/workflows/test-docker-lifecycle.yml', 'lifecycle', '', ''),
     ('.github/workflows/test-docker-software.yml', 'software', '', ''),
@@ -281,9 +283,12 @@ def select(paths):
                     plan.add(suites, shards, 'lkit-cli')
                     matched = True
             if not matched and path.startswith('lkit-cli/src/service/'):
-                plan.add('lifecycle network rescue alpine sysvinit', '*', 'lkit-cli')
+                plan.add('lifecycle network interfaces rescue alpine sysvinit', '*', 'lkit-cli')
                 matched = True
         else:
+            if matches(path, 'scripts/qemu/network/interfaces*.sh'):
+                plan.add('interfaces', '', '')
+                continue
             compat = re.fullmatch(r'scripts/qemu/network/compat[-_](\d+)\.(?:sh|py)', path)
             if compat and int(compat[1]) in COMPATIBILITY:
                 plan.add_compat_script(int(compat[1]))

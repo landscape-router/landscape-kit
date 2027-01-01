@@ -838,10 +838,19 @@ pub(crate) fn render_uninstall(frame: &mut Frame<'_>, app: &mut ConsoleApp, area
         crate::tr!(crate::keys::CONSOLE_UNINSTALL_RETAINED),
         Style::default().fg(Color::DarkGray),
     ));
-    if app.uninstall.masked {
+    let interfaces = app
+        .uninstall
+        .confirmation
+        .as_ref()
+        .is_some_and(|context| context.interfaces);
+    if interfaces || app.uninstall.masked {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
-            crate::tr!(crate::keys::CONSOLE_UNINSTALL_HOST_NETWORK_WARNING),
+            if interfaces {
+                crate::tr!("uninstall.return_interfaces")
+            } else {
+                crate::tr!(crate::keys::CONSOLE_UNINSTALL_HOST_NETWORK_WARNING)
+            },
             Style::default().fg(Color::Red),
         ));
     }
@@ -890,9 +899,18 @@ pub(crate) fn render_uninstall_confirmation(frame: &mut Frame<'_>, app: &mut Con
         crate::tr!(crate::keys::CONSOLE_UNINSTALL_DATA_LOSS),
         Style::default().fg(Color::Yellow),
     ));
-    if app.uninstall.masked {
+    let interfaces = app
+        .uninstall
+        .confirmation
+        .as_ref()
+        .is_some_and(|context| context.interfaces);
+    if interfaces || app.uninstall.masked {
         lines.push(Line::styled(
-            crate::tr!(crate::keys::CONSOLE_UNINSTALL_HOST_NETWORK_WARNING),
+            if interfaces {
+                crate::tr!("uninstall.return_interfaces")
+            } else {
+                crate::tr!(crate::keys::CONSOLE_UNINSTALL_HOST_NETWORK_WARNING)
+            },
             Style::default().fg(Color::Red),
         ));
     }

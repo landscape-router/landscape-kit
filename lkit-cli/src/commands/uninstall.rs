@@ -33,6 +33,7 @@ pub struct Uninstall {
 #[derive(Clone, Debug)]
 pub(crate) struct UninstallConfirmation {
     pub root: String,
+    pub interfaces: bool,
     pub request: crate::daemon_operations::UninstallRequest,
 }
 pub(crate) fn capture_confirmation(
@@ -47,6 +48,8 @@ pub(crate) fn capture_confirmation(
     let installed = state::load_state(&root)?
         .ok_or_else(|| plan::InstallError::ParameterUsage("missing installation".into()))?;
     Ok(UninstallConfirmation {
+        interfaces: crate::network::interfaces::committed(&root)?
+            .is_some_and(|n| n.interface_lease.is_some()),
         root: root.canonical.to_string_lossy().into_owned(),
         request: crate::daemon_operations::UninstallRequest {
             from_version: installed.active_version.clone(),
@@ -130,6 +133,7 @@ async fn submit(args: &Uninstall, runtime: InstallRuntime) -> Result<u8, plan::I
         },
         &version,
         crate::workflows::uninstall::host_network_services_masked(runtime.service_manager.as_ref()),
+        context.interfaces,
         &crate::interaction::interactive::confirm,
     )?;
     crate::daemon_operations::submit_uninstall_and_wait(
@@ -306,6 +310,7 @@ mod tests {
             "last_transaction_id":null,"committed_at":null
         })).unwrap();
         let context = UninstallConfirmation {
+            interfaces: false,
             root: "/fixture".into(),
             request: crate::daemon_operations::UninstallRequest {
                 from_version: "1.2.3".into(),

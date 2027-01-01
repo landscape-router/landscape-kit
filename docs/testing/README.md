@@ -15,6 +15,7 @@ systemd 只承担协议与进程托管的薄集成验证。
 | flare 协议 E2E | `scripts/flare/e2e-*.sh` | 普通 Docker 容器、L2 bridge 网络、`NET_RAW`/`NET_ADMIN` | 相关 PR、`dev`、`main`、手动 | Terrain 隧道握手/传输/丢包/白名单/令牌/错误 psk/teardown/重放/重启、多客户端、限速与锁死、daemon 托管连接 |
 | systemd-nspawn 兼容性 smoke | `scripts/test-nspawn-systemd.sh` | root、真实 systemd PID 1 | 低频、手动或 systemd 契约变化时 | unit 注册启停、MainPID、daemon 原生操作、前端断连与崩溃恢复 |
 | QEMU 网络接管 | `scripts/test-qemu-network-takeover.sh` | GitHub-hosted x86_64 KVM、双 virtio 网卡 | 相关 PR、`dev`/`main`、定时、手动 | 真实宿主网络服务、br_lan SSH 确认、未确认重启回滚 |
+| [QEMU 按接口接管](qemu-network-takeover.md#按接口接管) | 同一入口的 `--interfaces-nm`、`--interfaces-networkd`、`--interfaces-ifupdown` | Debian systemd、三张 virtio 网卡 | 相关 PR、`dev`/`main`、定时、手动 | 三种管理器并行，保留第三口、确认后重启与卸载、显式回滚 |
 | QEMU SysVinit | `scripts/test-qemu-sysvinit.sh` | Debian trixie、真实 SysVinit PID 1、x86_64 KVM | 相关 PR、主分支、定时、手动 | daemon 注册启停、崩溃拉起、启用/禁用后重启、自移除 |
 | 真实 ifupdown 兼容 | `cargo test -p lkit-hostnet --test ifupdown_real` | Debian ifupdown 容器 | 相关 PR、`dev`/`main`、手动 | ifup/ifquery 脚本生成、备份恢复、命令失败回滚 |
 
@@ -47,7 +48,7 @@ Ubuntu x86_64 的虚拟机与 musl 任务通过 [宿主依赖安装脚本](../..
 | musl | `test-musl.yml` | `test-musl.sh` | （无） | 四个目标的架构敏感测试 |
 | hostnet-ifupdown | `test-hostnet-ifupdown.yml` | （无，直接 cargo） | （无） | 编辑与回滚流程、真实 ifupdown 兼容性 |
 | qemu-alpine | `test-qemu-alpine.yml` | `test-qemu-alpine.sh`、`docker/alpine/run-tests.sh` | `qemu/alpine/` | Alpine apk 容器、真实 bpffs/OpenRC/Docker VM |
-| qemu-network-takeover | `test-qemu-network-takeover.yml` | `test-qemu-network-takeover.sh` | （无） | KVM 双网卡网络接管 |
+| qemu-network-takeover | `test-qemu-network-takeover.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | KVM 双网卡整机接管和三网卡按接口接管 |
 | qemu-sysvinit | `test-qemu-sysvinit.yml` | `test-qemu-sysvinit.sh` | `qemu/sysvinit/` | Debian SysVinit daemon 生命周期与真实重启 |
 | nspawn-systemd | `test-nspawn-systemd.yml` | `test-nspawn-systemd.sh` | （无） | 真实 systemd PID 1 smoke |
 | publish-http-repository | `test-publish-http-repository.yml` | `test-publish-http-repository.sh` | （无） | RustFS 发布集成 |
@@ -119,8 +120,12 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 和 Docker 镜像层。单个场景失败时继续执行同组其余
 场景，整组判为失败。完整验收按场景独立调度，手动执行可指定单个场景。
 
-普通的纯界面、独立发布器或 hostnet 改动无需运行这些场景。hostnet 包的验证包含库单测、
-`ifupdown_flow` 流程和 Debian 的 `ifupdown_real`。涉及共享事务和恢复状态时扩大回归范围。
+普通的纯界面和独立发布器改动无需运行网络虚拟机。按接口接管使用独立的 `interfaces` 任务，
+由 hostnet 源码、安装、卸载、网络、系统预检、systemd 服务管理、daemon、事务及共用虚拟机入口等改动触发。
+仅修改 `scripts/qemu/network/interfaces*.sh` 时只选三组按接口接管。普通回归和完整回归都包含
+这三组。它们与双网卡的 `network` 任务分别报告观察结果。
+hostnet 包的验证包含库单测、`ifupdown_flow` 流程和 Debian 的 `ifupdown_real`，
+其源码改动还选中 CLI 检查和 `network` fixture。
 仅改动 [fixture 发布包生成器](fixture.md#release-生成器) 时，运行 fixture 工具的 Rust 检查和
 两个原生架构的 Docker 生命周期测试。安装 fixture 分组通过自己的代码构造仓库，不调用该生成器。
 
@@ -142,7 +147,7 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
   CLI 每轮只构建一次测试程序，按清单用完整名称运行。日常开发和正式发布使用各自的配置。
 - 系统虚拟机使用当次构建的原生 `lkit`、`lflare`。网络接管与 Flare 救援从本轮同一份
   [Debian 基础系统](qemu-network-takeover.md)各自创建磁盘。系统包准备和程序构建并行，
-  SysVinit 使用独立的包集合。Alpine 使用 `dist` 配置和独立的 musl 编译依赖缓存。
+  按接口接管中的 ifupdown 和 SysVinit 各自使用独立的包集合。Alpine 使用 `dist` 配置和独立的 musl 编译依赖缓存。
   四个 musl 目标共享宿主工具和依赖下载。默认分支和手动分支由 x86_64 功能测试写入这份共享缓存。
   musl 功能测试使用 `ci` 配置，按目标三元组和构建配置分别缓存 Cargo 编译依赖和宿主工具，
   仅默认分支写入。精确命中时不再下载共享缓存。每次运行仍编译当前工作区并执行各架构的测试。

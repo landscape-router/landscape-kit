@@ -5,9 +5,26 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::network::config::NetworkPlan;
-use clap::Args;
+use clap::{Args, ValueEnum};
 
 use super::manage::{InstallRequest, RequestMode};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum NetworkTakeover {
+    Auto,
+    Interfaces,
+    Exclusive,
+}
+
+impl NetworkTakeover {
+    pub(crate) fn scope(self) -> String {
+        match self {
+            Self::Auto => crate::tr!("console.takeover_auto"),
+            Self::Interfaces => crate::tr!("console.takeover_interfaces"),
+            Self::Exclusive => crate::tr!("console.takeover_exclusive"),
+        }
+    }
+}
 
 #[derive(Args)]
 pub struct Install {
@@ -39,6 +56,13 @@ pub struct Install {
     /// Interactively hand wired interfaces and host network services to Landscape
     #[arg(long)]
     pub takeover_network: bool,
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "takeover_network",
+        help = crate::tr_static!("console.takeover_cli_help")
+    )]
+    pub(crate) network_takeover: Option<NetworkTakeover>,
     /// Network plan captured by the full-screen console. Never populated by CLI parsing.
     #[arg(skip)]
     pub(crate) network_plan: Option<NetworkPlan>,
@@ -63,6 +87,7 @@ impl std::fmt::Debug for Install {
             )
             .field("force", &self.force)
             .field("takeover_network", &self.takeover_network)
+            .field("network_takeover", &self.network_takeover)
             .finish_non_exhaustive()
     }
 }
@@ -79,6 +104,14 @@ pub async fn run(args: &Install) -> ExitCode {
         }
     };
     if args.force || runtime.inline_fixture() {
+        // The legacy inline pipeline only knows whole-host takeover.
+        if !args.force && args.requires_interface_manager() {
+            eprintln!(
+                "install: {}",
+                crate::tr!("console.takeover_requires_daemon")
+            );
+            return ExitCode::from(2);
+        }
         return super::manage::run_local_request(&args.request(args.network_plan.clone()), runtime)
             .await;
     }
@@ -86,6 +119,18 @@ pub async fn run(args: &Install) -> ExitCode {
 }
 
 impl Install {
+    fn takeover(&self) -> Option<NetworkTakeover> {
+        self.network_takeover
+            .or(self.takeover_network.then_some(NetworkTakeover::Exclusive))
+    }
+
+    fn requires_interface_manager(&self) -> bool {
+        matches!(
+            self.takeover(),
+            Some(NetworkTakeover::Auto | NetworkTakeover::Interfaces)
+        )
+    }
+
     pub(crate) fn request(&self, network_plan: Option<NetworkPlan>) -> InstallRequest {
         InstallRequest {
             mode: RequestMode::Install,
@@ -101,7 +146,7 @@ impl Install {
             allow_no_backup: false,
             accept_service_change: false,
             force: self.force,
-            takeover_network: self.takeover_network,
+            takeover_network: self.takeover().is_some(),
             network_plan,
             console_confirmed: false,
         }
@@ -132,6 +177,7 @@ mod tests {
             from_console: false,
             force: false,
             takeover_network: false,
+            network_takeover: None,
             network_plan: None,
             #[cfg(feature = "test-support")]
             test_runtime: None,
@@ -157,12 +203,37 @@ mod tests {
         assert_eq!(install.repository, Some(None));
         assert_eq!(install.version.as_deref(), Some("0.19.2"));
         assert!(!install.takeover_network);
+        assert_eq!(install.takeover(), None);
     }
 
     #[test]
     fn parses_network_takeover_flag() {
         let install = parse(&["install", "--takeover-network"]).unwrap();
         assert!(install.takeover_network);
+        assert_eq!(install.takeover(), Some(NetworkTakeover::Exclusive));
+        assert!(!install.requires_interface_manager());
+    }
+
+    #[test]
+    fn explicit_modes_enable_takeover_without_the_legacy_flag() {
+        for (value, mode) in [
+            ("auto", NetworkTakeover::Auto),
+            ("interfaces", NetworkTakeover::Interfaces),
+            ("exclusive", NetworkTakeover::Exclusive),
+        ] {
+            let install = parse(&["install", "--network-takeover", value]).unwrap();
+            assert!(!install.takeover_network);
+            assert_eq!(install.takeover(), Some(mode));
+            assert_eq!(
+                install.requires_interface_manager(),
+                mode != NetworkTakeover::Exclusive
+            );
+            assert!(
+                parse(&["install", "--takeover-network", "--network-takeover", value]).is_err()
+            );
+        }
+        assert!(parse(&["install", "--network-takeover"]).is_err());
+        assert!(parse(&["install", "--network-takeover", "all"]).is_err());
     }
 
     #[test]

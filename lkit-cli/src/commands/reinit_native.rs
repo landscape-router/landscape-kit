@@ -70,6 +70,7 @@ async fn submit(args: &Reinit, runtime: InstallRuntime) -> Result<u8, plan::Inst
         None => collect_network_plan(&runtime)?,
     };
     network.validate()?;
+    crate::network::interfaces::inherited(&root, &network)?;
     crate::workflows::reinit::confirm_reinit(
         &crate::interaction::interactive::confirm,
         &ReinitArgs {
