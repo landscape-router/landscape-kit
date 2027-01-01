@@ -40,6 +40,12 @@ with subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIP
     print(output, end='')
     check(observer.returncode == 0, 'reinit rollback observer failed')
 PY
+  # Require fresh authenticated connections to spare0 and the restored LAN.
+  # Keep each one for subsequent checks instead of opening another five
+  # sessions for the WAN plan immediately after the outage. This scenario
+  # runs in its own subshell and the VM is discarded on exit.
+  # shellcheck disable=SC2154
+  ssh_common+=(-o ControlMaster=auto -o ControlPersist=90 -o "ControlPath=${test_root:?}/mistake-%C")
   check_interface_guest committed
   wait_for_ssh lan
   assert_confirmed_wan_plan "$active_scenario"
