@@ -91,7 +91,7 @@ class FixtureTests(unittest.TestCase):
 
     def test_root_and_ordinary_jobs_partition_the_planned_inventory(self):
         all_root = selection.ROOT_FIXTURES
-        self.assertEqual(len(all_root), 23)
+        self.assertEqual(len(all_root), 24)
         terminals = {name for name in all_root if name.startswith(('console_screen::', 'network::'))}
         install = {name for name in all_root if name.startswith('install::')}
         for request, expected in [

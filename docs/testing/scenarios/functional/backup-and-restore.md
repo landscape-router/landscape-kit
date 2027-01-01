@@ -109,10 +109,11 @@
 **restore 中断后按 phase 恢复，回滚失败返回 `6` 并保留诊断现场**
 
 - 测试层：Rust 事务测试、CI fixture E2E
-- 状态：`部分覆盖`
+- 状态：`已覆盖`
 - 证据：[事务中断恢复](../../../deployment/transactions-and-recovery.md#中断恢复)、[原生恢复 fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)、[目录移动与重试单元测试](../../../../lkit-cli/src/workflows/restore/confirmation_tests.rs)、[旧格式事务回滚单测](../../../../lkit-cli/src/workflows/restore/rollback.rs)
-- 说明：fixture 在目标激活后中断 daemon，重启后恢复原 data、current 和 state，事务标记 `rolled_back`。原生回滚失败保留 `rolling_back` 和恢复依据，由 daemon 重试。结束 CLI 观察不会触发回滚。单测覆盖移回 data 后中断重试，以及旧格式事务在服务启动后遇到 `current` 被目录占用的情况。后者必须在恢复链接时失败，保留原数据并标记 `failed`。
-- 缺口：原生 restore 回滚失败后再次恢复的端到端场景。
+- 说明：fixture 在目标激活后中断 daemon，重启后恢复原 data、current 和 state，事务标记 `rolled_back`。结束 CLI 观察不会触发回滚。单测覆盖移回 data 后中断重试，以及旧格式事务在服务启动后遇到 `current` 被目录占用的情况。后者必须在恢复链接时失败，保留原数据并标记 `failed`。
+- 证据：[`native_restore_retries_rollback_after_service_start_failure`](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs) 用目录占用模拟服务的日志路径，目标服务和自动回滚后的原服务均无法启动。CLI 返回 `6`，原操作保持 `recovering`，事务保持 `rolling_back`。连续两轮调度中，删除保护备份的请求保持排队。核对原安装状态及其快照、目标副本和保护备份摘要、`data-recovery.json` 和已移回的原数据库。
+- 说明：取消排队请求并移除日志路径障碍后，同一 daemon 自动重试，原事务进入 `rolled_back`，原操作以 `failed` 和退出码 `5` 结束。两份备份均不含模拟数据库，重试前后核对备份之后写入的数据、`current` 和保护备份数量。原服务恢复运行后可通过 daemon 再次创建备份。
 
 ## RST-06
 
@@ -279,7 +280,7 @@
 - 状态：`部分覆盖`
 - 证据：[restore fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
 - 说明：在指定检查点强杀 daemon，重启前核对事务阶段。激活时原数据标记应已消失，重启回滚后标记应恢复。等待确认的结果落盘前中断，重启后保留原确认截止时间并补写等待状态。确认已进入 finalizing 或已写 state 后中断，重启继续提交，即使截止时间已经过去也不回滚。按[分阶段等待规则](../../reliability.md#fixture-操作等待)核对同一操作和事务 ID，不重复创建保护备份，领取后的取消被拒绝。
-- 缺口：恢复失败后重试与所有持久化边界的故障注入矩阵。
+- 缺口：尚未逐一覆盖所有持久化边界的故障注入。原服务启动失败后的自动重试见 [RST-05](#rst-05)。
 
 ## RST-18
 
@@ -298,7 +299,7 @@
 - 说明：数据恢复依据事务工作目录及 `data-recovery.json` 的流程进度，不绑定设备号、
   inode 或其他目录身份。场景验证 lkit 正常移动、回滚和中断恢复；事务期间手工搬移、
   替换或清理受管 data、工作目录和进度记录不属于自动恢复保证范围。
-- 缺口：恢复写入边界与重试的故障注入，以及 OpenRC／SysVinit 真实完整 restore／回滚
+- 缺口：恢复写入边界的故障注入，以及 OpenRC／SysVinit 真实完整 restore／回滚
   链，包括原本禁用服务的整机恢复验收。当前场景不验证任意存储断电点的数据持久性。
 
 ## BKP-13
