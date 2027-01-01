@@ -1,5 +1,5 @@
 name: QEMU network takeover
-run-name: ${{ inputs.compatibility && inputs.compatibility != 'standard' && format('Release compatibility {0}', inputs.compatibility) || 'QEMU network takeover' }}
+run-name: ${{ inputs.probe && 'Whole-host recovery probes' || inputs.compatibility && inputs.compatibility != 'standard' && format('Release compatibility {0}', inputs.compatibility) || 'QEMU network takeover' }}
 
 on:
   schedule:
@@ -17,6 +17,10 @@ on:
         default: false
   workflow_dispatch:
     inputs:
+      probe:
+        description: Run only the experimental whole-host recovery matrix
+        type: boolean
+        default: false
       compatibility:
         description: Real release compatibility scenario (standard keeps the full network suite)
         type: choice
@@ -28,24 +32,32 @@ permissions:
   actions: read
 
 concurrency:
-  group: qemu-network-takeover-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.mode || 'full' }}-${{ inputs.compatibility || 'standard' }}
+  group: qemu-network-takeover-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.mode || 'full' }}-${{ inputs.probe && 'probe' || inputs.compatibility || 'standard' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The standalone network suite shares artifacts across several domains.
   # When called by CI the parent already prepared them.
   production:
-    if: "!inputs.prebuilt && (!inputs.compatibility || inputs.compatibility == 'standard')"
+    if: "!inputs.prebuilt && (inputs.probe || !inputs.compatibility || inputs.compatibility == 'standard')"
     uses: ./.github/workflows/prepare-production.yml
 
   network-base:
-    if: "!inputs.prebuilt && (!inputs.compatibility || inputs.compatibility == 'standard')"
+    if: "!inputs.prebuilt && (inputs.probe || !inputs.compatibility || inputs.compatibility == 'standard')"
     uses: ./.github/workflows/prepare-network-base.yml
+
+  probe:
+    if: inputs.probe
+    needs: [production, network-base]
+    uses: ./.github/workflows/run-qemu-network.yml
+    with:
+      prebuilt: true
+      groups: '["debian-probe-stop","debian-probe-kill","ubuntu-2404-probe-stop","ubuntu-2404-probe-kill","ubuntu-2604-probe-stop","ubuntu-2604-probe-kill"]'
 
   host:
     needs: [production, network-base]
     if: >-
-      ${{ !cancelled() && (inputs.prebuilt ||
+      ${{ !cancelled() && !inputs.probe && (inputs.prebuilt ||
           (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
     uses: ./.github/workflows/run-qemu-network.yml
     with:
@@ -55,7 +67,7 @@ jobs:
   takeover:
     needs: [production, network-base]
     if: >-
-      ${{ !cancelled() && inputs.mode != 'host' && (inputs.prebuilt ||
+      ${{ !cancelled() && !inputs.probe && inputs.mode != 'host' && (inputs.prebuilt ||
           (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
     uses: ./.github/workflows/run-qemu-network.yml
     with:
@@ -68,7 +80,7 @@ jobs:
   restore:
     needs: [production, network-base]
     if: >-
-      ${{ !cancelled() && github.event_name != 'schedule' && inputs.mode != 'takeover' && inputs.mode != 'host' &&
+      ${{ !cancelled() && !inputs.probe && github.event_name != 'schedule' && inputs.mode != 'takeover' && inputs.mode != 'host' &&
           (inputs.prebuilt || (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
     uses: ./.github/workflows/test-qemu-network-restore.yml
     with:
@@ -76,6 +88,7 @@ jobs:
       group: ${{ inputs.mode == 'recovery' && 'restore-no-timeout' || 'all' }}
 
   custom-bootstrap:
+    if: '!inputs.probe'
     needs: [production, network-base]
     uses: ./.github/workflows/test-qemu-custom.yml
     with:
@@ -84,14 +97,14 @@ jobs:
 
   # Preserve the original manual compatibility entry point.
   compatibility:
-    if: inputs.compatibility && inputs.compatibility != 'standard'
+    if: ${{ !inputs.probe && inputs.compatibility && inputs.compatibility != 'standard' }}
     uses: ./.github/workflows/test-qemu-compatibility.yml
     with:
       compatibility: ${{ inputs.compatibility }}
 
   promotion-readiness:
     name: Report 20-run promotion readiness
-    if: always() && !inputs.prebuilt && github.event_name != 'pull_request' && (!inputs.compatibility || inputs.compatibility == 'standard')
+    if: always() && !inputs.probe && !inputs.prebuilt && github.event_name != 'pull_request' && (!inputs.compatibility || inputs.compatibility == 'standard')
     needs: [host, takeover, restore, custom-bootstrap]
     runs-on: ubuntu-24.04
     env:
@@ -101,7 +114,7 @@ jobs:
         run: |
           conclusions=$(gh api \
             "repos/${GITHUB_REPOSITORY}/actions/workflows/test-qemu-network-takeover.yml/runs?status=completed&per_page=100" \
-            --jq '[.workflow_runs[] | select(.display_title | startswith("Release compatibility ") | not) | .conclusion][:20]')
+            --jq '[.workflow_runs[] | select(.display_title != "Whole-host recovery probes") | select(.display_title | startswith("Release compatibility ") | not) | .conclusion][:20]')
           count=$(jq 'length' <<<"$conclusions")
           successes=$(jq '[.[] | select(. == "success")] | length' <<<"$conclusions")
           if [[ $count -eq 20 && $successes -eq 20 ]]; then

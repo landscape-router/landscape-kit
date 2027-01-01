@@ -36,8 +36,8 @@ required_commands=(
 )
 ubuntu_release=
 case ${1:-} in
-  --ubuntu-2404) ubuntu_release=24.04 ;;
-  --ubuntu-2604) ubuntu_release=26.04 ;;
+  --ubuntu-2404|--ubuntu-2404-probe-*) ubuntu_release=24.04 ;;
+  --ubuntu-2604|--ubuntu-2604-probe-*) ubuntu_release=26.04 ;;
 esac
 if [[ -n $ubuntu_release && -n ${LKIT_QEMU_ROOTFS:-} ]]; then
   echo 'Ubuntu Netplan guests require a fresh Ubuntu rootfs. Unset LKIT_QEMU_ROOTFS.' >&2
@@ -310,7 +310,7 @@ UNIT
 fi
 
 if [[ -n $ubuntu_release ]]; then
-  configure_ubuntu_networkd
+  configure_ubuntu_networkd "${1:-}"
 else
   install -d -m 0700 "$rootfs/etc/NetworkManager/system-connections"
   cat >"$rootfs/etc/NetworkManager/system-connections/wan.nmconnection" <<'EOF'
@@ -1067,6 +1067,11 @@ run_legacy_upgrade() {
 source "$repo_root/scripts/qemu/network/custom.sh"
 
 case ${1:-} in
+  --debian-probe-*|--ubuntu-2404-probe-*|--ubuntu-2604-probe-*)
+    # shellcheck source=scripts/qemu/network/host-probe.sh
+    source "$repo_root/scripts/qemu/network/host-probe.sh"
+    run_host_probe "${1#--}" "${1##*-}"
+    ;;
   --initial-timeout)
     # shellcheck source=scripts/qemu/network/initial-timeout.sh
     source "$repo_root/scripts/qemu/network/initial-timeout.sh"

@@ -4,8 +4,10 @@
 
 configure_ubuntu_networkd() {
   local yaml=${rootfs:?}/etc/netplan/90-lkit-qemu.yaml
+  local addresses='192.0.2.1/24'
+  if [[ ${1:-} == *-probe-* ]]; then addresses+=', "2001:db8:1::1/64"'; fi
   install -D -m 0600 /dev/null "$yaml"
-  cat >"$yaml" <<'YAML'
+  cat >"$yaml" <<YAML
 network:
   version: 2
   renderer: networkd
@@ -19,7 +21,7 @@ network:
     lan:
       match:
         macaddress: "52:54:00:12:34:02"
-      addresses: [192.0.2.1/24]
+      addresses: [$addresses]
       accept-ra: false
       link-local: []
 YAML
