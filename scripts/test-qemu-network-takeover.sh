@@ -34,18 +34,6 @@ required_commands=(
   curl ip jq mke2fs python3 qemu-img qemu-system-x86_64
   scp sha256sum ssh ssh-keygen timeout
 )
-interface_backend=
-interface_lane=
-case ${1:-} in
-  --interfaces-nm|--interfaces-networkd|--interfaces-ifupdown)
-    interface_backend=${1#--interfaces-}
-    interface_lane=${2:-all}
-    ;;
-esac
-if [[ ( $interface_backend == ifupdown || $interface_lane == netplan* ) && -n ${LKIT_QEMU_ROOTFS:-} ]]; then
-  echo 'ifupdown and Netplan need a private rootfs, not the shared network base' >&2
-  exit 2
-fi
 if [[ -n ${LKIT_QEMU_ROOTFS:-} ]]; then
   required_commands+=(tar zstd)
 else
@@ -244,15 +232,11 @@ rootfs=$test_root/rootfs
 if [[ -n ${LKIT_QEMU_ROOTFS:-} ]]; then
   mkdir "$rootfs"
   tar --zstd --numeric-owner --xattrs --xattrs-include='*' --acls -xpf "$LKIT_QEMU_ROOTFS" -C "$rootfs"
-elif [[ $interface_lane == netplan* ]]; then
-  bash "$repo_root/scripts/qemu/network/build-ubuntu-rootfs.sh" "$rootfs" "$interface_lane"
-elif [[ $interface_backend == ifupdown ]]; then
-  bash "$repo_root/scripts/qemu/network/build-rootfs.sh" "$rootfs" ifupdown
 else
   bash "$repo_root/scripts/qemu/network/build-rootfs.sh" "$rootfs"
 fi
 [[ -x $rootfs/usr/lib/systemd/systemd && -x $rootfs/usr/sbin/sshd ]] || {
-  echo 'Invalid network guest rootfs' >&2
+  echo 'Invalid Debian network guest rootfs' >&2
   exit 1
 }
 ssh-keygen -A -f "$rootfs"
@@ -312,11 +296,6 @@ EnvironmentFile=/var/lib/lkit-qemu/github.env
 UNIT
 fi
 
-if [[ -n $interface_backend ]]; then
-  # shellcheck source=scripts/qemu/network/interfaces.sh
-  source "$repo_root/scripts/qemu/network/interfaces.sh"
-  configure_interface_guest
-else
 install -d -m 0700 "$rootfs/etc/NetworkManager/system-connections"
 cat >"$rootfs/etc/NetworkManager/system-connections/wan.nmconnection" <<'EOF'
 [connection]
@@ -354,9 +333,7 @@ EOF
 chmod 0600 "$rootfs/etc/NetworkManager/system-connections/lan.nmconnection"
 
 systemctl --root="$rootfs" disable systemd-networkd.service systemd-networkd.socket >/dev/null 2>&1 || true
-systemctl --root="$rootfs" enable NetworkManager.service >/dev/null
-fi
-systemctl --root="$rootfs" enable firewalld.service systemd-resolved.service ssh.service >/dev/null
+systemctl --root="$rootfs" enable NetworkManager.service firewalld.service systemd-resolved.service ssh.service >/dev/null
 rm -f "$rootfs/etc/resolv.conf"
 ln -s ../run/systemd/resolve/stub-resolv.conf "$rootfs/etc/resolv.conf"
 
@@ -367,12 +344,9 @@ initrd=$(find "$rootfs/boot" -maxdepth 1 -type f -name 'initrd.img-*' | sort | t
   exit 1
 }
 
-build_guest_disk() {
-  truncate -s 12G "$1"
-  mke2fs -q -t ext4 -F -d "$rootfs" "$1"
-}
 base_disk=$test_root/base.ext4
-build_guest_disk "$base_disk"
+truncate -s 12G "$base_disk"
+mke2fs -q -t ext4 -F -d "$rootfs" "$base_disk"
 
 ssh_common=(
   -i "$ssh_key"
@@ -443,7 +417,7 @@ collect_guest_diagnostics() {
   # shellcheck disable=SC2016
   local diagnostic_command='set +e
 echo "== recovery journal =="
-journalctl -b --no-pager -o short-precise -u lkit.service -u NetworkManager.service -u systemd-networkd.service -u networking.service -u lkit-qemu-recovery-check.service -u "custom-*.service" -u bootstrap.service | sed "/generated flare recovery psk/d"
+journalctl -b --no-pager -o short-precise -u lkit.service -u NetworkManager.service -u lkit-qemu-recovery-check.service -u "custom-*.service" -u bootstrap.service | sed "/generated flare recovery psk/d"
 echo "== daemon control endpoint =="
 stat -c "%n %F %u:%g %a" /run/lkit /run/lkit/operations /run/lkit/daemon.sock
 echo "== systemd-resolved journal =="
@@ -451,16 +425,8 @@ journalctl -b --no-pager -o short-precise -u systemd-resolved.service
 echo "== resolver state =="
 resolvectl status || true
 resolvectl statistics || true
-echo "== host network manager =="
-if systemctl is-active --quiet NetworkManager; then nmcli device status; nmcli connection show --active; fi
-if systemctl is-active --quiet systemd-networkd; then
-  networkctl --no-pager
-  networkctl --no-pager status --all
-  networkctl --json=short list | jq -c '\'' .Interfaces[] | select(.Name == "wan0" or .Name == "lan0") |
-    {Name, AdministrativeState, NetworkFile, Addresses, defaults: [.Routes[]? | select(.DestinationPrefixLength == 0)]}'\''
-  ip -6 address show
-fi
-if systemctl is-active --quiet networking; then ifquery --list; cat /run/network/ifstate; fi
+echo "== NetworkManager connections =="
+nmcli connection show --active
 echo "== landscape journal =="
 journalctl -b --no-pager -o short-precise -u landscape-router.service
 echo "== landscape files =="
@@ -495,9 +461,6 @@ timeout 12 curl --silent --show-error --output /dev/null --connect-timeout 5 --m
 true'
 
   local fallback=$test_root/$scenario-fallback-diagnostics.log
-  if [[ -n $interface_backend ]] && spare_ssh "$diagnostic_command" >"$output" 2>&1; then
-    return
-  fi
   if [[ $preferred == wan ]]; then
     if wan_ssh "$diagnostic_command" >"$output" 2>&1; then
       return
@@ -580,12 +543,6 @@ start_qemu() {
   active_boot=$((active_boot + 1))
   active_qmp=$test_root/$active_scenario-$active_boot.qmp
   local serial_log=$artifact_dir/$active_scenario-boot-$active_boot-serial.log
-  local kernel_args='root=/dev/vda rw console=ttyS0 systemd.log_target=console' wan_ipv6=on
-  if [[ -n $interface_backend ]]; then
-    kernel_args+=' net.ifnames=0'
-    # Do not introduce SLAAC addresses outside the manager's IPv4 configuration.
-    wan_ipv6=off
-  fi
   local -a qemu_cmd=(
     qemu-system-x86_64
     -name "lkit-$active_scenario"
@@ -595,10 +552,10 @@ start_qemu() {
     -m 4096
     -kernel "$kernel"
     -initrd "$initrd"
-    -append "$kernel_args"
+    -append 'root=/dev/vda rw console=ttyS0 systemd.log_target=console'
     -drive "file=$active_disk,format=raw,if=virtio,cache=writeback"
     -drive "file=$active_installation_disk,format=raw,if=virtio,cache=writeback"
-    -netdev "user,id=wan,ipv4=on,ipv6=$wan_ipv6,hostfwd=tcp:127.0.0.1:${active_ssh_port}-:22"
+    -netdev "user,id=wan,ipv4=on,ipv6=on,hostfwd=tcp:127.0.0.1:${active_ssh_port}-:22"
     -device "virtio-net-pci,netdev=wan,mac=52:54:00:12:34:01"
     -netdev "tap,id=lan,ifname=$active_tap,script=no,downscript=no"
     -device "virtio-net-pci,netdev=lan,mac=${compat_lan_mac:-52:54:00:12:34:02}"
@@ -608,22 +565,6 @@ start_qemu() {
     -qmp "unix:$active_qmp,server=on,wait=off"
     -serial stdio
   )
-  if [[ -n $interface_backend ]]; then
-    spare_ssh_port=$(next_port)
-    while [[ $spare_ssh_port == "$active_ssh_port" ]]; do spare_ssh_port=$(next_port); done
-    qemu_cmd+=(
-      -netdev "user,id=spare,net=10.0.3.0/24,ipv6=off,hostfwd=tcp:127.0.0.1:${spare_ssh_port}-10.0.3.15:22"
-      -device "virtio-net-pci,netdev=spare,mac=52:54:00:12:34:03"
-    )
-    if [[ $active_scenario == interfaces-networkd-multilan ]]; then
-      # Give the second LAN carrier without introducing another DHCP server
-      # or looping the guest bridge back into the management TAP.
-      qemu_cmd+=(
-        -netdev "hubport,id=lan1,hubid=1"
-        -device "virtio-net-pci,netdev=lan1,mac=52:54:00:12:34:04"
-      )
-    fi
-  fi
   if [[ $qemu_bind_host_resolved == true ]]; then
     # Bind-mount the host systemd-resolved stub resolver read-only inside a
     # private mount namespace so libslirp never forwards guest DNS to a
@@ -788,14 +729,7 @@ boot_vm() {
   active_wan_up=true
   active_disk=$test_root/$scenario.ext4
   active_installation_disk=$test_root/$scenario-installation.ext4
-  if [[ $scenario == interfaces-nm-implicit ]]; then
-    # Start with no UUIDs on disk, even on the guest's very first boot.
-    configure_netplan_guest implicit
-    build_guest_disk "$active_disk"
-    configure_netplan_guest explicit
-  else
-    cp --reflink=auto --sparse=always "$base_disk" "$active_disk"
-  fi
+  cp --reflink=auto --sparse=always "$base_disk" "$active_disk"
   truncate -s 4G "$active_installation_disk"
   mke2fs -q -t ext4 -F "$active_installation_disk"
   active_tap=lkitlan0
@@ -821,11 +755,6 @@ systemctl --version
 grep -E "^PASS.*init[.]backend.*systemd" /var/lib/lkit-qemu/init-check.log
 ' >"$artifact_dir/$scenario-environment.log" 2>&1
   wan_ssh 'systemctl set-environment RUST_BACKTRACE=1 LANDSCAPE_LOG_TERMINAL=true'
-  if [[ -n $interface_backend ]]; then
-    check_interface_guest baseline
-    verify_guest_github_dns "$scenario"
-    return
-  fi
   wan_ssh 'systemctl is-active --quiet NetworkManager && systemctl is-active --quiet firewalld && systemctl is-active --quiet systemd-resolved && systemctl is-active --quiet ssh' >/dev/null
   verify_guest_github_dns "$scenario"
   tar -C "$repo_root/scripts/qemu/network" -cf - . | wan_ssh 'tar -C /var/lib/lkit-qemu -xf - && bash /var/lib/lkit-qemu/setup.sh'
@@ -854,14 +783,7 @@ interface_selection() {
 start_takeover() {
   local scenario=$1
   local wan_index
-  local -a takeover_args=(--takeover-network)
-  if [[ -n $interface_backend ]]; then
-    # The baseline verifies sorted physical names lan0, spare0, wan0.
-    wan_index=3
-    takeover_args=(--network-takeover interfaces)
-  else
-    wan_index=$(interface_selection)
-  fi
+  wan_index=$(interface_selection)
   wan_ssh 'systemctl is-active --quiet lkit.service || /usr/local/bin/lkit self install' \
     || {
       echo "failed to ensure the resident lkit daemon" >&2
@@ -870,7 +792,7 @@ start_takeover() {
   local install_started=$SECONDS install_status=0
   printf '%s\n1\n\n\n\n' "$wan_index" | timeout 900 ssh "${ssh_common[@]}" \
     -tt -p "$active_ssh_port" root@127.0.0.1 \
-    bash /var/lib/lkit-qemu/install.sh "${takeover_args[@]}" \
+    bash /var/lib/lkit-qemu/install.sh --takeover-network \
     --install-dir /srv/landscape \
     --admin-user admin --password-file /var/lib/lkit-qemu/password \
     --version "$landscape_version" \
@@ -898,10 +820,6 @@ start_takeover() {
     "ip -j link show master br_lan | jq -e 'length == 1'" >/dev/null
   assert_lan "$scenario" "WAN keeps its inherited IPv4 address before confirmation" \
     "ip -4 -o address show dev \$(jq -r '.network_takeover.plan.mode.wan' /root/.lkit/transactions/*.json) | grep -q ' inet '"
-  if [[ -n $interface_backend ]]; then
-    check_interface_guest pending
-    return
-  fi
   for unit in NetworkManager.service firewalld.service systemd-resolved.service; do
     assert_lan "$scenario" "$unit is masked" \
       "test \"\$(systemctl is-enabled $unit || true)\" = masked"
@@ -1104,7 +1022,6 @@ run_legacy_upgrade() {
 source "$repo_root/scripts/qemu/network/custom.sh"
 
 case ${1:-} in
-  --interfaces-nm|--interfaces-networkd|--interfaces-ifupdown) run_interface_takeover "$interface_lane" ;;
   --compat-1[4-9]|--compat-2[0-9]|--compat-3[01])
     # shellcheck source=scripts/qemu/network/compat.sh
     source "$repo_root/scripts/qemu/network/compat.sh"

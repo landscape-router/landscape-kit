@@ -74,20 +74,10 @@ pub(crate) async fn uninstall_installation<P: DocsProbe>(
         lkit_repository::parse_deploy_version(&state.active_version).map_err(|error| {
             InstallError::CorruptedState(format!("invalid active version: {error}"))
         })?;
-    let lease = crate::network::interfaces::committed(root)?.and_then(|n| n.interface_lease);
-    if let Some(lease) = &lease {
-        lease.check_release(manager)?;
-    }
-    let masked_host_network = lease.is_none() && host_network_services_masked(manager);
+    let masked_host_network = host_network_services_masked(manager);
 
     // 确认先于事务创建:拒绝或缺少 `--yes` 时不创建事务、不写任何文件。
-    confirm_plan(
-        args,
-        &version,
-        masked_host_network,
-        lease.is_some(),
-        options.confirm,
-    )?;
+    confirm_plan(args, &version, masked_host_network, options.confirm)?;
 
     let mut transaction = TransactionFile::new_uninstall(root, &version)?;
     control::phase(Stage::Preparing)?;
@@ -173,9 +163,6 @@ pub(crate) async fn uninstall_installation<P: DocsProbe>(
         control::phase(Stage::Activating)?;
         #[cfg(feature = "test-support")]
         control::checkpoint("uninstall-activating")?;
-        if lease.is_some() {
-            crate::network::interfaces::release_on_uninstall(root, manager)?;
-        }
         remove_managed_contents(root, args)?;
         #[cfg(feature = "test-support")]
         control::checkpoint("uninstall-state-removed")?;
@@ -220,7 +207,6 @@ pub(crate) fn complete_uninstall(
 ) -> Result<(), InstallError> {
     if transaction.systemd_before.is_some() {
         deactivate(manager, root)?;
-        crate::network::interfaces::release_on_uninstall(root, manager)?;
     }
     remove_managed_contents(
         root,
@@ -243,7 +229,6 @@ pub(crate) fn confirm_plan(
     args: &UninstallArgs,
     version: &semver::Version,
     masked_host_network: bool,
-    interfaces: bool,
     confirm: &dyn Fn(&str) -> Result<bool, InstallError>,
 ) -> Result<(), InstallError> {
     if args.console_confirmed {
@@ -272,13 +257,8 @@ pub(crate) fn confirm_plan(
             "user refused the uninstall plan".into(),
         ));
     }
-    if masked_host_network || interfaces {
-        let warning = if interfaces {
-            crate::tr!("uninstall.return_interfaces")
-        } else {
-            crate::tr!(crate::keys::UNINSTALL_CONFIRM_HOST_NETWORK)
-        };
-        let accepted = confirm(&warning)?;
+    if masked_host_network {
+        let accepted = confirm(&crate::tr!(crate::keys::UNINSTALL_CONFIRM_HOST_NETWORK))?;
         if !accepted {
             return Err(InstallError::UserRefused(
                 "user refused the uninstall plan".into(),

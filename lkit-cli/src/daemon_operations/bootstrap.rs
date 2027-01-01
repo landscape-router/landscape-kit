@@ -130,7 +130,6 @@ mod tests {
             host_services: vec![],
             network_manager: None,
             management_bridge_was_absent: false,
-            interface_lease: None,
             preserve_startup_links: true,
             confirmation_deadline: now + chrono::Duration::minutes(3),
             rollback_service: "lkit-test.service".into(),

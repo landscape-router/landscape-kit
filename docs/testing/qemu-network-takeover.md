@@ -10,7 +10,7 @@ NetworkManager、firewalld、systemd-resolved、OpenSSH 与两个 virtio 网卡�
 `host-resolver.log`。
 
 统一 CI 在原生程序编译期间用 [mmdebstrap 准备基础系统](../../scripts/qemu/network/build-rootfs.sh)。
-除独立构建的 ifupdown 和 Ubuntu Netplan 组外，网络接管和 Flare 救援读取本次运行的基础包，分别解压到空目录。基础包中不包含
+网络接管和 Flare 救援读取本次运行的基础包，分别解压到空目录。基础包中不包含
 候选程序、SSH 主机密钥、测试账户配置和 GitHub 凭据。每个运行机在解包后生成密钥，
 注入本次测试配置并建立独立磁盘。手动和定时单独运行网络工作流时直接在本机生成同样的
 基础系统。基础系统不跨运行复用，以便验证当前 Debian 仓库中的依赖。
@@ -79,7 +79,7 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 计划任务的 `full` 与无参数脚本使用 `combined` 连续流程，在同一台恢复虚拟机依次执行三组，
 复用前一步提交的状态。定时任务等待 600 秒自然到期。
 
-独立运行常规网络验收时，同时调度按接口接管矩阵和 `custom-bootstrap`。
+独立运行常规网络验收时，同时调度 `custom-bootstrap`。
 [网络接管工作流](../../.github/workflows/test-qemu-network-takeover.yml) 的手动选项
 `compatibility` 默认为 `standard`，指定批次或 `all` 时只转发到[正式版本兼容性工作流](README.md#正式版本升级与恢复)。
 每个场景使用独立的虚拟机和磁盘，保留对应的断言与诊断文件。
@@ -88,55 +88,10 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 按影响范围选测的 CI 和手动选择的正式版本兼容性场景不计入该窗口。
 连续 20 次成功后才由管理员考虑提升为 required check。
 
-## 按接口接管
-
-统一 CI 根据[路径规则](../../scripts/ci/plan.py)独立调度 `interfaces`，与双网卡的
-`takeover`、`recovery`、`full` 模式可以同时选中。[工作流](../../.github/workflows/test-qemu-interfaces.yml)
-按管理器与场景分组并行执行 18 项[宿主任务](../../scripts/qemu/network/interfaces.sh)。
-每台虚拟机初始只启用对应的管理器，禁用并屏蔽其他已安装的管理器。由 NetworkManager 或 ifupdown
-管理时，同时禁用并屏蔽 networkd 的 socket。
-
-| 入口参数 | 管理器 | 配置与检查 |
-| --- | --- | --- |
-| `--interfaces-nm` | NetworkManager | 三个普通 Ethernet profile，按 UUID 核对活动连接，选中设备进入 unmanaged |
-| `--interfaces-networkd` | systemd-networkd | 每口独立的 `.network` 文件，按名称匹配，用 `networkctl` 检查管理状态 |
-| `--interfaces-ifupdown` | Debian 传统 ifupdown | 单独构建含 `ifupdown` 和 `isc-dhcp-client` 的系统，核对 manual、auto 列表和回滚后的原文件摘要 |
-
-udev 按 MAC 固定三个网口名称。WAN 为 `wan0`，从 user networking 取得 `10.0.2.15/24` 和默认网关。
-`lan0` 接宿主 TAP，初始地址为 `192.0.2.1/24`。`spare0` 通过独立的 user networking 获取
-`10.0.3.15/24`，不接受默认路由，宿主通过独立的回环端口连接该口 SSH。
-双 LAN 虚拟机还有第四口 `lan1`，地址为 `198.51.100.1/24`，连接独立的 QEMU 网络。
-普通安装在 WAN SSH 的 PTY 中运行 `lkit install --network-takeover interfaces`，
-使用[固定正式版本](../../scripts/qemu/network/landscape-release.json)和默认 LAN 管理地址、地址池。
-预检、Netplan 拒绝和选口场景通过 `spare0` 的 PTY 读取安装退出码，避免 WAN 断连掩盖错误。NET-25 指定 `auto`。
-
-[来宾检查](../../scripts/qemu/network/interfaces-guest.sh)比较同一次开机内管理器的 systemd
-`InvocationID`，核对第三口的 SSH 和地址、管理器归属、firewalld 和 systemd-resolved 的状态。
-networkd 来宾在 60 秒内等待地址和接口管理状态同时就绪。交接前和交还后各物理口应为
-`configured`，接管期间所选物理口与网桥应为 `unmanaged`，第三口仍为 `configured`。
-每个场景使用独立系统盘和安装盘，按组归档串口、安装记录和断言。同组内依次执行，单项失败后继续其余场景，最终报告失败。
-手动运行脚本时第二个参数可指定分组，省略时执行该管理器的 Debian 场景。
-两个 Netplan 分组单独构建 Ubuntu 来宾，不能传入共享的 `LKIT_QEMU_ROOTFS`。工作流按管理器选择时会包含对应的 Ubuntu 场景。
-
-| 分组 | 场景 | 判据 |
-| --- | --- | --- |
-| `core` | NET-17、18、24 | 确认后重启和卸载、显式回滚、用户改动原配置后拒绝卸载 |
-| `recovery` | NET-19、20 | 无人确认时等待真实超时，断电时保留两块盘并在原期限内验证开机回滚 |
-| `lifecycle` | NET-21 至 23 | 正式版本升级与备份回退、变更管理地址、恢复备份，核对第三口不会被误接管 |
-| `preflight` | NET-25 至 27 | NetworkManager 验证自动模式和多管理器冲突，networkd 验证已有桥、VLAN 和 Bond。拒绝前后比较服务、地址、路由及用户配置 |
-| `mistake` | NET-28 | 三种管理器分别验证误填地址后未确认，超时恢复已确认的 Landscape 和业务数据 |
-| `netplan` | NET-29、NET-31、NET-32 | Ubuntu 24.04 上验证 NetworkManager 运行时连接与持久连接的区别，以及 networkd 实际提供的默认路由字段。两台独立来宾分别使用指定和省略 UUID 的 YAML，各重启两次，验证仅设置归属标记时的自动激活、显式排除两口后的隔离及按原 UUID 恢复，不安装 Landscape |
-| `netplan-2604` | NET-29 | Ubuntu 26.04 上要求 networkd 使用 Netplan 生成文件，完成接管、确认、重启和卸载 |
-| `ports` | NET-30 | networkd 下只选 WAN 或选择两个 LAN，核对未选口、桥成员和卸载恢复 |
-
-[超时场景](../../scripts/qemu/network/interfaces-timeout.sh)在日常 CI 给来宾 daemon 配置 20 秒，定时验收使用默认 600 秒。
-误填管理地址使用同样的窗口，独立执行，避免两个到期计时串行等待。
-断电场景保留默认窗口，以区分重启恢复和到期回滚。详细断言见 [NET-17 至 NET-32](scenarios/functional/network-takeover.md#net-17)。
-
 ## 验证边界
 
 双网卡整机接管使用 NetworkManager。networkd 整组服务的保存和恢复由
-[nspawn smoke](nspawn-systemd.md) 验证。按接口接管对多管理器并存及已有桥、VLAN 和 Bond 验证预检拒绝和原网络保留。
+[nspawn smoke](nspawn-systemd.md) 验证。
 常规验收在 restore 待确认阶段验证实际超时与突然终止。手动选择
 [JNY-19](scenarios/functional/compat-19.md) 可验证 switch 在新版本启动期间突然终止后的恢复。
 [JNY-22](scenarios/functional/compat-22.md) 和 [JNY-23](scenarios/functional/compat-23.md)

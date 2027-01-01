@@ -4,7 +4,6 @@ use super::super::*;
 use super::support::*;
 
 use super::super::widgets::*;
-use crate::commands::install::NetworkTakeover;
 use crate::i18n::Language;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -16,10 +15,7 @@ fn unknown_backend_offers_plain_installation_without_a_takeover_plan() {
     {
         let kind = None;
         let mut form = InstallForm::for_backend(kind);
-        assert!(form.network_takeover.is_none());
-        form.selected = InstallField::NetworkTakeover;
-        form.change_choice(true);
-        assert!(form.network_takeover.is_none());
+        assert!(!form.takeover_network);
         form.password = "Secret123".into();
         form.password_confirmation = form.password.clone();
         let root =
@@ -33,14 +29,10 @@ fn unknown_backend_offers_plain_installation_without_a_takeover_plan() {
             panic!("expected an ordinary install request");
         };
         assert!(!request.takeover_network);
-        assert!(request.network_takeover.is_none());
         assert!(request.network_plan.is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
-    assert_eq!(
-        InstallForm::for_backend(Some(ServiceManagerKind::Systemd)).network_takeover,
-        Some(NetworkTakeover::Exclusive)
-    );
+    assert!(InstallForm::for_backend(Some(ServiceManagerKind::Systemd)).takeover_network);
 }
 
 #[test]
@@ -350,7 +342,7 @@ fn install_form_builds_cli_and_domain_request() {
         password: "Secret123".into(),
         password_confirmation: "Secret123".into(),
         backend: Some(crate::service::manager::ServiceManagerKind::Systemd),
-        network_takeover: None,
+        takeover_network: false,
         selected: InstallField::StartInstallation,
         checks_selected: false,
         editing: false,
@@ -379,36 +371,14 @@ fn install_form_defaults_to_network_takeover() {
         password_confirmation: "Secret123".into(),
         ..InstallForm::default()
     };
-    assert_eq!(form.network_takeover, Some(NetworkTakeover::Exclusive));
+    assert!(form.takeover_network);
     let ConsoleAction::Command { command } = form.command().unwrap() else {
         panic!("expected install command");
     };
     let Commands::Install(install) = command else {
         panic!("expected install request");
     };
-    assert_eq!(install.network_takeover, Some(NetworkTakeover::Exclusive));
-}
-
-#[test]
-fn takeover_selector_cycles_without_submitting_installation() {
-    let mut form = InstallForm {
-        selected: InstallField::NetworkTakeover,
-        checks_selected: false,
-        ..InstallForm::default()
-    };
-    for expected in [
-        None,
-        Some(NetworkTakeover::Auto),
-        Some(NetworkTakeover::Interfaces),
-        Some(NetworkTakeover::Exclusive),
-    ] {
-        assert!(form.activate().unwrap().is_none());
-        assert_eq!(form.network_takeover, expected);
-    }
-    form.change_choice(false);
-    assert_eq!(form.network_takeover, Some(NetworkTakeover::Interfaces));
-    form.select_next();
-    assert_eq!(form.selected, InstallField::StartInstallation);
+    assert!(install.takeover_network);
 }
 
 #[test]
@@ -555,7 +525,7 @@ fn enter_on_start_installation_dispatches_the_install_command() {
     app.preflight.state = PreflightState::Complete(pass_preflight_report());
     app.install.checks_selected = false;
     app.install.selected = InstallField::StartInstallation;
-    app.install.network_takeover = None;
+    app.install.takeover_network = false;
     app.install.password = "Secret123".into();
     app.install.password_confirmation = "Secret123".into();
 
@@ -575,8 +545,8 @@ fn explicitly_plain_install_dispatches_without_opening_network_wizard() {
         app.focus = Focus::Panel;
         app.preflight.state = PreflightState::Complete(pass_preflight_report());
         app.install = InstallForm::for_backend(Some(kind));
-        assert!(app.install.network_takeover.is_some());
-        app.install.network_takeover = None;
+        assert!(app.install.takeover_network);
+        app.install.takeover_network = false;
         app.install.checks_selected = false;
         app.install.selected = InstallField::StartInstallation;
         app.install.password = "Secret123".into();
@@ -592,7 +562,6 @@ fn explicitly_plain_install_dispatches_without_opening_network_wizard() {
             panic!("expected install command");
         };
         assert!(!request.takeover_network);
-        assert!(request.network_takeover.is_none());
         assert!(request.network_plan.is_none());
     }
 }

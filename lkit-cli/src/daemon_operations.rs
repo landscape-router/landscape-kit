@@ -33,8 +33,6 @@ pub(crate) const SWITCH_APPROVAL_CAPABILITY: &str = "switch-v3.pid";
 pub(crate) const MIGRATE_CAPABILITY: &str = "migrate-v2.pid";
 pub(crate) const ASSET_CAPABILITY: &str = "asset-repair-v3.pid";
 pub(crate) const BINARY_CAPABILITY: &str = "asset-repair-v4.pid";
-pub(crate) const INSTALL_INTERFACES_CAPABILITY: &str = "install-interfaces-v1.pid";
-const INSTALL_INTERFACES_SCHEMA: u32 = 15;
 
 fn error(message: impl Into<String>) -> InstallError {
     InstallError::Preflight(message.into())
@@ -388,11 +386,8 @@ pub(crate) fn read(id: &str) -> Result<Record, InstallError> {
 
 pub(crate) fn validate_record(id: &str, record: Record) -> Result<Record, InstallError> {
     validate_id(id)?;
-    if !(1..=INSTALL_INTERFACES_SCHEMA).contains(&record.schema_version) || record.id != id {
+    if !(1..=14).contains(&record.schema_version) || record.id != id {
         return Err(error("operation identity or schema mismatch"));
-    }
-    if record.schema_version == INSTALL_INTERFACES_SCHEMA && record.kind != Kind::Install {
-        return Err(error("unexpected interface takeover schema"));
     }
     if (record.schema_version == 14) != record.upload.is_some() {
         return Err(error("upload approval requires operation schema v14"));
@@ -838,20 +833,7 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                         .is_some_and(|args| tx.target_version.as_deref() == Some(&args.version))
             }
             Kind::Install | Kind::Bootstrap => {
-                tx.is_native_install()
-                    && match &tx.network_takeover {
-                        Some(network) => {
-                            network
-                                .interface_lease
-                                .as_ref()
-                                .map(|lease| lease.manager())
-                                == record
-                                    .install
-                                    .as_ref()
-                                    .and_then(|args| args.interface_manager)
-                        }
-                        None => true,
-                    }
+                tx.uses(Protocol::Install)
                     && tx.target_version == record.resolved_version
                     && record
                         .bootstrap
@@ -867,7 +849,7 @@ fn matches_transaction(record: &Record, tx: &transaction::TransactionFile) -> bo
                         })
             }
             Kind::Reinit => {
-                tx.is_native_reinit()
+                tx.uses(Protocol::Reinit)
                     && record
                         .reinit
                         .as_ref()

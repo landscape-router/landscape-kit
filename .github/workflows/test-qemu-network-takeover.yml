@@ -62,12 +62,6 @@ jobs:
       prebuilt: true
       group: ${{ inputs.mode == 'recovery' && 'restore-no-timeout' || 'all' }}
 
-  interfaces:
-    needs: [production, network-base]
-    uses: ./.github/workflows/test-qemu-interfaces.yml
-    with:
-      prebuilt: true
-
   custom-bootstrap:
     needs: [production, network-base]
     uses: ./.github/workflows/test-qemu-custom.yml
@@ -85,7 +79,7 @@ jobs:
   promotion-readiness:
     name: Report 20-run promotion readiness
     if: always() && !inputs.prebuilt && github.event_name != 'pull_request' && (!inputs.compatibility || inputs.compatibility == 'standard')
-    needs: [takeover, restore, interfaces, custom-bootstrap]
+    needs: [takeover, restore, custom-bootstrap]
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}

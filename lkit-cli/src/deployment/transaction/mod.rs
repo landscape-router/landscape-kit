@@ -55,8 +55,6 @@ pub(crate) enum Protocol {
     GuardedRestore,
     ProtectedSwitch,
     VerifyBackend,
-    InterfaceInstall,
-    InterfaceReinit,
 }
 
 impl Protocol {
@@ -73,12 +71,10 @@ impl Protocol {
             Self::GuardedRestore => (14, Operation::Restore),
             Self::ProtectedSwitch => (15, Operation::Switch),
             Self::VerifyBackend => (16, Operation::Repair),
-            Self::InterfaceInstall => (17, Operation::Install),
-            Self::InterfaceReinit => (18, Operation::Reinit),
         }
     }
 
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 11] = [
         Self::ServiceRepair,
         Self::AssetRepair,
         Self::Switch,
@@ -90,8 +86,6 @@ impl Protocol {
         Self::GuardedRestore,
         Self::ProtectedSwitch,
         Self::VerifyBackend,
-        Self::InterfaceInstall,
-        Self::InterfaceReinit,
     ];
 }
 
@@ -203,8 +197,6 @@ pub(crate) struct NetworkTakeoverTransaction {
     pub host_services: Vec<HostServiceBefore>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_manager: Option<Vec<crate::network::network_manager::Connection>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interface_lease: Option<crate::network::interfaces::Lease>,
     #[serde(default)]
     pub management_bridge_was_absent: bool,
     #[serde(default)]
@@ -292,14 +284,6 @@ impl TransactionFile {
 
     pub(crate) fn uses(&self, protocol: Protocol) -> bool {
         (self.schema_version, self.operation) == protocol.wire()
-    }
-
-    pub(crate) fn is_native_install(&self) -> bool {
-        self.uses(Protocol::Install) || self.uses(Protocol::InterfaceInstall)
-    }
-
-    pub(crate) fn is_native_reinit(&self) -> bool {
-        self.uses(Protocol::Reinit) || self.uses(Protocol::InterfaceReinit)
     }
 
     pub(crate) fn is_native_restore(&self) -> bool {
@@ -968,8 +952,6 @@ mod tests {
             (14, Operation::Restore, GuardedRestore),
             (15, Operation::Switch, ProtectedSwitch),
             (16, Operation::Repair, VerifyBackend),
-            (17, Operation::Install, InterfaceInstall),
-            (18, Operation::Reinit, InterfaceReinit),
         ] {
             tx.operation = operation;
             tx.select_protocol(protocol);

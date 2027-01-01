@@ -354,7 +354,6 @@ fn uninstall_panel_renders_summary_and_opens_confirmation() {
     app.focus = Focus::Panel;
     app.snapshot = installed_snapshot();
     app.uninstall.confirmation = Some(crate::commands::uninstall::UninstallConfirmation {
-        interfaces: false,
         root: "/fixture".into(),
         request: crate::daemon_operations::UninstallRequest {
             from_version: "1.2.3".into(),
@@ -408,7 +407,6 @@ fn uninstall_confirmation_builds_typed_command() {
     app.focus = Focus::Panel;
     app.snapshot = installed_snapshot();
     app.uninstall.confirmation = Some(crate::commands::uninstall::UninstallConfirmation {
-        interfaces: false,
         root: "/fixture".into(),
         request: crate::daemon_operations::UninstallRequest {
             from_version: "1.2.3".into(),

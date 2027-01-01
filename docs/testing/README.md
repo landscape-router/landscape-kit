@@ -15,7 +15,6 @@ systemd 只承担协议与进程托管的薄集成验证。
 | flare 协议 E2E | `scripts/flare/e2e-*.sh` | 普通 Docker 容器、L2 bridge 网络、`NET_RAW`/`NET_ADMIN` | 相关 PR、`dev`、`main`、手动 | Terrain 隧道握手/传输/丢包/白名单/令牌/错误 psk/teardown/重放/重启、多客户端、限速与锁死、daemon 托管连接 |
 | systemd-nspawn 兼容性 smoke | `scripts/test-nspawn-systemd.sh` | root、真实 systemd PID 1 | 低频、手动或 systemd 契约变化时 | unit 注册启停、MainPID、daemon 原生操作、前端断连与崩溃恢复 |
 | QEMU 网络接管 | `scripts/test-qemu-network-takeover.sh` | GitHub-hosted x86_64 KVM、双 virtio 网卡 | 相关 PR、`dev`/`main`、定时、手动 | 真实宿主网络服务、br_lan SSH 确认、未确认重启回滚 |
-| [QEMU 按接口接管](qemu-network-takeover.md#按接口接管) | 同一入口的 `--interfaces-nm`、`--interfaces-networkd`、`--interfaces-ifupdown` | Debian、Ubuntu Netplan，三至四张 virtio 网卡 | 相关 PR、`dev`/`main`、定时、手动 | 预检拒绝、选口、卸载冲突、超时与断电回滚、升级回退、重新初始化及备份恢复 |
 | QEMU SysVinit | `scripts/test-qemu-sysvinit.sh` | Debian trixie、真实 SysVinit PID 1、x86_64 KVM | 相关 PR、主分支、定时、手动 | daemon 注册启停、崩溃拉起、启用/禁用后重启、自移除 |
 | 真实 ifupdown 兼容 | `cargo test -p lkit-hostnet --test ifupdown_real` | Debian ifupdown 容器 | 相关 PR、`dev`/`main`、手动 | ifup/ifquery 脚本生成、备份恢复、命令失败回滚 |
 
@@ -50,7 +49,6 @@ Ubuntu x86_64 的虚拟机与 musl 任务通过 [宿主依赖安装脚本](../..
 | qemu-alpine | `test-qemu-alpine.yml` | `test-qemu-alpine.sh`、`docker/alpine/run-tests.sh` | `qemu/alpine/` | Alpine apk 容器、真实 bpffs/OpenRC/Docker VM |
 | qemu-network-takeover | `test-qemu-network-takeover.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | 双网卡接管、回滚和旧版升级，编排常规网络验收 |
 | qemu-network-restore | `test-qemu-network-restore.yml` | `test-qemu-network-takeover.sh` | `qemu/network/restore-journey.sh` | 离线备份恢复、回滚与重启 |
-| qemu-interfaces | `test-qemu-interfaces.yml` | `test-qemu-network-takeover.sh` | `qemu/network/interfaces.sh` | 按接口接管，可手动指定管理器 |
 | qemu-compatibility | `test-qemu-compatibility.yml` | `test-qemu-network-takeover.sh` | `qemu/network/compat-*.sh` | 正式版本兼容性矩阵 |
 | qemu-custom | `test-qemu-custom.yml` | `test-qemu-network-takeover.sh` | `qemu/network/custom.sh` | 自定义部署，可手动指定分组 |
 | qemu-sysvinit | `test-qemu-sysvinit.yml` | `test-qemu-sysvinit.sh` | `qemu/sysvinit/` | Debian SysVinit daemon 生命周期与真实重启 |
@@ -124,17 +122,13 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 和 Docker 镜像层。单个场景失败时继续执行同组其余
 场景，整组判为失败。完整验收按场景独立调度，手动执行可指定单个场景。
 
-五个网络工作流复用 [KVM 执行入口](../../.github/workflows/run-qemu-network.yml)，同一轮共享生产程序和 Debian 基础镜像，ifupdown 与 Ubuntu Netplan 分别构建独立系统。普通推送和手动全量 CI 将双网卡验收分为接管升级、正常恢复、主动及超时回滚、重启及断电恢复四项。PR 的 `recovery` 只在回滚组跳过自然到期。定时完整验收保留连续执行和默认 600 秒超时。手动触发 CI 可选 `include_custom`，同时运行自定义部署三组。修改共享 KVM 工作流，或 PR、推送无法确定变更范围时，选中所有五个领域。
+四个网络工作流复用 [KVM 执行入口](../../.github/workflows/run-qemu-network.yml)，同一轮共享生产程序和 Debian 基础镜像。普通推送和手动全量 CI 将双网卡验收分为接管升级、正常恢复、主动及超时回滚、重启及断电恢复四项。PR 的 `recovery` 只在回滚组跳过自然到期。定时完整验收保留连续执行和默认 600 秒超时。手动触发 CI 可选 `include_custom`，同时运行自定义部署三组。修改共享 KVM 工作流，或 PR、推送无法确定变更范围时，选中所有四个领域。
 
 双网卡四组与版本兼容性矩阵同时入选时，兼容性批次最多并发 12 项，减少网络恢复任务的排队时间。
 独立兼容性验收、正式发布和定时连续验收仍可并发 18 项。并发上限只影响调度，所有选中的批次都必须完成。
 
-普通的纯界面和独立发布器改动无需运行网络虚拟机。按接口接管使用独立的 `interfaces` 任务，
-由 hostnet 源码、安装、卸载、切换版本、重新初始化、备份恢复、网络、系统预检、systemd 服务管理、daemon、事务及共用虚拟机入口等改动触发。
-仅修改 `scripts/qemu/network/` 中的 `interfaces*.sh`、`interfaces*.py` 或 `build-ubuntu-rootfs.sh` 时只选按接口接管。
-三种管理器分别执行四组通用场景。NetworkManager 和 networkd 各运行预检与 Ubuntu 24.04 Netplan 两组，networkd 还运行 Ubuntu 26.04 和选口组。共 18 项并行任务，与双网卡的 `network` 任务分别报告观察结果。
-hostnet 包的验证包含库单测、`ifupdown_flow` 流程和 Debian 的 `ifupdown_real`，
-其源码改动还选中 CLI 检查和 `network` fixture。
+普通的纯界面、独立发布器或 hostnet 改动无需运行网络虚拟机。hostnet 包的验证包含库单测、
+`ifupdown_flow` 流程和 Debian 的 `ifupdown_real`。涉及共享事务和恢复状态时扩大回归范围。
 仅改动 [fixture 发布包生成器](fixture.md#release-生成器) 时，运行 fixture 工具的 Rust 检查和
 两个原生架构的 Docker 生命周期测试。安装 fixture 分组通过自己的代码构造仓库，不调用该生成器。
 
@@ -157,7 +151,7 @@ hostnet 包的验证包含库单测、`ifupdown_flow` 流程和 Debian 的 `ifup
 - 系统虚拟机使用当次构建的原生 `lkit`、`lflare`。默认分支和手动触发的分支运行会保存
   VM 的 Cargo 依赖缓存，每轮仍编译当前工作区。网络接管与 Flare 救援从本轮同一份
   [Debian 基础系统](qemu-network-takeover.md)各自创建磁盘。系统包准备和程序构建并行，
-  按接口接管中的 ifupdown、Ubuntu Netplan 和 SysVinit 各自使用独立的包集合。Alpine 使用 `dist` 配置和独立的 musl 编译依赖缓存。
+  SysVinit 使用独立的包集合。Alpine 使用 `dist` 配置和独立的 musl 编译依赖缓存。
   四个 musl 目标共享宿主工具和依赖下载。默认分支和手动分支由 x86_64 功能测试写入这份共享缓存。
   musl 功能测试使用 `ci` 配置，按目标三元组和构建配置分别缓存 Cargo 编译依赖和宿主工具，
   仅默认分支写入。精确命中时不再下载共享缓存。每次运行仍编译当前工作区并执行各架构的测试。

@@ -16,7 +16,7 @@ pub(crate) async fn recover_interrupted<P: DocsProbe>(
 ) -> Result<(), InstallError> {
     match transaction.operation {
         Operation::Install => {
-            if transaction.is_native_install() {
+            if transaction.uses(Protocol::Install) {
                 return crate::workflows::install::native::recover(root, transaction, systemd);
             }
             if transaction.network_takeover.is_some()
@@ -643,7 +643,6 @@ mod tests {
             host_services: Vec::new(),
             network_manager: None,
             management_bridge_was_absent: false,
-            interface_lease: None,
             preserve_startup_links: false,
             confirmation_deadline: Utc::now(),
             rollback_service: "lkit-network-tx-rollback.service".into(),
