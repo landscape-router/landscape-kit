@@ -48,38 +48,42 @@ HOST_SCRIPTS = {
 HOST_COMPAT_IMPORTS = {14: 'migrate', 15: 'initial-timeout redeploy rescue custom', 16: 'redeploy',
                        18: 'redeploy', 25: 'redeploy', 30: 'redeploy'}
 # JNY-32 and JNY-33 have separate redeploy and migrate jobs.
-BOOTSTRAP_JOURNEYS = set(range(34, 40))
+BOOTSTRAP_JOURNEYS = set(range(34, 46))
 COMPATIBILITY = set(range(14, 32)) | BOOTSTRAP_JOURNEYS
 # Scenarios that source or import another scenario's helpers.
 COMPAT_CONSUMERS = {
     14: {20, 26, 29},
-    15: {21, 27, 30, 34, 35, 36, 37},
+    15: {21, 27, 30, 34, 35, 36, 37, 45},
     16: {25},
-    18: {20, 23, 24, 27, 28, 30},
+    17: {44},
+    18: {20, 23, 24, 27, 28, 30, 45},
     19: {22, 23},
     20: {37},
-    25: {27, 28, 30, 35, 37},
-    27: {39},
+    25: {27, 28, 30, 35, 37, 45},
+    27: {39, 41, 42},
+    30: {42, 43, 44},
     31: {37, 39},
+    35: {40},
+    36: {40},
 }
 # Match production paths after the unit-only exclusions below. Take the union
 # for changes spanning several domains (e.g. switch + restore).
 COMPAT_CLI = [
     ('commands/self*.rs workflows/repair_service.rs daemon_supervisor.rs', {14, 20, 26, 29}),
     ('daemon.rs deployment/runtime.rs', {30}),
-    ('daemon_operations/reinit.rs', {15, 21, 26, 30}),
+    ('daemon_operations/reinit.rs', {15, 21, 26, 30, 42}),
     ('daemon_operations/maintenance.rs', {14, 20, 23, 29, 31}),
     ('daemon_operations.rs daemon_operations/local.rs deployment/state.rs', COMPATIBILITY),
     ('deployment/transaction/*', {18, 19, 20, 22, 23, 28, 30}),
     ('network/takeover.rs network/recovery.rs commands/network.rs', {15, 18, 20, 21, 24, 26, 28, 30, 31}),
     ('network/discovery.rs service/networkd.rs service/host_network.rs', {26, 30, 31}),
     ('workflows/reinit* commands/reinit*.rs network/config_cli.rs workflows/install/init_config.rs',
-     {15, 16, 21, 26, 30}),
+     {15, 16, 21, 26, 30, 42}),
     ('workflows/switch* commands/switch.rs commands/update.rs workflows/install/switch_tests.rs',
      {16, 17, 18, 19, 21, 22, 23, 24, 25, 27, 28}),
-    ('release/* proxy.rs', {17, 22, 23, 27, 29}),
+    ('release/* proxy.rs', {17, 22, 23, 27, 29, 41, 44}),
     ('backup/* commands/backup/* strict_tar.rs', {14, 17, 18, 19, 20, 23, 24, 27, 28, 29, 30, 31}),
-    ('commands/restore.rs workflows/restore/*', {18, 20, 24, 28, 31}),
+    ('commands/restore.rs workflows/restore/*', {18, 20, 24, 28, 31, 45}),
     ('workflows/bootstrap/* daemon_operations/bootstrap.rs', {27, 31}),
     ('network/config.rs workflows/install/native.rs commands/restore.rs network/takeover.rs', {27}),
     ('workflows/bootstrap/* daemon_operations/bootstrap.rs workflows/install/native.rs '
@@ -87,9 +91,13 @@ COMPAT_CLI = [
      'network/discovery.rs backup/lkb/* backup/export.rs backup/snapshot.rs '
      'commands/backup/create.rs strict_tar.rs', BOOTSTRAP_JOURNEYS),
     ('deployment/transaction/* network/recovery.rs commands/network.rs '
-     'service/host_network.rs network/network_manager.rs service/resolv.rs', {34, 35, 36}),
-    ('service/health.rs', {36}),
-    ('workflows/switch* commands/switch.rs commands/update.rs', {39}),
+     'service/host_network.rs network/network_manager.rs service/resolv.rs', {34, 35, 36, 40, 42, 44, 45}),
+    ('service/health.rs', {36, 40}),
+    ('workflows/switch* commands/switch.rs commands/update.rs', {39, 41}),
+    ('workflows/repair_service.rs commands/repair.rs service/manager*.rs service/systemd*.rs', {43}),
+    ('workflows/uninstall/* commands/uninstall.rs commands/install*.rs workflows/install/* '
+     'daemon_operations/install.rs', {44}),
+    ('backup/rollback.rs', {41, 42, 44, 45}),
 ]
 # Only cfg(test) files with a complete, reviewed module in the unit manifest
 # can bypass their production directory's integration jobs. No *_tests globs.
@@ -344,11 +352,13 @@ def select(paths):
                 if host == 'wan-only':
                     plan.compatibility.add(38)
                 if path.endswith('/initial_timeout.py'):
-                    plan.compatibility.update({34, 35, 36})
+                    plan.compatibility.update({34, 35, 36, 40, 43, 44})
+                if path.endswith('/redeploy_guest.py'):
+                    plan.compatibility.update({43, 44})
                 continue
             if path == 'scripts/qemu/network/restore-journey.sh':
                 plan.add('network', '', '')
-                plan.compatibility.add(37)
+                plan.compatibility.update({37, 45})
                 continue
             compat = re.fullmatch(r'scripts/qemu/network/compat[-_](\d+)\.(?:sh|py)', path)
             if compat and int(compat[1]) in COMPATIBILITY:
@@ -361,10 +371,10 @@ def select(paths):
                 plan.compatibility.update({18, 20, 22, 23, 24, 27, 28, 29, 30, 31})
                 plan.compatibility.update(BOOTSTRAP_JOURNEYS)
             if path == 'scripts/qemu/network/custom.sh':
-                plan.compatibility.update({34, 35, 36})
+                plan.compatibility.update({34, 35, 36, 40, 42, 43, 44, 45})
                 plan.add('custom', '', '')
             if path == 'scripts/qemu/network/socket_guest.py':
-                plan.compatibility.update({22, 34, 35, 36})
+                plan.compatibility.update({22, 34, 35, 36, 40, 42, 43, 44, 45})
             if matches(path, 'scripts/qemu/network/compat* scripts/qemu/network/journey* '
                        'scripts/qemu/network/setup.sh scripts/qemu/network/install.sh '
                        'scripts/qemu/network/build-rootfs.sh .github/actions/prepare-vm/* '

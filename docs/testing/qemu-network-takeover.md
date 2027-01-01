@@ -116,6 +116,11 @@ HTTPS 均失联，通过串口观察 daemon 超时回滚，并从原网段重新
 [旧版备份](scenarios/functional/compat-37.md)使用正式 lkit v0.6.2 创建的归档，
 [单网卡恢复](scenarios/functional/compat-38.md)通过 WAN 转发验证管理入口，
 [连续恢复](scenarios/functional/compat-39.md)验证第二台设备修改业务后生成的备份能在第三台设备使用。
+[原机直接重试](scenarios/functional/compat-40.md)在同一次开机内完成启动故障、自动回滚和再次恢复，
+保留回滚后的网桥及地址现场。选取 `after-restore` 还会并行验证空机恢复确认后的
+[升级](scenarios/functional/compat-41.md)、[重新初始化](scenarios/functional/compat-42.md)、
+[服务修复](scenarios/functional/compat-43.md)、[卸载重装](scenarios/functional/compat-44.md)
+和[还原历史备份](scenarios/functional/compat-45.md)。
 尚未逐一覆盖持久化写入边界，OpenRC／SysVinit 完整网络接管仍需对应验收。
 强杀 QEMU 模拟 guest 丢失内核内存，宿主缓存及物理磁盘仍正常，不等同于存储设备断电。
 Alpine QEMU 覆盖 OpenRC 的 daemon 拉起、崩溃恢复和启动顺序，Debian/SysVinit QEMU

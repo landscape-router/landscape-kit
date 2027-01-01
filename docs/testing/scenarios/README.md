@@ -102,6 +102,12 @@ systemd smoke 只验证 fake systemctl 无法证明的真实 manager 契约，�
 | 将 lkit v0.6.2 的外部备份导入空机 | `JNY-37` | [compat-37.md](functional/compat-37.md) |
 | 单网卡 WAN 备份与空机恢复 | `JNY-38` | [compat-38.md](functional/compat-38.md) |
 | 0.29.2 空机恢复后再次备份并恢复到第三台设备 | `JNY-39` | [compat-39.md](functional/compat-39.md) |
+| 启动失败自动回滚后不重启直接重试 | `JNY-40` | [compat-40.md](functional/compat-40.md) |
+| 空机恢复后升级 Landscape | `JNY-41` | [compat-41.md](functional/compat-41.md) |
+| 空机恢复后重新初始化 | `JNY-42` | [compat-42.md](functional/compat-42.md) |
+| 空机恢复后修复服务 | `JNY-43` | [compat-43.md](functional/compat-43.md) |
+| 空机恢复后卸载并全新安装 | `JNY-44` | [compat-44.md](functional/compat-44.md) |
+| 空机恢复后还原另一份历史备份 | `JNY-45` | [compat-45.md](functional/compat-45.md) |
 
 ## 当前优先缺口
 

@@ -2,11 +2,11 @@
 # Sourced by the QEMU host entry after custom.sh.
 [[ ${BASH_SOURCE[0]} != "$0" ]] || exit 2
 
-run_compat_36() {
-  local log=${artifact_dir:?}/compat-36-assertions.log guest=/var/lib/lkit-qemu/compat_36.py
+compat_startup_rollback() {
+  local number=$1 log=$2 guest=/var/lib/lkit-qemu/compat_36.py
   local serial deadline status=0 archive=${test_root:?}/journey/original.lkb
   bootstrap_source
-  boot_vm compat-36
+  boot_vm "compat-$number"
   wan_ssh 'lkit self install'
   # shellcheck disable=SC2154
   scp "${ssh_common[@]}" -P "${active_ssh_port:?}" "$archive" \
@@ -15,24 +15,30 @@ run_compat_36() {
 
   # The guest observes the real restore even if takeover disconnects WAN SSH.
   # Submit once. The serial result is independent of either management path.
-  serial=$artifact_dir/${active_scenario:?}-boot-${active_boot:?}-serial.log
-  wan_ssh "systemd-run --unit=custom-compat-36 --property=RuntimeMaxSec=600 python3 -B $guest fault" ||
+  serial=${artifact_dir:?}/${active_scenario:?}-boot-${active_boot:?}-serial.log
+  wan_ssh "systemd-run --unit=custom-compat-$number --property=RuntimeMaxSec=600 python3 -B $guest fault $number" ||
     status=$?
   (( status == 0 || status == 255 )) || return "$status"
   deadline=$((SECONDS + 620))
-  until grep -aFq 'JNY-36 ROLLED_BACK' "$serial"; do
-    if grep -aFq 'JNY-36 FAILED' "$serial" || (( SECONDS >= deadline )); then
-      grep -aF 'JNY-36 ' "$serial" >&2 || true
+  until grep -aFq "JNY-$number ROLLED_BACK" "$serial"; do
+    if grep -aFq "JNY-$number FAILED" "$serial" || (( SECONDS >= deadline )); then
+      grep -aF "JNY-$number " "$serial" >&2 || true
       echo 'Guest did not complete the startup failure rollback' >&2
       return 1
     fi
     kill -0 "${active_qemu_pid:?}" 2>/dev/null || return 1
     sleep 1
   done
-  grep -aF 'JNY-36 ' "$serial" | tee -a "$log"
+  grep -aF "JNY-$number " "$serial" | tee -a "$log"
   wait_for_ssh wan
-  wan_ssh "python3 -B $guest recovered" | tee -a "$log"
-  verify_guest_github_dns compat-36-recovered
+  wan_ssh "python3 -B $guest recovered $number" | tee -a "$log"
+  verify_guest_github_dns "compat-$number-recovered"
+}
+
+run_compat_36() {
+  local log=${artifact_dir:?}/compat-36-assertions.log guest=/var/lib/lkit-qemu/compat_36.py
+  local deadline status
+  compat_startup_rollback 36 "$log"
 
   # Observe any untracked runtime address before rebooting the same disks.
   wan_ssh 'systemctl reboot' || [[ $? == 255 ]]
@@ -40,7 +46,7 @@ run_compat_36() {
   until wan_ssh "python3 -B $guest rebooted" | tee -a "$log"; do
     status=$?
     (( (status == 75 || status == 255) && SECONDS < deadline )) || return "$status"
-    kill -0 "$active_qemu_pid" 2>/dev/null || return 1
+    kill -0 "${active_qemu_pid:?}" 2>/dev/null || return 1
     sleep 2
   done
   verify_guest_github_dns compat-36-rebooted
