@@ -25,7 +25,7 @@ on:
         description: Real release compatibility scenario (standard keeps the full network suite)
         type: choice
         default: standard
-        options: [standard, all, '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25']
+        options: [standard, all, '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '31']
 
 permissions:
   contents: read
@@ -56,7 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         group: >-
-          ${{ fromJSON(inputs.compatibility == 'all' && '["compat-14","compat-15","compat-16","compat-17","compat-18","compat-19","compat-20","compat-21","compat-22","compat-23","compat-24","compat-25"]'
+          ${{ fromJSON(inputs.compatibility == 'all' && '["compat-14","compat-15","compat-16","compat-17","compat-18","compat-19","compat-20","compat-21","compat-22","compat-23","compat-24","compat-25","compat-31"]'
               || inputs.compatibility == 'selected' && inputs.groups
               || inputs.compatibility && inputs.compatibility != 'standard' && format('["compat-{0}"]', inputs.compatibility)
               || inputs.mode == 'custom' && '["custom-faults","custom-bootstrap","custom-offline"]'
@@ -90,7 +90,7 @@ jobs:
           LKIT_QEMU_TIMEOUT_SECS: ${{ github.event_name == 'schedule' && '600' || '20' }}
         run: |
           case "$MODE/$GROUP" in
-            full/compat-1[4-9]|full/compat-2[0-5]) args=("--$GROUP") ;;
+            full/compat-1[4-9]|full/compat-2[0-5]|full/compat-31) args=("--$GROUP") ;;
             custom/custom-faults|custom/custom-bootstrap|custom/custom-offline|full/custom-bootstrap) args=("--$GROUP") ;;
             takeover/combined) args=(--takeover-only) ;;
             recovery/restore) args=(--pr-restore) ;;

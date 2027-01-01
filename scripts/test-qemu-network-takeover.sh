@@ -551,7 +551,7 @@ start_qemu() {
     -netdev "user,id=wan,ipv4=on,ipv6=on,hostfwd=tcp:127.0.0.1:${active_ssh_port}-:22"
     -device "virtio-net-pci,netdev=wan,mac=52:54:00:12:34:01"
     -netdev "tap,id=lan,ifname=$active_tap,script=no,downscript=no"
-    -device "virtio-net-pci,netdev=lan,mac=52:54:00:12:34:02"
+    -device "virtio-net-pci,netdev=lan,mac=${compat_lan_mac:-52:54:00:12:34:02}"
     -display none
     -monitor none
     -S
@@ -1070,7 +1070,7 @@ run_legacy_upgrade() {
 source "$repo_root/scripts/qemu/network/custom.sh"
 
 case ${1:-} in
-  --compat-1[4-9]|--compat-2[0-5])
+  --compat-1[4-9]|--compat-2[0-5]|--compat-31)
     # shellcheck source=scripts/qemu/network/compat.sh
     source "$repo_root/scripts/qemu/network/compat.sh"
     batch=${1#--compat-}

@@ -34,7 +34,7 @@ FLARE_RUNNERS = (
 # Ordered by coverage. "network" is the complete VM run, including the
 # production 600-second timeout. A narrower match can never lower this level.
 NETWORK_MODES = ('', 'takeover', 'recovery', 'network')
-COMPATIBILITY = set(range(14, 26))
+COMPATIBILITY = set(range(14, 26)) | {31}
 # Match production paths after the unit-only exclusions below. Take the union
 # for changes spanning several domains (e.g. switch + restore).
 COMPAT_CLI = [
