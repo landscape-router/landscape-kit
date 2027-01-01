@@ -177,6 +177,11 @@ jobs:
       prebuilt: true
       compatibility: selected
       groups: ${{ needs.plan.outputs.compatibility }}
+      # Don't queue all 18 release VMs ahead of the four network jobs.
+      share_runners: >-
+        ${{ github.event_name != 'schedule' &&
+            contains(fromJSON(needs.plan.outputs.suites), 'network') &&
+            fromJSON(needs.plan.outputs.network_mode) != 'takeover' }}
 
   result:
     name: CI Result

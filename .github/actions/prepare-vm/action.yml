@@ -50,7 +50,10 @@ runs:
       if: inputs.prebuilt != 'true'
       with:
         shared-key: rescue
-        save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        cache-bin: false
+        save-if: >-
+          ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
+              (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') }}
     - name: Build router and rescue client
       if: inputs.prebuilt != 'true'
       shell: bash
