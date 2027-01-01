@@ -203,18 +203,23 @@ Debian 使用 SysVinit 也不代表 Devuan 等其他发行版已经验收。
 ### 正式版本升级与恢复
 
 [QEMU 网络接管工作流](../../.github/workflows/test-qemu-network-takeover.yml) 的手动参数
-`compatibility` 默认为 `standard`，执行常规网络验收。选择 `14` 至 `25` 中的编号可单独运行
-[对应的 JNY 场景](scenarios/README.md#第三部分正式-landscape-用户流程验收)，选择 `all` 在十二台独立的
-Debian/systemd 虚拟机中并行验收，单个场景失败不会取消其他场景。
+`compatibility` 默认为 `standard`，执行常规网络验收。选择 `14` 至 `31` 中的编号可单独运行
+[对应的 JNY 场景](scenarios/README.md#第三部分正式-landscape-用户流程验收)，选择 `all` 并行执行
+十八项独立的 Debian/systemd 虚拟机验收，单个场景失败不会取消其他场景。
 
 ```sh
 gh workflow run test-qemu-network-takeover.yml --ref "$(git branch --show-current)" -f compatibility=all
 ```
 
-JNY-14 至 JNY-16、JNY-20、JNY-21、JNY-25 先用正式 lkit v0.6.2 在系统盘安装 Landscape，再原子替换为该分支编译的
-lkit 并执行 `self install`，验证接管已有安装。此路径不覆盖通过发布渠道下载候选 lkit。
+JNY-14 至 JNY-16、JNY-20、JNY-21、JNY-25、JNY-26 和 JNY-28 先用正式 lkit v0.6.2
+在系统盘安装 Landscape，再原子替换为该分支编译的 lkit 并执行 `self install`，验证接管已有安装。
+JNY-26 保留旧网络服务状态，直接检查重新初始化的前置条件。JNY-29 验证旧版拒绝
+`v0.7.1-rc4` 后安装保持原样，单独安装公开的 rc2，再由 rc2 执行 `self upgrade` 到 rc4。
+未发布的候选 lkit 始终由测试显式部署。
 JNY-17 至 JNY-19 和 JNY-22 至 JNY-24 使用独立安装盘，验证连续升级、保护备份恢复、
 断电、下载断网、空间不足以及 LAN 客户端获租和主动续租。
+JNY-27 验证 0.29.2 的迁移，JNY-28 验证从 0.28.3 恢复到 0.25.0。
+JNY-30 验证 LAN 地址改错后的超时恢复，JNY-31 在另一台虚拟机上验证网卡不匹配时拒绝接管。
 
 PR 和主分支按[选测规则](../../scripts/ci/plan.py)合并相关编号。修改自升级、重新初始化、
 版本切换、下载、备份或恢复时，运行对应的兼容性场景。单个场景文件变动也会选中直接复用

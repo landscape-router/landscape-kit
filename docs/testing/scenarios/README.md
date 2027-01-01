@@ -84,6 +84,12 @@ systemd smoke 只验证 fake systemctl 无法证明的真实 manager 契约，�
 | 安装盘空间不足与重试 | `JNY-23` | [compat-23.md](functional/compat-23.md) |
 | 升级和恢复期间 DHCPv4 获租与续租 | `JNY-24` | [compat-24.md](functional/compat-24.md) |
 | 0.25.0 直接升级至 0.28.3 | `JNY-25` | [compat-25.md](functional/compat-25.md) |
+| v0.6.2 原样接管后直接重新初始化 | `JNY-26` | [compat-26.md](functional/compat-26.md) |
+| 0.28.3 升级至 0.29.2 的业务迁移 | `JNY-27` | [compat-27.md](functional/compat-27.md) |
+| 跨版本升级后从保护备份还原 0.25.0 | `JNY-28` | [compat-28.md](functional/compat-28.md) |
+| v0.6.2 拒绝不兼容的标签与公开版本间自升级 | `JNY-29` | [compat-29.md](functional/compat-29.md) |
+| 重新初始化时改错 LAN 网段，失联后自动回滚 | `JNY-30` | [compat-30.md](functional/compat-30.md) |
+| 空机克隆遇到同名网卡 MAC 不匹配 | `JNY-31` | [compat-31.md](functional/compat-31.md) |
 
 ## 当前优先缺口
 

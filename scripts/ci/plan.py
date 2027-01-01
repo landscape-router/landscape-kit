@@ -34,23 +34,35 @@ FLARE_RUNNERS = (
 # Ordered by coverage. "network" is the complete VM run, including the
 # production 600-second timeout. A narrower match can never lower this level.
 NETWORK_MODES = ('', 'takeover', 'recovery', 'network')
-COMPATIBILITY = set(range(14, 26))
+COMPATIBILITY = set(range(14, 32))
+# Scenarios that source or import another scenario's helpers.
+COMPAT_CONSUMERS = {
+    14: {20, 26, 29},
+    15: {21, 30},
+    16: {25},
+    18: {20, 23, 24, 27, 28, 30},
+    19: {22, 23},
+    25: {27, 28, 30},
+}
 # Match production paths after the unit-only exclusions below. Take the union
 # for changes spanning several domains (e.g. switch + restore).
 COMPAT_CLI = [
-    ('commands/self*.rs workflows/repair_service.rs daemon_supervisor.rs', {14, 20}),
-    ('daemon_operations/reinit.rs', {15, 21}),
-    ('daemon_operations/maintenance.rs', {14, 20, 23}),
+    ('commands/self*.rs workflows/repair_service.rs daemon_supervisor.rs', {14, 20, 26, 29}),
+    ('daemon.rs deployment/runtime.rs', {30}),
+    ('daemon_operations/reinit.rs', {15, 21, 26, 30}),
+    ('daemon_operations/maintenance.rs', {14, 20, 23, 29, 31}),
     ('daemon_operations.rs daemon_operations/local.rs deployment/state.rs', COMPATIBILITY),
-    ('deployment/transaction/*', {18, 19, 20, 22, 23}),
-    ('network/takeover.rs network/recovery.rs commands/network.rs', {15, 18, 20, 21, 24}),
+    ('deployment/transaction/*', {18, 19, 20, 22, 23, 28, 30}),
+    ('network/takeover.rs network/recovery.rs commands/network.rs', {15, 18, 20, 21, 24, 26, 28, 30, 31}),
+    ('network/discovery.rs service/networkd.rs service/host_network.rs', {26, 30, 31}),
     ('workflows/reinit* commands/reinit*.rs network/config_cli.rs workflows/install/init_config.rs',
-     {15, 16, 21}),
+     {15, 16, 21, 26, 30}),
     ('workflows/switch* commands/switch.rs commands/update.rs workflows/install/switch_tests.rs',
-     {16, 17, 18, 19, 21, 22, 23, 24, 25}),
-    ('release/* proxy.rs', {17, 22, 23}),
-    ('backup/* commands/backup/* strict_tar.rs', {14, 17, 18, 19, 20, 23, 24}),
-    ('commands/restore.rs workflows/restore/*', {18, 20, 24}),
+     {16, 17, 18, 19, 21, 22, 23, 24, 25, 27, 28}),
+    ('release/* proxy.rs', {17, 22, 23, 27, 29}),
+    ('backup/* commands/backup/* strict_tar.rs', {14, 17, 18, 19, 20, 23, 24, 27, 28, 29, 30, 31}),
+    ('commands/restore.rs workflows/restore/*', {18, 20, 24, 28, 31}),
+    ('workflows/bootstrap/* daemon_operations/bootstrap.rs', {31}),
 ]
 # Only cfg(test) files with a complete, reviewed module in the unit manifest
 # can bypass their production directory's integration jobs. No *_tests globs.
@@ -170,6 +182,16 @@ class Plan:
     network_mode: str = ''
     compatibility: set = field(default_factory=set)
 
+    def add_compat_script(self, number):
+        # Only helper edits propagate to consumers, not unrelated product changes.
+        pending = {number}
+        visited = set()
+        while pending:
+            current = pending.pop()
+            visited.add(current)
+            pending.update(COMPAT_CONSUMERS.get(current, set()) - visited)
+        self.compatibility.update(visited)
+
     def add(self, suites, shards, packages):
         jobs = set(suites.split())
         for mode in NETWORK_MODES[1:]:
@@ -264,14 +286,10 @@ def select(paths):
         else:
             compat = re.fullmatch(r'scripts/qemu/network/compat[-_](\d+)\.(?:sh|py)', path)
             if compat and int(compat[1]) in COMPATIBILITY:
-                number = int(compat[1])
-                plan.compatibility.add(number)
-                # Consumer scenarios source or import helpers from these files.
-                plan.compatibility.update({14: {20}, 15: {21}, 16: {25},
-                                           18: {20, 23, 24}, 19: {22, 23}}.get(number, set()))
+                plan.add_compat_script(int(compat[1]))
                 continue
             if path == 'scripts/qemu/network/custom_guest.py':
-                plan.compatibility.update({18, 20, 22, 23, 24})
+                plan.compatibility.update({18, 20, 22, 23, 24, 27, 28, 29, 30, 31})
             if path == 'scripts/qemu/network/socket_guest.py':
                 plan.compatibility.add(22)
             if matches(path, 'scripts/qemu/network/compat* scripts/qemu/network/journey* '
@@ -282,7 +300,7 @@ def select(paths):
                        'scripts/test-qemu-network-takeover.sh .github/workflows/test-qemu-network-takeover.yml'):
                 plan.compatibility.update(COMPATIBILITY)
             if path.startswith('crates/lkit-repository/'):
-                plan.compatibility.update({17, 22, 23})
+                plan.compatibility.update({17, 22, 23, 27})
             module = re.fullmatch(r'lkit-cli/tests/install_fixture_e2e/(\w+)\.rs', path)
             if module and fixture_domain(module[1]) in SHARDS:
                 plan.add('', fixture_domain(module[1]), '')
