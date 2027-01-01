@@ -1,7 +1,7 @@
 # QEMU/KVM 网络接管测试
 
 `scripts/test-qemu-network-takeover.sh` 在硬件虚拟化的 x86_64 Linux 主机上构建一个
-Debian systemd 根文件系统，无参数连续模式运行三台从同一基线派生的干净虚拟机。虚拟机包含真实
+Debian systemd 根文件系统，无参数连续模式运行三台从同一基线派生的干净虚拟机。基线虚拟机包含真实
 NetworkManager、firewalld、systemd-resolved、OpenSSH 与两个 virtio 网卡；Landscape
 由生产 `lkit` 从正式 provider 下载，不使用 fake systemctl 或 fake `ip`。
 每台 guest 的 `<scenario>-environment.log` 保存发行版、内核、PID 1 可执行文件、lkit 版本
@@ -10,10 +10,10 @@ NetworkManager、firewalld、systemd-resolved、OpenSSH 与两个 virtio 网卡�
 `host-resolver.log`。
 
 统一 CI 在原生程序编译期间用 [mmdebstrap 准备基础系统](../../scripts/qemu/network/build-rootfs.sh)。
-网络接管和 Flare 救援读取本次运行的基础包，分别解压到空目录。基础包中不包含
+Debian 网络接管和 Flare 救援读取本次运行的基础包，分别解压到空目录。基础包中不包含
 候选程序、SSH 主机密钥、测试账户配置和 GitHub 凭据。每个运行机在解包后生成密钥，
-注入本次测试配置并建立独立磁盘。手动和定时单独运行网络工作流时直接在本机生成同样的
-基础系统。基础系统不跨运行复用，以便验证当前 Debian 仓库中的依赖。
+注入本次测试配置并建立独立磁盘。独立工作流也在本轮共享 Debian 基础系统。Ubuntu 两组各自从对应版本的官方软件源
+[构建根文件系统](../../scripts/qemu/network/build-ubuntu-rootfs.sh)，使用 Netplan 与 systemd-networkd。
 
 第一台虚拟机完成网络接管后从 `192.168.10.1` 建立 SSH，随后在未确认时重启。测试等待
 boot rollback 恢复 WAN SSH 和三个宿主服务，并断言事务为 `rolled_back`、未提交的安装状态
@@ -60,12 +60,13 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 
 | 模式 | 执行范围 | 典型输入 |
 | --- | --- | --- |
-| `takeover` | 前两台虚拟机的接管、未确认重启回滚、LAN 确认和 WAN 验证 | 安装、预检、解析器 |
-| `recovery` | 完整流程中除自然到期之外的所有场景，保留主动回滚、重启、断电和升级 | 发布下载、服务管理、自升级 |
-| `full` | 三台基线虚拟机对应的全部场景，等待配置的确认窗口自然到期 | 恢复、事务、网络核心、测试基础设施及完整回归 |
+| `host` | 仅运行选中的独立场景 | 迁移、卸载、单个场景脚本 |
+| `takeover` | 基线接管、未确认重启回滚、LAN 确认、WAN 验证及 NET-17 至 NET-19 | 安装、预检、解析器 |
+| `recovery` | 完整流程中除 restore 自然到期之外的所有场景，保留主动回滚、重启、断电和升级 | 发布下载、服务管理、自升级 |
+| `full` | 全部基线和独立场景，等待配置的确认窗口自然到期 | 恢复、事务、网络核心、测试基础设施及完整回归 |
 
-`--takeover-only` 和 `--skip-restore-timeout` 分别对应前两种模式。PR 选中 `full` 时运行
-`recovery`。常规推送和手动完整验收使用四个独立 runner。每组从干净磁盘启动，
+`--takeover-only` 和 `--skip-restore-timeout` 分别对应 takeover 和 recovery 的基线流程。PR 选中 `full` 时运行
+`recovery`。常规推送和手动完整验收在四个基线任务之外并行调度六个独立任务。每组从干净磁盘启动，
 [恢复工作流](../../.github/workflows/test-qemu-network-restore.yml) 可手动选择下列恢复分组或全部三组。
 
 | 任务 | 覆盖范围 |
@@ -74,6 +75,11 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 | `restore-normal` | 离线按 ID 恢复、删除本地备份、通过 socket 部署和恢复外部备份 |
 | `restore-rollback` | 主动回滚和自然到期。选中 `recovery` 时使用 `restore-explicit`，仅做主动回滚 |
 | `restore-recovery` | 重启与断电回滚、再次备份、外部文件恢复确认、重启和移除 daemon 后重启 |
+| `initial-timeout` | [首次接管失联与自然超时](scenarios/functional/initial-timeout.md)，同次启动恢复后重装 |
+| `ubuntu-2404`、`ubuntu-2604` | [Ubuntu 整机接管](scenarios/functional/ubuntu-networkd.md)，确认及未确认两条重启路径 |
+| `wan-only` | [单网卡](scenarios/functional/wan-only.md) 通过 WAN SSH 确认，重启后检查 HTTPS 登录 |
+| `redeploy` | [卸载保留数据](scenarios/functional/redeploy.md)，保护备份与换目录恢复 |
+| `migrate` | [手工部署迁移](scenarios/functional/migrate-real.md)，安装盘只读、旧服务恢复及重试 |
 
 [三个恢复分组](../../scripts/qemu/network/restore-journey.sh)各自完成安装确认、业务数据创建和真实备份。
 计划任务的 `full` 与无参数脚本使用 `combined` 连续流程，在同一台恢复虚拟机依次执行三组，
@@ -90,8 +96,8 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 
 ## 验证边界
 
-双网卡整机接管使用 NetworkManager。networkd 整组服务的保存和恢复由
-[nspawn smoke](nspawn-systemd.md) 验证。
+Debian 使用 NetworkManager，Ubuntu 24.04 和 26.04 使用 Netplan 与 networkd。
+[nspawn smoke](nspawn-systemd.md) 补充验证 networkd 服务组的保存和恢复。
 常规验收在 restore 待确认阶段验证实际超时与突然终止。手动选择
 [JNY-19](scenarios/functional/compat-19.md) 可验证 switch 在新版本启动期间突然终止后的恢复。
 [JNY-22](scenarios/functional/compat-22.md) 和 [JNY-23](scenarios/functional/compat-23.md)
@@ -102,7 +108,7 @@ HTTPS 均失联，通过串口观察 daemon 超时回滚，并从原网段重新
 该场景在手动和按改动选测时使用 20 秒确认窗口，定时验收保留 600 秒。
 [JNY-31](scenarios/functional/compat-31.md) 使用两套独立系统盘，验证目标机接口同名但 LAN MAC
 不同的备份导入会被拒绝，并冷启动原机复核服务。
-首次安装接管的实际超时、所有持久化写入边界，以及 OpenRC／SysVinit 完整网络接管仍需对应验收。
+尚未逐一覆盖持久化写入边界，OpenRC／SysVinit 完整网络接管仍需对应验收。
 强杀 QEMU 模拟 guest 丢失内核内存，宿主缓存及物理磁盘仍正常，不等同于存储设备断电。
 Alpine QEMU 覆盖 OpenRC 的 daemon 拉起、崩溃恢复和启动顺序，Debian/SysVinit QEMU
 覆盖 daemon 生命周期与启用/禁用后的重启，均不替代网络接管验收。

@@ -124,7 +124,7 @@ class SelectionTests(unittest.TestCase):
             ('landscape-flare/src/client/session.rs', {'rust', 'flare', 'rescue', 'alpine'},
              set(), {'landscape-flare'}),
             ('lkit-cli/src/software/base.rs', {'rust', 'alpine', 'software'}, set(), {'lkit-cli'}),
-            ('lkit-cli/src/workflows/uninstall/native.rs', {'rust', 'fixture', 'lifecycle'},
+            ('lkit-cli/src/workflows/uninstall/native.rs', {'rust', 'fixture', 'lifecycle', 'network'},
              {'console', 'uninstall', 'switch'}, {'lkit-cli'}),
             ('lkit-cli/src/commands/reconcile.rs', {'rust', 'fixture', 'lifecycle'},
              {'daemon', 'install'}, {'lkit-cli'}),
@@ -146,6 +146,30 @@ class SelectionTests(unittest.TestCase):
                 selected = plan.select([path])
                 self.assertEqual((selected.suites, selected.shards, selected.packages),
                                  (suites, shards, packages))
+
+    def test_whole_host_guests_are_selected_independently(self):
+        uninstall = 'lkit-cli/src/workflows/uninstall/native.rs'
+        migrate = 'lkit-cli/src/commands/migrate.rs'
+        ubuntu = 'scripts/qemu/network/build-ubuntu-rootfs.sh'
+        for paths, groups in [
+            ([uninstall], ['redeploy']),
+            ([migrate], ['migrate']),
+            ([ubuntu], ['ubuntu-2404', 'ubuntu-2604']),
+            ([migrate, uninstall], ['migrate', 'redeploy']),
+            (['scripts/qemu/network/wan_only.py'], ['wan-only']),
+            (['scripts/qemu/network/initial-timeout.sh'], ['initial-timeout']),
+            (['scripts/qemu/network/compat_16.py'], ['redeploy']),
+        ]:
+            with self.subTest(paths=paths):
+                selected = plan.select(paths).outputs()
+                self.assertEqual(selected['network_mode'], 'host')
+                self.assertEqual(selected['host_groups'], groups)
+        mixed = plan.select([migrate, 'lkit-cli/src/service/resolv.rs']).outputs()
+        self.assertEqual(mixed['network_mode'], 'takeover')
+        self.assertEqual(set(mixed['host_groups']), plan.TAKEOVER_GUESTS | {'migrate'})
+        for pr in (True, False):
+            full = plan.Plan.full().outputs(pull_request=pr)
+            self.assertEqual(set(full['host_groups']), plan.HOST_GUESTS)
 
     def test_unit_only_inputs_have_whole_module_coverage(self):
         root = Path(__file__).resolve().parents[2]

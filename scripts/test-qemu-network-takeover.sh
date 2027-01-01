@@ -34,6 +34,15 @@ required_commands=(
   curl ip jq mke2fs python3 qemu-img qemu-system-x86_64
   scp sha256sum ssh ssh-keygen timeout
 )
+ubuntu_release=
+case ${1:-} in
+  --ubuntu-2404) ubuntu_release=24.04 ;;
+  --ubuntu-2604) ubuntu_release=26.04 ;;
+esac
+if [[ -n $ubuntu_release && -n ${LKIT_QEMU_ROOTFS:-} ]]; then
+  echo 'Ubuntu Netplan guests require a fresh Ubuntu rootfs. Unset LKIT_QEMU_ROOTFS.' >&2
+  exit 2
+fi
 if [[ -n ${LKIT_QEMU_ROOTFS:-} ]]; then
   required_commands+=(tar zstd)
 else
@@ -232,11 +241,15 @@ rootfs=$test_root/rootfs
 if [[ -n ${LKIT_QEMU_ROOTFS:-} ]]; then
   mkdir "$rootfs"
   tar --zstd --numeric-owner --xattrs --xattrs-include='*' --acls -xpf "$LKIT_QEMU_ROOTFS" -C "$rootfs"
+elif [[ -n $ubuntu_release ]]; then
+  # shellcheck source=scripts/qemu/network/ubuntu-networkd.sh
+  source "$repo_root/scripts/qemu/network/ubuntu-networkd.sh"
+  bash "$repo_root/scripts/qemu/network/build-ubuntu-rootfs.sh" "$rootfs" "$ubuntu_release"
 else
   bash "$repo_root/scripts/qemu/network/build-rootfs.sh" "$rootfs"
 fi
 [[ -x $rootfs/usr/lib/systemd/systemd && -x $rootfs/usr/sbin/sshd ]] || {
-  echo 'Invalid Debian network guest rootfs' >&2
+  echo 'Invalid network guest rootfs' >&2
   exit 1
 }
 ssh-keygen -A -f "$rootfs"
@@ -296,8 +309,11 @@ EnvironmentFile=/var/lib/lkit-qemu/github.env
 UNIT
 fi
 
-install -d -m 0700 "$rootfs/etc/NetworkManager/system-connections"
-cat >"$rootfs/etc/NetworkManager/system-connections/wan.nmconnection" <<'EOF'
+if [[ -n $ubuntu_release ]]; then
+  configure_ubuntu_networkd
+else
+  install -d -m 0700 "$rootfs/etc/NetworkManager/system-connections"
+  cat >"$rootfs/etc/NetworkManager/system-connections/wan.nmconnection" <<'EOF'
 [connection]
 id=lkit-wan
 uuid=1c776a18-1caf-4ac8-8f46-5573fb8db501
@@ -313,8 +329,8 @@ method=auto
 [ipv6]
 method=link-local
 EOF
-chmod 0600 "$rootfs/etc/NetworkManager/system-connections/wan.nmconnection"
-cat >"$rootfs/etc/NetworkManager/system-connections/lan.nmconnection" <<'EOF'
+  chmod 0600 "$rootfs/etc/NetworkManager/system-connections/wan.nmconnection"
+  cat >"$rootfs/etc/NetworkManager/system-connections/lan.nmconnection" <<'EOF'
 [connection]
 id=lkit-lan-unconfigured
 uuid=bc58c211-eb08-47b3-bd07-59a9a55bf293
@@ -330,10 +346,11 @@ method=disabled
 [ipv6]
 method=disabled
 EOF
-chmod 0600 "$rootfs/etc/NetworkManager/system-connections/lan.nmconnection"
+  chmod 0600 "$rootfs/etc/NetworkManager/system-connections/lan.nmconnection"
 
-systemctl --root="$rootfs" disable systemd-networkd.service systemd-networkd.socket >/dev/null 2>&1 || true
-systemctl --root="$rootfs" enable NetworkManager.service firewalld.service systemd-resolved.service ssh.service >/dev/null
+  systemctl --root="$rootfs" disable systemd-networkd.service systemd-networkd.socket >/dev/null 2>&1 || true
+  systemctl --root="$rootfs" enable NetworkManager.service firewalld.service systemd-resolved.service ssh.service >/dev/null
+fi
 rm -f "$rootfs/etc/resolv.conf"
 ln -s ../run/systemd/resolve/stub-resolv.conf "$rootfs/etc/resolv.conf"
 
@@ -461,6 +478,11 @@ timeout 12 curl --silent --show-error --output /dev/null --connect-timeout 5 --m
 true'
 
   local fallback=$test_root/$scenario-fallback-diagnostics.log
+  if [[ $active_scenario == wan-only ]]; then
+    # There is no test LAN. Never try the LAN address on the host network.
+    wan_ssh "$diagnostic_command" >"$output" 2>&1 || true
+    return
+  fi
   if [[ $preferred == wan ]]; then
     if wan_ssh "$diagnostic_command" >"$output" 2>&1; then
       return
@@ -543,6 +565,14 @@ start_qemu() {
   active_boot=$((active_boot + 1))
   active_qmp=$test_root/$active_scenario-$active_boot.qmp
   local serial_log=$artifact_dir/$active_scenario-boot-$active_boot-serial.log
+  local wan_netdev="user,id=wan,ipv4=on,ipv6=on,hostfwd=tcp:127.0.0.1:${active_ssh_port}-:22"
+  if [[ $active_scenario == wan-only ]]; then
+    wan_only_https_port=$(next_port)
+    while [[ $wan_only_https_port == "$active_ssh_port" ]]; do
+      wan_only_https_port=$(next_port)
+    done
+    wan_netdev+=",hostfwd=tcp:127.0.0.1:${wan_only_https_port}-:6443"
+  fi
   local -a qemu_cmd=(
     qemu-system-x86_64
     -name "lkit-$active_scenario"
@@ -555,16 +585,20 @@ start_qemu() {
     -append 'root=/dev/vda rw console=ttyS0 systemd.log_target=console'
     -drive "file=$active_disk,format=raw,if=virtio,cache=writeback"
     -drive "file=$active_installation_disk,format=raw,if=virtio,cache=writeback"
-    -netdev "user,id=wan,ipv4=on,ipv6=on,hostfwd=tcp:127.0.0.1:${active_ssh_port}-:22"
+    -netdev "$wan_netdev"
     -device "virtio-net-pci,netdev=wan,mac=52:54:00:12:34:01"
-    -netdev "tap,id=lan,ifname=$active_tap,script=no,downscript=no"
-    -device "virtio-net-pci,netdev=lan,mac=${compat_lan_mac:-52:54:00:12:34:02}"
     -display none
     -monitor none
     -S
     -qmp "unix:$active_qmp,server=on,wait=off"
     -serial stdio
   )
+  if [[ $active_scenario != wan-only ]]; then
+    qemu_cmd+=(
+      -netdev "tap,id=lan,ifname=$active_tap,script=no,downscript=no"
+      -device "virtio-net-pci,netdev=lan,mac=${compat_lan_mac:-52:54:00:12:34:02}"
+    )
+  fi
   if [[ $qemu_bind_host_resolved == true ]]; then
     # Bind-mount the host systemd-resolved stub resolver read-only inside a
     # private mount namespace so libslirp never forwards guest DNS to a
@@ -732,10 +766,12 @@ boot_vm() {
   cp --reflink=auto --sparse=always "$base_disk" "$active_disk"
   truncate -s 4G "$active_installation_disk"
   mke2fs -q -t ext4 -F "$active_installation_disk"
-  active_tap=lkitlan0
-  ip tuntap add dev "$active_tap" mode tap
-  ip address add 192.168.10.2/24 dev "$active_tap"
-  ip link set "$active_tap" up
+  if [[ $scenario != wan-only ]]; then
+    active_tap=lkitlan0
+    ip tuntap add dev "$active_tap" mode tap
+    ip address add 192.168.10.2/24 dev "$active_tap"
+    ip link set "$active_tap" up
+  fi
   active_ssh_port=$(next_port)
   start_qemu
   wait_for_ssh wan || {
@@ -755,6 +791,11 @@ systemctl --version
 grep -E "^PASS.*init[.]backend.*systemd" /var/lib/lkit-qemu/init-check.log
 ' >"$artifact_dir/$scenario-environment.log" 2>&1
   wan_ssh 'systemctl set-environment RUST_BACKTRACE=1 LANDSCAPE_LOG_TERMINAL=true'
+  if [[ -n $ubuntu_release ]]; then
+    ubuntu_networkd_guest baseline
+    verify_guest_github_dns "$scenario"
+    return
+  fi
   wan_ssh 'systemctl is-active --quiet NetworkManager && systemctl is-active --quiet firewalld && systemctl is-active --quiet systemd-resolved && systemctl is-active --quiet ssh' >/dev/null
   verify_guest_github_dns "$scenario"
   tar -C "$repo_root/scripts/qemu/network" -cf - . | wan_ssh 'tar -C /var/lib/lkit-qemu -xf - && bash /var/lib/lkit-qemu/setup.sh'
@@ -820,6 +861,10 @@ start_takeover() {
     "ip -j link show master br_lan | jq -e 'length == 1'" >/dev/null
   assert_lan "$scenario" "WAN keeps its inherited IPv4 address before confirmation" \
     "ip -4 -o address show dev \$(jq -r '.network_takeover.plan.mode.wan' /root/.lkit/transactions/*.json) | grep -q ' inet '"
+  if [[ -n $ubuntu_release ]]; then
+    ubuntu_networkd_guest pending
+    return
+  fi
   for unit in NetworkManager.service firewalld.service systemd-resolved.service; do
     assert_lan "$scenario" "$unit is masked" \
       "test \"\$(systemctl is-enabled $unit || true)\" = masked"
@@ -1022,6 +1067,27 @@ run_legacy_upgrade() {
 source "$repo_root/scripts/qemu/network/custom.sh"
 
 case ${1:-} in
+  --initial-timeout)
+    # shellcheck source=scripts/qemu/network/initial-timeout.sh
+    source "$repo_root/scripts/qemu/network/initial-timeout.sh"
+    run_initial_timeout
+    ;;
+  --ubuntu-2404|--ubuntu-2604) run_ubuntu_networkd ;;
+  --wan-only)
+    # shellcheck source=scripts/qemu/network/wan-only.sh
+    source "$repo_root/scripts/qemu/network/wan-only.sh"
+    run_wan_only
+    ;;
+  --redeploy)
+    # shellcheck source=scripts/qemu/network/redeploy.sh
+    source "$repo_root/scripts/qemu/network/redeploy.sh"
+    run_redeploy
+    ;;
+  --migrate)
+    # shellcheck source=scripts/qemu/network/migrate.sh
+    source "$repo_root/scripts/qemu/network/migrate.sh"
+    run_migrate
+    ;;
   --compat-1[4-9]|--compat-2[0-9]|--compat-3[01])
     # shellcheck source=scripts/qemu/network/compat.sh
     source "$repo_root/scripts/qemu/network/compat.sh"

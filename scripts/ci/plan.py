@@ -34,6 +34,18 @@ FLARE_RUNNERS = (
 # Ordered by coverage. "network" is the complete VM run, including the
 # production 600-second timeout. A narrower match can never lower this level.
 NETWORK_MODES = ('', 'takeover', 'recovery', 'network')
+TAKEOVER_GUESTS = {'initial-timeout', 'ubuntu-2404', 'ubuntu-2604', 'wan-only'}
+HOST_GUESTS = TAKEOVER_GUESTS | {'migrate', 'redeploy'}
+HOST_SCRIPTS = {
+    'ubuntu-networkd.sh ubuntu-networkd-guest.sh build-ubuntu-rootfs.sh': 'ubuntu-2404 ubuntu-2604',
+    'initial-timeout.sh initial_timeout.py': 'initial-timeout',
+    'wan-only.sh wan_only.py': 'wan-only',
+    'migrate.sh migrate_guest.py': 'migrate',
+    'redeploy.sh redeploy_guest.py': 'redeploy',
+}
+# Existing release helpers imported by the independent whole-host guests.
+HOST_COMPAT_IMPORTS = {14: 'migrate', 15: 'initial-timeout redeploy', 16: 'redeploy',
+                       18: 'redeploy', 25: 'redeploy', 30: 'redeploy'}
 COMPATIBILITY = set(range(14, 32))
 # Scenarios that source or import another scenario's helpers.
 COMPAT_CONSUMERS = {
@@ -93,13 +105,13 @@ CLI = [
     ('console/* interaction/presentation/* i18n.rs keys/*.rs', '', 'console'),
     ('console/network_wizard/*', 'takeover', 'network install reinit'),
     ('frontend/* commands/frontend.rs', 'lifecycle', 'console frontend switch update repair'),
-    ('workflows/migrate/* commands/migrate*.rs', 'lifecycle', 'console migrate'),
+    ('workflows/migrate/* commands/migrate*.rs', 'lifecycle migrate', 'console migrate'),
     ('workflows/repair*.rs commands/repair.rs', 'lifecycle', 'console repair repair-service'),
     ('commands/reconcile.rs', 'lifecycle', 'daemon install'),
     ('commands/service.rs', '', 'console daemon repair-service'),
     ('workflows/repair_service.rs', 'alpine sysvinit recovery', 'manager-backends self'),
     ('workflows/reinit* commands/reinit*.rs', 'recovery', 'console reinit network'),
-    ('workflows/uninstall/* commands/uninstall.rs', 'lifecycle', 'console uninstall switch'),
+    ('workflows/uninstall/* commands/uninstall.rs', 'lifecycle redeploy', 'console uninstall switch'),
     ('workflows/switch* workflows/trial.rs commands/switch.rs commands/update.rs '
      'commands/custom.rs package/* commands/package.rs', 'lifecycle',
      'switch update frontend repair console fault-matrix daemon'),
@@ -185,6 +197,7 @@ class Plan:
     packages: set = field(default_factory=set)
     network_mode: str = ''
     compatibility: set = field(default_factory=set)
+    host_groups: set = field(default_factory=set)
 
     def add_compat_script(self, number):
         # Only helper edits propagate to consumers, not unrelated product changes.
@@ -198,6 +211,10 @@ class Plan:
 
     def add(self, suites, shards, packages):
         jobs = set(suites.split())
+        if jobs & HOST_GUESTS:
+            self.host_groups.update(jobs & HOST_GUESTS)
+            self.suites.add('network')
+            jobs -= HOST_GUESTS
         if 'compatibility' in jobs:
             self.compatibility.update(COMPATIBILITY)
             jobs.remove('compatibility')
@@ -228,6 +245,11 @@ class Plan:
         packages = ['workspace'] if 'workspace' in self.packages else sorted(self.packages)
         # Apply timing policy after path selection, including full-diff fallbacks.
         network = self.network_mode
+        guests = self.host_groups.copy()
+        if network:
+            guests.update(TAKEOVER_GUESTS if network == 'takeover' else HOST_GUESTS)
+        elif guests:
+            network = 'host'
         if network == 'network':
             network = 'recovery' if pull_request else 'full'
         flare = 'quick' if pull_request else 'full'
@@ -236,7 +258,7 @@ class Plan:
         suites = self.suites | ({'compatibility'} if self.compatibility else set())
         return {'suites': sorted(suites), 'shards': sorted(self.shards),
                 'compatibility': [f'compat-{number}' for number in sorted(self.compatibility)],
-                'packages': packages,
+                'packages': packages, 'host_groups': sorted(guests),
                 'network_mode': network, 'flare_mode': flare if 'flare' in self.suites else ''}
 
 
@@ -299,12 +321,19 @@ def select(paths):
                 plan.add('lifecycle network rescue alpine sysvinit', '*', 'lkit-cli')
                 matched = True
         else:
+            host = next((groups for files, groups in HOST_SCRIPTS.items()
+                         if path.startswith('scripts/qemu/network/') and Path(path).name in files.split()), '')
+            if host:
+                plan.add(host, '', '')
+                continue
             if path == 'scripts/qemu/network/restore-journey.sh':
                 plan.add('network', '', '')
                 continue
             compat = re.fullmatch(r'scripts/qemu/network/compat[-_](\d+)\.(?:sh|py)', path)
             if compat and int(compat[1]) in COMPATIBILITY:
                 plan.add_compat_script(int(compat[1]))
+                if path.endswith('.py') and int(compat[1]) in HOST_COMPAT_IMPORTS:
+                    plan.add(HOST_COMPAT_IMPORTS[int(compat[1])], '', '')
                 continue
             if path == 'scripts/qemu/network/custom_guest.py':
                 plan.compatibility.update({18, 20, 22, 23, 24, 27, 28, 29, 30, 31})

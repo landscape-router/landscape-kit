@@ -14,7 +14,7 @@ systemd 只承担协议与进程托管的薄集成验证。
 | Alpine apk/OpenRC | `test-qemu-alpine.yml` | Alpine 容器 + x86_64 KVM 虚拟机 | 相关 PR、主分支、手动；镜像模式仅 `ci-mirror` push 复用 | [官方源安装、镜像模式边界与 OpenRC](alpine.md) |
 | flare 协议 E2E | `scripts/flare/e2e-*.sh` | 普通 Docker 容器、L2 bridge 网络、`NET_RAW`/`NET_ADMIN` | 相关 PR、`dev`、`main`、手动 | Terrain 隧道握手/传输/丢包/白名单/令牌/错误 psk/teardown/重放/重启、多客户端、限速与锁死、daemon 托管连接 |
 | systemd-nspawn 兼容性 smoke | `scripts/test-nspawn-systemd.sh` | root、真实 systemd PID 1 | 低频、手动或 systemd 契约变化时 | unit 注册启停、MainPID、daemon 原生操作、前端断连与崩溃恢复 |
-| QEMU 网络接管 | `scripts/test-qemu-network-takeover.sh` | GitHub-hosted x86_64 KVM、双 virtio 网卡 | 相关 PR、`dev`/`main`、定时、手动 | 真实宿主网络服务、br_lan SSH 确认、未确认重启回滚 |
+| QEMU 网络接管 | `scripts/test-qemu-network-takeover.sh` | GitHub-hosted x86_64 KVM、单或双 virtio 网卡 | 相关 PR、`dev`/`main`、定时、手动 | 真实宿主网络服务、br_lan SSH 确认、未确认重启回滚 |
 | QEMU SysVinit | `scripts/test-qemu-sysvinit.sh` | Debian trixie、真实 SysVinit PID 1、x86_64 KVM | 相关 PR、主分支、定时、手动 | daemon 注册启停、崩溃拉起、启用/禁用后重启、自移除 |
 | 真实 ifupdown 兼容 | `cargo test -p lkit-hostnet --test ifupdown_real` | Debian ifupdown 容器 | 相关 PR、`dev`/`main`、手动 | ifup/ifquery 脚本生成、备份恢复、命令失败回滚 |
 
@@ -47,7 +47,7 @@ Ubuntu x86_64 的虚拟机与 musl 任务通过 [宿主依赖安装脚本](../..
 | musl | `test-musl.yml` | `test-musl.sh` | （无） | 四个目标的架构敏感测试 |
 | hostnet-ifupdown | `test-hostnet-ifupdown.yml` | （无，直接 cargo） | （无） | 编辑与回滚流程、真实 ifupdown 兼容性 |
 | qemu-alpine | `test-qemu-alpine.yml` | `test-qemu-alpine.sh`、`docker/alpine/run-tests.sh` | `qemu/alpine/` | Alpine apk 容器、真实 bpffs/OpenRC/Docker VM |
-| qemu-network-takeover | `test-qemu-network-takeover.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | 双网卡接管、回滚和旧版升级，编排常规网络验收 |
+| qemu-network-takeover | `test-qemu-network-takeover.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | 整机接管、回滚、旧版升级、重部署和迁移 |
 | qemu-network-restore | `test-qemu-network-restore.yml` | `test-qemu-network-takeover.sh` | `qemu/network/restore-journey.sh` | 离线备份恢复、回滚与重启 |
 | qemu-compatibility | `test-qemu-compatibility.yml` | `test-qemu-network-takeover.sh` | `qemu/network/compat-*.sh` | 正式版本兼容性矩阵 |
 | qemu-custom | `test-qemu-custom.yml` | `test-qemu-network-takeover.sh` | `qemu/network/custom.sh` | 自定义部署，可手动指定分组 |
@@ -122,9 +122,11 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 和 Docker 镜像层。单个场景失败时继续执行同组其余
 场景，整组判为失败。完整验收按场景独立调度，手动执行可指定单个场景。
 
-四个网络工作流复用 [KVM 执行入口](../../.github/workflows/run-qemu-network.yml)，同一轮共享生产程序和 Debian 基础镜像。普通推送和手动全量 CI 将双网卡验收分为接管升级、正常恢复、主动及超时回滚、重启及断电恢复四项。PR 的 `recovery` 只在回滚组跳过自然到期。定时完整验收保留连续执行和默认 600 秒超时。手动触发 CI 可选 `include_custom`，同时运行自定义部署三组。修改共享 KVM 工作流，或 PR、推送无法确定变更范围时，选中所有四个领域。
+四个网络工作流复用 [KVM 执行入口](../../.github/workflows/run-qemu-network.yml)，同一轮共享生产程序。Debian 任务共享基础镜像，Ubuntu 任务分版本构建。普通推送和手动全量 CI 将双网卡验收分为接管升级、正常恢复、主动及超时回滚、重启及断电恢复四项。PR 的 `recovery` 只在回滚组跳过自然到期。定时完整验收保留连续执行和默认 600 秒超时。手动触发 CI 可选 `include_custom`，同时运行自定义部署三组。修改共享 KVM 工作流，或 PR、推送无法确定变更范围时，选中所有四个领域。
 
-双网卡四组与版本兼容性矩阵同时入选时，兼容性批次最多并发 12 项，减少网络恢复任务的排队时间。
+[独立场景](qemu-network-takeover.md)按 `host_groups` 并行调度。修改卸载或迁移逻辑分别选中 `redeploy` 或 `migrate`。仅修改独立脚本时选中对应场景。接管相关改动覆盖首次安装自然超时、单网卡、Ubuntu 24.04 和 26.04，恢复与完整回归还覆盖重部署和迁移。首次安装自然超时在 PR、推送和手动运行中等待 20 秒，定时验收等待 600 秒。
+
+网络恢复与版本兼容性矩阵同时入选时，兼容性批次最多并发 12 项，减少网络恢复任务的排队时间。
 独立兼容性验收、正式发布和定时连续验收仍可并发 18 项。并发上限只影响调度，所有选中的批次都必须完成。
 
 普通的纯界面、独立发布器或 hostnet 改动无需运行网络虚拟机。hostnet 包的验证包含库单测、
@@ -149,7 +151,7 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
   互相独立的协议用例使用测试框架的并发度。CLI 测试仍按模块串行执行。
   CLI 每轮只构建一次测试程序，按清单用完整名称运行。日常开发和正式发布使用各自的配置。
 - 系统虚拟机使用当次构建的原生 `lkit`、`lflare`。默认分支和手动触发的分支运行会保存
-  VM 的 Cargo 依赖缓存，每轮仍编译当前工作区。网络接管与 Flare 救援从本轮同一份
+  VM 的 Cargo 依赖缓存，每轮仍编译当前工作区。Debian 网络接管与 Flare 救援从本轮同一份
   [Debian 基础系统](qemu-network-takeover.md)各自创建磁盘。系统包准备和程序构建并行，
   SysVinit 使用独立的包集合。Alpine 使用 `dist` 配置和独立的 musl 编译依赖缓存。
   四个 musl 目标共享宿主工具和依赖下载。默认分支和手动分支由 x86_64 功能测试写入这份共享缓存。
@@ -206,7 +208,7 @@ MainPID 语义、前端断开后的原生操作完成及 daemon 崩溃恢复。�
 或在 unit、daemon 执行协议、systemctl 协议适配发生变化时运行；不要求每个业务场景都在
 真实 systemd 下重复执行，避免把宿主环境波动和 rootfs 启动成本变成发布阻塞条件。
 
-QEMU 层分别验证 Debian/systemd 网络接管、Alpine/OpenRC 运行环境与 Debian/SysVinit
+QEMU 层分别验证 Debian 和 Ubuntu 的 systemd 网络接管、Alpine/OpenRC 运行环境与 Debian/SysVinit
 daemon 生命周期，范围见 [服务管理后端验收矩阵](qemu-service-managers.md)。三个入口要求
 `/dev/kvm`，不使用 TCG fallback。Alpine 和 SysVinit 的 daemon 验收不替代完整网络接管；
 Debian 使用 SysVinit 也不代表 Devuan 等其他发行版已经验收。

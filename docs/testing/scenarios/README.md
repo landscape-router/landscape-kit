@@ -39,6 +39,9 @@ fake systemctl 隔离外部 service manager，但资产发布与下载、文件�
 | 初始化系统与 Cgroup 准备 | `INIT-01` 至 `INIT-04` | [init.md](functional/init.md) |
 | 安全与环境检查 | `SEC-01` 至 `SEC-03`、`ENV-01` 至 `ENV-04` | [security-and-environment.md](functional/security-and-environment.md) |
 | 网络接管 | `NET-01` 至 `NET-16` | [network-takeover.md](functional/network-takeover.md) |
+| 首次接管失联、超时回滚与重装 | `NET-17` | [initial-timeout.md](functional/initial-timeout.md) |
+| Ubuntu Netplan 与 networkd 整机接管 | `NET-18` | [ubuntu-networkd.md](functional/ubuntu-networkd.md) |
+| 单网卡 WAN 接管 | `NET-19` | [wan-only.md](functional/wan-only.md) |
 | 宿主网络适配 | `HNET-01` 至 `HNET-08` | [hostnet.md](functional/hostnet.md) |
 | 主机换源 | `MIR-01` 至 `MIR-13` | [mirror.md](functional/mirror.md) |
 | 常用软件安装 | `SFT-01` 至 `SFT-07` | [software.md](functional/software.md) |
@@ -90,6 +93,8 @@ systemd smoke 只验证 fake systemctl 无法证明的真实 manager 契约，�
 | v0.6.2 拒绝不兼容的标签与公开版本间自升级 | `JNY-29` | [compat-29.md](functional/compat-29.md) |
 | 重新初始化时改错 LAN 网段，失联后自动回滚 | `JNY-30` | [compat-30.md](functional/compat-30.md) |
 | 空机克隆遇到同名网卡 MAC 不匹配 | `JNY-31` | [compat-31.md](functional/compat-31.md) |
+| 保留数据卸载与异目录恢复 | `JNY-32` | [redeploy.md](functional/redeploy.md) |
+| 手工安装迁移失败与重试 | `JNY-33` | [migrate-real.md](functional/migrate-real.md) |
 
 ## 当前优先缺口
 
