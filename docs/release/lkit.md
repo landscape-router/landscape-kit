@@ -37,8 +37,8 @@ git push origin v0.8.0-rc2
 `.github/workflows/release-lkit.yml` 会重新校验 tag、Cargo 版本和测试结果。任一架构构建
 失败时不创建 Release；已存在的 Release 不允许由重跑覆盖。
 
-推送 `v*` 标签时，发布任务还须等待 [JNY-14 至 JNY-31](../testing/README.md#正式版本升级与恢复)
-全部通过。十八个 Debian/systemd 验收任务使用同一份从标签源码构建的原生 x86_64 程序，
+推送 `v*` 标签时，发布任务还须等待 [JNY-14 至 JNY-31 和 JNY-34 至 JNY-39](../testing/README.md#正式版本升级与恢复)
+全部通过。二十四个 Debian/systemd 验收任务使用同一份从标签源码构建的原生 x86_64 程序，
 并行验证真实 Landscape 版本兼容性。各架构的 musl 产物另行构建和验证。
 
 发布 workflow 通过可复用的 [`test-musl.yml`](../../.github/workflows/test-musl.yml)

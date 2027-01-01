@@ -19,21 +19,29 @@ class SelectionTests(unittest.TestCase):
             (['lkit-cli/src/daemon.rs'], {30}),
             (['lkit-cli/src/deployment/runtime.rs'], {30}),
             (['lkit-cli/src/daemon_operations/reinit.rs'], {15, 21, 26, 30}),
-            (['lkit-cli/src/deployment/transaction/recovery.rs'], {18, 19, 20, 22, 23, 28, 30}),
-            (['lkit-cli/src/network/takeover.rs'], {15, 18, 20, 21, 24, 26, 27, 28, 30, 31}),
+            (['lkit-cli/src/deployment/transaction/recovery.rs'], {18, 19, 20, 22, 23, 28, 30, 34, 35, 36}),
+            (['lkit-cli/src/network/takeover.rs'], {15, 18, 20, 21, 24, 26, 27, 28, 30, 31, 34, 35, 36, 37, 38, 39}),
             (['lkit-cli/src/commands/self.rs', 'lkit-cli/src/commands/restore.rs'],
-             {14, 18, 20, 24, 26, 27, 28, 29, 31}),
-            (['lkit-cli/src/workflows/switch/mod.rs'], {16, 17, 18, 19, 21, 22, 23, 24, 25, 27, 28}),
+             {14, 18, 20, 24, 26, 27, 28, 29, 31, 34, 35, 36, 37, 38, 39}),
+            (['lkit-cli/src/workflows/switch/mod.rs'], {16, 17, 18, 19, 21, 22, 23, 24, 25, 27, 28, 39}),
             (['lkit-cli/src/backup/rollback.rs'], {14, 17, 18, 19, 20, 23, 24, 27, 28, 29, 30, 31}),
-            (['lkit-cli/src/daemon_operations/bootstrap.rs'], {27, 31}),
+            (['lkit-cli/src/daemon_operations/bootstrap.rs'], {27, 31, 34, 35, 36, 37, 38, 39}),
+            (['lkit-cli/src/workflows/input.rs'], plan.COMPATIBILITY),
+            (['lkit-cli/src/service/health.rs'], {36}),
             (['lkit-cli/src/service/networkd.rs'], {26, 30, 31}),
             (['lkit-cli/src/release/mod.rs'], {17, 22, 23, 27, 29}),
             (['scripts/qemu/network/compat_19.py', 'scripts/qemu/network/compat-22.sh'], {19, 22, 23}),
-            (['scripts/qemu/network/compat_14.py'], {14, 20, 26, 29}),
-            (['scripts/qemu/network/compat_15.py'], {15, 21, 27, 30}),
-            (['scripts/qemu/network/compat_16.py'], {16, 25, 27, 28, 30}),
-            (['scripts/qemu/network/compat-25.sh'], {25, 27, 28, 30}),
-            (['scripts/qemu/network/custom_guest.py'], {18, 20, 22, 23, 24, 27, 28, 29, 30, 31}),
+            (['scripts/qemu/network/compat_14.py'], {14, 20, 26, 29, 37}),
+            (['scripts/qemu/network/compat_15.py'], {15, 21, 27, 30, 34, 35, 36, 37, 39}),
+            (['scripts/qemu/network/compat_16.py'], {16, 25, 27, 28, 30, 35, 37, 39}),
+            (['scripts/qemu/network/compat-25.sh'], {25, 27, 28, 30, 35, 37, 39}),
+            (['scripts/qemu/network/compat-31.sh'], {31, 37, 39}),
+            (['scripts/qemu/network/initial_timeout.py'], {34, 35, 36}),
+            (['scripts/qemu/network/socket_guest.py'], {22, 34, 35, 36}),
+            (['scripts/qemu/network/compat-27.sh'], {27, 39}),
+            (['scripts/qemu/network/custom.sh'], {34, 35, 36}),
+            (['scripts/qemu/network/wan_only.py'], {38}),
+            (['scripts/qemu/network/custom_guest.py'], {18, 20, 22, 23, 24, 27, 28, 29, 30, 31, 34, 35, 36, 37, 38, 39}),
             (['scripts/qemu/network/compat.sh'], plan.COMPATIBILITY),
             (['scripts/qemu/network/setup.sh'], plan.COMPATIBILITY),
             (['scripts/qemu/network/install.sh'], plan.COMPATIBILITY),
@@ -61,6 +69,15 @@ class SelectionTests(unittest.TestCase):
         self.assertRegex(options[1], r'\ball\b')
         self.assertCountEqual(re.findall(r'\b\d+\b', options[1]),
                               [name.removeprefix('compat-') for name in scripts])
+        takeover = (root / '.github/workflows/test-qemu-network-takeover.yml').read_text()
+        choices = re.search(r'options: \[standard, all, ([^\]]+)\]', takeover)
+        self.assertIsNotNone(choices)
+        self.assertCountEqual(re.findall(r'\d+', choices[1]), [s.removeprefix('compat-') for s in scripts])
+        for number in range(34, 40):
+            name = f'compat-{number}'
+            selected = plan.select([f'scripts/qemu/network/{name}.sh']).outputs()
+            self.assertEqual(selected['suites'], ['compatibility'])
+            self.assertEqual(selected['compatibility'], [name])
         self.assertEqual(daily['compatibility'], [])
         self.assertEqual(set(weekly['suites']) - {'compatibility'}, set(daily['suites']))
 
@@ -72,7 +89,9 @@ class SelectionTests(unittest.TestCase):
         self.assertNotIn('rescue', plan.select(['scripts/qemu/network/initial-timeout.sh']).outputs()['suites'])
 
     def test_qemu_workflow_selection(self):
-        self.assertEqual(plan.select(['scripts/qemu/network/restore-journey.sh']).outputs()['suites'], ['network'])
+        restore = plan.select(['scripts/qemu/network/restore-journey.sh']).outputs()
+        self.assertEqual(restore['suites'], ['compatibility', 'network'])
+        self.assertEqual(restore['compatibility'], ['compat-37'])
         for workflow, suites in [
             ('test-qemu-compatibility', {'compatibility'}),
             ('test-qemu-custom', {'custom'}),

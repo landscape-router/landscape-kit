@@ -96,6 +96,12 @@ systemd smoke 只验证 fake systemctl 无法证明的真实 manager 契约，�
 | 空机克隆遇到同名网卡 MAC 不匹配 | `JNY-31` | [compat-31.md](functional/compat-31.md) |
 | 保留数据卸载与异目录恢复 | `JNY-32` | [redeploy.md](functional/redeploy.md) |
 | 手工安装迁移失败与重试 | `JNY-33` | [migrate-real.md](functional/migrate-real.md) |
+| 空机恢复确认前断电与开机回滚 | `JNY-34` | [compat-34.md](functional/compat-34.md) |
+| 空机恢复主动回滚后同机重试 | `JNY-35` | [compat-35.md](functional/compat-35.md) |
+| 空机恢复启动失败与宿主网络恢复 | `JNY-36` | [compat-36.md](functional/compat-36.md) |
+| 将 lkit v0.6.2 的外部备份导入空机 | `JNY-37` | [compat-37.md](functional/compat-37.md) |
+| 单网卡 WAN 备份与空机恢复 | `JNY-38` | [compat-38.md](functional/compat-38.md) |
+| 0.29.2 空机恢复后再次备份并恢复到第三台设备 | `JNY-39` | [compat-39.md](functional/compat-39.md) |
 
 ## 当前优先缺口
 

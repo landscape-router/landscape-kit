@@ -61,7 +61,7 @@ run_custom_faults() {
   done
 }
 
-run_custom_bootstrap() {
+bootstrap_source() {
   custom_baseline backup-source
   journey_guest backup
   # Keep the private backup outside the uploaded artifact directory.
@@ -70,7 +70,10 @@ run_custom_bootstrap() {
   chmod 0600 "$test_root/journey/original.lkb"
   journey_api verify-backup
   cleanup_vm
+}
 
+run_custom_bootstrap() {
+  bootstrap_source
   restore_blank_vm bootstrap-confirm
   lan_ssh 'lkit network confirm'
   custom_guest bootstrap-committed confirmed

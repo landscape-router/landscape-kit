@@ -25,7 +25,7 @@ on:
         description: Real release compatibility scenario (standard keeps the full network suite)
         type: choice
         default: standard
-        options: [standard, all, '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31']
+        options: [standard, all, '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '34', '35', '36', '37', '38', '39']
 
 permissions:
   contents: read

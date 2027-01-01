@@ -111,6 +111,11 @@ HTTPS 均失联，通过串口观察 daemon 超时回滚，并从原网段重新
 该场景在手动和按改动选测时使用 20 秒确认窗口，定时验收保留 600 秒。
 [JNY-31](scenarios/functional/compat-31.md) 使用两套独立系统盘，验证目标机接口同名但 LAN MAC
 不同的备份导入会被拒绝，并冷启动原机复核服务。
+空机恢复还覆盖[确认前断电](scenarios/functional/compat-34.md)、
+[主动回滚后重试](scenarios/functional/compat-35.md)和[启动失败](scenarios/functional/compat-36.md)。
+[旧版备份](scenarios/functional/compat-37.md)使用正式 lkit v0.6.2 创建的归档，
+[单网卡恢复](scenarios/functional/compat-38.md)通过 WAN 转发验证管理入口，
+[连续恢复](scenarios/functional/compat-39.md)验证第二台设备修改业务后生成的备份能在第三台设备使用。
 尚未逐一覆盖持久化写入边界，OpenRC／SysVinit 完整网络接管仍需对应验收。
 强杀 QEMU 模拟 guest 丢失内核内存，宿主缓存及物理磁盘仍正常，不等同于存储设备断电。
 Alpine QEMU 覆盖 OpenRC 的 daemon 拉起、崩溃恢复和启动顺序，Debian/SysVinit QEMU

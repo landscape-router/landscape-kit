@@ -170,7 +170,7 @@ jobs:
       prebuilt: true
       compatibility: selected
       groups: ${{ needs.plan.outputs.compatibility }}
-      # Don't queue all 18 release VMs ahead of the network jobs.
+      # Keep runner capacity available for network recovery jobs.
       share_runners: >-
         ${{ github.event_name != 'schedule' &&
             contains(fromJSON(needs.plan.outputs.suites), 'network') &&
