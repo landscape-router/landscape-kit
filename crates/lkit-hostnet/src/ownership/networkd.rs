@@ -400,6 +400,70 @@ pub fn verify(sel: &Selection, _snap: &Snapshot) -> Result<()> {
 }
 
 impl Port {
+    fn restored_link(
+        &self,
+        link: &Value,
+        query: impl FnOnce(&[&str]) -> Result<String>,
+    ) -> Result<bool> {
+        // Ubuntu networkd 255 can retain Landscape's old proto-boot default
+        // as "configured,removing" after the kernel has replaced it. Only
+        // discount that entry when the kernel shows the DHCP default alone.
+        let stale = |row: &Value| {
+            row["DestinationPrefixLength"] == 0
+                && row["Family"] == 2
+                && row["Table"] == 254
+                && row["Type"] == 1
+                && row["Protocol"] == 3
+                && row["Priority"] == 0
+                && row["ConfigSource"] == "foreign"
+                && row["ConfigState"] == "configured,removing"
+        };
+        if !entries(link, "Routes")?.iter().any(stale) {
+            return Ok(self.restored(&original(&self.name, link)?));
+        }
+        let mut current = link.clone();
+        if let Some(routes) = current["Routes"].as_array_mut() {
+            routes.retain(|row| !stale(row));
+        }
+        let port = original(&self.name, &current)?;
+        if !self.restored(&port) {
+            return Ok(false);
+        }
+        // Filter here rather than with "dev", which can hide ECMP nexthops.
+        let args = ["-j", "-4", "route", "show", "table", "main", "default"];
+        let output = query(&args)?;
+        let routes: Vec<Value> = serde_json::from_str(&output).map_err(|e| e.to_string())?;
+        let mut selected = None;
+        for route in &routes {
+            if entries(route, "nexthops")?
+                .iter()
+                .any(|hop| hop["dev"] == self.name)
+            {
+                return Ok(false);
+            }
+            if route["dev"] == self.name && selected.replace(route).is_some() {
+                return Ok(false);
+            }
+        }
+        let Some(route) = selected else {
+            return Ok(false);
+        };
+        let protocol = &route["protocol"];
+        if protocol != "dhcp" && protocol != "16" && protocol.as_u64() != Some(16) {
+            return Ok(false);
+        }
+        Ok(port.defaults.iter().any(|r| {
+            r.source == "DHCPv4"
+                && r.protocol == 16
+                && r.metric != 0
+                && route["gateway"] == r.gateway.to_string()
+                && route["metric"] == r.metric
+                && self.defaults.iter().any(|old| {
+                    old.source == r.source && old.protocol == r.protocol && old.metric == r.metric
+                })
+        }))
+    }
+
     fn restored(&self, current: &Self) -> bool {
         // Renewed DHCP leases and IPv6 router advertisements may differ.
         self.network_file == current.network_file
@@ -425,8 +489,7 @@ impl Port {
 fn check_restored(snap: &Snapshot) -> Result<()> {
     let status = Status::read()?;
     for port in &snap.ports {
-        let current = original(&port.name, status.link(&port.name)?)?;
-        if !port.restored(&current) {
+        if !port.restored_link(status.link(&port.name)?, |args| run("ip", args))? {
             return Err(format!(
                 "networkd did not restore the original configuration, addresses or defaults on {}",
                 port.name
@@ -478,8 +541,8 @@ pub fn restore(sel: &Selection, snap: &Snapshot, _backup: &Path) -> Result<()> {
     for port in &snap.ports {
         if status
             .link(&port.name)
-            .and_then(|link| original(&port.name, link))
-            .is_ok_and(|current| port.restored(&current))
+            .and_then(|link| port.restored_link(link, |args| run("ip", args)))
+            .unwrap_or(false)
         {
             continue;
         }

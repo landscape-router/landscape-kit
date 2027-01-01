@@ -140,13 +140,15 @@ check_interface_guest() {
     interfaces-networkd-wanonly|interfaces-networkd-multilan) command+=" ${active_scenario##*-}" ;;
   esac
   echo "Checking $active_scenario $stage" | tee -a "$log"
-  # SSH and the DHCP client on the independent NIC may start after WAN/LAN.
-  local deadline=$((SECONDS + 90))
-  until spare_ssh true >/dev/null 2>&1; do
-    if (( SECONDS >= deadline )); then echo 'Third NIC SSH unavailable' >&2; return 1; fi
+  # A separate "ssh true" can succeed just before the real connection drops.
+  # Retry transport failures only. Never retry a failed guest assertion.
+  local deadline=$((SECONDS + 90)) status
+  while true; do
+    spare_ssh "$command" 2>&1 | tee -a "$log" && return 0
+    status=$?
+    if [[ $status != 255 ]] || (( SECONDS >= deadline )); then return "$status"; fi
     sleep 2
   done
-  spare_ssh "$command" 2>&1 | tee -a "$log"
 }
 
 begin_interface_case() {

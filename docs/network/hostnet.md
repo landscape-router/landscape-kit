@@ -18,6 +18,10 @@ DNS 和防火墙属于整机变更。已安装的 systemd-resolved 和 firewalld
 NetworkManager 通过独立的 `dns=none` 配置停止全机 DNS 更新，包括未选中接口。
 `lkit` 不编辑现有 NetworkManager profile 或 networkd 的原有配置文件。
 
+Ubuntu 24.04 的 networkd 可能在恢复 DHCP 后仍将旧的 IPv4 默认路由报告为 `configured,removing`。
+恢复检查只对来源为 `foreign`、协议为 `boot`、度量值为 0 的这类路由核对内核路由表。
+只有所选接口的主路由表中仅剩与 networkd 一致的 DHCP 默认路由时，才忽略这条过期记录。首次接管仍要求地址和路由已经配置完成。
+
 ## 事务与恢复
 
 按接口安装使用 daemon 能力 `install-interfaces-v1.pid`、操作记录 v15 和安装事务 v17。

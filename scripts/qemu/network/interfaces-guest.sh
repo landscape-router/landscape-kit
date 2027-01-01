@@ -88,6 +88,7 @@ done
 invocation=$(systemctl show -p InvocationID --value "$manager")
 [[ $invocation =~ ^[0-9a-f]{32}$ ]]
 if [[ $stage == baseline ]]; then
+  printf '%s\n' "$invocation" >"$base/initial-manager-invocation"
   printf '%s\n' "$invocation" >"$base/manager-invocation"
   # Verify the PTY indices match discovery before submitting any choices.
   physical=()
@@ -100,7 +101,7 @@ if [[ $stage == baseline ]]; then
     [[ ${physical[*]} == 'lan0 spare0 wan0' ]]
   fi
 elif [[ $stage == rebooted || $stage == recovered ]]; then
-  [[ $invocation != "$(<"$base/manager-invocation")" ]]
+  [[ $invocation != "$(<"$base/initial-manager-invocation")" ]]
   printf '%s\n' "$invocation" >"$base/manager-invocation"
 else
   [[ $invocation == "$(<"$base/manager-invocation")" ]]

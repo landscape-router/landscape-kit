@@ -140,6 +140,40 @@ fn restore_accepts_a_new_lease_but_requires_the_original_static_default() {
 }
 
 #[test]
+fn stale_boot_route_requires_kernel_confirmation_of_the_restored_dhcp_default() {
+    let mut link = managed();
+    link["Routes"][1]["Protocol"] = json!(16);
+    link["Routes"][1]["ConfigSource"] = json!("DHCPv4");
+    let old = original("enp1s0", &link).unwrap();
+    let stale = json!({
+        "Family":2, "DestinationPrefixLength":0, "Table":254, "Type":1, "TOS":0,
+        "Gateway":[192,0,2,1], "Protocol":3, "Priority":0,
+        "ConfigSource":"foreign", "ConfigState":"configured,removing"
+    });
+    link["Routes"].as_array_mut().unwrap().push(stale);
+    assert!(original("enp1s0", &link).is_err());
+    let dhcp = json!({"dev":"enp1s0","gateway":"192.0.2.1","metric":100,"protocol":"dhcp"});
+    let check = |rows: Value| old.restored_link(&link, |_| Ok(rows.to_string()));
+    assert!(check(json!([dhcp])).unwrap());
+    assert!(!check(json!([])).unwrap());
+    let boot = json!({"dev":"enp1s0","gateway":"192.0.2.1","protocol":"boot"});
+    assert!(!check(json!([dhcp, boot])).unwrap());
+    assert!(!check(json!([boot])).unwrap());
+    let ecmp = json!({"nexthops":[{"dev":"enp1s0"},{"dev":"enp2s0"}]});
+    assert!(!check(json!([dhcp, ecmp])).unwrap());
+    let mut other = link["Routes"][1].clone();
+    other["Priority"] = json!(200);
+    link["Routes"].as_array_mut().unwrap().push(other);
+    let mut kernel = dhcp.clone();
+    kernel["metric"] = json!(200);
+    let result = old.restored_link(&link, |_| Ok(json!([kernel]).to_string()));
+    assert!(!result.unwrap());
+    link["Routes"][2]["ConfigSource"] = json!("DHCPv4");
+    let result = old.restored_link(&link, |_| panic!("must not skip a managed route"));
+    assert!(result.is_err());
+}
+
+#[test]
 fn refuses_enslaved_links_and_policy_routing() {
     let mut link = managed();
     link["MasterInterfaceIndex"] = json!(9);
