@@ -299,4 +299,4 @@
 - 测试层：QEMU/KVM、Ubuntu 24.04、Netplan、NetworkManager
 - 状态：`已覆盖`
 - 证据：[重启与双口 SSH](../../../../scripts/qemu/network/interfaces-netplan.sh)、[网口保留与恢复](../../../../scripts/qemu/network/interfaces-regenerate-guest.sh)、[配置摘要与活动连接](../../../../scripts/qemu/network/interfaces-netplan-guest.sh)
-- 说明：使用显式指定 UUID 的 YAML。测试脚本让 NetworkManager 释放 wan0 和 lan0，用临时 udev 规则跨重启保留两口。通过 spare0 确认启动 ID 已变化、两口仍未受管、原连接在 `/run` 重新生成。移除规则后按重启前的 UUID 激活连接，核对配置摘要、地址、默认路由及 WAN 和 LAN 的 SSH。仅验证系统恢复能力，lkit 对运行时连接的安装拒绝由 NET-29 验证。
+- 说明：保留显式指定 UUID 的 YAML，通过 spare0 核对两次真实重启的启动 ID。第一次只设置 `ID_NET_MANAGED_BY`，验证 Netplan 的 `NM_UNMANAGED=0` 使 NetworkManager 重新激活 wan0 和 lan0。第二次在测试来宾中仅对这两口设置 `NM_UNMANAGED=1`，验证两口仍未受管，原连接在 `/run` 重新生成。移除测试规则后按首次重启前的 UUID 激活连接，核对配置摘要、地址、默认路由及 WAN 和 LAN 的 SSH。仅验证系统恢复能力，lkit 对运行时连接的安装拒绝由 NET-29 验证。
