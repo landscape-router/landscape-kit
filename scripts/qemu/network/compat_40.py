@@ -40,21 +40,37 @@ def network(saved, stage):
     check((wan, lan) == (original['wan'], original['lan']), 'physical NIC identity changed')
     index, members, ipv4 = bridge()
     routes = json.loads(output('ip', '-j', '-4', 'route', 'show'))
-    defaults = [[r.get('dev'), r.get('gateway')] for r in routes if r['dst'] == 'default']
+    defaults = sorted((r for r in routes if r['dst'] == 'default'), key=lambda r: r.get('metric', 0))
+    # Ask the kernel which path it would use, without sending a packet.
+    chosen, = json.loads(output('ip', '-j', '-4', 'route', 'get', '198.51.100.1'))
     connected = [(r.get('dev'), r.get('gateway')) for r in routes if r['dst'] == '192.168.10.0/24']
     addresses = json.loads(output('ip', '-j', '-4', 'addr', 'show'))
     physical = [(dev['ifname'], addr['local'], addr['prefixlen']) for dev in addresses
                 for addr in dev['addr_info'] if dev['ifname'] in (wan, lan) or addr['local'] == '10.0.2.15']
-    print(f'{stage} physical={physical} defaults={defaults} br_lan ifindex={index} '
+    print(f'{stage} physical={physical} defaults={defaults} chosen={chosen} br_lan ifindex={index} '
           f'members={members} IPv4={ipv4} LAN routes={connected}', flush=True)
     check(original['addresses'] == ['10.0.2.15/24'] and physical == [(wan, '10.0.2.15', 24)]
-          and defaults == original['defaults'] == [[wan, '10.0.2.2']], 'unexpected WAN address or default route')
+          and original['defaults'] == [[wan, '10.0.2.2']] and defaults
+          and all(r.get('dev') == wan and r.get('gateway') == '10.0.2.2' for r in [*defaults, chosen])
+          and chosen.get('prefsrc') == '10.0.2.15', 'unexpected WAN address or default route')
+    def original_dhcp(route):
+        return (route.get('protocol') == 'dhcp' and route.get('prefsrc') == '10.0.2.15'
+                and route.get('metric', 0) == original['dhcp_metric'])
+
     if stage == 'before':
+        check(len(defaults) == 1 and original_dhcp(defaults[0]),
+              'rollback did not restore the original DHCP default route')
         # If the fault left the untracked address behind, exercise exactly that
         # state. A clean rollback must also reach the retry without intervention.
         check(index == saved['remaining'] and members in ([], [lan])
               and ipv4 == (EXPECTED if saved['residue'] else []), 'bridge changed before retry')
     else:
+        # The host DHCP lease can outlive NetworkManager on the same boot.
+        # It must never compete with the restored static default.
+        primary, *fallback = defaults
+        check(primary.get('protocol') != 'dhcp' and len(fallback) <= 1
+              and all(original_dhcp(r) and r.get('metric', 0) > primary.get('metric', 0) for r in fallback),
+              'expected the static WAN route ahead of any retained DHCP route')
         check(index and members == [lan] and ipv4 == EXPECTED, 'retry has an incorrect management bridge')
     check(connected == ([('br_lan', None)] if ipv4 else []), 'unexpected LAN prefix route')
     services(stage != 'before')
