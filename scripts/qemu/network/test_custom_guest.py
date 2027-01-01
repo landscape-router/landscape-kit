@@ -55,7 +55,7 @@ class RollbackTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 validate_commit(self.evidence, record, installed, boot, 'rebooted')
 
-    def test_bootstrap_checks_live_wan_even_when_plan_omits_ipv4(self):
+    def test_bootstrap_checks_live_wan_identity_address_and_gateway(self):
         mac = '52:54:00:12:34:01'
         addresses = [dict(ifname='wan', addr_info=[dict(local='10.0.2.15', prefixlen=24)])]
         routes = [dict(dev='wan', gateway='10.0.2.2')]

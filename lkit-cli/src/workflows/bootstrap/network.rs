@@ -16,6 +16,8 @@ struct Init {
     #[serde(default)]
     ipconfigs: Vec<Ip>,
     #[serde(default)]
+    wan_links: Vec<WanLink>,
+    #[serde(default)]
     dhcpv4_services: Vec<Dhcp>,
 }
 #[derive(Deserialize)]
@@ -43,9 +45,33 @@ enum Model {
         default_router_ip: Ipv4Addr,
         default_router: bool,
     },
+    #[serde(alias = "dhcp_client")]
     Dhcpclient {
         default_router: bool,
     },
+    Nothing,
+}
+#[derive(Deserialize)]
+struct WanLink {
+    attach_iface_name: String,
+    kind: Option<Tag>,
+    v4: Option<LinkIpv4>,
+    session: Option<Session>,
+    vlan: Option<Tag>,
+}
+#[derive(Deserialize)]
+struct Tag {
+    t: String,
+}
+#[derive(Deserialize)]
+struct Session {
+    kind: Tag,
+    v4: LinkIpv4,
+}
+#[derive(Deserialize)]
+struct LinkIpv4 {
+    enable: bool,
+    model: Model,
 }
 #[derive(Deserialize)]
 struct Dhcp {
@@ -91,6 +117,61 @@ fn check_references(value: &toml::Value, names: &HashSet<&str>) -> Result<(), In
     Ok(())
 }
 
+// The exported WAN model must reach confirmation. A missing model authorizes
+// clearing inherited addresses on a routed LAN, so never guess on ambiguity.
+fn backup_wan(
+    wan: &str,
+    mut ips: Vec<Ip>,
+    mut links: Vec<WanLink>,
+) -> Result<Option<WanIpv4Config>, InstallError> {
+    if ips.len() + links.len() > 1 {
+        return Err(invalid());
+    }
+    let model = if let Some(ip) = ips.pop() {
+        if !ip.enable || ip.iface_name != wan {
+            return Err(invalid());
+        }
+        ip.ip_model
+    } else if let Some(link) = links.pop() {
+        if link.attach_iface_name != wan || link.vlan.is_some_and(|v| v.t != "none") {
+            return Err(invalid());
+        }
+        // Landscape exports kind/v4 either directly or under session.
+        let (kind, v4) = match (link.kind, link.v4, link.session) {
+            (Some(kind), Some(v4), None) => (kind, v4),
+            (None, None, Some(session)) => (session.kind, session.v4),
+            _ => return Err(invalid()),
+        };
+        if kind.t != "ethernet" {
+            return Err(invalid());
+        }
+        if !v4.enable {
+            return Ok(None);
+        }
+        v4.model
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(match model {
+        Model::Static {
+            ipv4,
+            ipv4_mask,
+            default_router_ip,
+            default_router: true,
+        } => WanIpv4Config::Static {
+            address: Ipv4Cidr {
+                address: ipv4,
+                prefix: ipv4_mask,
+            },
+            gateway: default_router_ip,
+        },
+        Model::Dhcpclient {
+            default_router: true,
+        } => WanIpv4Config::Dhcp,
+        _ => return Err(invalid()),
+    }))
+}
+
 pub(super) fn plan(
     text: &str,
     version: &str,
@@ -99,7 +180,7 @@ pub(super) fn plan(
     // Never return the TOML decoder's input excerpt. It may contain credentials.
     let doc: toml::Value = toml::from_str(text).map_err(|_| invalid())?;
     let init: Init = doc.clone().try_into().map_err(|_| invalid())?;
-    if init.version != version || init.ipconfigs.len() > 1 || init.dhcpv4_services.len() > 1 {
+    if init.version != version || init.dhcpv4_services.len() > 1 {
         return Err(invalid());
     }
     let names: HashSet<_> = init.ifaces.iter().map(|i| i.name.as_str()).collect();
@@ -156,28 +237,7 @@ pub(super) fn plan(
         return Err(invalid());
     }
     let wan = wan.ok_or_else(invalid)?;
-    let wan_ipv4 = match init.ipconfigs.into_iter().next() {
-        Some(ip) if ip.enable && ip.iface_name == wan => Some(match ip.ip_model {
-            Model::Static {
-                ipv4,
-                ipv4_mask,
-                default_router_ip,
-                default_router: true,
-            } => WanIpv4Config::Static {
-                address: Ipv4Cidr {
-                    address: ipv4,
-                    prefix: ipv4_mask,
-                },
-                gateway: default_router_ip,
-            },
-            Model::Dhcpclient {
-                default_router: true,
-            } => WanIpv4Config::Dhcp,
-            _ => return Err(invalid()),
-        }),
-        Some(_) => return Err(invalid()),
-        None => None,
-    };
+    let wan_ipv4 = backup_wan(&wan, init.ipconfigs, init.wan_links)?;
     let mode = match init.dhcpv4_services.into_iter().next() {
         Some(d) if bridge && d.enable && d.iface_name == MANAGEMENT_BRIDGE => {
             NetworkMode::RoutedLan {

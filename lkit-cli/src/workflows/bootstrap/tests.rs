@@ -79,6 +79,60 @@ fn network_requires_matching_physical_evidence_and_known_dependencies() {
     assert_eq!(network::plan(&s, "1.2.3", vec![]).unwrap(), p);
 }
 #[test]
+fn exported_wan_links_preserve_the_confirmed_ipv4_plan() {
+    let mut expected = routed();
+    let mut init: toml::Value = toml::from_str(&exported(&expected)).unwrap();
+    init.as_table_mut().unwrap().remove("ipconfigs");
+    let base = toml::to_string(&init).unwrap();
+    let link = r#"
+[[wan_links]]
+attach_iface_name = "eth0"
+[wan_links.kind]
+t = "ethernet"
+[wan_links.v4]
+enable = true
+[wan_links.v4.model]
+t = "static"
+ipv4 = "10.0.2.15"
+ipv4_mask = 24
+default_router = true
+default_router_ip = "10.0.2.2"
+"#;
+    let evidence = expected.selected_macs.clone();
+    let parse = |text: &str| network::plan(text, "1.2.3", evidence.clone());
+    let dhcp = link.replace("static", "dhcp_client");
+    assert_eq!(parse(&format!("{base}{dhcp}")).unwrap(), expected);
+    let NetworkMode::RoutedLan { wan_ipv4, .. } = &mut expected.mode else {
+        unreachable!()
+    };
+    *wan_ipv4 = Some(WanIpv4Config::Static {
+        address: "10.0.2.15/24".parse().unwrap(),
+        gateway: "10.0.2.2".parse().unwrap(),
+    });
+    let flat = format!("{base}{link}");
+    assert_eq!(parse(&flat).unwrap(), expected);
+    let nested = flat.replace("[wan_links.", "[wan_links.session.");
+    assert_eq!(parse(&nested).unwrap(), expected);
+    for bad in [
+        format!("{}{link}", exported(&expected)),
+        format!("{flat}{link}"),
+        format!("{base}{}", link.replace("eth0", "eth1")),
+        flat.replace("ethernet", "pppoe_native"),
+        flat.replace("10.0.2.2", "192.168.1.1"),
+        flat.replace("static", "nothing"),
+    ] {
+        assert!(parse(&bad).is_err());
+    }
+    let NetworkMode::RoutedLan { wan_ipv4, .. } = &mut expected.mode else {
+        unreachable!()
+    };
+    *wan_ipv4 = None;
+    assert_eq!(parse(&base).unwrap(), expected);
+    let disabled = link.replace("enable = true", "enable = false");
+    assert_eq!(parse(&format!("{base}{disabled}")).unwrap(), expected);
+}
+
+#[test]
 fn empty_host_rejects_residual_data_current_and_missing_daemon() {
     let w = Work::new().unwrap();
     let _guard = layout::test_territory(&w.0.join("territory"));

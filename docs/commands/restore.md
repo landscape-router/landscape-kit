@@ -61,6 +61,11 @@ SysVinit）注册能力：
   确认窗口（`--accept-network-config` 只授权应用配置，不替代连通性确认）；超时、确认
   前整机重启或手工回滚均恢复目标机原宿主网络与安装前现场。
 
+空机部署从 `ipconfigs` 或 `wan_links`（含 `session` 结构）读取单条以太网 WAN 的静态 IPv4
+或 DHCP 配置。静态地址、前缀和默认网关会写入接管计划，确认时保留已配置的 WAN 地址。
+两种来源同时提供配置、存在多条链路或链路未绑定到识别出的 WAN 时，部署在接管前拒绝。
+其余接口、LAN 结构和 MAC 校验仍然适用。
+
 空机非交互部署必须同时传入 `--yes` 和 `--accept-network-config`，拒绝 `--allow-no-backup`。
 `--yes` 授权以 root 身份执行来自可信备份的程序。管理员凭据保留在原始配置内，
 `bootstrap-v1.pid` 对应的 daemon 请求仅携带路径、版本、整文件摘要和已确认的网络计划。
