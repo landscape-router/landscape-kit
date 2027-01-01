@@ -687,6 +687,7 @@ mod tests {
                     host_services: vec![],
                     network_manager: None,
                     management_bridge_was_absent: false,
+                    interface_lease: None,
                     preserve_startup_links: false,
                     confirmation_deadline: chrono::Utc::now(),
                     rollback_service: "landscape-rollback.service".into(),

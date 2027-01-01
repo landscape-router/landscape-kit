@@ -11,7 +11,7 @@ use super::render::{display_pad, mask, panel_block};
 use super::widgets::Focus;
 use super::{ConsoleAction, ConsoleApp};
 use crate::commands::Commands;
-use crate::commands::install::Install;
+use crate::commands::install::{Install, NetworkTakeover};
 use crate::deployment::plan;
 use crate::interaction::credentials;
 use crate::network::config::NetworkPlan;
@@ -30,12 +30,12 @@ pub(crate) enum InstallField {
     AdminUser,
     Password,
     PasswordConfirmation,
-    // TODO(network-takeover): 恢复网络接管开关时在此插入 NetworkTakeover。
+    NetworkTakeover,
     StartInstallation,
 }
 
 impl InstallField {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Version,
         Self::Repository,
         Self::RepositoryUrl,
@@ -43,6 +43,7 @@ impl InstallField {
         Self::AdminUser,
         Self::Password,
         Self::PasswordConfirmation,
+        Self::NetworkTakeover,
         Self::StartInstallation,
     ];
 
@@ -74,6 +75,7 @@ impl InstallField {
             Self::PasswordConfirmation => {
                 crate::tr!(crate::keys::CONSOLE_CONFIRM_PASSWORD_LABEL)
             }
+            Self::NetworkTakeover => crate::tr!("console.network_takeover_label"),
             Self::StartInstallation => String::new(),
         }
     }
@@ -87,7 +89,15 @@ impl InstallField {
             Self::AdminUser => form.admin_user.clone(),
             Self::Password => mask(&form.password),
             Self::PasswordConfirmation => mask(&form.password_confirmation),
-            Self::StartInstallation if !form.takeover_network => {
+            Self::NetworkTakeover => match form.network_takeover {
+                None => crate::tr!("console.takeover_off"),
+                Some(NetworkTakeover::Auto) => crate::tr!("console.takeover_auto_label"),
+                Some(NetworkTakeover::Interfaces) => {
+                    crate::tr!("console.takeover_interfaces_label")
+                }
+                Some(NetworkTakeover::Exclusive) => crate::tr!("console.takeover_exclusive_label"),
+            },
+            Self::StartInstallation if form.network_takeover.is_none() => {
                 crate::tr!(crate::keys::CONSOLE_START_PLAIN_INSTALLATION_BUTTON)
             }
             Self::StartInstallation => crate::tr!(crate::keys::CONSOLE_START_INSTALLATION_BUTTON),
@@ -137,7 +147,7 @@ pub(crate) struct InstallForm {
     pub(crate) password: String,
     pub(crate) password_confirmation: String,
     pub(crate) backend: Option<ServiceManagerKind>,
-    pub(crate) takeover_network: bool,
+    pub(crate) network_takeover: Option<NetworkTakeover>,
     pub(crate) selected: InstallField,
     pub(crate) checks_selected: bool,
     pub(crate) editing: bool,
@@ -166,7 +176,7 @@ impl InstallForm {
             password_confirmation: String::new(),
             backend: kind,
             // Supported backends share daemon-managed network recovery.
-            takeover_network: kind.is_some(),
+            network_takeover: kind.map(|_| NetworkTakeover::Exclusive),
             selected: InstallField::Version,
             checks_selected: true,
             editing: false,
@@ -235,12 +245,15 @@ impl InstallForm {
                 crate::tr!(crate::keys::CONSOLE_CONFIRM_PASSWORD_LABEL),
                 crate::tr!(crate::keys::CONSOLE_CONFIRM_PASSWORD_HELP),
             ),
-            // TODO(network-takeover): 恢复网络接管开关时放开下面被注释的接管 arm。
-            // InstallField::NetworkTakeover => (
-            //     crate::tr!(crate::keys::CONSOLE_NETWORK_TAKEOVER_LABEL),
-            //     crate::tr!(crate::keys::CONSOLE_NETWORK_TAKEOVER_HELP),
-            // ),
-            InstallField::StartInstallation if !self.takeover_network => (
+            InstallField::NetworkTakeover => (
+                self.selected.label(),
+                if self.backend.is_none() {
+                    crate::tr!(crate::keys::CONSOLE_START_PLAIN_INSTALLATION_HELP)
+                } else {
+                    crate::tr!("console.network_takeover_help")
+                },
+            ),
+            InstallField::StartInstallation if self.network_takeover.is_none() => (
                 crate::tr!(crate::keys::CONSOLE_START_INSTALLATION_LABEL),
                 crate::tr!(crate::keys::CONSOLE_START_PLAIN_INSTALLATION_HELP),
             ),
@@ -266,10 +279,18 @@ impl InstallForm {
     }
 
     pub(crate) fn change_choice(&mut self, forward: bool) {
-        if self.selected == InstallField::Repository {
-            self.repository.change(forward);
-            // TODO(network-takeover): 恢复网络接管开关时放开:
-            // InstallField::NetworkTakeover => self.takeover_network = !self.takeover_network,
+        match self.selected {
+            InstallField::Repository => self.repository.change(forward),
+            InstallField::NetworkTakeover if self.backend.is_some() => {
+                use NetworkTakeover::*;
+                self.network_takeover = match (self.network_takeover, forward) {
+                    (None, true) | (Some(Interfaces), false) => Some(Auto),
+                    (Some(Auto), true) | (Some(Exclusive), false) => Some(Interfaces),
+                    (Some(Interfaces), true) | (None, false) => Some(Exclusive),
+                    (Some(Exclusive), true) | (Some(Auto), false) => None,
+                };
+            }
+            _ => {}
         }
     }
 
@@ -287,11 +308,10 @@ impl InstallForm {
                 self.editing = true;
                 Ok(None)
             }
-            InstallField::Repository => {
+            InstallField::Repository | InstallField::NetworkTakeover => {
                 self.change_choice(true);
                 Ok(None)
             }
-            // TODO(network-takeover): 恢复网络接管开关时在此加入接管切换 arm。
             InstallField::StartInstallation => self.command().map(Some),
             _ => Ok(None),
         }
@@ -348,7 +368,8 @@ impl InstallForm {
             interactive_password: Some(password),
             from_console: true,
             force: false,
-            takeover_network: self.takeover_network,
+            takeover_network: false,
+            network_takeover: self.network_takeover,
             network_plan,
             #[cfg(feature = "test-support")]
             test_runtime: super::test_runtime_path(),
@@ -436,9 +457,27 @@ pub(crate) fn render_install_form(frame: &mut Frame<'_>, app: &mut ConsoleApp, a
             },
         ));
     }
-    let lines: Vec<Line> = form_rows.iter().map(|(_, line)| line.clone()).collect();
+    // Keep the selected control visible even when values wrap on a small terminal.
+    let scroll = if form.checks_selected {
+        0
+    } else {
+        let end = form_rows
+            .iter()
+            .position(|(field, _)| *field == form.selected)
+            .map_or(0, |i| i + 1);
+        let selected_lines: Vec<_> = form_rows[..end]
+            .iter()
+            .map(|(_, line)| line.clone())
+            .collect();
+        Paragraph::new(selected_lines)
+            .wrap(Wrap { trim: false })
+            .line_count(area.width.saturating_sub(2))
+            .saturating_sub(usize::from(area.height.saturating_sub(2))) as u16
+    };
+    let lines: Vec<Line> = form_rows.into_iter().map(|(_, line)| line).collect();
     frame.render_widget(
         Paragraph::new(lines)
+            .scroll((scroll, 0))
             .wrap(Wrap { trim: false })
             .block(panel_block(
                 &crate::tr!(crate::keys::CONSOLE_INSTALL_MENU),

@@ -84,6 +84,10 @@ CLI 与 daemon 分别从受限普通文件读取并验证备份，daemon 持锁�
 
 ## 恢复前检查
 
+在按接口接管的安装上恢复时，lkit 在停止服务前校验备份中的网络配置和已接管的接口。
+备份必须能解析出相同的 WAN、LAN 角色和物理接口，配置中包含 MAC 时必须与接管记录一致。
+无法确认对应关系时拒绝恢复，保留原有服务和网络配置。
+
 已有安装路径要求存在有效 `install-state.json`。daemon 在创建恢复事务前检查服务注册归属、服务定义和恢复启动检查。systemd、OpenRC
 与 SysVinit 的 Landscape 服务均须在启动前执行 `lkit network startup-check`，防止
 主机重启后运行尚未确认的配置。服务定义缺少此检查时，恢复拒绝执行并提示先运行
@@ -177,4 +181,3 @@ OpenRC／SysVinit 恢复注册时同时恢复并复查原 enabled 布尔值，�
 `static_archive` 身份从备份内 `static.zip` 现场计算，`frontend` 记录为
 `origin = "backup"`。恢复后如需回到官方或配置前端，运行 `repair static` 或
 `repair binary`。restore 不下载仓库资产，不读取也不改写 `config.toml`。
-

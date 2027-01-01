@@ -242,6 +242,7 @@ async fn submit(a: Custom) -> Result<u8, InstallError> {
             from_console: false,
             force: false,
             takeover_network: a.takeover_network,
+            network_takeover: None,
             network_plan: None,
             #[cfg(feature = "test-support")]
             test_runtime: None,

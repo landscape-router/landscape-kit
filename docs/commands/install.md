@@ -9,7 +9,7 @@ lkit [--non-interactive] install [--version <VERSION>]
              [--repository [<BASE_URL>]]
              [--install-dir <PATH>] [--admin-user <NAME>]
              [--password-file <PATH>]
-             [--force] [--takeover-network]
+             [--force] [--takeover-network | --network-takeover auto|interfaces|exclusive]
 ```
 
 - 首次安装要求 Landscape **0.25.1 或更高版本**，不设版本上限。指定版本在提交前校验。
@@ -33,9 +33,12 @@ lkit [--non-interactive] install [--version <VERSION>]
 - `--force` 不删除文件，只显示规范化安装根目录并要求用户自行清理。
 - `--takeover-network` 仅用于首次安装，要求受支持的服务后端、启用且运行中的 lkit daemon 和交互终端。它让用户选择 WAN/LAN
   接口，并在 Landscape 健康后进入待确认状态；完整行为见[网络接管](../network/takeover.md)。
-  管理控制台的 Install 面板始终启用该模式（开关暂隐藏，见代码中的
-  `TODO(network-takeover)`）；CLI 的 `--takeover-network` 仍为显式参数。
-- `--takeover-network` 只允许目标 `data/` 目录不存在或为空；已有数据必须先由对应的
+  `--network-takeover exclusive` 与该参数等价。两种写法互斥。
+- `--network-takeover interfaces` 在受支持的 systemd 主机上仅交接选中网卡，其他网卡仍由原管理器配置。
+  `auto` 同样只授权按接口接管，无法确认兼容性时提示用户自行决定是否改用整机模式。
+  DNS 与防火墙仍是整机变更。控制台安装默认整机接管，可改选关闭、自动或按接口。
+  [适配条件与恢复](../network/hostnet.md)列出了管理器限制。
+- 所有接管模式都只允许目标 `data/` 目录不存在或为空；已有数据必须先由对应的
   `lkit network rollback` 清理。确认前重启会触发 boot rollback，不会让本次安装继续等待。
 - 已安装环境的版本更新、切换、修复和状态变更不再通过本命令的互斥 flags 表达。
 - `--install-dir` 指定 landscape 应用安装根目录（默认 `/root/.lkit/landscape`）；lkit

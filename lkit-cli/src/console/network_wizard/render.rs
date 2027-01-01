@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use super::super::ConsoleApp;
 use super::super::render::display_pad;
 use super::{NetworkWizard, Snapshot, WanMode, WizardStep};
+use crate::commands::install::NetworkTakeover;
 
 /// 以本地时区格式化时刻，如 `2026-08-17 00:22:18 -04:00`。
 fn local_time(time: chrono::DateTime<chrono::Utc>) -> String {
@@ -27,7 +28,11 @@ fn format_remaining(seconds: i64) -> String {
     }
 }
 
-pub(crate) fn render_network_wizard(frame: &mut Frame<'_>, wizard: &NetworkWizard) {
+pub(crate) fn render_network_wizard(
+    frame: &mut Frame<'_>,
+    wizard: &NetworkWizard,
+    takeover: Option<NetworkTakeover>,
+) {
     let area = frame.area();
     let error_lines = wizard
         .error
@@ -215,7 +220,11 @@ pub(crate) fn render_network_wizard(frame: &mut Frame<'_>, wizard: &NetworkWizar
                 crate::tr!(crate::keys::CONSOLE_CONFIRM_NETWORK_TAKEOVER_PLAN),
                 Style::default().add_modifier(Modifier::BOLD),
             ));
-            push!(Line::raw(""));
+            if let Some(mode) = takeover {
+                let warning = Style::default().fg(Color::Yellow);
+                push!(Line::styled(mode.scope(), warning));
+                push!(Line::styled(crate::tr!("console.takeover_global"), warning));
+            }
             push!(Line::raw(crate::tr!(
                 crate::keys::CONSOLE_CONFIRM_WAN_INTERFACE,
                 name = wan.name,
@@ -257,12 +266,11 @@ pub(crate) fn render_network_wizard(frame: &mut Frame<'_>, wizard: &NetworkWizar
                     start = wizard.dhcp_start,
                     end = wizard.dhcp_end
                 )));
+                push!(Line::styled(
+                    crate::tr!(crate::keys::CONSOLE_CONFIRM_LAN_FLUSH_NOTE),
+                    Style::default().fg(Color::Yellow),
+                ));
             }
-            push!(Line::raw(""));
-            push!(Line::styled(
-                crate::tr!(crate::keys::CONSOLE_CONFIRM_LAN_FLUSH_NOTE),
-                Style::default().fg(Color::Yellow),
-            ));
         }
     }
     frame.render_widget(

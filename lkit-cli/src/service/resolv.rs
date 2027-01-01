@@ -380,6 +380,14 @@ fn atomic_symlink(target: &Path, dest: &Path) -> Result<(), InstallError> {
 /// 否则普通文件恢复内容/权限/所有者,软链接恢复目标,原本不存在时删除本次产生的文件,
 /// 全部使用原子替换并同步父目录。
 pub(crate) fn restore(source: &Path, backup_dir: &Path) -> Result<(), InstallError> {
+    restore_inner(source, backup_dir, true)
+}
+
+pub(crate) fn validate_restore(source: &Path, backup_dir: &Path) -> Result<(), InstallError> {
+    restore_inner(source, backup_dir, false)
+}
+
+fn restore_inner(source: &Path, backup_dir: &Path, apply: bool) -> Result<(), InstallError> {
     let dir_stat = std::fs::symlink_metadata(backup_dir).map_err(InstallError::Io)?;
     if !dir_stat.file_type().is_dir() {
         return Err(resolv_backup(format!(
@@ -413,6 +421,9 @@ pub(crate) fn restore(source: &Path, backup_dir: &Path) -> Result<(), InstallErr
                     source.display()
                 )));
             }
+            if !apply {
+                return Ok(());
+            }
             let parent = parent_dir(source)?;
             match std::fs::remove_file(source) {
                 Ok(()) => {}
@@ -441,7 +452,9 @@ pub(crate) fn restore(source: &Path, backup_dir: &Path) -> Result<(), InstallErr
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(InstallError::Io(error)),
             }
-            atomic_symlink(Path::new(target), source)?;
+            if apply {
+                atomic_symlink(Path::new(target), source)?;
+            }
         }
         FileType::Regular => {
             let content = match metadata.content_saved {
@@ -456,6 +469,9 @@ pub(crate) fn restore(source: &Path, backup_dir: &Path) -> Result<(), InstallErr
                 })?,
                 false => Vec::new(),
             };
+            if !apply {
+                return Ok(());
+            }
             let expected_mode = metadata.mode & 0o7777;
             if regular_matches_backup(source, expected_mode, metadata.uid, metadata.gid, &content)?
             {
@@ -551,6 +567,8 @@ mod tests {
         );
 
         std::fs::write(&source, b"nameserver 8.8.8.8\n").unwrap();
+        validate_restore(&source, &backup_dir).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"nameserver 8.8.8.8\n");
         restore(&source, &backup_dir).unwrap();
         assert_eq!(std::fs::read(&source).unwrap(), b"nameserver 127.0.0.1\n");
         let mode = std::fs::metadata(&source).unwrap().permissions().mode();
@@ -610,6 +628,7 @@ mod tests {
         let backup_dir = dir.path().join("backup");
         std::fs::create_dir_all(&backup_dir).unwrap();
         std::fs::write(backup_dir.join("metadata.json"), b"not json").unwrap();
+        assert!(validate_restore(&dir.path().join("resolv.conf"), &backup_dir).is_err());
         assert!(matches!(
             restore(&dir.path().join("resolv.conf"), &backup_dir),
             Err(InstallError::ResolvBackup(_))

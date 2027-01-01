@@ -1,35 +1,38 @@
 # 宿主网络适配（hostnet）
 
-## 职责
+## 职责与边界
 
-`lkit-hostnet` 是独立于 lkit-cli 的纯库 crate，负责"把选中的网络接口从宿主网络管理器中
-摘除，并在回滚/卸载时恢复"。当前只实现 ifupdown 适配器；NetworkManager 和
-systemd-networkd 的按接口配置适配仍是后续阶段。整组 networkd 服务的停止与恢复由 lkit-cli 的网络接管流程处理。
+`lkit-hostnet` 负责按接口交接、持久排除、状态复核和原管理器恢复。CLI 负责网络向导、事务和整机服务。
+整机模式见[网络接管](takeover.md)。接口模式要求 systemd 上只有一个受支持的活动网络管理器，
+使用简单独立的有线物理口，拒绝现有上下层依赖、克隆 MAC 和要复用的同名网桥。
+配置生成工具如 Netplan 以其实际运行的后端为准。若后端或配置不受支持，安装停止，不自动扩大接管范围。
 
-当前托管网络管理的整体行为见[网络接管](takeover.md)；本文档描述 `lkit-hostnet` 本身的
-设计与测试。
+| 运行中的管理器 | 交接与恢复 |
+| --- | --- |
+| NetworkManager 1.46+ | 使用 nmcli 断开原连接并退出管理，按 MAC 和桥名设置 udev 规则。要求活动连接有唯一、持久且绑定设备的以太网 profile。恢复时按 UUID 激活。依赖 busctl、udevadm。 |
+| systemd-networkd | 需要 networkctl 支持包含接口、地址和路由信息的 JSON 输出。逐口 down，通过独立的 Unmanaged 配置排除选中接口，重载后核对旧地址和默认路由。恢复时撤销该文件并逐口重配。 |
+| Debian ifupdown 0.8 | 使用 ifquery、ifdown 和 ifup，仅改写主配置和 interfaces.d 直接子文件中的选中口。核对原始备份和改写后摘要，恢复时保留未选中口的运行状态。 |
 
-## 为什么是独立 crate
+DNS 和防火墙属于整机变更。已安装的 systemd-resolved 和 firewalld 会停止并持久屏蔽。
+NetworkManager 通过独立的 `dns=none` 配置停止全机 DNS 更新，包括未选中接口。
+`lkit` 不编辑现有 NetworkManager profile 或 networkd 的原有配置文件。
 
-- 解析、改写与恢复是纯文件逻辑，零系统依赖（不依赖 lkit-cli、不调用 systemd），
-  路径全部注入，可脱离 CLI 独立测试；
-- 阶段一先以独立 crate 交付全部逻辑与测试，测试通过后再接入 lkit-cli（阶段二），
-  降低对现有接管流程的改动风险；
-- 后续 NetworkManager（conf.d `unmanaged-devices`）、systemd-networkd（`.network`
-  文件移出）等适配器在同一 crate 内新增模块即可，调用方接口不变。
+## 事务与恢复
 
-## 设计边界
+按接口安装使用 daemon 能力 `install-interfaces-v1.pid`、操作记录 v15 和安装事务 v17。
+`interface_lease` 保存原事务 ID、接口名与 MAC、管理器快照和交接阶段。
+`prepared` 尚未改动网络，`applying` 可恢复部分交接，`acquired` 表示已核实原管理器释放接口。
+确认时再次检查原管理器、排除规则和整机服务。回滚先停止 Landscape，再清理已交接的链路，
+恢复原 DNS、服务与连接。清理完成标记防止恢复重试删除原管理器已重新获取的地址。
 
-- **只操作宿主网络配置文件**：ifupdown 的 `/etc/network/interfaces`（含 `source`
-  和 `source-directory` 引用的文件）。不直接操作接口、不调用
-  `systemctl`、不碰 `ip` 命令；
-- **摘除与恢复对称**：接管时备份原文件逐字副本，回滚/卸载时按 manifest 逐字覆盖
-  恢复，不依赖 diff 或补丁；
-- **保守解析**：只识别文档化的语法结构，遇到无法解析的内容报错而非猜测；
-- **校验交给系统工具**：crate 自身不做语义判断，通过注入的 `ifup --no-act --all`
-  等工具路径做 dry-run 校验，工具缺失时返回 warning 性质结果，由调用方决定策略。
+按接口重配使用事务 v18，沿用首次接管的恢复快照与 WAN/LAN 选择。
+重配回滚恢复之前的 Landscape 配置。卸载按首次接管记录交还接口。
+更新和修复会核验按接口接管状态。采用 NetworkManager 的安装只豁免该管理器运行中的检查，其他冲突仍会阻止操作。
+卸载在停服前检查 DNS 备份与后端恢复条件。若 ifupdown 同一文件的其他网卡配置被编辑，卸载会保留现有服务和文件并报告冲突。
+首次接管的 `backups/<id>/host/` 目录用于恢复，安装期间应保留。
 
-## 架构
+## ifupdown 文件编辑层
+
 
 ```text
 lkit-hostnet
@@ -201,19 +204,3 @@ rename 原子写回，恢复 mode/uid/gid；ACL/xattr 不在当前范围。
   - 原子写回：独占临时文件、旧临时符号链接不跟随、失败路径不留残留。
 - **集成测试**（crate `tests/`）：收集 → 备份 → 改写 → 校验 → 恢复 全流程；
   fixture 提供假 `ifup` 脚本验证校验分支（成功/失败/缺失三种）。
-
-## 阶段划分
-
-- **阶段一（当前）**：`crates/lkit-hostnet` 独立交付，含 ifupdown 适配器逻辑、
-  事务入口、测试和独立 Debian ifupdown smoke；注册为 workspace member（不进
-  default-members）；不修改 lkit-cli。
-- **阶段二（测试通过后另行实施）**：lkit-cli 增加 `lkit-hostnet` 依赖并接入接管
-  流程——`networking.service` 从 `HOST_SERVICES` 移除、runtime 注入文件路径与
-  工具路径、接管时备份并改写、回滚与卸载时恢复并重启 `networking.service`、
-  更新 e2e 与场景文档。接入细则见[网络接管](takeover.md)。
-
-## 后续迭代
-
-- NetworkManager 适配器：conf.d `[device] unmanaged-devices=` 覆盖文件；
-- systemd-networkd 适配器：移出匹配选中接口的 `.network` 文件；
-- 更复杂的 shell 风格 `source` 展开，以及 bridge/bond 的其他依赖声明形式。

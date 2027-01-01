@@ -489,11 +489,29 @@ pub(crate) async fn run_operation(
         resolv::backup(manager.resolv_conf(), &layout::territory_relative(&backup))?;
         tx.resolv_conf_backup = Some(backup);
         if let Some(network) = network {
-            tx.network_takeover = Some(crate::network::takeover::prepare_transaction(
+            let scoped = record
+                .install
+                .as_ref()
+                .and_then(|args| args.interface_manager)
+                .map(|manager| {
+                    crate::network::interfaces::capture(
+                        runtime,
+                        network,
+                        &tx.transaction_id,
+                        manager,
+                    )
+                })
+                .transpose()?;
+            let takeover = crate::network::takeover::prepare_scoped(
                 &tx.transaction_id,
                 network,
                 runtime,
-            )?);
+                scoped,
+            )?;
+            if takeover.interface_lease.is_some() {
+                tx.select_protocol(Protocol::InterfaceInstall);
+            }
+            tx.network_takeover = Some(takeover);
         }
         transaction::persist(&root, &tx)?;
         transaction::mark_phase(&root, &tx, Phase::Prepared)?;
@@ -538,19 +556,32 @@ pub(crate) async fn run_operation(
             ManagedService::LandscapeRouter,
             &manager.render_definition(ManagedService::LandscapeRouter, &root.canonical)?,
         )?;
-        if let Some(network) = &tx.network_takeover {
+        if let Some(network) = &mut tx.network_takeover {
             if record.bootstrap.is_some() {
                 crate::network::takeover::verify_interfaces(&network.plan, runtime)?;
             }
             crate::network::takeover::arm_recovery(&root, network, runtime)?;
+            if let Some(lease) = &mut network.interface_lease {
+                lease.stage = crate::network::interfaces::Stage::Applying;
+            }
             transaction::mark_phase(&root, &tx, Phase::Stopping)?;
+            let network = tx.network_takeover.as_ref().unwrap();
             control::phase(Stage::Stopping)?;
             control::step(Step::TakingOverNetwork);
             crate::network::takeover::stop_host_services(network, manager)?;
-            crate::network::takeover::clear_selected_lan_addresses(
-                &network.plan,
-                &runtime.ip_command,
-            )?;
+            if network.interface_lease.is_none() {
+                crate::network::takeover::clear_selected_lan_addresses(
+                    &network.plan,
+                    &runtime.ip_command,
+                )?;
+            }
+            if let Some(lease) = tx
+                .network_takeover
+                .as_mut()
+                .and_then(|n| n.interface_lease.as_mut())
+            {
+                lease.stage = crate::network::interfaces::Stage::Acquired;
+            }
         }
         transaction::mark_phase(&root, &tx, Phase::Activating)?;
         control::phase(Stage::Activating)?;
@@ -633,6 +664,9 @@ pub(crate) async fn run_operation(
             .await?;
         installed.last_transaction_id = Some(tx.transaction_id.clone());
         if let Some(network) = &mut tx.network_takeover {
+            if let Some(lease) = &network.interface_lease {
+                lease.verify(manager)?;
+            }
             control::step(Step::SavingPendingState);
             crate::network::takeover::write_pending_state(&root, network, &installed)?;
             crate::network::takeover::refresh_confirmation_deadline(network, runtime)?;
@@ -805,6 +839,7 @@ mod tests {
                 host_services,
                 network_manager: Some(Vec::new()),
                 management_bridge_was_absent: false,
+                interface_lease: None,
                 preserve_startup_links: true,
                 confirmation_deadline: Utc::now() + chrono::Duration::minutes(3),
                 rollback_service: format!("lkit-network-{}-rollback.service", tx.transaction_id),

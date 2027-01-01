@@ -1023,6 +1023,7 @@ fn network_tx(f: &Fixture) -> transaction::TransactionFile {
         host_services: vec![],
         network_manager: None,
         management_bridge_was_absent: false,
+        interface_lease: None,
         preserve_startup_links: false,
         confirmation_deadline: chrono::Utc::now() + chrono::Duration::minutes(5),
         rollback_service: "lkit-network-test-rollback.service".into(),
@@ -1306,6 +1307,7 @@ fn first_install_request() -> InstallRequest {
         ),
         admin_user: "admin".into(),
         network: None,
+        interface_manager: None,
     }
 }
 #[test]

@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Assertions run over the third NIC, except for the final WAN recovery check.
+set -euo pipefail
+[[ -f /etc/lkit-qemu-network ]] || exit 2
+export LC_ALL=C
+backend=${1:?expected manager}
+stage=${2:?expected stage}
+base=/var/lib/lkit-qemu
+case $backend in
+  nm) manager=NetworkManager.service ;;
+  networkd) manager=systemd-networkd.service ;;
+  ifupdown) manager=networking.service ;;
+  *) exit 2 ;;
+esac
+case $stage in
+  baseline|rollback|uninstalled) taken=false ;;
+  pending|committed|rebooted) taken=true ;;
+  *) exit 2 ;;
+esac
+trap 'echo "FAIL $backend $stage at line $LINENO: $BASH_COMMAND" >&2' ERR
+
+# The daemons and DHCP leases need not become ready in SSH startup order.
+address_present() {
+  ip -j -4 address show dev "$1" | jq -e --arg ip "$2" \
+    'any(.[].addr_info[]; .local == $ip and .prefixlen == 24)' >/dev/null
+}
+ready() {
+  systemctl is-active --quiet "$manager" || return 1
+  address_present spare0 10.0.3.15 || return 1
+  if [[ $taken == false ]]; then
+    systemctl is-active --quiet systemd-resolved.service &&
+      systemctl is-active --quiet firewalld.service &&
+      address_present wan0 10.0.2.15 && address_present lan0 192.0.2.1
+  else
+    systemctl is-active --quiet landscape-router.service &&
+      address_present br_lan 192.168.10.1 && address_present wan0 10.0.2.15
+  fi
+}
+until ready; do
+  if (( SECONDS >= 60 )); then ip -br address; echo 'Network did not settle' >&2; exit 1; fi
+  sleep 1
+done
+ip -br address
+ip -4 route
+systemctl is-enabled "$manager" | grep -Fx enabled
+for file in /usr/lib/systemd/system/{NetworkManager.service,networking.service,systemd-networkd.service,systemd-networkd*.socket}; do
+  unit=${file##*/}
+  [[ -f $file && $unit != "$manager" ]] || continue
+  if [[ $backend == networkd && $unit == *.socket ]]; then continue; fi
+  [[ $(systemctl is-enabled "$unit" || true) == masked ]]
+  [[ $(systemctl is-active "$unit" || true) == inactive ]]
+done
+invocation=$(systemctl show -p InvocationID --value "$manager")
+[[ $invocation =~ ^[0-9a-f]{32}$ ]]
+if [[ $stage == baseline ]]; then
+  printf '%s\n' "$invocation" >"$base/manager-invocation"
+  # Verify the PTY indices match discovery before submitting any choices.
+  physical=()
+  for path in /sys/class/net/*; do
+    if [[ -e $path/device && $(<"$path/type") == 1 ]]; then physical+=("${path##*/}"); fi
+  done
+  [[ ${physical[*]} == 'lan0 spare0 wan0' ]]
+elif [[ $stage == rebooted ]]; then
+  [[ $invocation != "$(<"$base/manager-invocation")" ]]
+  printf '%s\n' "$invocation" >"$base/manager-invocation"
+else
+  [[ $invocation == "$(<"$base/manager-invocation")" ]]
+fi
+for unit in firewalld.service systemd-resolved.service; do
+  if [[ $taken == true ]]; then
+    [[ $(systemctl is-enabled "$unit" || true) == masked ]]
+    [[ $(systemctl is-active "$unit" || true) == inactive ]]
+  else
+    systemctl is-enabled "$unit" | grep -Fx enabled
+  fi
+done
+[[ ! -e /sys/class/net/spare0/master ]]
+[[ $(< /sys/class/net/spare0/address) == 52:54:00:12:34:03 ]]
+ip -j -4 route show default | jq -e 'all(.[]; .dev != "spare0")' >/dev/null
+
+case $backend in
+  nm)
+    nmcli device status
+    active=$(nmcli -t -f UUID,DEVICE connection show --active)
+    grep -Fx '1c776a18-1caf-4ac8-8f46-5573fb8db503:spare0' <<<"$active"
+    for dev in wan0 lan0; do
+      if [[ $taken == true ]]; then
+        nmcli -g GENERAL.NM-MANAGED device show "$dev" | grep -Fx no
+      elif [[ $dev == wan0 ]]; then
+        grep -Fx '1c776a18-1caf-4ac8-8f46-5573fb8db501:wan0' <<<"$active"
+      else
+        grep -Fx '1c776a18-1caf-4ac8-8f46-5573fb8db502:lan0' <<<"$active"
+      fi
+    done
+    if [[ $taken == true ]]; then nmcli -g GENERAL.NM-MANAGED device show br_lan | grep -Fx no; fi
+    ;;
+  networkd)
+    networkctl --no-pager list
+    devices=(wan0 lan0 spare0)
+    if [[ $taken == true ]]; then devices+=(br_lan); fi
+    for dev in "${devices[@]}"; do
+      expected=configured
+      if [[ $taken == true && $dev != spare0 ]]; then expected=unmanaged; fi
+      networkctl --no-legend --no-pager list "$dev" | awk -v state="$expected" \
+        '$NF == state { found=1 } END { exit !found }'
+    done
+    ;;
+  ifupdown)
+    ifquery --state | grep -Fx 'spare0=spare0'
+    auto=$(ifquery --list --allow=auto)
+    grep -Fx spare0 <<<"$auto"
+    grep -Fx 'iface spare0 inet dhcp' /etc/network/interfaces
+    if [[ $stage == baseline ]]; then sha256sum /etc/network/interfaces >"$base/interfaces.sha256"; fi
+    if [[ $taken == true ]]; then
+      for dev in wan0 lan0; do
+        grep -Ex "iface +$dev +inet +manual" /etc/network/interfaces
+        if grep -Fx "$dev" <<<"$auto"; then echo "$dev is still automatic" >&2; exit 1; fi
+      done
+    else
+      sha256sum -c "$base/interfaces.sha256"
+    fi
+    ;;
+esac
+
+if [[ $taken == true ]]; then
+  phase=committed
+  if [[ $stage == pending ]]; then phase=awaiting_network_confirmation; fi
+  lease_backend=$backend
+  if [[ $backend == nm ]]; then lease_backend=network_manager; fi
+  jq -e --arg phase "$phase" --arg backend "$lease_backend" '.phase == $phase and
+    .network_takeover.interface_lease.stage == "acquired" and
+    (.network_takeover.interface_lease.snapshot.backend | keys == [$backend]) and
+    .network_takeover.plan.mode.wan == "wan0" and
+    .network_takeover.plan.mode.lan == ["lan0"]' /root/.lkit/transactions/*.json >/dev/null
+  ip -j link show master br_lan | jq -e 'map(.ifname) == ["lan0"]' >/dev/null
+  ip -j -4 address show dev lan0 | jq -e '[.[].addr_info[]] == []' >/dev/null
+  if [[ $stage != pending ]]; then
+    jq -e '.active_version != null' /root/.lkit/state/install-state.json >/dev/null
+  fi
+else
+  ip -j -4 route show default | jq -e \
+    'length == 1 and .[0].dev == "wan0" and .[0].gateway == "10.0.2.2"' >/dev/null
+  [[ ! -e /sys/class/net/lan0/master && ! -e /sys/class/net/br_lan ]]
+  if [[ $stage == uninstalled ]]; then
+    [[ ! -e /root/.lkit/state/install-state.json && ! -e /srv/landscape/data ]]
+  elif [[ $stage == rollback ]]; then
+    tx=$(jq -er 'select(.phase == "rolled_back") | .transaction_id' /root/.lkit/transactions/*.json)
+    jq -se --arg id "$tx" 'any(.[]; .kind == "network_rollback" and .network_transaction == $id
+      and .status == "succeeded" and .exit_code == 0)' /root/.lkit/run/operations/*.json >/dev/null
+    [[ ! -e /root/.lkit/state/install-state.json && ! -e /srv/landscape/data ]]
+  fi
+fi
+echo "PASS $backend $stage manager=$invocation"

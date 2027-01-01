@@ -369,6 +369,10 @@ impl ConsoleApp {
                     match self.preflight_gate() {
                         GateState::None => self.install.select_next(),
                         GateState::Waiting => {}
+                        GateState::Dialog if self.can_resolve_with_takeover() => {
+                            self.install.checks_selected = false;
+                            self.install.selected = InstallField::NetworkTakeover;
+                        }
                         GateState::Dialog => self.preflight_dialog = true,
                     }
                 }
@@ -412,7 +416,7 @@ impl ConsoleApp {
                     } else if self.install.selected == InstallField::StartInstallation {
                         match self.preflight_gate() {
                             GateState::None => {
-                                if self.install.takeover_network {
+                                if self.install.network_takeover.is_some() {
                                     match self.install.validate() {
                                         Ok(()) => match NetworkWizard::discover() {
                                             Ok(wizard) => {

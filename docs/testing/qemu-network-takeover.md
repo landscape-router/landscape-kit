@@ -10,7 +10,7 @@ NetworkManager、firewalld、systemd-resolved、OpenSSH 与两个 virtio 网卡�
 `host-resolver.log`。
 
 统一 CI 在原生程序编译期间用 [mmdebstrap 准备基础系统](../../scripts/qemu/network/build-rootfs.sh)。
-网络接管和 Flare 救援只读取本次运行的基础包，分别解压到空目录。基础包中不包含
+除独立构建的 ifupdown 组外，网络接管和 Flare 救援读取本次运行的基础包，分别解压到空目录。基础包中不包含
 候选程序、SSH 主机密钥、测试账户配置和 GitHub 凭据。每个运行机在解包后生成密钥，
 注入本次测试配置并建立独立磁盘。手动和定时单独运行网络工作流时直接在本机生成同样的
 基础系统。基础系统不跨运行复用，以便验证当前 Debian 仓库中的依赖。
@@ -68,8 +68,8 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 `recovery`，由 `main` 和 `dev` 的相关推送验证真实超时。PR 的 `recovery` 使用两个
 独立运行机，分别执行第二台虚拟机的确认及离线恢复、第一和第三台虚拟机的重启回滚与升级。
 两组独立创建系统盘，复用本轮生产二进制，分别归档且都必须通过。无参数、每日完整 CI、
-网络工作流的每周计划和手动默认验收均使用 `full`。独立运行常规网络验收时，另一个 runner
-并行执行 `custom-bootstrap`，验证空机导入的确认和超时回滚。
+网络工作流的每周计划和手动默认验收均使用 `full`。独立运行常规网络验收时，其他 runner
+并行执行按接口接管三组和 `custom-bootstrap`，后者验证空机导入的确认和超时回滚。
 手动选择 [正式版本升级与恢复](README.md#正式版本升级与恢复) 时只运行指定的兼容性场景，
 不会启动常规网络验收。每个场景使用独立的虚拟机和磁盘，保留对应的断言与诊断文件。
 工作流只授予 `contents: read` 与 `actions: read`。网络接管单独报告观察结果。
@@ -77,11 +77,38 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 按影响范围选测的 CI 和手动选择的正式版本兼容性场景不计入该窗口。
 连续 20 次成功后才由管理员考虑提升为 required check。
 
+## 按接口接管
+
+统一 CI 根据[路径规则](../../scripts/ci/plan.py)独立调度 `interfaces`，与双网卡的
+`takeover`、`recovery`、`full` 模式可以同时选中。[工作流](../../.github/workflows/test-qemu-network-takeover.yml)
+在三个独立 runner 上执行[宿主脚本](../../scripts/qemu/network/interfaces.sh)，每组创建两台干净虚拟机。
+每台只启用对应的管理器，禁用并屏蔽其他已安装的管理器。由 NetworkManager 或 ifupdown
+管理时，同时禁用并屏蔽 networkd 的 socket。
+
+| 入口参数 | 管理器 | 配置与检查 |
+| --- | --- | --- |
+| `--interfaces-nm` | NetworkManager | 三个普通 Ethernet profile，按 UUID 核对活动连接，选中设备进入 unmanaged |
+| `--interfaces-networkd` | systemd-networkd | 每口独立的 `.network` 文件，按名称匹配，用 `networkctl` 检查管理状态 |
+| `--interfaces-ifupdown` | Debian 传统 ifupdown | 单独构建含 `ifupdown` 和 `isc-dhcp-client` 的系统，核对 manual、auto 列表和回滚后的原文件摘要 |
+
+udev 按 MAC 固定三个网口名称。WAN 为 `wan0`，从 user networking 取得 `10.0.2.15/24` 和默认网关。
+`lan0` 接宿主 TAP，初始地址为 `192.0.2.1/24`。`spare0` 通过独立的 user networking 获取
+`10.0.3.15/24`，不接受默认路由，宿主通过独立的回环端口连接该口 SSH。
+安装在 WAN SSH 的 PTY 中运行 `lkit install --network-takeover interfaces`，
+使用[固定正式版本](../../scripts/qemu/network/landscape-release.json)和默认 LAN 管理地址、地址池。
+
+[来宾检查](../../scripts/qemu/network/interfaces-guest.sh)比较同一次开机内管理器的 systemd
+`InvocationID`，核对第三口的 SSH 和地址、管理器归属、firewalld 和 systemd-resolved 的状态。
+第一台通过 `br_lan` 确认，整机重启并核对 boot ID 变化，再次验证管理链路与已提交状态。从第三口卸载后复核原管理器、所选网卡及服务状态，并从原 WAN 登录。
+第二台通过第三口显式回滚，从原 WAN SSH 重连并检查成功回执、原地址与默认路由、服务恢复和未提交数据清理。
+每组分别归档串口、安装记录和各阶段断言。场景见 [NET-17](scenarios/functional/network-takeover.md#net-17)
+和 [NET-18](scenarios/functional/network-takeover.md#net-18)。
+
 ## 验证边界
 
-该脚本使用 NetworkManager，systemd-networkd 在基线中禁用；networkd 的真实 manager
-保存和恢复由 [nspawn smoke](nspawn-systemd.md) 验证，但其接口发现和 Landscape 为 fixture。
-因此 networkd 管理真实网卡时的接管、SSH 重连与重启恢复仍缺少 QEMU 验收。
+双网卡整机接管使用 NetworkManager。networkd 整组服务的保存和恢复由
+[nspawn smoke](nspawn-systemd.md) 验证。三网卡矩阵验证按接口接管，不覆盖多管理器并存、
+复杂连接拓扑或该模式下的自然超时。
 常规验收在 restore 待确认阶段验证实际超时与突然终止。手动选择
 [JNY-19](scenarios/functional/compat-19.md) 可验证 switch 在新版本启动期间突然终止后的恢复。
 [JNY-22](scenarios/functional/compat-22.md) 和 [JNY-23](scenarios/functional/compat-23.md)

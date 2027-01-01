@@ -60,7 +60,12 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
         return;
     }
     if let Some(wizard) = &app.network_wizard {
-        render_network_wizard(frame, wizard);
+        let takeover = if app.reinit.wizard {
+            None
+        } else {
+            app.install.network_takeover
+        };
+        render_network_wizard(frame, wizard, takeover);
         return;
     }
     // status 高度随内容行数动态:短内容 3 行(边框+状态+提示),长内容封顶

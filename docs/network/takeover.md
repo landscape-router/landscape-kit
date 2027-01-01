@@ -1,13 +1,20 @@
 # 网络接管
 
+## 模式选择
+
+`lkit install --network-takeover interfaces` 保留原管理器，仅交接用户选定的物理口和要创建的 `br_lan`。
+`auto` 探测同一组后端，遇到不兼容即停止。用户可以单独决定是否使用 `exclusive` 整机接管。
+按接口模式也会停止并持久屏蔽已安装的 systemd-resolved 和 firewalld，NetworkManager 的 DNS 更新在全机停用。
+详见[适配条件与恢复](hostnet.md)。下文的服务整组停用和连接恢复规则针对整机接管。
+
 ## 使用边界
 
 `lkit install --takeover-network` 是首次安装的显式破坏性模式，要求 root、真实可通信的
 服务管理器（systemd、OpenRC 或 SysVinit）、启用且运行中的 lkit daemon 和交互终端。网卡始终由用户选择，lkit 不按默认路由或接口名自动决定 WAN/LAN。
 无线、loopback 和虚拟接口不列入选择，网络计划校验同样拒绝 `lo` 与保留桥接名 `br_lan` 作为 WAN/LAN 接口。不受支持的活动网络管理器
-（wicked、connman 或独立 dhcpcd），或 SELinux 已加载/配置为 enabled/permissive
+（wicked、connman、netifd 或独立 dhcpcd），或 SELinux 已加载/配置为 enabled/permissive
 时，在停止服务前失败。SELinux 加载状态以内核 `enforce` 接口是否存在判定，空的
-`/sys/fs/selinux` 挂载点不表示已加载。已有 `br_lan` 不阻断安装。
+`/sys/fs/selinux` 挂载点不表示已加载。整机模式允许已有 `br_lan`。
 Landscape 按配置创建、维护或清理网桥。lkit 在接管事务中记录和核对网络状态，见[确认与回滚](#确认与回滚)。
 
 网络发现和部署运行时通过 PATH 调用完整 iproute2 的 `ip`，不假定它安装在
@@ -74,7 +81,7 @@ zone type 为 `undefined`，只通过 controller（上游）关联到 `br_lan`�
 摘要并要求用户确认；摘要明确所选 LAN 会清理 IPv4/IPv6 地址，未选择接口不会接管或修改。
 网络计划中的接口列表只包含 WAN 和用户选中的 LAN，不自动接管其他物理接口。
 
-停止宿主网络服务后，lkit 只对用户选中的 LAN 物理接口执行 IPv4 和 IPv6 address flush，
+整机模式停止宿主网络服务后，lkit 只对用户选中的 LAN 物理接口执行 IPv4 和 IPv6 address flush，
 再启动 Landscape；未选择接口不执行地址清理，也不写入 Landscape 初始化配置。
 
 ## 确认与回滚

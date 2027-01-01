@@ -60,8 +60,9 @@ jobs:
               || inputs.compatibility == 'selected' && inputs.groups
               || inputs.compatibility && inputs.compatibility != 'standard' && format('["compat-{0}"]', inputs.compatibility)
               || inputs.mode == 'custom' && '["custom-faults","custom-bootstrap","custom-offline"]'
+              || inputs.mode == 'interfaces' && '["interfaces-nm","interfaces-networkd","interfaces-ifupdown"]'
               || github.event_name == 'pull_request' && inputs.mode == 'recovery' && '["restore","rollback-upgrade"]'
-              || !inputs.prebuilt && (inputs.mode || 'full') == 'full' && '["combined","custom-bootstrap"]'
+              || !inputs.prebuilt && (inputs.mode || 'full') == 'full' && '["combined","custom-bootstrap","interfaces-nm","interfaces-networkd","interfaces-ifupdown"]'
               || '["combined"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -77,7 +78,7 @@ jobs:
       - uses: ./.github/actions/prepare-vm
         with:
           prebuilt: ${{ inputs.prebuilt || inputs.compatibility == 'all' }}
-          network-rootfs: 'true'
+          network-rootfs: ${{ matrix.group == 'interfaces-ifupdown' && 'ifupdown' || 'true' }}
 
       - name: Run selected network acceptance scenarios
         env:
@@ -92,6 +93,7 @@ jobs:
           case "$MODE/$GROUP" in
             full/compat-1[4-9]|full/compat-2[0-9]|full/compat-3[01]) args=("--$GROUP") ;;
             custom/custom-faults|custom/custom-bootstrap|custom/custom-offline|full/custom-bootstrap) args=("--$GROUP") ;;
+            interfaces/interfaces-*|full/interfaces-*) args=("--$GROUP") ;;
             takeover/combined) args=(--takeover-only) ;;
             recovery/restore) args=(--pr-restore) ;;
             recovery/rollback-upgrade) args=(--pr-rollback-upgrade) ;;

@@ -283,7 +283,7 @@ fn preflight_gate_exempts_network_takeover_conflicts_only_when_takeover_enabled(
     app.menu_index = 1;
     app.focus = Focus::Panel;
     app.preflight.state = PreflightState::Complete(report.clone());
-    app.install.takeover_network = true;
+    app.install.network_takeover = Some(crate::commands::install::NetworkTakeover::Interfaces);
 
     assert_eq!(
         app.preflight_gate(),
@@ -301,7 +301,7 @@ fn preflight_gate_exempts_network_takeover_conflicts_only_when_takeover_enabled(
     );
 
     app.install.checks_selected = true;
-    app.install.takeover_network = false;
+    app.install.network_takeover = None;
     assert_eq!(
         app.preflight_gate(),
         GateState::Dialog,
@@ -312,7 +312,15 @@ fn preflight_gate_exempts_network_takeover_conflicts_only_when_takeover_enabled(
         4
     );
     app.handle_key(key(KeyCode::Down));
-    assert!(app.install.checks_selected && app.preflight_dialog);
+    assert_eq!(
+        app.install.selected,
+        super::super::install_form::InstallField::NetworkTakeover
+    );
+    assert!(!app.install.checks_selected && !app.preflight_dialog);
+    assert!(app.install.network_takeover.is_none());
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.preflight_dialog);
 }
 
 #[test]
@@ -327,7 +335,7 @@ fn preflight_gate_blocks_on_daemon_while_omitting_exempt_dns_conflict() {
     app.menu_index = 1;
     app.focus = Focus::Panel;
     app.preflight.state = PreflightState::Complete(report.clone());
-    app.install.takeover_network = true;
+    app.install.network_takeover = Some(crate::commands::install::NetworkTakeover::Auto);
 
     assert_eq!(app.preflight_gate(), GateState::Dialog);
     assert_eq!(

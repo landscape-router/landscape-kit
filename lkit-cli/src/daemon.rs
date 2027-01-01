@@ -115,6 +115,7 @@ const CAPABILITIES: &[&str] = &[
     "operations-v2.pid",
     "operations-v3.pid",
     "install-v1.pid",
+    crate::daemon_operations::INSTALL_INTERFACES_CAPABILITY,
     "reinit-v1.pid",
     "network-operations-v1.pid",
     "uninstall-v1.pid",
@@ -776,6 +777,10 @@ mod tests {
         assert!(is_running());
         assert!(require_capability("service-repair-v1.pid").is_ok());
         for (old, new) in [
+            (
+                "install-v1.pid",
+                crate::daemon_operations::INSTALL_INTERFACES_CAPABILITY,
+            ),
             ("switch-v1.pid", crate::daemon_operations::SWITCH_CAPABILITY),
             (
                 crate::daemon_operations::SWITCH_CAPABILITY,

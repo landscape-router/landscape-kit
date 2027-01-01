@@ -56,7 +56,7 @@
 
 ## NET-05
 
-**NetworkManager 或 Debian ifupdown 的 `networking.service`、firewalld、systemd-resolved 在 systemd 下先统一 mask 再停止，保留启动链接且不卸载软件包**
+**整机接管时 NetworkManager 或 Debian ifupdown 的 `networking.service`、firewalld、systemd-resolved 在 systemd 下先统一 mask 再停止，保留启动链接且不卸载软件包**
 
 - 测试层：CLI fixture E2E
 - 状态：`已覆盖`
@@ -159,9 +159,27 @@
 
 ## NET-16
 
-**所有 systemd 宿主网络服务先屏蔽再停止，保留原启动链接**
+**整机接管时所有 systemd 宿主网络服务先屏蔽再停止，保留原启动链接**
 
 - 测试层：Rust 单元、CLI fixture E2E、QEMU/KVM
 - 状态：`已覆盖`
 - 证据：[宿主服务组](../../../../lkit-cli/src/service/host_systemd.rs)、[回滚 fixture](../../../../lkit-cli/tests/install_fixture_e2e/network.rs)、[自定义启动链接](../../../../scripts/qemu/network/setup.sh)
 - 说明：在停止第一个服务之前屏蔽整组，不调用 disable/enable；恢复只移除精确 mask，检查运行状态并还原原 mask。验证 NetworkManager 的绝对、相对自定义启动链接在真实回滚后完整保留；外部文件冲突不被覆盖。
+
+## NET-17
+
+**按接口接管保留第三口，确认后整机重启仍由原管理器管理第三口**
+
+- 测试层：QEMU/KVM、Debian systemd、正式 Landscape
+- 状态：`已覆盖`
+- 证据：[并行矩阵](../../../../.github/workflows/test-qemu-network-takeover.yml)、[按接口接管](../../qemu-network-takeover.md#按接口接管)、[来宾断言](../../../../scripts/qemu/network/interfaces-guest.sh)
+- 说明：分别在 NetworkManager、systemd-networkd 和传统 ifupdown 环境，从 WAN SSH 安装，只选 WAN 和一个 LAN。核对管理器实例保持运行、选中接口退出原管理、第三口 DHCP 地址和 SSH 可用且不占默认路由，firewalld 与 resolved 均被屏蔽且停止。从新 LAN 确认后重启，复核已提交事务、网桥成员、WAN 地址、原管理器和第三口。重启后从第三口卸载，验证原 WAN 和 LAN 可用、服务状态恢复，且管理器没有重启。ifupdown 环境先模拟用户编辑共享配置文件，断言卸载拒绝且 LAN 仍然可达，恢复文件后再卸载。
+
+## NET-18
+
+**按接口接管显式回滚后从原 WAN SSH 登录**
+
+- 测试层：QEMU/KVM、Debian systemd、正式 Landscape
+- 状态：`已覆盖`
+- 证据：[回滚入口](../../../../scripts/qemu/network/interfaces.sh)、[来宾断言](../../../../scripts/qemu/network/interfaces-guest.sh)
+- 说明：三组各使用独立的空机，从第三口执行一次 `lkit network rollback`，从原 WAN SSH 验证同一事务的成功回执、原 WAN 地址和网关、LAN 静态地址、服务状态与安装清理。分别检查原连接 UUID、networkd 的设备状态或 ifupdown 的原文件摘要。

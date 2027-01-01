@@ -2,6 +2,11 @@
 # Only OS packages belong here. Per-runner configuration is installed after extraction.
 set -euo pipefail
 rootfs=${1:?expected a new rootfs directory}
+case ${2:-standard} in
+  standard) network_packages=network-manager ;;
+  ifupdown) network_packages=ifupdown,isc-dhcp-client ;;
+  *) echo 'Unknown Debian network package set' >&2; exit 2 ;;
+esac
 [[ ! -e $rootfs ]] || { echo "Rootfs directory already exists" >&2; exit 2; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -24,7 +29,7 @@ mmdebstrap \
   --variant=minbase \
   --architectures=amd64 \
   --keyring="$archive_keyring" \
-  --include=systemd,systemd-sysv,dbus,linux-image-cloud-amd64,openssh-server,network-manager,firewalld,systemd-resolved,ppp,iproute2,nftables,curl,ca-certificates,jq,procps,kmod,python3 \
+  --include=systemd,systemd-sysv,dbus,linux-image-cloud-amd64,openssh-server,"$network_packages",firewalld,systemd-resolved,ppp,iproute2,nftables,curl,ca-certificates,jq,procps,kmod,python3 \
   trixie "$rootfs" https://deb.debian.org/debian
 
 # openssh-server can create host keys during package installation. Each consumer
