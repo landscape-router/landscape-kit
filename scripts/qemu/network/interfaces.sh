@@ -144,14 +144,14 @@ run_interface_takeover() {
       file=/etc/network/interfaces
       cp -p "$file" /var/lib/lkit-qemu/before-edit
       printf "\n# keep spare0 on DHCP\n" >>"$file"
-      if lkit uninstall --yes >/var/lib/lkit-qemu/refusal.log 2>&1; then exit 1; fi
-      grep -F "changed after handoff" /var/lib/lkit-qemu/refusal.log
+      if lkit --non-interactive uninstall --yes >/var/lib/lkit-qemu/refusal.log 2>&1; then exit 1; fi
+      grep -F "changed after handoff" /var/lib/lkit-qemu/refusal.log || { cat /var/lib/lkit-qemu/refusal.log; exit 1; }
       grep -Fx "# keep spare0 on DHCP" "$file"
       systemctl is-active --quiet landscape-router.service
       cat /var/lib/lkit-qemu/before-edit >"$file"'
     lan_ssh true
   fi
-  spare_ssh 'lkit uninstall --yes' | tee -a "$artifact_dir/$scenario-assertions.log"
+  spare_ssh 'lkit --non-interactive uninstall --yes' | tee -a "$artifact_dir/$scenario-assertions.log"
   check_interface_guest uninstalled
   wait_for_ssh wan
   cleanup_vm
