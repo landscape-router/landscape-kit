@@ -43,7 +43,7 @@ Ubuntu x86_64 的虚拟机与 musl 任务通过 [宿主依赖安装脚本](../..
 | docker-software | `test-docker-software.yml` | `test-docker-software.sh` | `docker/software/` | 多发行版常用软件安装 E2E |
 | docker-mirrors | `test-docker-mirrors.yml` | `test-docker-mirrors.sh` | `docker/mirrors/` | 多发行版换源 E2E |
 | flare | `test-flare.yml` | `flare/e2e-*.sh` | `flare/` | L2 bridge 双容器 Terrain 隧道 E2E |
-| flare-rescue-vm | `test-flare-rescue-vm.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | 真实 Landscape 的救援回滚与 Web 停机期间的 SSH 映射 |
+| flare-rescue-vm | `test-flare-rescue-vm.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | 真实 Landscape 的救援回滚、停机时 SSH 映射及 SIGKILL 后经 Flare 回滚并重启 |
 | musl | `test-musl.yml` | `test-musl.sh` | （无） | 四个目标的架构敏感测试 |
 | hostnet-ifupdown | `test-hostnet-ifupdown.yml` | （无，直接 cargo） | （无） | 编辑与回滚流程、真实 ifupdown 兼容性 |
 | qemu-alpine | `test-qemu-alpine.yml` | `test-qemu-alpine.sh`、`docker/alpine/run-tests.sh` | `qemu/alpine/` | Alpine apk 容器、真实 bpffs/OpenRC/Docker VM |
@@ -124,7 +124,7 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 
 四个网络工作流复用 [KVM 执行入口](../../.github/workflows/run-qemu-network.yml)，同一轮共享生产程序。Debian 任务共享基础镜像，Ubuntu 任务分版本构建。普通推送和手动全量 CI 将双网卡验收分为接管升级、正常恢复、主动及超时回滚、重启及断电恢复四项。PR 的 `recovery` 只在回滚组跳过自然到期。定时完整验收保留连续执行和默认 600 秒超时。手动触发 CI 可选 `include_custom`，同时运行自定义部署三组。修改共享 KVM 工作流，或 PR、推送无法确定变更范围时，选中所有四个领域。
 
-[独立场景](qemu-network-takeover.md)按 `host_groups` 并行调度。修改卸载或迁移逻辑分别选中 `redeploy` 或 `migrate`。仅修改独立脚本时选中对应场景。接管相关改动覆盖首次安装自然超时、单网卡、Ubuntu 24.04 和 26.04，恢复与完整回归还覆盖重部署和迁移。首次安装自然超时在 PR、推送和手动运行中等待 20 秒，定时验收等待 600 秒。
+[独立场景](qemu-network-takeover.md)按 `host_groups` 并行调度。修改卸载或迁移逻辑分别选中 `redeploy` 或 `migrate`。仅修改独立脚本时选中对应场景。Flare 异常退出救援复用 `initial_timeout.py` 和 `compat_15.py` 的宿主网络检查，修改任一文件时也选中 `rescue`。接管相关改动覆盖首次安装自然超时、单网卡、Ubuntu 24.04 和 26.04，恢复与完整回归还覆盖重部署和迁移。首次安装自然超时在 PR、推送和手动运行中等待 20 秒，定时验收等待 600 秒。
 
 网络恢复与版本兼容性矩阵同时入选时，兼容性批次最多并发 12 项，减少网络恢复任务的排队时间。
 独立兼容性验收、正式发布和定时连续验收仍可并发 18 项。并发上限只影响调度，所有选中的批次都必须完成。

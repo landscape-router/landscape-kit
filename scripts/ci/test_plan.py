@@ -64,6 +64,13 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(daily['compatibility'], [])
         self.assertEqual(set(weekly['suites']) - {'compatibility'}, set(daily['suites']))
 
+    def test_flare_crash_imports_select_rescue(self):
+        for name in ('initial_timeout.py', 'compat_15.py', 'host_probe.py', 'flare_crash.py'):
+            with self.subTest(name=name):
+                result = plan.select(['scripts/qemu/network/' + name]).outputs()
+                self.assertIn('rescue', result['suites'])
+        self.assertNotIn('rescue', plan.select(['scripts/qemu/network/initial-timeout.sh']).outputs()['suites'])
+
     def test_qemu_workflow_selection(self):
         self.assertEqual(plan.select(['scripts/qemu/network/restore-journey.sh']).outputs()['suites'], ['network'])
         for workflow, suites in [
