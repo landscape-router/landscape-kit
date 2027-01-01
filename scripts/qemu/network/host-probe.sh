@@ -19,6 +19,7 @@ probe_wait() {
 run_host_probe() {
   local scenario=$1 termination=$2 status=0
   [[ $termination == stop || $termination == kill ]] || return 2
+  ssh_common+=(-o ControlPath=none)
   boot_vm "$scenario"
   if [[ -n ${ubuntu_release:-} ]]; then
     tar -C "${repo_root:?}/scripts/qemu/network" -cf - . | wan_ssh 'tar -C /var/lib/lkit-qemu -xf -'
@@ -35,7 +36,11 @@ run_host_probe() {
   # The bridge may disappear before ssh receives the exit status. Never resubmit.
   lan_ssh 'touch /run/host-probe-stop' || [[ $? == 255 ]]
   probe_wait STOPPED 120
-  probe_wait RESTORED 240
+  probe_wait WAN_CHECK 240
+  # This is an observation. A fresh WAN connection after cleanup is mandatory.
+  timeout 12 ssh "${ssh_common[@]}" -p "${active_ssh_port:?}" root@127.0.0.1 'touch /run/host-probe-wan' ||
+    echo 'No WAN acknowledgement before TC cleanup'
+  probe_wait HOST_STATE_MATCHED 90
   grep -aF 'HOST-PROBE ' "$artifact_dir/$scenario-boot-1-serial.log" | tee "$artifact_dir/$scenario-observations.log"
   wait_for_ssh wan
   wan_ssh 'python3 -B /var/lib/lkit-qemu/host_probe.py verify && resolvectl flush-caches'
