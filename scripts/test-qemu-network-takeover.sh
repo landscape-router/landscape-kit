@@ -367,9 +367,12 @@ initrd=$(find "$rootfs/boot" -maxdepth 1 -type f -name 'initrd.img-*' | sort | t
   exit 1
 }
 
+build_guest_disk() {
+  truncate -s 12G "$1"
+  mke2fs -q -t ext4 -F -d "$rootfs" "$1"
+}
 base_disk=$test_root/base.ext4
-truncate -s 12G "$base_disk"
-mke2fs -q -t ext4 -F -d "$rootfs" "$base_disk"
+build_guest_disk "$base_disk"
 
 ssh_common=(
   -i "$ssh_key"
@@ -785,7 +788,14 @@ boot_vm() {
   active_wan_up=true
   active_disk=$test_root/$scenario.ext4
   active_installation_disk=$test_root/$scenario-installation.ext4
-  cp --reflink=auto --sparse=always "$base_disk" "$active_disk"
+  if [[ $scenario == interfaces-nm-implicit ]]; then
+    # Start with no UUIDs on disk, even on the guest's very first boot.
+    configure_netplan_guest implicit
+    build_guest_disk "$active_disk"
+    configure_netplan_guest
+  else
+    cp --reflink=auto --sparse=always "$base_disk" "$active_disk"
+  fi
   truncate -s 4G "$active_installation_disk"
   mke2fs -q -t ext4 -F "$active_installation_disk"
   active_tap=lkitlan0

@@ -40,8 +40,7 @@ case $stage in
     if [[ $stage == reserve ]]; then
       [[ ! -e $rule ]]
       for dev in "${ports[@]}" spare0; do
-        nmcli -g GENERAL.CON-UUID device show "$dev" >"$dev.uuid"
-        [[ -s $dev.uuid ]]
+        nmcli -g GENERAL.CON-UUID device show "$dev" | grep -Fx "$(<"$dev.uuid")"
       done
       for dev in "${ports[@]}"; do
         nmcli -g GENERAL.AUTOCONNECT device show "$dev" >"$dev.auto"

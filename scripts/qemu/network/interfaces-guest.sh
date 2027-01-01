@@ -122,9 +122,13 @@ case $backend in
   nm)
     nmcli device status
     active=$(nmcli -t -f UUID,DEVICE connection show --active)
-    grep -Fx '1c776a18-1caf-4ac8-8f46-5573fb8db503:spare0' <<<"$active"
-    for dev in wan0 lan0; do
-      if [[ $taken == true ]]; then
+    for dev in spare0 wan0 lan0; do
+      if [[ ${5:-explicit} == implicit ]]; then
+        # The Netplan probe also checks the original UUID and keyfile path.
+        grep -Ex "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}:$dev" <<<"$active"
+      elif [[ $dev == spare0 ]]; then
+        grep -Fx '1c776a18-1caf-4ac8-8f46-5573fb8db503:spare0' <<<"$active"
+      elif [[ $taken == true ]]; then
         nmcli -g GENERAL.NM-MANAGED device show "$dev" | grep -Fx no
       elif [[ $dev == wan0 ]]; then
         grep -Fx '1c776a18-1caf-4ac8-8f46-5573fb8db501:wan0' <<<"$active"

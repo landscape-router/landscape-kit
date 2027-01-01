@@ -28,7 +28,9 @@ configure_netplan_guest() {
     if [[ $interface_backend == nm ]]; then
       # Match the shared guest's expected UUIDs without installing keyfiles.
       echo '      networkmanager:'
-      echo "        uuid: 1c776a18-1caf-4ac8-8f46-5573fb8db5$suffix"
+      if [[ ${1:-explicit} != implicit ]]; then
+        echo "        uuid: 1c776a18-1caf-4ac8-8f46-5573fb8db5$suffix"
+      fi
       echo '        passthrough:'
       echo '          ipv6.method: disabled'
       if [[ $dev == spare0 ]]; then echo '          ipv4.ignore-auto-dns: "true"'; fi
@@ -90,12 +92,21 @@ GUEST
 }
 
 run_interfaces_regenerate() {
+  netplan_reboot_probe regenerate probe
+}
+
+run_interfaces_implicit() {
+  netplan_reboot_probe implicit implicit
+}
+
+netplan_reboot_probe() {
   # Probe the OS in a fresh VM. Real lkit still rejects these runtime profiles.
-  begin_interface_case regenerate baseline
+  local profiles=$2
+  begin_interface_case "$1" baseline
   local log=$artifact_dir/$active_scenario-assertions.log
   local probe='bash /var/lib/lkit-qemu/interfaces-regenerate-guest.sh'
   local before after deadline status mode
-  check_netplan_guest baseline probe
+  check_netplan_guest baseline "$profiles"
   before=$(spare_ssh 'cat /proc/sys/kernel/random/boot_id')
   [[ -n $before ]]
   # Compare the owner marker alone with an explicit per-device NM exclusion.
@@ -109,20 +120,20 @@ run_interfaces_regenerate() {
       if (( SECONDS >= deadline )); then echo 'No new boot on spare0' >&2; return 1; fi
       sleep 2
     done
-    echo "Netplan $mode boot ID $before -> $after" | tee -a "$log"
+    echo "Netplan $profiles $mode boot ID $before -> $after" | tee -a "$log"
     before=$after
     if [[ $mode == exclude ]]; then
       spare_ssh "$probe recover" 2>&1 | tee -a "$log"
     fi
     check_interface_guest recovered
-    check_netplan_guest recovered probe
+    check_netplan_guest recovered "$profiles"
   done
   ip address add 192.0.2.2/24 dev "$active_tap"
   local wan_boot lan_boot
   wan_boot=$(wan_ssh 'cat /proc/sys/kernel/random/boot_id')
   lan_boot=$(ssh "${ssh_common[@]}" -b 192.0.2.2 root@192.0.2.1 'cat /proc/sys/kernel/random/boot_id')
   [[ $wan_boot == "$after" && $lan_boot == "$after" ]]
-  echo 'PASS Netplan runtime recovery over WAN and LAN SSH' | tee -a "$log"
+  echo "PASS Netplan $profiles runtime recovery over WAN and LAN SSH" | tee -a "$log"
 }
 
 netplan_lifecycle() {

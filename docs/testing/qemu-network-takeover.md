@@ -125,13 +125,13 @@ networkd 来宾在 60 秒内等待地址和接口管理状态同时就绪。交�
 | `lifecycle` | NET-21 至 23 | 正式版本升级与备份回退、变更管理地址、恢复备份，核对第三口不会被误接管 |
 | `preflight` | NET-25 至 27 | NetworkManager 验证自动模式和多管理器冲突，networkd 验证已有桥、VLAN 和 Bond。拒绝前后比较服务、地址、路由及用户配置 |
 | `mistake` | NET-28 | 三种管理器分别验证误填地址后未确认，超时恢复已确认的 Landscape 和业务数据 |
-| `netplan` | NET-29、NET-31 | Ubuntu 24.04 上验证 NetworkManager 运行时连接与持久连接的区别，以及 networkd 实际提供的默认路由字段。独立来宾保留显式 UUID 的 YAML，分别重启验证仅设置归属标记时的自动激活、显式排除两口后的隔离及按原 UUID 恢复，不安装 Landscape |
+| `netplan` | NET-29、NET-31、NET-32 | Ubuntu 24.04 上验证 NetworkManager 运行时连接与持久连接的区别，以及 networkd 实际提供的默认路由字段。两台独立来宾分别使用指定和省略 UUID 的 YAML，各重启两次，验证仅设置归属标记时的自动激活、显式排除两口后的隔离及按原 UUID 恢复，不安装 Landscape |
 | `netplan-2604` | NET-29 | Ubuntu 26.04 上要求 networkd 使用 Netplan 生成文件，完成接管、确认、重启和卸载 |
 | `ports` | NET-30 | networkd 下只选 WAN 或选择两个 LAN，核对未选口、桥成员和卸载恢复 |
 
 [超时场景](../../scripts/qemu/network/interfaces-timeout.sh)在日常 CI 给来宾 daemon 配置 20 秒，定时验收使用默认 600 秒。
 误填管理地址使用同样的窗口，独立执行，避免两个到期计时串行等待。
-断电场景保留默认窗口，以区分重启恢复和到期回滚。详细断言见 [NET-17 至 NET-31](scenarios/functional/network-takeover.md#net-17)。
+断电场景保留默认窗口，以区分重启恢复和到期回滚。详细断言见 [NET-17 至 NET-32](scenarios/functional/network-takeover.md#net-17)。
 
 ## 验证边界
 
