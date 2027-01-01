@@ -16,6 +16,7 @@ from journey import durable_save
 
 
 BASE = Path("/var/lib/lkit-qemu")
+BASELINE = BASE / "compat-25-business.json"
 BEFORE = BASE / "compat-25-source.json"
 AFTER = BASE / "compat-25-commit.json"
 STATE = TERRITORY / "state/install-state.json"
@@ -41,7 +42,7 @@ def dhcp_options(data):
     raise AssertionError("missing DHCP end option")
 
 
-def check_lease(tap):
+def check_lease(tap, pool=POOL):
     # Keep the host's static management address. Use a fresh client identity
     # for every exchange and confine all broadcasts to the disposable TAP.
     check(tap == "lkitlan0", "expected the QEMU LAN TAP")
@@ -78,11 +79,11 @@ def check_lease(tap):
         client.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         client.bind(("", 68))
         offered, _ = exchange(client, 1, 2)
-        check(socket.inet_aton(POOL["ip_range_start"]) <= offered < socket.inet_aton(POOL["ip_range_end"]),
+        check(socket.inet_aton(pool["ip_range_start"]) <= offered < socket.inet_aton(pool["ip_range_end"]),
               "DHCP offer outside the configured pool")
         address, ack = exchange(client, 3, 5, bytes([50, 4]) + offered + bytes([54, 4]) + server)
         check(address == offered and ack[3] == ack[6] == server
-              and ack[51] == struct.pack("!I", POOL["address_lease_time"]),
+              and ack[51] == struct.pack("!I", pool["address_lease_time"]),
               "DHCP ACK changed the address, gateway, DNS or lease duration")
     print(f"PASS: LAN DHCP OFFER and ACK for {socket.inet_ntoa(address)}, gateway, DNS and lease")
 
@@ -166,7 +167,7 @@ if __name__ == "__main__":
     # JNY-16's business and protection checks use module-level release pins.
     # This process has its own target and baseline and never runs the 0.25.1 CLI probe.
     business.NEW = "0.28.3"
-    business.BASELINE = BASE / "compat-25-business.json"
+    business.BASELINE = BASELINE
     if side == "lan":
         business.lan(stage, Path(sys.argv[3]))
         check_lease(sys.argv[4])

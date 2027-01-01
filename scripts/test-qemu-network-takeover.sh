@@ -255,7 +255,7 @@ if [[ ${1:-} == --compat-* ]]; then
   cp "$repo_root/scripts/qemu/network/compat-releases.json" "$artifact_dir/"
 fi
 case ${1:-} in
-  --compat-1[4-6]|--compat-2[015]) old_release=legacy ;;
+  --compat-1[4-6]|--compat-2[0158]) old_release=legacy ;;
   --pr-rollback-upgrade|--skip-restore-timeout|'') old_release=source ;;
   *) old_release= ;;
 esac
@@ -1070,7 +1070,7 @@ run_legacy_upgrade() {
 source "$repo_root/scripts/qemu/network/custom.sh"
 
 case ${1:-} in
-  --compat-1[4-9]|--compat-2[0-5])
+  --compat-1[4-9]|--compat-2[0-5]|--compat-28)
     # shellcheck source=scripts/qemu/network/compat.sh
     source "$repo_root/scripts/qemu/network/compat.sh"
     batch=${1#--compat-}
