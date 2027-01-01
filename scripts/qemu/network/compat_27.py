@@ -342,6 +342,32 @@ def guest(phase):
         path = data / name
         files[name] = [path.stat().st_ino, path.stat().st_mtime_ns, digest(path)]
     rows, applied, ids = database(db, phase == "seed")
+    if phase in ("pending", "restored"):
+        from custom_guest import BOOT, TX, assert_bootstrap_wan
+        tx, = map(read, TX.glob("*.json"))
+        guard = tx["network_takeover"]
+        check(tx["operation"] == "install" and tx["target_version"] == NEW,
+              "expected a new installation from the migrated backup")
+        pending = phase == "pending"
+        check((BOOT.read_text().strip() == guard["boot_id"]) == pending, "unexpected target boot")
+        if pending:
+            check(tx["phase"] == "awaiting_network_confirmation" and not STATE.exists(),
+                  "backup deployment bypassed confirmation")
+        else:
+            check(tx["phase"] == "committed" and read(STATE)["last_transaction_id"] == tx["transaction_id"],
+                  "restored installation was not committed")
+        with (BASE / "import.lkb").open("rb") as stream:
+            stream.seek(1024 * 1024)
+            with tarfile.open(fileobj=stream, mode="r|gz") as archive:
+                init = next(archive.extractfile(m).read() for m in archive
+                            if m.name.removeprefix("./") == "landscape_init.toml")
+        check(hashlib.sha256(init).hexdigest() == files["landscape_init.toml"][2],
+              "backup init was rewritten")
+        _, key = check_config(init.decode(), NEW)
+        check(ids["lan"] == key, "restored LAN identity differs from the backup")
+        assert_bootstrap_wan(guard["plan"], "pending" if pending else "rebooted")
+        print(f"PASS: {phase} 0.29.2 bootstrap, unchanged init and restored LAN UUID")
+        return
     if phase == "seed":
         check("m20261031_053957_ddns_per_record_limit" in applied and MIGRATIONS.isdisjoint(applied),
               "expected the 0.28.3 migration baseline")
@@ -366,7 +392,7 @@ def guest(phase):
 
 if __name__ == "__main__":
     side, stage = sys.argv[1:3]
-    check(stage in ("seed", "upgraded", "rebooted"), "unexpected JNY-27 phase")
+    check(stage in ("seed", "upgraded", "rebooted", "pending", "restored"), "unexpected JNY-27 phase")
     if side == "lan":
         lan(stage, Path(sys.argv[3]), sys.argv[4])
     elif side == "guest":

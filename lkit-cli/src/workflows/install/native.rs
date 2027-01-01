@@ -19,6 +19,17 @@ fn failure(message: &str) -> InstallError {
 fn directory(tx: &TransactionFile) -> PathBuf {
     layout::territory_transactions_dir().join(&tx.transaction_id)
 }
+
+fn persist_verification_progress(
+    root: &InstallRoot,
+    tx: &mut TransactionFile,
+) -> Result<(), InstallError> {
+    // mark_phase writes a clone. Keep this checkpoint in full host recovery
+    // even if export verification fails before network confirmation.
+    tx.phase = Phase::Verifying;
+    transaction::persist(root, tx)
+}
+
 fn remove(path: &Path) -> Result<(), InstallError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -590,6 +601,13 @@ pub(crate) async fn run_operation(
         health::wait_for_startup(&options).await?;
         control::step(Step::ObservingStability);
         health::observe_stable(&options).await?;
+        if record.bootstrap.is_some()
+            && let Some(network) = &mut tx.network_takeover
+            && network.management_bridge_was_absent
+        {
+            network.backup_bridge = crate::network::discovery::backup_bridge(&network.plan)?;
+            persist_verification_progress(&root, &mut tx)?;
+        }
         let activation = UnitActivation {
             unit_sha: unit_sha.clone(),
             initialization: InitializationState {
@@ -805,6 +823,7 @@ mod tests {
                 host_services,
                 network_manager: Some(Vec::new()),
                 management_bridge_was_absent: false,
+                backup_bridge: None,
                 preserve_startup_links: true,
                 confirmation_deadline: Utc::now() + chrono::Duration::minutes(3),
                 rollback_service: format!("lkit-network-{}-rollback.service", tx.transaction_id),
@@ -870,6 +889,14 @@ mod tests {
                     .all(|link| std::fs::symlink_metadata(link).is_ok())
             );
 
+            if openrc {
+                // Simulate a failure between the bridge checkpoint and export validation.
+                transaction::mark_phase(&root, &tx, Phase::Verifying).unwrap();
+                tx.phase = Phase::Preparing;
+                persist_verification_progress(&root, &mut tx).unwrap();
+                tx = transaction::find_unfinished(&root).unwrap().unwrap();
+                assert_eq!(tx.phase, Phase::Verifying);
+            }
             // A foreign startup link conflict must fail before deleting current/service/data.
             let conflict_link = if openrc {
                 let dir = etc.join("runlevels/boot");

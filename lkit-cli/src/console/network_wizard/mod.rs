@@ -423,7 +423,7 @@ impl Snapshot {
                 transaction_id: tx.transaction_id.clone(),
                 phase: tx.phase.key(),
                 deadline: tx.confirmation_window().expect("network confirmation").0,
-                management_address: if tx.restore_confirmation.is_some() {
+                management_address: if tx.uses_backup_address() {
                     Some(crate::tr!(crate::keys::RESTORE_NETWORK_ADDRESS))
                 } else {
                     tx.network_takeover

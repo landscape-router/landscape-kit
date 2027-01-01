@@ -245,7 +245,14 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
                 ));
             }
             if let Some(network) = &transaction.network_takeover {
-                network.plan.validate_persisted()?;
+                if matches!(
+                    network.plan.mode,
+                    crate::network::config::NetworkMode::Backup
+                ) {
+                    network.plan.validate_bootstrap()?;
+                } else {
+                    network.plan.validate_persisted()?;
+                }
                 if transaction.schema_version < 3 {
                     return Err(corrupted(
                         "network takeover install requires transaction schema version 3".into(),
@@ -851,6 +858,7 @@ mod tests {
             host_services: Vec::new(),
             network_manager: Some(Vec::new()),
             management_bridge_was_absent: false,
+            backup_bridge: None,
             preserve_startup_links: true,
             confirmation_deadline: chrono::Utc::now(),
             rollback_service: "lkit-network-tx-rollback.service".into(),

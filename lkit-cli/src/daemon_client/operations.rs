@@ -208,7 +208,7 @@ pub(crate) async fn review_backup(
                     request.version != review.metadata.landscape_version
                         || request.source != expected_source
                         || !lkit_repository::is_valid_sha256(&request.sha256)
-                        || request.network.validate().is_err()
+                        || request.network.validate_bootstrap().is_err()
                 }
             })
     {

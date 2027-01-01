@@ -1,5 +1,5 @@
 //! Backup-backed first installation. Only the digest, version, source and verified
-//! network plan may enter the operation record. The exported TOML stays private.
+//! interface identities may enter the operation record. The exported TOML stays private.
 mod network;
 use super::input::Prepared;
 use crate::backup::lkb::read_restore;
@@ -94,6 +94,13 @@ impl Backup {
             Err(e) => return Err(e.into()),
         };
         let network = network::plan(&init, &info.landscape_version, evidence)?;
+        if expected
+            .is_some_and(|r| !matches!(r.network.mode, crate::network::config::NetworkMode::Backup))
+        {
+            return Err(invalid(
+                "legacy backup request requires a new confirmation; run restore again",
+            ));
+        }
         let request = Request {
             source,
             sha256,
@@ -101,7 +108,7 @@ impl Backup {
             network,
         };
         if expected.is_some_and(|r| *r != request) {
-            return Err(invalid("confirmed backup network plan or version changed"));
+            return Err(invalid("confirmed backup interfaces or version changed"));
         }
         let zip = base.join("static.zip");
         extract_frontend_archive(

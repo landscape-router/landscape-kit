@@ -38,22 +38,29 @@ fn exported(plan: &NetworkPlan) -> String {
     .unwrap()
 }
 #[test]
-fn network_requires_matching_physical_evidence_and_known_dependencies() {
+fn backup_binds_interfaces_without_interpreting_network_services() {
     let p = routed();
     let s = exported(&p);
-    assert_eq!(
-        network::plan(&s, "1.2.3", p.selected_macs.clone()).unwrap(),
-        p
-    );
+    let plan = network::plan(&s, "1.2.3", p.selected_macs.clone()).unwrap();
+    assert_eq!(plan.mode, NetworkMode::Backup);
+    assert_eq!(plan.selected_macs, p.selected_macs);
+    assert!(plan.management_address().is_none());
+    assert!(plan.validate().is_err());
     assert!(network::plan(&s, "1.2.3", vec![]).is_err());
-    let mut duplicate = p.selected_macs.clone();
-    duplicate[1].mac = duplicate[0].mac.clone();
-    assert!(network::plan(&s, "1.2.3", duplicate).is_err());
+    assert!(network::plan(&s, "1.2.4", p.selected_macs.clone()).is_err());
+    assert!(network::plan("", "1.2.3", p.selected_macs.clone()).is_err());
+    for mac in [
+        "02:01:02:03:04:05",
+        "00:00:00:00:00:00",
+        "01:00:00:00:00:01",
+        "bad",
+    ] {
+        let mut bad = p.selected_macs.clone();
+        bad[1].mac = mac.into();
+        assert!(network::plan(&s, "1.2.3", bad).is_err());
+    }
     for bad in [
-        s.replace("br_lan", "different"),
         s.replace("eth0", "eth9"),
-        s.replace("dhcpclient", "pppoe"),
-        format!("{s}\n[[extra]]\niface_name = \"eth9\""),
         format!("{s}\n[invalid"),
         s.replacen(
             "name = \"eth0\"",
@@ -61,75 +68,33 @@ fn network_requires_matching_physical_evidence_and_known_dependencies() {
             1,
         ),
     ] {
-        let e = network::plan(&bad, "1.2.3", p.selected_macs.clone()).unwrap_err();
-        assert!(!e.to_string().contains("never-print-this"));
+        let error = network::plan(&bad, "1.2.3", p.selected_macs.clone()).unwrap_err();
+        assert!(!error.to_string().contains("never-print-this"));
     }
-    let mut p = p;
-    p.mode = NetworkMode::WanOnly {
-        wan: "eth0".into(),
-        address: "10.1.2.3/24".parse().unwrap(),
-        gateway: "10.1.2.1".parse().unwrap(),
-    };
-    p.selected_macs.truncate(1);
-    let s = exported(&p).replacen(
-        "name = \"eth0\"",
-        "name = \"eth0\"\nmac_addr = \"02:01:02:03:04:05\"",
-        1,
+    let old = r#"
+        version = "1.2.3"
+        [[ifaces]]
+        name = "eth0"
+        mac_addr = "02:01:02:03:04:05"
+        create_dev_type = "no_need_to_create"
+    "#;
+    let legacy = network::plan(old, "1.2.3", vec![]).unwrap();
+    assert_eq!(legacy.selected_macs, p.selected_macs[..1]);
+    let modern = r#"
+        version = "1.2.3"
+        [[ifaces]]
+        name = "eth0"
+        create_dev_type = { t = "no_need_to_create" }
+        [[wan_links]]
+        session = { kind = { t = "pppoe" } }
+        [[dhcpv4_services]]
+        lan_network_id = "1060256b-8a16-45bb-8b93-ca854d8ce7b2"
+    "#;
+    assert_eq!(
+        network::plan(modern, "1.2.3", legacy.selected_macs.clone()).unwrap(),
+        legacy
     );
-    assert_eq!(network::plan(&s, "1.2.3", vec![]).unwrap(), p);
-}
-#[test]
-fn exported_wan_links_preserve_the_confirmed_ipv4_plan() {
-    let mut expected = routed();
-    let mut init: toml::Value = toml::from_str(&exported(&expected)).unwrap();
-    init.as_table_mut().unwrap().remove("ipconfigs");
-    let base = toml::to_string(&init).unwrap();
-    let link = r#"
-[[wan_links]]
-attach_iface_name = "eth0"
-[wan_links.kind]
-t = "ethernet"
-[wan_links.v4]
-enable = true
-[wan_links.v4.model]
-t = "static"
-ipv4 = "10.0.2.15"
-ipv4_mask = 24
-default_router = true
-default_router_ip = "10.0.2.2"
-"#;
-    let evidence = expected.selected_macs.clone();
-    let parse = |text: &str| network::plan(text, "1.2.3", evidence.clone());
-    let dhcp = link.replace("static", "dhcp_client");
-    assert_eq!(parse(&format!("{base}{dhcp}")).unwrap(), expected);
-    let NetworkMode::RoutedLan { wan_ipv4, .. } = &mut expected.mode else {
-        unreachable!()
-    };
-    *wan_ipv4 = Some(WanIpv4Config::Static {
-        address: "10.0.2.15/24".parse().unwrap(),
-        gateway: "10.0.2.2".parse().unwrap(),
-    });
-    let flat = format!("{base}{link}");
-    assert_eq!(parse(&flat).unwrap(), expected);
-    let nested = flat.replace("[wan_links.", "[wan_links.session.");
-    assert_eq!(parse(&nested).unwrap(), expected);
-    for bad in [
-        format!("{}{link}", exported(&expected)),
-        format!("{flat}{link}"),
-        format!("{base}{}", link.replace("eth0", "eth1")),
-        flat.replace("ethernet", "pppoe_native"),
-        flat.replace("10.0.2.2", "192.168.1.1"),
-        flat.replace("static", "nothing"),
-    ] {
-        assert!(parse(&bad).is_err());
-    }
-    let NetworkMode::RoutedLan { wan_ipv4, .. } = &mut expected.mode else {
-        unreachable!()
-    };
-    *wan_ipv4 = None;
-    assert_eq!(parse(&base).unwrap(), expected);
-    let disabled = link.replace("enable = true", "enable = false");
-    assert_eq!(parse(&format!("{base}{disabled}")).unwrap(), expected);
+    assert!(network::plan(modern, "1.2.3", vec![]).is_err());
 }
 
 #[test]
@@ -207,13 +172,23 @@ async fn backup_is_bound_to_confirmed_bytes_and_stages_only_release_assets() {
     let path = create(Some(&p.selected_macs), None).unwrap();
     let preview = Backup::open(&path, None).unwrap();
     let r = preview.request;
-    assert_eq!(r.network, p);
+    assert_eq!(r.network.mode, NetworkMode::Backup);
+    assert_eq!(r.network.selected_macs, p.selected_macs);
     assert!(
         !serde_json::to_string(&r)
             .unwrap()
             .contains("never-print-this")
     );
     let mut changed = r.clone();
+    changed.network = p.clone();
+    assert!(
+        Backup::open(&path, Some(&changed))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("run restore again")
+    );
+    changed = r.clone();
     changed.network.selected_macs.swap(0, 1);
     assert!(Backup::open(&path, Some(&changed)).is_err());
     let b = Backup::open(&path, Some(&r)).unwrap();

@@ -13,7 +13,7 @@ use super::super::widgets::Focus;
 use super::{BackupEntry, BackupListState, BackupVerifyState};
 use crate::backup::lkb::BackupProgress;
 use crate::commands::backup::{architecture_key, scope_key};
-use crate::commands::restore::{ConfirmedRestore, format_wan_ipv4};
+use crate::commands::restore::ConfirmedRestore;
 
 pub(crate) fn render_backup(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: Rect) {
     let focused = app.focus == Focus::Panel;
@@ -685,27 +685,14 @@ fn render_backup_redeploy_confirmation(
             let nics = network
                 .selected_macs
                 .iter()
-                .map(|nic| {
-                    let role = if nic.name == network.wan() {
-                        "WAN"
-                    } else {
-                        "LAN"
-                    };
-                    format!("{role} {} ({})", nic.name, nic.mac)
-                })
+                .map(|nic| format!("{} ({})", nic.name, nic.mac))
                 .collect::<Vec<_>>()
                 .join("  ");
             if !nics.is_empty() {
                 lines.push(Line::styled(nics, Style::default().fg(Color::Cyan)));
             }
-            let management = network
-                .management_address()
-                .map(|addr| addr.to_string())
-                .unwrap_or_else(|| "WAN DHCP".into());
             lines.push(Line::raw(crate::tr!(
-                crate::keys::CONSOLE_BACKUP_REDEPLOY_NETWORK_SUMMARY,
-                wan = format_wan_ipv4(network),
-                management = management
+                crate::keys::CONSOLE_BACKUP_REDEPLOY_NETWORK_SUMMARY
             )));
         }
         Some(Err(reason)) => {

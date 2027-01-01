@@ -79,8 +79,8 @@ zone type 为 `undefined`，只通过 controller（上游）关联到 `br_lan`�
 
 ## 确认与回滚
 
-首次接管和 [`reinit`](reinit.md) 以用户确认的网络计划（`NetworkPlan`）为核对依据。
-[空机克隆](../commands/restore.md#空机首次克隆部署)的计划来自备份配置和接口映射。
+向导首次接管和 [`reinit`](reinit.md) 以用户确认的网络计划（`NetworkPlan`）为核对依据。
+[空机克隆](../commands/restore.md#空机首次克隆部署)使用 `backup` 模式，仅绑定物理接口身份。
 lkit 从本次事务的 `network_takeover.plan` 读取预期值，通过 sysfs 和 `ip` 查询宿主机的实际状态。
 
 1. **应用计划前**，lkit 核对所选物理接口的名称和 MAC，保存网络计划。含 LAN 时还记录
@@ -96,8 +96,15 @@ lkit 从本次事务的 `network_takeover.plan` 读取预期值，通过 sysfs �
 | 仅 WAN，静态 IPv4 | WAN 具有计划中的 IPv4 地址和前缀长度 |
 | 仅 WAN，DHCP | WAN 已获得 IPv4 地址 |
 | 含 LAN | `br_lan` 具有计划中的管理 IPv4 地址和前缀长度，所有选定的 LAN 接口均已加入该桥。额外成员不阻止确认 |
+| 空机备份部署 | 复核接口与 MAC、启动标识、确认时限与服务健康，管理入口由用户在恢复的网络上验证 |
 
-仅当计划含 LAN 且未配置 WAN IPv4 时，lkit 在上述检查通过后清理 WAN 继承的 IPv4 地址。
+空机部署不会根据备份推测接口角色或清空继承地址。应核对宿主原有地址是否仍在使用。
+若接管前没有 `br_lan`，服务启动稳定后仅记录成员均为已验证物理接口且只有一个 IPv4 地址的桥。
+回滚只在同次启动、桥索引、成员、MAC 和地址均匹配记录时尝试移除该地址。
+在记录形成前启动失败、桥已变化或归属不明时，宿主服务仍执行恢复，运行时地址可能残留。
+管理网络不可达时可通过[Flare](../flare/README.md)或本地控制台检查并决定是否重启。
+
+仅当向导计划含 LAN 且未配置 WAN IPv4 时，lkit 在上述检查通过后清理 WAN 继承的 IPv4 地址。
 随后再次检查期限与主机启动标识，持久化 `finalizing` 后提交。提交后 lkit 不再按该计划持续检查或调整网桥。
 
 ## 确认窗口
@@ -119,7 +126,7 @@ Environment=LKIT_NETWORK_CONFIRM_TIMEOUT_SECS=20
 新配置只影响新事务。以 `lkit network status` 或控制台显示的截止时间为准。
 到期未确认或确认前主机重启会触发自动回滚，daemon 自身重启沿用原期限。
 截止时间决定何时停止接受确认，回滚由 daemon 检查到期后执行，恢复服务还需要额外时间。
-首次接管前若没有 `br_lan`，同次开机内回滚时 lkit 会尝试移除该桥上本次配置的管理 IPv4 地址，并恢复宿主网络服务。
+向导首次接管前若没有 `br_lan`，同次开机内回滚时 lkit 会尝试移除该桥上本次配置的管理 IPv4 地址，并恢复宿主网络服务。
 回滚失败时保留 `rolling_back` 并重试。已进入 `finalizing` 的事务继续提交。
 新事务不创建专属恢复 unit，旧事务的 systemd 恢复 unit 在处理完成时清理。
 

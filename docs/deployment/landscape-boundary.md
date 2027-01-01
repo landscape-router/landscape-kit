@@ -31,7 +31,7 @@ Linux 上的 [daemon 本机管理接口](../service/socks/README.md#连接与权
 `[config.auth]` 和 `[[users]]` 之间转换账号结构。Landscape 在初始化时校验版本并导入配置。
 初始化完成后，lkit 不再用[保留的初始化文件](../interaction/initialization-and-credentials.md#保留与变更)判断运行配置是否变化。
 
-**网络。** 首次接管和 `reinit` 将本次网络计划保存到事务中。用户执行 `lkit network confirm` 时，
+**网络。** 使用向导的首次接管和 `reinit` 将本次网络计划保存到事务中。用户执行 `lkit network confirm` 时，
 lkit 按计划核对物理接口和管理地址。含 LAN 的计划还会核对所选接口是否已加入 `br_lan`。
 这些检查读取宿主机的实际网络状态，无需查询 Landscape 数据库。事务提交后，lkit 不再按该计划持续检查或调整网络。
 各阶段的检查和地址清理规则见[网络接管](../network/takeover.md#确认与回滚)。
@@ -47,8 +47,8 @@ API 令牌、日志或指标历史。恢复时由对应版本的 Landscape [从�
 
 ## 配置结构的直接依赖
 
-- **空机克隆恢复。** 在执行备份中的程序前，lkit 从 `landscape_init.toml` 读取受支持的 WAN、LAN 和 DHCPv4 字段，
-  核对接口引用，并依据归档中的 MAC 证据与目标机网卡生成接管计划。无法确认拓扑或物理接口映射时拒绝接管。
+- **空机克隆恢复。** lkit 从归档和 `ifaces` 核对物理接口身份。仅识别物理设备标记、名称和 MAC，
+  不解析 DHCP、WAN 会话、路由或 LAN 绑定。配置原样交给备份中的 Landscape 程序。
   解析范围见[空机首次克隆部署](../commands/restore.md#空机首次克隆部署)。
 - **旧版重新初始化。** 已有部署的活动版本低于 `0.25.1` 时，lkit 使用 `LandscapeInit`
   生成旧格式配置，详见[新配置生成](../network/reinit.md#新配置生成)。

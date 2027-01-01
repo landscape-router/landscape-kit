@@ -332,7 +332,7 @@ pub(crate) fn confirm_reinit(
     let accepted = (confirm)(&crate::tr!(
         crate::keys::REINIT_CONFIRM_PLAN,
         version = state.active_version,
-        wan = network.wan(),
+        wan = network.wan()?,
         lan = lan
     ))?;
     if !accepted {
@@ -1153,6 +1153,7 @@ mod tests {
             host_services: Vec::new(),
             network_manager: Some(Vec::new()),
             management_bridge_was_absent: false,
+            backup_bridge: None,
             preserve_startup_links: true,
             confirmation_deadline: Utc::now() + chrono::Duration::minutes(10),
             rollback_service: format!("lkit-network-{}-rollback.service", tx.transaction_id),

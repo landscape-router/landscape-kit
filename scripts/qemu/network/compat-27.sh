@@ -17,4 +17,24 @@ run_compat_27() {
   reboot_restored_vm present
   compat_identity 0.29.2
   compat_27_check rebooted
+
+  # Copy only the private backup. Both target disks are new.
+  journey_guest backup
+  local backup=${test_root:?}/compat-27.lkb
+  # shellcheck disable=SC2154
+  scp "${ssh_common[@]}" root@192.168.10.1:/var/lib/lkit-qemu/journey/original.lkb "$backup"
+  chmod 0600 "$backup"
+  cleanup_vm
+  boot_vm compat-27-blank
+  wan_ssh 'lkit self install'
+  scp "${ssh_common[@]}" -P "${active_ssh_port:?}" "$backup" root@127.0.0.1:/var/lib/lkit-qemu/import.lkb
+  wan_ssh 'systemd-run --unit=bootstrap bash /var/lib/lkit-qemu/journey-guest.sh bootstrap' || [[ $? == 255 ]]
+  wait_for_ssh lan
+  wait_for_restore_cli bootstrap
+  compat_27_check pending
+  lan_ssh 'lkit network confirm'
+  compat_identity 0.29.2 restored
+  reboot_restored_vm present
+  compat_identity 0.29.2 restored
+  compat_27_check restored
 }

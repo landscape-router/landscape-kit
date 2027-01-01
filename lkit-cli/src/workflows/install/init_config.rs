@@ -34,7 +34,7 @@ pub(crate) async fn build_init_config(
         .join("releases")
         .join(&version)
         .join(crate::release::artifacts::WEBSERVER_BINARY);
-    let args = config_cli::config_subcommand_args(credentials, network);
+    let args = config_cli::config_subcommand_args(credentials, network)?;
     let config = config_cli::bounded_config(&binary, &args).await?;
     validate_generated_config(&config, &version)?;
     Ok(config)

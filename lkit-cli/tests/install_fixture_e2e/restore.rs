@@ -877,6 +877,24 @@ fn post_uninstall_retained_backup_can_be_inspected_exported_and_redeployed_by_id
     assert_success(&confirm_command(&h, &runtime).output().unwrap());
     assert!(h.state_path().exists());
 
+    // Export the UUID-based DHCP binding, without a legacy DHCP iface_name.
+    let config = h.install_root.join("data/landscape.toml");
+    let mut exported: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+    let dhcp = exported
+        .get_mut("dhcpv4_services")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()[0]
+        .as_table_mut()
+        .unwrap();
+    assert!(dhcp.remove("iface_name").is_some());
+    dhcp.insert(
+        "lan_network_id".into(),
+        "1060256b-8a16-45bb-8b93-ca854d8ce7b2".into(),
+    );
+    let original_init = toml::to_string(&exported).unwrap();
+    std::fs::write(config, &original_init).unwrap();
+
     // Uninstall with --keep-data: state is removed, protection backup is retained,
     // and data/ remains in the original root.
     assert_success(
@@ -1018,6 +1036,11 @@ fn post_uninstall_retained_backup_can_be_inspected_exported_and_redeployed_by_id
     assert_eq!(pending["status"], "awaiting_confirmation");
     assert!(!h.state_path().exists());
     assert!(redeploy_root.join("current").exists());
+    assert_eq!(pending["bootstrap"]["network"]["mode"]["mode"], "backup");
+    assert_eq!(
+        std::fs::read_to_string(redeploy_root.join("data/landscape_init.toml")).unwrap(),
+        original_init
+    );
 
     assert_success(&confirm_command(&h, &runtime).output().unwrap());
     h.wait_for_status(pending, "succeeded", RESTORE_TIMEOUT);

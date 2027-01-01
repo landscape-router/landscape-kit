@@ -544,6 +544,7 @@ fn assert_pending_takeover(root: &crate::deployment::root::InstallRoot) {
             host_services: Vec::new(),
             network_manager: None,
             management_bridge_was_absent: false,
+            backup_bridge: None,
             preserve_startup_links: false,
             confirmation_deadline: chrono::Utc::now() + chrono::Duration::minutes(10),
             rollback_service: format!("lkit-network-{id}-rollback.service"),

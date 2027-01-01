@@ -215,7 +215,7 @@ fn uninstalled_backup_redeploy_verifies_shows_network_plan_and_builds_bootstrap_
             content.contains("eth0") && content.contains("02:01:02:03:04:05"),
             "{content}"
         );
-        assert!(content.contains("192.168.10.1/24"), "{content}");
+        assert!(content.contains("Landscape applies"), "{content}");
         assert!(content.contains("lkit network confirm"), "{content}");
         assert!(!content.contains("protection backup"), "{content}");
     }

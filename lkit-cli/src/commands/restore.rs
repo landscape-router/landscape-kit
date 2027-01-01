@@ -384,25 +384,6 @@ pub(crate) fn prepare_bootstrap_target(
     Ok(root)
 }
 
-pub(crate) fn format_wan_ipv4(network: &crate::network::config::NetworkPlan) -> String {
-    use crate::network::config::{NetworkMode, WanIpv4Config};
-    match &network.mode {
-        NetworkMode::WanOnly {
-            address, gateway, ..
-        }
-        | NetworkMode::RoutedLan {
-            wan_ipv4: Some(WanIpv4Config::Static { address, gateway }),
-            ..
-        } => format!("{address} via {gateway}"),
-        NetworkMode::WanDhcp { .. }
-        | NetworkMode::RoutedLan {
-            wan_ipv4: Some(WanIpv4Config::Dhcp),
-            ..
-        } => "DHCP".into(),
-        NetworkMode::RoutedLan { wan_ipv4: None, .. } => "unconfigured".into(),
-    }
-}
-
 fn check_bootstrap_args(args: &Restore) -> Result<(), plan::InstallError> {
     use crate::interaction::interactive;
     use plan::InstallError;
@@ -497,21 +478,9 @@ async fn confirm_and_submit_bootstrap(
         "Import the original administrator credentials, interface bindings, routes, NAT and DNS. Runtime data outside the backup is unavailable."
     );
     for nic in &network.selected_macs {
-        let role = if nic.name == network.wan() {
-            "WAN"
-        } else {
-            "LAN"
-        };
-        eprintln!("{role}  {} → {}  ({})", nic.name, nic.name, nic.mac);
+        eprintln!("{} ({})", nic.name, nic.mac);
     }
-    let wan = format_wan_ipv4(network);
-    eprintln!(
-        "WAN IPv4 {wan} · management {}",
-        network
-            .management_address()
-            .map(|addr| addr.to_string())
-            .unwrap_or_else(|| "WAN DHCP lease".into())
-    );
+    eprintln!("Landscape applies the network settings and management address from the backup.");
     eprintln!(
         "After reconnecting run `lkit network confirm`. Timeout or reboot before confirmation restores the original host."
     );

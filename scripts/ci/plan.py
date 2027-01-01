@@ -45,13 +45,13 @@ HOST_SCRIPTS = {
     'redeploy.sh redeploy_guest.py': 'redeploy',
 }
 # Existing release helpers imported by the independent whole-host guests.
-HOST_COMPAT_IMPORTS = {14: 'migrate', 15: 'initial-timeout redeploy rescue', 16: 'redeploy',
+HOST_COMPAT_IMPORTS = {14: 'migrate', 15: 'initial-timeout redeploy rescue custom', 16: 'redeploy',
                        18: 'redeploy', 25: 'redeploy', 30: 'redeploy'}
 COMPATIBILITY = set(range(14, 32))
 # Scenarios that source or import another scenario's helpers.
 COMPAT_CONSUMERS = {
     14: {20, 26, 29},
-    15: {21, 30},
+    15: {21, 27, 30},
     16: {25},
     18: {20, 23, 24, 27, 28, 30},
     19: {22, 23},
@@ -75,7 +75,8 @@ COMPAT_CLI = [
     ('release/* proxy.rs', {17, 22, 23, 27, 29}),
     ('backup/* commands/backup/* strict_tar.rs', {14, 17, 18, 19, 20, 23, 24, 27, 28, 29, 30, 31}),
     ('commands/restore.rs workflows/restore/*', {18, 20, 24, 28, 31}),
-    ('workflows/bootstrap/* daemon_operations/bootstrap.rs', {31}),
+    ('workflows/bootstrap/* daemon_operations/bootstrap.rs', {27, 31}),
+    ('network/config.rs workflows/install/native.rs commands/restore.rs network/takeover.rs', {27}),
 ]
 # Only cfg(test) files with a complete, reviewed module in the unit manifest
 # can bypass their production directory's integration jobs. No *_tests globs.

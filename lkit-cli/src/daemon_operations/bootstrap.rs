@@ -1,7 +1,7 @@
 use super::*;
 use crate::workflows::bootstrap::Request;
 
-pub(crate) const CAPABILITY: &str = "bootstrap-v1.pid";
+pub(crate) const CAPABILITY: &str = "bootstrap-v2.pid";
 
 pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
     let args = record
@@ -27,7 +27,7 @@ pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
     {
         return Err(error("invalid backup installation request"));
     }
-    args.network.validate()
+    args.network.validate_bootstrap()
 }
 pub(super) fn submit(root: String, request: Request) -> Result<Record, InstallError> {
     let _guard = submission_lock(CAPABILITY)?;
@@ -130,6 +130,7 @@ mod tests {
             host_services: vec![],
             network_manager: None,
             management_bridge_was_absent: false,
+            backup_bridge: None,
             preserve_startup_links: true,
             confirmation_deadline: now + chrono::Duration::minutes(3),
             rollback_service: "lkit-test.service".into(),
