@@ -1,14 +1,13 @@
-"""NET-19 guest assertions and the host's independent WAN HTTPS client."""
+"""Single-NIC guest assertions and the host's independent WAN HTTPS client."""
 
 import json
 from pathlib import Path
 import subprocess
 import sys
 import time
-import tomllib
 
 from custom_guest import BASE, STATE, TX, cli, read
-from journey import Api, VERSION, check, durable_save
+from journey import Api, VERSION, check, durable_save, export_projection
 
 EVIDENCE = BASE / "wan-only.json"
 
@@ -37,6 +36,12 @@ def live_plan():
     }
 
 
+def check_takeover_services():
+    for unit in ("NetworkManager", "firewalld", "systemd-resolved"):
+        state = subprocess.check_output(["systemctl", "show", "-p", "ActiveState", "--value", unit])
+        check(state.strip() == b"inactive", f"{unit} still active after takeover")
+
+
 def guest(stage):
     check(Path("/etc/lkit-qemu-network").is_file(), "requires disposable QEMU guest")
     plan = live_plan()
@@ -49,9 +54,7 @@ def guest(stage):
     tx, = [record for record in map(read, TX.glob("*.json")) if record["operation"] == "install"]
     check(tx["network_takeover"]["plan"] == evidence["plan"] == plan,
           "WAN-only plan, MAC, IPv4 prefix or gateway differs from the original WAN")
-    for unit in ("NetworkManager", "firewalld", "systemd-resolved"):
-        state = subprocess.check_output(["systemctl", "show", "-p", "ActiveState", "--value", unit])
-        check(state.strip() == b"inactive", f"{unit} still active after takeover")
+    check_takeover_services()
     if stage == "confirm":
         check(tx["phase"] == "awaiting_network_confirmation", "installation is not awaiting confirmation")
         durable_save(EVIDENCE, dict(evidence, transaction=tx["transaction_id"]))
@@ -64,23 +67,30 @@ def guest(stage):
         print("PASS: committed WAN-only plan, original address and gateway, no LAN bridge or UDP/67")
 
 
-def https(port, password_file):
+def wan_client(port, password_file):
     # Only connection errors are retryable while the HTTPS listener starts.
     deadline = time.monotonic() + 90
     while True:
         try:
-            client = Api(f"https://127.0.0.1:{int(port)}", Path(password_file))
-            break
+            return Api(f"https://127.0.0.1:{int(port)}", Path(password_file))
         except OSError:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(2)
+
+
+def wan_export(client):
     exported = client.call("GET", "/api/v1/system/config/export")
-    config = tomllib.loads(exported["content"])
+    config = export_projection(exported["content"])
     check(exported["version"] == config["version"] == VERSION, "wrong Landscape version on WAN HTTPS")
     check(len(config["wan_links"]) == 1 and not config.get("route_lans") and not config.get("dhcpv4_services"),
           "expected one WAN and no LAN routing or DHCPv4 services")
     print("PASS: WAN HTTPS 6443 administrator login and authenticated export without LAN DHCP")
+    return config
+
+
+def https(port, password_file):
+    wan_export(wan_client(port, password_file))
 
 
 if __name__ == "__main__":

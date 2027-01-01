@@ -47,15 +47,20 @@ HOST_SCRIPTS = {
 # Existing release helpers imported by the independent whole-host guests.
 HOST_COMPAT_IMPORTS = {14: 'migrate', 15: 'initial-timeout redeploy rescue custom', 16: 'redeploy',
                        18: 'redeploy', 25: 'redeploy', 30: 'redeploy'}
-COMPATIBILITY = set(range(14, 32))
+# JNY-32 and JNY-33 have separate redeploy and migrate jobs.
+BOOTSTRAP_JOURNEYS = set(range(34, 40))
+COMPATIBILITY = set(range(14, 32)) | BOOTSTRAP_JOURNEYS
 # Scenarios that source or import another scenario's helpers.
 COMPAT_CONSUMERS = {
     14: {20, 26, 29},
-    15: {21, 27, 30},
+    15: {21, 27, 30, 34, 35, 36, 37},
     16: {25},
     18: {20, 23, 24, 27, 28, 30},
     19: {22, 23},
-    25: {27, 28, 30},
+    20: {37},
+    25: {27, 28, 30, 35, 37},
+    27: {39},
+    31: {37, 39},
 }
 # Match production paths after the unit-only exclusions below. Take the union
 # for changes spanning several domains (e.g. switch + restore).
@@ -77,6 +82,14 @@ COMPAT_CLI = [
     ('commands/restore.rs workflows/restore/*', {18, 20, 24, 28, 31}),
     ('workflows/bootstrap/* daemon_operations/bootstrap.rs', {27, 31}),
     ('network/config.rs workflows/install/native.rs commands/restore.rs network/takeover.rs', {27}),
+    ('workflows/bootstrap/* daemon_operations/bootstrap.rs workflows/install/native.rs '
+     'commands/restore.rs network/config.rs network/takeover.rs '
+     'network/discovery.rs backup/lkb/* backup/export.rs backup/snapshot.rs '
+     'commands/backup/create.rs strict_tar.rs', BOOTSTRAP_JOURNEYS),
+    ('deployment/transaction/* network/recovery.rs commands/network.rs '
+     'service/host_network.rs network/network_manager.rs service/resolv.rs', {34, 35, 36}),
+    ('service/health.rs', {36}),
+    ('workflows/switch* commands/switch.rs commands/update.rs', {39}),
 ]
 # Only cfg(test) files with a complete, reviewed module in the unit manifest
 # can bypass their production directory's integration jobs. No *_tests globs.
@@ -290,8 +303,9 @@ def select(paths):
     # Custom deployments have a dedicated branch. When their workflow or
     # the shared runner changes, retain them even on a full-diff fallback.
     paths = list(paths)
-    custom_workflows = {'.github/workflows/run-qemu-network.yml', '.github/workflows/test-qemu-custom.yml'}
-    full = Plan.full(include_custom=not custom_workflows.isdisjoint(paths))
+    custom_paths = {'.github/workflows/run-qemu-network.yml', '.github/workflows/test-qemu-custom.yml',
+                    'scripts/qemu/network/custom.sh', 'scripts/qemu/network/custom_guest.py'}
+    full = Plan.full(include_custom=not custom_paths.isdisjoint(paths))
     plan = Plan()
     for path in paths:
         if path.endswith('/Cargo.toml'):
@@ -327,9 +341,14 @@ def select(paths):
                          if path.startswith('scripts/qemu/network/') and Path(path).name in files.split()), '')
             if host:
                 plan.add(host, '', '')
+                if host == 'wan-only':
+                    plan.compatibility.add(38)
+                if path.endswith('/initial_timeout.py'):
+                    plan.compatibility.update({34, 35, 36})
                 continue
             if path == 'scripts/qemu/network/restore-journey.sh':
                 plan.add('network', '', '')
+                plan.compatibility.add(37)
                 continue
             compat = re.fullmatch(r'scripts/qemu/network/compat[-_](\d+)\.(?:sh|py)', path)
             if compat and int(compat[1]) in COMPATIBILITY:
@@ -338,9 +357,14 @@ def select(paths):
                     plan.add(HOST_COMPAT_IMPORTS[int(compat[1])], '', '')
                 continue
             if path == 'scripts/qemu/network/custom_guest.py':
+                plan.add('custom', '', '')
                 plan.compatibility.update({18, 20, 22, 23, 24, 27, 28, 29, 30, 31})
+                plan.compatibility.update(BOOTSTRAP_JOURNEYS)
+            if path == 'scripts/qemu/network/custom.sh':
+                plan.compatibility.update({34, 35, 36})
+                plan.add('custom', '', '')
             if path == 'scripts/qemu/network/socket_guest.py':
-                plan.compatibility.add(22)
+                plan.compatibility.update({22, 34, 35, 36})
             if matches(path, 'scripts/qemu/network/compat* scripts/qemu/network/journey* '
                        'scripts/qemu/network/setup.sh scripts/qemu/network/install.sh '
                        'scripts/qemu/network/build-rootfs.sh .github/actions/prepare-vm/* '

@@ -216,9 +216,10 @@ Debian 使用 SysVinit 也不代表 Devuan 等其他发行版已经验收。
 ### 正式版本升级与恢复
 
 [兼容性工作流](../../.github/workflows/test-qemu-compatibility.yml) 的手动参数
-`compatibility` 默认为 `all`。选择 `14` 至 `31` 中的编号可单独运行
+`compatibility` 默认为 `all`。选择 `14` 至 `31` 或 `34` 至 `39` 中的编号可单独运行
 [对应的 JNY 场景](scenarios/README.md#第三部分正式-landscape-用户流程验收)，选择 `all` 并行执行
-十八项独立的 Debian/systemd 虚拟机验收，单个场景失败不会取消其他场景。
+二十四项独立的 Debian/systemd 虚拟机验收，单个场景失败不会取消其他场景。
+JNY-32 和 JNY-33 分别由 `redeploy` 和 `migrate` 独立调度。
 
 ```sh
 gh workflow run test-qemu-compatibility.yml --ref "$(git branch --show-current)" -f compatibility=all
@@ -233,6 +234,9 @@ JNY-17 至 JNY-19 和 JNY-22 至 JNY-24 使用独立安装盘，验证连续升�
 断电、下载断网、空间不足以及 LAN 客户端获租和主动续租。
 JNY-27 验证 0.29.2 的迁移，JNY-28 验证从 0.28.3 恢复到 0.25.0。
 JNY-30 验证 LAN 地址改错后的超时恢复，JNY-31 在另一台虚拟机上验证网卡不匹配时拒绝接管。
+JNY-34 至 JNY-36 分别验证空机恢复时断电、主动回滚和启动失败。
+JNY-37 使用真实 lkit v0.6.2 产生的备份验证空机导入资格，JNY-38 只使用 WAN 网卡，
+JNY-39 在 0.29.2 上跨三台虚拟机验证恢复后的配置修改和再次备份。
 
 PR 和主分支按[选测规则](../../scripts/ci/plan.py)合并相关编号。修改自升级、重新初始化、
 版本切换、下载、备份或恢复时，运行对应的兼容性场景。单个场景文件变动也会选中直接复用

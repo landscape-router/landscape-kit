@@ -49,7 +49,7 @@ wan_only_assert() {
   echo "PASS: $stage WAN SSH and HTTPS management" | tee -a "$log"
 }
 
-run_wan_only() {
+wan_only_install() {
   local status=0 log=${artifact_dir:?}/wan-only-assertions.log
   ssh_common+=(-o ControlPath=none)
   boot_vm wan-only
@@ -68,6 +68,10 @@ run_wan_only() {
   wan_only_wait_pending
   wan_ssh 'python3 -B /var/lib/lkit-qemu/wan_only.py confirm' | tee -a "$log"
   wan_only_assert confirmed
+}
+
+run_wan_only() {
+  wan_only_install
   wan_only_reboot
   wan_only_assert rebooted
   cleanup_vm

@@ -268,7 +268,7 @@ if [[ ${1:-} == --compat-* ]]; then
   cp "$repo_root/scripts/qemu/network/compat-releases.json" "$artifact_dir/"
 fi
 case ${1:-} in
-  --compat-1[4-6]|--compat-2[015689]) old_release=legacy ;;
+  --compat-1[4-6]|--compat-2[015689]|--compat-37) old_release=legacy ;;
   --pr-rollback-upgrade|--skip-restore-timeout|'') old_release=source ;;
   *) old_release= ;;
 esac
@@ -478,7 +478,7 @@ timeout 12 curl --silent --show-error --output /dev/null --connect-timeout 5 --m
 true'
 
   local fallback=$test_root/$scenario-fallback-diagnostics.log
-  if [[ $active_scenario == wan-only ]]; then
+  if [[ $active_scenario == wan-only* ]]; then
     # There is no test LAN. Never try the LAN address on the host network.
     wan_ssh "$diagnostic_command" >"$output" 2>&1 || true
     return
@@ -566,7 +566,7 @@ start_qemu() {
   active_qmp=$test_root/$active_scenario-$active_boot.qmp
   local serial_log=$artifact_dir/$active_scenario-boot-$active_boot-serial.log
   local wan_netdev="user,id=wan,ipv4=on,ipv6=on,hostfwd=tcp:127.0.0.1:${active_ssh_port}-:22"
-  if [[ $active_scenario == wan-only ]]; then
+  if [[ $active_scenario == wan-only* ]]; then
     wan_only_https_port=$(next_port)
     while [[ $wan_only_https_port == "$active_ssh_port" ]]; do
       wan_only_https_port=$(next_port)
@@ -593,7 +593,7 @@ start_qemu() {
     -qmp "unix:$active_qmp,server=on,wait=off"
     -serial stdio
   )
-  if [[ $active_scenario != wan-only ]]; then
+  if [[ $active_scenario != wan-only* ]]; then
     qemu_cmd+=(
       -netdev "tap,id=lan,ifname=$active_tap,script=no,downscript=no"
       -device "virtio-net-pci,netdev=lan,mac=${compat_lan_mac:-52:54:00:12:34:02}"
@@ -766,7 +766,7 @@ boot_vm() {
   cp --reflink=auto --sparse=always "$base_disk" "$active_disk"
   truncate -s 4G "$active_installation_disk"
   mke2fs -q -t ext4 -F "$active_installation_disk"
-  if [[ $scenario != wan-only ]]; then
+  if [[ $scenario != wan-only* ]]; then
     active_tap=lkitlan0
     ip tuntap add dev "$active_tap" mode tap
     ip address add 192.168.10.2/24 dev "$active_tap"
@@ -1094,7 +1094,7 @@ case ${1:-} in
     source "$repo_root/scripts/qemu/network/migrate.sh"
     run_migrate
     ;;
-  --compat-1[4-9]|--compat-2[0-9]|--compat-3[01])
+  --compat-1[4-9]|--compat-2[0-9]|--compat-3[014-9])
     # shellcheck source=scripts/qemu/network/compat.sh
     source "$repo_root/scripts/qemu/network/compat.sh"
     batch=${1#--compat-}

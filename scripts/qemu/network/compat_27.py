@@ -10,6 +10,7 @@ import sys
 import tarfile
 import time
 import tomllib
+from typing import NamedTuple
 from uuid import UUID
 
 from compat_16 import DHCP, POOL, REDIRECTS, SERVER
@@ -39,7 +40,6 @@ DNS = {
     "mark": {"action": {"t": "keep_going"}, "flow_id": 0, "allow_reuse_port": True},
 }
 ROUTE = {"next_hop": "192.168.10.254", "subnet": "198.18.27.0", "sub_prefix": 24}
-LEASE = POOL | {"custom_options": [{"TFTPServerName": "boot27.lkit.test"}]}
 MIGRATIONS = {
     "m20261127_000000_wan_link_pd_default_router",
     "m20261127_000001_flow_balance_mode",
@@ -60,7 +60,19 @@ MIGRATIONS = {
 }
 
 
-def resources(wan):
+class Services(NamedTuple):
+    address: str
+    pool: dict
+
+    @property
+    def lease(self):
+        return self.pool | {"custom_options": [{"TFTPServerName": "boot27.lkit.test"}]}
+
+
+ORIGINAL = Services(ADDRESS, POOL)
+
+
+def resources(wan, services=ORIGINAL):
     # Match an unused client outside the lease pool and management path.
     flow = {
         "id": FLOW_UUID, "name": "JNY-27 flow", "remark": "JNY-27", "enable": True, "flow_id": 27,
@@ -72,7 +84,7 @@ def resources(wan):
         ("dst_ip_mark", "/api/v1/flow/dst_ip_rules", DESTINATION),
         ("dns_upstream_configs", "/api/v1/dns/upstreams", UPSTREAM),
         ("dns_rules", "/api/v1/dns/rules", DNS),
-        ("dns_redirects", REDIRECTS, REDIRECT),
+        ("dns_redirects", REDIRECTS, REDIRECT | {"result_info": [services.address]}),
     ]
 
 
@@ -85,7 +97,7 @@ def seed(api):
     check(routes["enable"] and not routes["static_routes"], "unexpected initial route settings")
     api.call("PUT", LAN, routes | {"static_routes": [ROUTE]})
     dhcp = api.call("GET", DHCP + "/br_lan")
-    dhcp["config"].update(LEASE)
+    dhcp["config"].update(ORIGINAL.lease)
     api.call("PUT", DHCP, dhcp)
 
 
@@ -113,7 +125,7 @@ def original_wan(wan, old):
     return wan
 
 
-def check_config(content, version, api=None):
+def check_config(content, version, api=None, services=ORIGINAL):
     config = tomllib.loads(content)
     check(config["version"] == version, "wrong TOML release")
     wan, = config["wan_links"]
@@ -133,14 +145,14 @@ def check_config(content, version, api=None):
               and key == member["lan_network_id"] == dhcp["lan_network_id"] == route["lan_network_id"]
               and route["enable"] and ROUTE.items() <= route.items(), "wrong migrated LAN bindings")
         check(not config.get("wan_link_shapers"), "unexpected WAN shaper in live export")
-    check(dhcp["enable"] and dhcp["config"] == (LEASE | {"server_ip_addr": SERVER, "network_mask": 24}),
+    check(dhcp["enable"] and dhcp["config"] == (services.lease | {"server_ip_addr": SERVER, "network_mask": 24}),
           "wrong exported DHCP pool, lease or custom options")
     if api:
         check(for_toml(api.call("GET", WAN)) == [for_toml(wan)], "WAN API differs from export")
         check(for_toml(api.call("GET", DHCP + "/" + key)) == for_toml(dhcp),
               "DHCP API differs from export")
 
-    for section, path, expected in resources(wan):
+    for section, path, expected in resources(wan, services):
         row, = [r for r in config[section] if r["id"] == expected["id"]]
         if section == "flow_rules":
             # The API hides the interface name mirror retained in SQLite and TOML.
@@ -157,7 +169,7 @@ def check_config(content, version, api=None):
     return original_wan(wan, version == OLD), key
 
 
-def lan(phase, password_file, tap):
+def lan(phase, password_file, tap, services=ORIGINAL):
     from compat_25 import check_lease
 
     version = OLD if phase == "seed" else NEW
@@ -180,7 +192,7 @@ def lan(phase, password_file, tap):
         try:
             exported = api.call("GET", "/api/v1/system/config/export")
             check(exported["version"] == version, "wrong running release")
-            wan, key = check_config(exported["content"], version, api)
+            wan, key = check_config(exported["content"], version, api, services)
             link = api.call("GET", WAN + "/status").get(wan["id"], {})
             dhcp = api.call("GET", DHCP + "/status").get(key, {})
             if (link.get("state") == "running" and link["firewall"]["t"] == "running"
@@ -199,9 +211,10 @@ def lan(phase, password_file, tap):
         durable_save(baseline, fingerprint)
     else:
         check(fingerprint == json.loads(baseline.read_text()), "live WAN differs from original export")
-    assert_dns(SERVER, DOMAIN, ADDRESS)
-    check_lease(tap)
+    assert_dns(SERVER, DOMAIN, services.address)
+    check_lease(tap, services.pool)
     print(f"PASS: {phase} {version} LAN login, frontend, WAN, flow, DNS, DHCP and configuration export")
+    return key
 
 
 def one(db, sql, args=()):
@@ -211,7 +224,7 @@ def one(db, sql, args=()):
     return {k: str(UUID(bytes=v)) if isinstance(v, bytes) else v for k, v in dict(rows[0]).items()}
 
 
-def business_rows(db, old):
+def business_rows(db, old, services):
     wan = one(db, "SELECT * FROM wan_links")
     addressing = ("kind", "v4", "pd") if old else ("session", "vlan")
     for field in (*addressing, "nat", "firewall", "mss", "health_check"):
@@ -246,15 +259,15 @@ def business_rows(db, old):
               f"missing original {table} match")
         check(("qos" not in row) if old else (row.pop("qos") is None), f"wrong {table} QoS")
     check(rows["dns_rule_configs"]["upstream_id"] == UPSTREAM["id"]
-          and json.loads(rows["dns_redirect_rule_configs"]["result_info"]) == [ADDRESS],
+          and json.loads(rows["dns_redirect_rule_configs"]["result_info"]) == [services.address],
           "wrong SQLite DNS upstream or answer")
     return rows
 
 
-def lan_rows(db, old):
+def lan_rows(db, old, services):
     dhcp = one(db, "SELECT * FROM dhcp_v4_server_configs")
-    check(dhcp["enable"] and POOL.items() <= dhcp.items()
-          and json.loads(dhcp["custom_options"]) == LEASE["custom_options"], "SQLite DHCP mismatch")
+    check(dhcp["enable"] and services.pool.items() <= dhcp.items()
+          and json.loads(dhcp["custom_options"]) == services.lease["custom_options"], "SQLite DHCP mismatch")
     if old:
         bridge = one(db, "SELECT * FROM net_iface_configs WHERE name = 'br_lan'")
         member = one(db, "SELECT * FROM net_iface_configs WHERE controller_name = 'br_lan'")
@@ -277,13 +290,13 @@ def lan_rows(db, old):
     return {"member": member["iface_name"], "dhcp": dhcp}, {"lan": network["id"], "route": route["id"]}
 
 
-def database(path, old):
+def database(path, old, services=ORIGINAL):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         check(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "SQLite consistency error")
         applied = dict(db.execute("SELECT version, applied_at FROM seaql_migrations"))
         db.row_factory = sqlite3.Row
-        rows = business_rows(db, old)
-        lan_data, ids = lan_rows(db, old)
+        rows = business_rows(db, old, services)
+        lan_data, ids = lan_rows(db, old, services)
         for name, zone in ((rows["wan"]["attach_iface_name"], "wan"), (lan_data["member"], "lan")):
             iface = one(db, "SELECT * FROM net_iface_configs WHERE name = ?", (name,))
             if old:
@@ -328,7 +341,22 @@ def check_switch(source):
     return {"state": digest(STATE), "transaction": digest(TX / f"{identifier}.json")}
 
 
-def guest(phase):
+def bootstrap_inputs(path):
+    # Read both entries in a single pass without extracting the private archive.
+    inputs = {}
+    with path.open("rb") as stream:
+        stream.seek(1024 * 1024)
+        with tarfile.open(fileobj=stream, mode="r|gz") as archive:
+            for member in archive:
+                name = member.name.removeprefix("./")
+                if name in ("landscape_init.toml", "lkit-interfaces.json"):
+                    inputs[name] = archive.extractfile(member).read()
+                    if len(inputs) == 2:
+                        break
+    return inputs
+
+
+def guest(phase, services=ORIGINAL, *, imported=ORIGINAL):
     from custom_guest import BASE, LIVE, ROOT, STATE, digest, read
 
     check(Path("/etc/lkit-qemu-network").is_file() and Path("/etc/hostname").read_text().strip() == "lkit-qemu",
@@ -341,7 +369,7 @@ def guest(phase):
     for name in ("landscape_init.toml", "landscape_init.lock"):
         path = data / name
         files[name] = [path.stat().st_ino, path.stat().st_mtime_ns, digest(path)]
-    rows, applied, ids = database(db, phase == "seed")
+    rows, applied, ids = database(db, phase == "seed", services)
     if phase in ("pending", "restored"):
         from custom_guest import BOOT, TX, assert_bootstrap_wan
         tx, = map(read, TX.glob("*.json"))
@@ -356,18 +384,15 @@ def guest(phase):
         else:
             check(tx["phase"] == "committed" and read(STATE)["last_transaction_id"] == tx["transaction_id"],
                   "restored installation was not committed")
-        with (BASE / "import.lkb").open("rb") as stream:
-            stream.seek(1024 * 1024)
-            with tarfile.open(fileobj=stream, mode="r|gz") as archive:
-                init = next(archive.extractfile(m).read() for m in archive
-                            if m.name.removeprefix("./") == "landscape_init.toml")
+        inputs = bootstrap_inputs(BASE / "import.lkb")
+        init = inputs["landscape_init.toml"]
         check(hashlib.sha256(init).hexdigest() == files["landscape_init.toml"][2],
               "backup init was rewritten")
-        _, key = check_config(init.decode(), NEW)
+        _, key = check_config(init.decode(), NEW, services=imported)
         check(ids["lan"] == key, "restored LAN identity differs from the backup")
         assert_bootstrap_wan(guard["plan"], "pending" if pending else "rebooted")
         print(f"PASS: {phase} 0.29.2 bootstrap, unchanged init and restored LAN UUID")
-        return
+        return rows, ids, inputs.get("lkit-interfaces.json")
     if phase == "seed":
         check("m20261031_053957_ddns_per_record_limit" in applied and MIGRATIONS.isdisjoint(applied),
               "expected the 0.28.3 migration baseline")
