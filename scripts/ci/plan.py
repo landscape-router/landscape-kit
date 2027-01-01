@@ -157,7 +157,12 @@ RULES = [
     ('scripts/ci/install-runner-tools.sh', 'musl alpine sysvinit network interfaces rescue', '', ''),
     ('scripts/lib/mirror-network-guard.sh scripts/test-mirror-network-guard.sh', 'alpine', '', ''),
     ('.github/workflows/test-flare-rescue-vm.yml', 'rescue', '', ''),
-    ('.github/workflows/test-qemu-network-takeover.yml', 'network interfaces', '', ''),
+    ('.github/workflows/test-qemu-network-takeover.yml', 'network interfaces compatibility', '', ''),
+    ('.github/workflows/test-qemu-network-restore.yml', 'network', '', ''),
+    ('.github/workflows/test-qemu-interfaces.yml', 'interfaces', '', ''),
+    ('.github/workflows/test-qemu-compatibility.yml', 'compatibility', '', ''),
+    ('.github/workflows/test-qemu-custom.yml', 'custom', '', ''),
+    ('.github/workflows/run-qemu-network.yml', 'network interfaces custom compatibility', '', ''),
     ('.github/workflows/test-qemu-alpine.yml', 'alpine', '', ''),
     ('.github/workflows/test-qemu-sysvinit.yml', 'sysvinit', '', ''),
     ('.github/actions/prepare-vm/*', 'network interfaces rescue sysvinit', '', ''),
@@ -199,6 +204,9 @@ class Plan:
 
     def add(self, suites, shards, packages):
         jobs = set(suites.split())
+        if 'compatibility' in jobs:
+            self.compatibility.update(COMPATIBILITY)
+            jobs.remove('compatibility')
         for mode in NETWORK_MODES[1:]:
             if mode in jobs:
                 if NETWORK_MODES.index(mode) > NETWORK_MODES.index(self.network_mode):
@@ -214,8 +222,11 @@ class Plan:
             self.suites.add('fixture')
 
     @classmethod
-    def full(cls):
-        return cls(SUITES.copy(), SHARDS.copy(), {'workspace'}, 'network', COMPATIBILITY.copy())
+    def full(cls, *, include_custom=False):
+        suites = SUITES.copy()
+        if include_custom:
+            suites.add('custom')
+        return cls(suites, SHARDS.copy(), {'workspace'}, 'network', COMPATIBILITY.copy())
 
     def outputs(self, *, pull_request=False):
         if not self.suites <= SUITES | {'custom'} or not self.shards <= SHARDS:
@@ -258,10 +269,15 @@ def flare_matrix(mode, scenario='all'):
 
 
 def select(paths):
+    # Custom deployments have a dedicated branch. When their workflow or
+    # the shared runner changes, retain them even on a full-diff fallback.
+    paths = list(paths)
+    custom_workflows = {'.github/workflows/run-qemu-network.yml', '.github/workflows/test-qemu-custom.yml'}
+    full = Plan.full(include_custom=not custom_workflows.isdisjoint(paths))
     plan = Plan()
     for path in paths:
         if path.endswith('/Cargo.toml'):
-            return Plan.full()
+            return full
         if re.fullmatch(r'scripts/ci/test_\w+\.py', path):
             # The plan job always runs these tests, including on a docs-only PR.
             continue
@@ -289,6 +305,9 @@ def select(paths):
                 plan.add('lifecycle network interfaces rescue alpine sysvinit', '*', 'lkit-cli')
                 matched = True
         else:
+            if path == 'scripts/qemu/network/restore-journey.sh':
+                plan.add('network', '', '')
+                continue
             if matches(path, 'scripts/qemu/network/interfaces*.sh scripts/qemu/network/interfaces*.py'):
                 plan.add('interfaces', '', '')
                 continue
@@ -307,7 +326,7 @@ def select(paths):
                        'scripts/qemu/network/build-rootfs.sh .github/actions/prepare-vm/* '
                        'scripts/qemu/network/restore-faults.sh '
                        'scripts/qemu/network/upgrade-guest.py scripts/qemu/network/*release*.json '
-                       'scripts/test-qemu-network-takeover.sh .github/workflows/test-qemu-network-takeover.yml'):
+                       'scripts/test-qemu-network-takeover.sh'):
                 plan.compatibility.update(COMPATIBILITY)
             if path.startswith('crates/lkit-repository/'):
                 plan.compatibility.update({17, 22, 23, 27})
@@ -320,7 +339,7 @@ def select(paths):
                     plan.add(suites, shards, packages)
                     matched = True
         if not matched:
-            return Plan.full()
+            return full
     return plan
 
 
@@ -417,9 +436,9 @@ def event_plan(kind, event):
         try:
             base, source = git('show', '-s', '--format=%P', 'HEAD').decode('ascii').split()
         except (ValueError, OSError, subprocess.SubprocessError):
-            return Plan.full(), 'Cannot verify PR merge parents, full regression', ''
+            return Plan.full(include_custom=True), 'Cannot verify PR merge parents, full regression', ''
         if source != pr['head']['sha'] or not re.fullmatch('[0-9a-f]{40}', base):
-            return Plan.full(), 'Unexpected PR merge parents, full regression', ''
+            return Plan.full(include_custom=True), 'Unexpected PR merge parents, full regression', ''
         # Both v2 markers use the actual checkout. A stale event base alone
         # cannot invalidate a match or authorize reuse across target changes.
         marker = f"ci-plan-v2-{pr['number']}-{base}"
@@ -444,7 +463,9 @@ def event_plan(kind, event):
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
             base = None
         if not base:
-            return Plan.full(), 'No verified branch baseline, full regression', ''
+            return Plan.full(include_custom=True), 'No verified branch baseline, full regression', ''
+    elif kind == 'workflow_dispatch' and event.get('inputs', {}).get('include_custom') == 'true':
+        return Plan.full(include_custom=True), 'Full regression including custom deployments', ''
     elif kind == 'schedule' and event.get('schedule') == '17 20 * * 0-2,4-6':
         daily = Plan.full()
         daily.compatibility.clear()
@@ -454,7 +475,7 @@ def event_plan(kind, event):
     try:
         return select(changes(base, head)), f'{kind} {base}..{head}{details}', marker
     except subprocess.CalledProcessError:
-        return Plan.full(), 'Base unavailable, full regression', ''
+        return Plan.full(include_custom=True), 'Base unavailable, full regression', ''
 
 
 def main():

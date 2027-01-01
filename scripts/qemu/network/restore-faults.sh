@@ -3,7 +3,7 @@
 [[ ${BASH_SOURCE[0]} != "$0" ]] || { echo 'Source this helper from the QEMU acceptance entry' >&2; exit 2; }
 
 # Provided by the host entry: journey_guest, journey_api, lan_ssh,
-# reboot_restored_vm, powercut_restored_vm, restore_real_backup and VM variables.
+# reboot_restored_vm, powercut_restored_vm and VM variables.
 # Never resubmit a command after a lost SSH connection. Only wait for its
 # receipt. Validate the pending transaction once the CLI reports success.
 wait_for_restore_cli() {
@@ -64,16 +64,10 @@ wait_for_rollback() {
   return 1
 }
 
-run_restore_fault_journey() {
+run_restore_faults() {
   local scenario remaining restore_mode window
-  # Each rollback returns to this same edited state; do not reapply deletes.
-  journey_api mutate
-  journey_api assert-mutated
-  for scenario in explicit timeout reboot powercut; do
-    if [[ $scenario == timeout && ${1:-} == --skip-restore-timeout ]]; then
-      echo 'Recovery selection excludes the production 600-second timeout'
-      continue
-    fi
+  # Each rollback must return to the same edited state without reapplying deletes.
+  for scenario in "$@"; do
     [[ $scenario != explicit ]] || journey_guest runtime-enable
     restore_mode="file"
     window=600
@@ -125,13 +119,4 @@ run_restore_fault_journey() {
     journey_api assert-mutated
     [[ $scenario != explicit ]] || journey_guest runtime-persistent
   done
-  journey_guest backup-after-faults
-  # shellcheck disable=SC2154
-  scp "${ssh_common[@]}" root@192.168.10.1:/var/lib/lkit-qemu/journey/after-faults.lkb \
-    "$test_root/journey/after-faults.lkb"
-  chmod 0600 "$test_root/journey/after-faults.lkb"
-  journey_api verify-mutated-backup
-  # Leave the successful baseline for the normal reboot/self-remove acceptance.
-  restore_real_backup file
-  echo 'PASS: selected restore faults preserve pre-restore business data'
 }

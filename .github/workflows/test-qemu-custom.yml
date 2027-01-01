@@ -1,0 +1,32 @@
+name: QEMU custom network
+
+on:
+  workflow_call:
+    inputs:
+      group:
+        description: Custom network scenario group
+        type: string
+        default: all
+      prebuilt:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      group:
+        description: Custom network scenario group
+        type: choice
+        default: all
+        options: [all, custom-faults, custom-bootstrap, custom-offline]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  custom:
+    uses: ./.github/workflows/run-qemu-network.yml
+    with:
+      groups: >-
+        ${{ inputs.group == 'all' && '["custom-faults","custom-bootstrap","custom-offline"]'
+            || format('[{0}]', toJSON(inputs.group)) }}
+      prebuilt: ${{ inputs.prebuilt || false }}

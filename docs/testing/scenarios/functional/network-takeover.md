@@ -172,7 +172,7 @@
 
 - 测试层：QEMU/KVM、Debian systemd、正式 Landscape
 - 状态：`已覆盖`
-- 证据：[并行矩阵](../../../../.github/workflows/test-qemu-network-takeover.yml)、[按接口接管](../../qemu-network-takeover.md#按接口接管)、[来宾断言](../../../../scripts/qemu/network/interfaces-guest.sh)
+- 证据：[并行矩阵](../../../../.github/workflows/test-qemu-interfaces.yml)、[按接口接管](../../qemu-network-takeover.md#按接口接管)、[来宾断言](../../../../scripts/qemu/network/interfaces-guest.sh)
 - 说明：分别在 NetworkManager、systemd-networkd 和传统 ifupdown 环境，从 WAN SSH 安装，只选 WAN 和一个 LAN。核对管理器实例保持运行、选中接口退出原管理、第三口 DHCP 地址和 SSH 可用且不占默认路由，firewalld 与 resolved 均被屏蔽且停止。从新 LAN 确认后重启，复核已提交事务、网桥成员、WAN 地址、原管理器和第三口。重启后从第三口卸载，验证原 WAN 和 LAN 可用、服务状态恢复，且管理器没有重启。ifupdown 环境先模拟用户编辑共享配置文件，断言卸载拒绝且 LAN 仍然可达，恢复文件后再卸载。
 
 ## NET-18

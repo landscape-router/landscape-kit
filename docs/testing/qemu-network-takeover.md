@@ -1,7 +1,7 @@
 # QEMU/KVM 网络接管测试
 
 `scripts/test-qemu-network-takeover.sh` 在硬件虚拟化的 x86_64 Linux 主机上构建一个
-Debian systemd 根文件系统，完整模式运行三台从同一基线派生的干净虚拟机。虚拟机包含真实
+Debian systemd 根文件系统，无参数连续模式运行三台从同一基线派生的干净虚拟机。虚拟机包含真实
 NetworkManager、firewalld、systemd-resolved、OpenSSH 与两个 virtio 网卡；Landscape
 由生产 `lkit` 从正式 provider 下载，不使用 fake systemctl 或 fake `ip`。
 每台 guest 的 `<scenario>-environment.log` 保存发行版、内核、PID 1 可执行文件、lkit 版本
@@ -35,7 +35,7 @@ boot rollback 恢复 WAN SSH 和三个宿主服务，并断言事务为 `rolled_
 超时用例核对待确认事务的截止时间和原始回执，并等待自然回滚。手动和推送触发的
 CI 使用 `LKIT_QEMU_TIMEOUT_SECS=20`，只在超时场景的来宾中通过临时 systemd 配置
 为 `lkit.service` 设置 [20 秒确认窗口](../network/takeover.md#确认窗口)。
-到期回滚后清除覆盖，再验证后续场景使用默认窗口。定时任务及未设置该变量的脚本保留
+到期回滚后清除覆盖。连续执行时，后续重启与断电场景还会验证默认窗口。分组执行时，这些场景使用独立虚拟机。定时任务及未设置该变量的脚本保留
 600 秒默认值。主机脚本仅接受 20 或 600，不修改来宾时钟和事务截止时间。
 20 秒窗口内只核对待确认事务和应用结果，避免耗时的网络重试占用窗口。来宾独立记录进入
 `rolling_back` 的时间，须在原截止时间至其后 30 秒之间。已有安装回滚后仍从独立 LAN
@@ -62,16 +62,27 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 | --- | --- | --- |
 | `takeover` | 前两台虚拟机的接管、未确认重启回滚、LAN 确认和 WAN 验证 | 安装、预检、解析器 |
 | `recovery` | 完整流程中除自然到期之外的所有场景，保留主动回滚、重启、断电和升级 | 发布下载、服务管理、自升级 |
-| `full` | 三台虚拟机的全部场景，等待配置的确认窗口自然到期 | 恢复、事务、网络核心、测试基础设施及完整回归 |
+| `full` | 三台基线虚拟机对应的全部场景，等待配置的确认窗口自然到期 | 恢复、事务、网络核心、测试基础设施及完整回归 |
 
 `--takeover-only` 和 `--skip-restore-timeout` 分别对应前两种模式。PR 选中 `full` 时运行
-`recovery`，由 `main` 和 `dev` 的相关推送验证真实超时。PR 的 `recovery` 使用两个
-独立运行机，分别执行第二台虚拟机的确认及离线恢复、第一和第三台虚拟机的重启回滚与升级。
-两组独立创建系统盘，复用本轮生产二进制，分别归档且都必须通过。无参数、每日完整 CI、
-网络工作流的每周计划和手动默认验收均使用 `full`。独立运行常规网络验收时，其他 runner
-并行执行按接口接管三组和 `custom-bootstrap`，后者验证空机导入的确认和超时回滚。
-手动选择 [正式版本升级与恢复](README.md#正式版本升级与恢复) 时只运行指定的兼容性场景，
-不会启动常规网络验收。每个场景使用独立的虚拟机和磁盘，保留对应的断言与诊断文件。
+`recovery`。常规推送和手动完整验收使用四个独立 runner。每组从干净磁盘启动，
+[恢复工作流](../../.github/workflows/test-qemu-network-restore.yml) 可手动选择下列恢复分组或全部三组。
+
+| 任务 | 覆盖范围 |
+| --- | --- |
+| `takeover-upgrade` | 首次安装未确认重启回滚、旧版安装迁移和升级 |
+| `restore-normal` | 离线按 ID 恢复、删除本地备份、通过 socket 部署和恢复外部备份 |
+| `restore-rollback` | 主动回滚和自然到期。选中 `recovery` 时使用 `restore-explicit`，仅做主动回滚 |
+| `restore-recovery` | 重启与断电回滚、再次备份、外部文件恢复确认、重启和移除 daemon 后重启 |
+
+[三个恢复分组](../../scripts/qemu/network/restore-journey.sh)各自完成安装确认、业务数据创建和真实备份。
+计划任务的 `full` 与无参数脚本使用 `combined` 连续流程，在同一台恢复虚拟机依次执行三组，
+复用前一步提交的状态。定时任务等待 600 秒自然到期。
+
+独立运行常规网络验收时，同时调度按接口接管矩阵和 `custom-bootstrap`。
+[网络接管工作流](../../.github/workflows/test-qemu-network-takeover.yml) 的手动选项
+`compatibility` 默认为 `standard`，指定批次或 `all` 时只转发到[正式版本兼容性工作流](README.md#正式版本升级与恢复)。
+每个场景使用独立的虚拟机和磁盘，保留对应的断言与诊断文件。
 工作流只授予 `contents: read` 与 `actions: read`。网络接管单独报告观察结果。
 独立工作流通过只读 API 从最近 100 次已完成的运行中选取最近 20 次常规网络验收，
 按影响范围选测的 CI 和手动选择的正式版本兼容性场景不计入该窗口。
@@ -80,7 +91,7 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 ## 按接口接管
 
 统一 CI 根据[路径规则](../../scripts/ci/plan.py)独立调度 `interfaces`，与双网卡的
-`takeover`、`recovery`、`full` 模式可以同时选中。[工作流](../../.github/workflows/test-qemu-network-takeover.yml)
+`takeover`、`recovery`、`full` 模式可以同时选中。[工作流](../../.github/workflows/test-qemu-interfaces.yml)
 按管理器与场景分组并行执行九项[宿主任务](../../scripts/qemu/network/interfaces.sh)。每种管理器使用八台独立虚拟机。
 每台只启用对应的管理器，禁用并屏蔽其他已安装的管理器。由 NetworkManager 或 ifupdown
 管理时，同时禁用并屏蔽 networkd 的 socket。
@@ -153,7 +164,7 @@ bind-mount 到 `/etc/resolv.conf` 再执行 `qemu-system-x86_64`，使 SLIRP 转
 
 向 `ci-custom-deployment-e2e` 推送时，[CI](../../.github/workflows/ci.yml) 跳过增量选测，
 复用生产版程序和 Debian 系统镜像，在三台独立 runner 并行执行 [CUS-15 至 CUS-25](scenarios/functional/custom.md#cus-15)。
-三组均为该分支的必测项。普通分支的网络验收保持独立观察。
+[自定义部署工作流](../../.github/workflows/test-qemu-custom.yml) 支持单组或全部运行。三组均为该分支的必测项。普通分支的网络验收保持独立观察。
 
 - `custom-faults` 使用同版本、摘要不同的 ELF 与静态页。试跑超时、断电、daemon 崩溃后，
   按本次事务 ID 检查回滚，核验原构建、静态归档及页面、LAN 登录、DNS 和 DHCP。
