@@ -110,6 +110,8 @@ udev 按 MAC 固定三个网口名称。WAN 为 `wan0`，从 user networking 取
 
 [来宾检查](../../scripts/qemu/network/interfaces-guest.sh)比较同一次开机内管理器的 systemd
 `InvocationID`，核对第三口的 SSH 和地址、管理器归属、firewalld 和 systemd-resolved 的状态。
+networkd 来宾在 60 秒内等待地址和接口管理状态同时就绪。交接前和交还后各物理口应为
+`configured`，接管期间所选物理口与网桥应为 `unmanaged`，第三口仍为 `configured`。
 每个场景使用独立系统盘和安装盘，按组归档串口、安装记录和断言。同组内依次执行，单项失败后继续其余场景，最终报告失败。
 手动运行脚本时第二个参数可指定分组，省略时执行该管理器的全部场景。
 

@@ -25,9 +25,22 @@ address_present() {
   ip -j -4 address show dev "$1" | jq -e --arg ip "$2" \
     'any(.[].addr_info[]; .local == $ip and .prefixlen == 24)' >/dev/null
 }
+networkd_ready() {
+  local dev expected
+  local -a devices=(wan0 lan0 spare0)
+  if [[ $taken == true ]]; then devices+=(br_lan); fi
+  for dev in "${devices[@]}"; do
+    expected=configured
+    if [[ $taken == true && $dev != spare0 ]]; then expected=unmanaged; fi
+    networkctl --no-legend --no-pager list "$dev" | awk -v state="$expected" \
+      '$NF == state { found=1 } END { exit !found }' || return 1
+  done
+}
 ready() {
   systemctl is-active --quiet "$manager" || return 1
   address_present spare0 10.0.3.15 || return 1
+  # Addresses may already be routable while networkd is still configuring links.
+  if [[ $backend == networkd ]]; then networkd_ready || return 1; fi
   if [[ $taken == false ]]; then
     systemctl is-active --quiet systemd-resolved.service &&
       systemctl is-active --quiet firewalld.service &&
@@ -38,7 +51,12 @@ ready() {
   fi
 }
 until ready; do
-  if (( SECONDS >= 60 )); then ip -br address; echo 'Network did not settle' >&2; exit 1; fi
+  if (( SECONDS >= 60 )); then
+    ip -br address
+    if [[ $backend == networkd ]]; then networkctl --no-pager list; fi
+    echo 'Network did not settle' >&2
+    exit 1
+  fi
   sleep 1
 done
 ip -br address
@@ -97,14 +115,7 @@ case $backend in
     ;;
   networkd)
     networkctl --no-pager list
-    devices=(wan0 lan0 spare0)
-    if [[ $taken == true ]]; then devices+=(br_lan); fi
-    for dev in "${devices[@]}"; do
-      expected=configured
-      if [[ $taken == true && $dev != spare0 ]]; then expected=unmanaged; fi
-      networkctl --no-legend --no-pager list "$dev" | awk -v state="$expected" \
-        '$NF == state { found=1 } END { exit !found }'
-    done
+    networkd_ready
     ;;
   ifupdown)
     ifquery --state | grep -Fx 'spare0=spare0'
