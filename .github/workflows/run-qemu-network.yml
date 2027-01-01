@@ -65,7 +65,7 @@ jobs:
       - uses: ./.github/actions/prepare-vm
         with:
           prebuilt: 'true'
-          network-rootfs: ${{ (matrix.group == 'interfaces-ifupdown' || matrix.lane == 'netplan') && 'private' || 'true' }}
+          network-rootfs: ${{ (matrix.group == 'interfaces-ifupdown' || startsWith(matrix.lane, 'netplan')) && 'private' || 'true' }}
 
       - name: Run selected network acceptance scenarios
         env:

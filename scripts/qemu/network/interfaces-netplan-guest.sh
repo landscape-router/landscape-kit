@@ -5,6 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 backend=${1:?expected renderer}
 stage=${2:?expected stage}
+profiles=${4:?expected profile source}
 cd /var/lib/lkit-qemu
 trap 'echo "FAIL Netplan $backend $stage at line $LINENO: $BASH_COMMAND" >&2' ERR
 
@@ -31,10 +32,14 @@ esac
 
 if [[ $stage == baseline ]]; then
   grep -Fx 'ID=ubuntu' /etc/os-release
-  grep -Fx 'VERSION_ID="24.04"' /etc/os-release
-  dpkg-query -W netplan.io network-manager systemd firewalld linux-image-generic-hwe-24.04
+  case ${3:?expected lane} in
+    netplan) grep -Fx 'VERSION_ID="24.04"' /etc/os-release ;;
+    netplan-2604) grep -Fx 'VERSION_ID="26.04"' /etc/os-release ;;
+    *) exit 2 ;;
+  esac
+  dpkg-query -W netplan.io network-manager systemd firewalld
   dpkg --compare-versions "$(uname -r)" ge 6.9
-  grep -Fx "  renderer: $renderer" /etc/netplan/90-lkit-qemu.yaml
+  netplan get renderer | grep -Fx "$renderer"
   netplan get
 fi
 
@@ -51,9 +56,15 @@ for dev in wan0 lan0 spare0; do
   [[ ! -e /etc/systemd/network/20-$dev.network ]]
   if [[ $backend == nm ]]; then
     file=/run/NetworkManager/system-connections/netplan-$dev.nmconnection
+    if [[ $dev != spare0 && $profiles == persistent ]]; then
+      [[ ! -e $file ]]
+      file=/etc/NetworkManager/system-connections/netplan-$dev.nmconnection
+    else
+      [[ ! -e /etc/NetworkManager/system-connections/netplan-$dev.nmconnection ]]
+    fi
     uuid=$(sed -n 's/^uuid=//p' "$file")
     [[ -n $uuid ]]
-    grep -Fx "$uuid:$dev:$file" <<<"$active"
+    if [[ $taken == false || $dev == spare0 ]]; then grep -Fx "$uuid:$dev:$file" <<<"$active"; fi
   else
     file=/run/systemd/network/10-netplan-$dev.network
     if [[ $taken == false || $dev == spare0 ]]; then
@@ -83,11 +94,13 @@ if [[ $stage == baseline ]]; then
                and .ConfigSource == "DHCPv4" and .ConfigState == "configured"
                and .SourcePrefixLength == null and .NextHopID == null)' <<<"$links")
     echo "$route"
-    if jq -e 'has("TOS")' <<<"$route" >/dev/null; then
+    if [[ $3 == netplan-2604 ]] || jq -e 'has("TOS")' <<<"$route" >/dev/null; then
       jq -e '.TOS == 0 and (.Priority | type == "number") and (.Protocol | type == "number")' \
         <<<"$route" >/dev/null
       expectation=takeover
     fi
+  elif [[ $profiles == persistent ]]; then
+    expectation=takeover
   fi
   echo "$expectation" >netplan-expectation
   echo "Netplan $renderer expects $expectation"
@@ -95,7 +108,12 @@ else
   sha256sum "${files[@]}" | diff -u netplan.sha256 -
 fi
 
-if [[ $taken == true ]]; then
+if [[ $taken == true && $backend == nm ]]; then
+  jq -e '.network_takeover.interface_lease.snapshot.backend.network_manager.ports |
+    map([.interface.name, .active.uuid]) == [["lan0", "1c776a18-1caf-4ac8-8f46-5573fb8db502"],
+                                           ["wan0", "1c776a18-1caf-4ac8-8f46-5573fb8db501"]]' \
+    /root/.lkit/transactions/*.json >/dev/null
+elif [[ $taken == true ]]; then
   jq -e '.network_takeover.interface_lease.snapshot.backend.networkd.ports |
     map([.name, .network_file]) == [["lan0", "/run/systemd/network/10-netplan-lan0.network"],
                                    ["wan0", "/run/systemd/network/10-netplan-wan0.network"]]' \

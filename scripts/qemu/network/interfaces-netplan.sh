@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by the network harness for the two Noble guests.
+# Sourced by the network harness for Ubuntu guests.
 # shellcheck disable=SC2154
 [[ ${BASH_SOURCE[0]} != "$0" ]] || exit 2
 
@@ -39,7 +39,8 @@ configure_netplan_guest() {
 }
 
 check_netplan_guest() {
-  spare_ssh "bash /var/lib/lkit-qemu/interfaces-netplan-guest.sh $interface_backend $1" 2>&1 |
+  local command="bash /var/lib/lkit-qemu/interfaces-netplan-guest.sh $interface_backend $1 $interface_lane"
+  spare_ssh "$command ${2:-runtime}" 2>&1 |
     tee -a "$artifact_dir/$active_scenario-assertions.log"
 }
 
@@ -65,17 +66,41 @@ run_interfaces_netplan() {
     takeover) ;;
     *) echo "Invalid Netplan expectation $expectation" >&2; return 1 ;;
   esac
+  netplan_lifecycle
+}
 
+run_interfaces_persistent() {
+  # A separate user installation keeps just the selected profiles on disk.
+  # Leave spare0 with Netplan throughout the handoff.
+  begin_interface_case persistent baseline
+  check_netplan_guest baseline
+  spare_ssh 'bash -se' <<'GUEST'
+test -f /etc/lkit-qemu-network
+for dev in wan0 lan0; do
+  install -D -m 600 "/run/NetworkManager/system-connections/netplan-$dev.nmconnection" \
+    "/etc/NetworkManager/system-connections/netplan-$dev.nmconnection"
+  netplan set "ethernets.$dev=null"
+done
+netplan generate
+nmcli connection reload
+GUEST
+  check_interface_guest baseline
+  check_netplan_guest baseline persistent
+  netplan_lifecycle persistent
+}
+
+netplan_lifecycle() {
+  local profiles=${1:-runtime}
   start_takeover "$active_scenario"
-  check_netplan_guest pending
+  check_netplan_guest pending "$profiles"
   lan_ssh 'lkit network confirm' | tee -a "$artifact_dir/$active_scenario-assertions.log"
   assert_confirmed_wan_plan "$active_scenario"
   check_interface_guest committed
-  check_netplan_guest committed
+  check_netplan_guest committed "$profiles"
   reboot_restored_vm present
   check_interface_guest rebooted
-  check_netplan_guest rebooted
+  check_netplan_guest rebooted "$profiles"
   assert_confirmed_wan_plan "$active_scenario"
   finish_interface_case
-  check_netplan_guest uninstalled
+  check_netplan_guest uninstalled "$profiles"
 }

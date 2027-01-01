@@ -21,16 +21,25 @@ run_interfaces_mistake() {
   spare_ssh "$guest pending $window $address" | tee -a "$log"
   # The original installation remains committed during the provisional reinit.
   check_interface_guest committed "$address"
-  PYTHONPATH="$repo_root/scripts/qemu/network" python3 -B - "${active_tap:?}" <<'PY' | tee -a "$log"
+  # Establish the observer before probing the unreachable subnet. Use the
+  # same spare0 connection to bracket the outage and follow the deadline.
+  # shellcheck disable=SC2154
+  PYTHONPATH="$repo_root/scripts/qemu/network" python3 -Bu - "${active_tap:?}" \
+    timeout "$((window + 220))" ssh -o ServerAliveCountMax=15 "${ssh_common[@]}" -p "${spare_ssh_port:?}" root@127.0.0.1 \
+    "$guest watch" <<'PY' | tee -a "$log"
+import subprocess
 import sys
 from compat_30 import probe
+from journey import check
 
-probe(sys.argv[1], False)
-print('PASS: original LAN SSH and HTTPS unreachable during provisional reinit')
+with subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as observer:
+    check(observer.stdout.readline().strip() == 'ready', 'spare0 observer did not start')
+    probe(sys.argv[1], False)
+    print('PASS: original LAN SSH and HTTPS unreachable during provisional reinit')
+    output, _ = observer.communicate('probed\n')
+    print(output, end='')
+    check(observer.returncode == 0, 'reinit rollback observer failed')
 PY
-  # Require the same pending transaction after the outage probe, then observe
-  # the real deadline and rollback start over the independent SSH connection.
-  spare_ssh "$guest watch" 2>&1 | tee -a "$log"
   check_interface_guest committed
   wait_for_ssh lan
   assert_confirmed_wan_plan "$active_scenario"

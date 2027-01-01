@@ -42,7 +42,7 @@ case ${1:-} in
     interface_lane=${2:-all}
     ;;
 esac
-if [[ ( $interface_backend == ifupdown || $interface_lane == netplan ) && -n ${LKIT_QEMU_ROOTFS:-} ]]; then
+if [[ ( $interface_backend == ifupdown || $interface_lane == netplan* ) && -n ${LKIT_QEMU_ROOTFS:-} ]]; then
   echo 'ifupdown and Netplan need a private rootfs, not the shared network base' >&2
   exit 2
 fi
@@ -244,8 +244,8 @@ rootfs=$test_root/rootfs
 if [[ -n ${LKIT_QEMU_ROOTFS:-} ]]; then
   mkdir "$rootfs"
   tar --zstd --numeric-owner --xattrs --xattrs-include='*' --acls -xpf "$LKIT_QEMU_ROOTFS" -C "$rootfs"
-elif [[ $interface_lane == netplan ]]; then
-  bash "$repo_root/scripts/qemu/network/build-ubuntu-rootfs.sh" "$rootfs" "$interface_backend"
+elif [[ $interface_lane == netplan* ]]; then
+  bash "$repo_root/scripts/qemu/network/build-ubuntu-rootfs.sh" "$rootfs" "$interface_lane"
 elif [[ $interface_backend == ifupdown ]]; then
   bash "$repo_root/scripts/qemu/network/build-rootfs.sh" "$rootfs" ifupdown
 else
@@ -453,6 +453,8 @@ if systemctl is-active --quiet NetworkManager; then nmcli device status; nmcli c
 if systemctl is-active --quiet systemd-networkd; then
   networkctl --no-pager
   networkctl --no-pager status --all
+  networkctl --json=short list | jq -c '\'' .Interfaces[] | select(.Name == "wan0" or .Name == "lan0") |
+    {Name, AdministrativeState, NetworkFile, Addresses, defaults: [.Routes[]? | select(.DestinationPrefixLength == 0)]}'\''
   ip -6 address show
 fi
 if systemctl is-active --quiet networking; then ifquery --list; cat /run/network/ifstate; fi
@@ -917,8 +919,16 @@ reboot_restored_vm() {
   local daemon=$1
   local readiness='systemctl is-active --quiet landscape-router.service'
   [[ $daemon != present ]] || readiness+=' && systemctl is-active --quiet lkit.service'
-  local previous_boot current_boot
-  previous_boot=$(lan_ssh 'cat /proc/sys/kernel/random/boot_id')
+  local previous_boot current_boot status attempt
+  # A raw LAN reachability probe can leave the next SSH handshake resetting.
+  # Only repeat the read, never the reboot request.
+  for attempt in 1 2 3; do
+    previous_boot=$(lan_ssh 'cat /proc/sys/kernel/random/boot_id') && break
+    status=$?
+    if [[ $status != 255 || $attempt == 3 ]]; then return "$status"; fi
+    sleep 2
+  done
+  [[ -n $previous_boot ]] || return 1
   lan_ssh 'systemctl reboot' >/dev/null 2>&1 || true
   local deadline=$((SECONDS + 240))
   local rebooted=false
