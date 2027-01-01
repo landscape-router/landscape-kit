@@ -268,13 +268,13 @@ run_interface_takeover() {
     cases+=(wanonly multilan)
   fi
   case "$interface_backend/$lane" in
-    nm/netplan) cases+=(netplan persistent) ;;
+    nm/netplan) cases+=(netplan persistent regenerate) ;;
     networkd/netplan|networkd/netplan-2604) cases+=(netplan) ;;
   esac
   if (( ${#cases[@]} == 0 )); then echo "Unsupported lane $lane for $interface_backend" >&2; return 2; fi
   for task in "${cases[@]}"; do
     case $task in
-      confirm|rollback|netplan|persistent|wanonly|multilan|bridge|vlan|bond) ;; # Already loaded.
+      confirm|rollback|netplan|persistent|regenerate|wanonly|multilan|bridge|vlan|bond) ;; # Already loaded.
       *)
         # shellcheck disable=SC1090
         source "$repo_root/scripts/qemu/network/interfaces-$task.sh"

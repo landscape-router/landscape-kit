@@ -291,3 +291,12 @@
 - 状态：`已覆盖`
 - 证据：[两种选口流程](../../../../scripts/qemu/network/interfaces-ports.sh)、[租约与管理权](../../../../scripts/qemu/network/interfaces-ports-guest.py)、[网口断言](../../../../scripts/qemu/network/interfaces-guest.sh)
 - 说明：只选 wan0 时通过 WAN 确认，lan0 保留原地址且不生成 LAN 桥和 DHCP 服务。双 LAN 来宾增加第四口 lan1，确认 br_lan 只含 lan0、lan1。两种场景都检查 spare0 的 SSH、租约选口和卸载后的 networkd 管理权。
+
+## NET-31
+
+**保留 Netplan YAML，真实重启后按原 UUID 恢复 NetworkManager 运行时连接**
+
+- 测试层：QEMU/KVM、Ubuntu 24.04、Netplan、NetworkManager
+- 状态：`已覆盖`
+- 证据：[重启与双口 SSH](../../../../scripts/qemu/network/interfaces-netplan.sh)、[网口保留与恢复](../../../../scripts/qemu/network/interfaces-regenerate-guest.sh)、[配置摘要与活动连接](../../../../scripts/qemu/network/interfaces-netplan-guest.sh)
+- 说明：使用显式指定 UUID 的 YAML。测试脚本让 NetworkManager 释放 wan0 和 lan0，用临时 udev 规则跨重启保留两口。通过 spare0 确认启动 ID 已变化、两口仍未受管、原连接在 `/run` 重新生成。移除规则后按重启前的 UUID 激活连接，核对配置摘要、地址、默认路由及 WAN 和 LAN 的 SSH。仅验证系统恢复能力，lkit 对运行时连接的安装拒绝由 NET-29 验证。

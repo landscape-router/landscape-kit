@@ -10,7 +10,7 @@ cd /var/lib/lkit-qemu
 trap 'echo "FAIL Netplan $backend $stage at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 case $stage in
-  baseline|rejected|uninstalled) taken=false ;;
+  baseline|rejected|uninstalled|recovered) taken=false ;;
   pending|committed|rebooted) taken=true ;;
   *) exit 2 ;;
 esac
@@ -82,6 +82,10 @@ service_ids() {
 if [[ $stage == baseline ]]; then
   sha256sum "${files[@]}" >netplan.sha256
   service_ids >netplan-services
+  if [[ $profiles == probe ]]; then
+    echo "PASS Netplan $renderer runtime profile baseline"
+    exit 0
+  fi
   # Netplan NM profiles are runtime keyfiles. On systemd 255 networkd
   # omits TOS from route JSON. Decide from the actual WAN route before
   # submitting anything, so an unexpected install error cannot pass.
