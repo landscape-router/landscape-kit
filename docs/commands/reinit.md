@@ -29,6 +29,10 @@ lkit [--non-interactive] reinit
 - 无未完成事务;存在待确认的网络接管事务时阻断并提示使用 `lkit network status`、
   `lkit network confirm` 或 `lkit network rollback`。
 
+从 lkit v0.6.2 升级后，如果旧接管未屏蔽已安装的 `systemd-networkd.socket`，
+即使它当前没有运行，`reinit` 也会在收集新配置前拒绝操作。`repair service` 不会补做
+宿主网络接管。拒绝后原管理地址和业务配置保持不变，见 [JNY-26](../testing/scenarios/functional/compat-26.md)。
+
 不接受的参数:`--version`、`--repository`、`--force`、`--takeover-network`。
 reinit 不下载任何资产,版本固定为当前活动版本,release 与静态资产保持逐字节不变。
 非官方 `custom` 与 `drifted` 状态不阻断 reinit（保护备份按运行进程与磁盘一致性规则

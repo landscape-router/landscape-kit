@@ -97,6 +97,10 @@ lkit self upgrade --version v0.7.1-rc2          # 精确指定候选版
 默认模式没有正式 Release 时直接报错，不自动回退 RC。显式目标也不允许 draft，API
 返回的 tag 必须与请求版本一致。
 
+从 lkit v0.6.2 升级时，解析目标版本的是旧版 CLI。它会拒绝 `v0.7.1-rc4` 这类
+没有用点分隔 RC 序号的标签，原有安装保持不变。[JNY-29](../testing/scenarios/functional/compat-29.md)
+单独安装 v0.7.1-rc2 后，使用该版本的 `self upgrade` 升级到 v0.7.1-rc4。
+
 `--include-prerelease` 只影响本次 `self upgrade` / `self update` 的自动选择，不保存到
 配置，不影响安装脚本、`self install` 或 Landscape 的顶层 `update`。
 

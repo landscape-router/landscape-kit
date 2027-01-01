@@ -255,7 +255,7 @@ if [[ ${1:-} == --compat-* ]]; then
   cp "$repo_root/scripts/qemu/network/compat-releases.json" "$artifact_dir/"
 fi
 case ${1:-} in
-  --compat-1[4-6]|--compat-2[015]) old_release=legacy ;;
+  --compat-1[4-6]|--compat-2[015689]) old_release=legacy ;;
   --pr-rollback-upgrade|--skip-restore-timeout|'') old_release=source ;;
   *) old_release= ;;
 esac
@@ -263,15 +263,22 @@ if [[ -n $old_release ]]; then
   install -m 0755 "$lkit_binary" "$rootfs/var/lib/lkit-qemu/candidate-lkit"
   sha256sum "$lkit_binary" | cut -d ' ' -f 1 >"$rootfs/var/lib/lkit-qemu/candidate-lkit.sha256"
   upgrade_pin=$repo_root/scripts/qemu/network/lkit-upgrade-releases.json
-  legacy_repo=$(jq -er .repository "$upgrade_pin")
-  legacy_tag=$(jq -er --arg key "$old_release" '.[$key].tag' "$upgrade_pin")
-  legacy_asset=$(jq -r '.asset' "$upgrade_pin")
-  legacy_sha256=$(jq -er --arg key "$old_release" '.[$key].sha256' "$upgrade_pin")
-  curl --fail --location --silent --show-error --retry 3 \
-    "https://github.com/$legacy_repo/releases/download/$legacy_tag/$legacy_asset" \
-    --output "$rootfs/var/lib/lkit-qemu/legacy-lkit"
-  printf '%s  %s\n' "$legacy_sha256" "$rootfs/var/lib/lkit-qemu/legacy-lkit" | sha256sum --check --status
-  chmod 0755 "$rootfs/var/lib/lkit-qemu/legacy-lkit"
+  stage_lkit_release() {
+    local key=$1 output=$2 repo tag asset sha256
+    repo=$(jq -er .repository "$upgrade_pin")
+    tag=$(jq -er --arg key "$key" '.[$key].tag' "$upgrade_pin")
+    asset=$(jq -er .asset "$upgrade_pin")
+    sha256=$(jq -er --arg key "$key" '.[$key].sha256' "$upgrade_pin")
+    curl --fail --location --silent --show-error --retry 3 \
+      "https://github.com/$repo/releases/download/$tag/$asset" --output "$output"
+    printf '%s  %s\n' "$sha256" "$output" | sha256sum --check --status
+    chmod 0755 "$output"
+  }
+  stage_lkit_release "$old_release" "$rootfs/var/lib/lkit-qemu/legacy-lkit"
+  if [[ ${1:-} == --compat-29 ]]; then
+    # v0.6.2 does not accept the published rc4 tag spelling.
+    stage_lkit_release source "$rootfs/var/lib/lkit-qemu/bridge-lkit"
+  fi
   cp "$upgrade_pin" "$artifact_dir/lkit-upgrade-releases.json"
 fi
 printf '%s\n' 'Secret123' >"$rootfs/var/lib/lkit-qemu/password"
@@ -551,7 +558,7 @@ start_qemu() {
     -netdev "user,id=wan,ipv4=on,ipv6=on,hostfwd=tcp:127.0.0.1:${active_ssh_port}-:22"
     -device "virtio-net-pci,netdev=wan,mac=52:54:00:12:34:01"
     -netdev "tap,id=lan,ifname=$active_tap,script=no,downscript=no"
-    -device "virtio-net-pci,netdev=lan,mac=52:54:00:12:34:02"
+    -device "virtio-net-pci,netdev=lan,mac=${compat_lan_mac:-52:54:00:12:34:02}"
     -display none
     -monitor none
     -S
@@ -1070,7 +1077,7 @@ run_legacy_upgrade() {
 source "$repo_root/scripts/qemu/network/custom.sh"
 
 case ${1:-} in
-  --compat-1[4-9]|--compat-2[0-5])
+  --compat-1[4-9]|--compat-2[0-9]|--compat-3[01])
     # shellcheck source=scripts/qemu/network/compat.sh
     source "$repo_root/scripts/qemu/network/compat.sh"
     batch=${1#--compat-}
