@@ -1,0 +1,89 @@
+name: Run network VM groups
+
+on:
+  workflow_call:
+    inputs:
+      groups:
+        description: JSON array of network scenario groups
+        type: string
+        required: true
+      lanes:
+        description: JSON array of scenario subsets per interface manager
+        type: string
+        default: '["all"]'
+      prebuilt:
+        description: Use the caller's vm-programs and network-rootfs artifacts
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  # Standalone domain runs build once, outside the matrix.
+  production:
+    if: '!inputs.prebuilt'
+    uses: ./.github/workflows/prepare-production.yml
+
+  network-base:
+    if: '!inputs.prebuilt'
+    uses: ./.github/workflows/prepare-network-base.yml
+
+  vm:
+    needs: [production, network-base]
+    if: >-
+      ${{ !cancelled() && (inputs.prebuilt ||
+          (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
+    name: QEMU/KVM (${{ matrix.group }}${{ matrix.lane != 'all' && format(' / {0}', matrix.lane) || '' }})
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(inputs.groups) }}
+        lane: ${{ fromJSON(inputs.lanes) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check VM scripts
+        run: |
+          shellcheck scripts/test-qemu-network-takeover.sh scripts/qemu/network/*.sh
+          python3 -c 'import ast,pathlib; [ast.parse(p.read_text(), filename=str(p)) for p in pathlib.Path("scripts/qemu/network").glob("*.py")]'
+          python3 -m unittest discover -s scripts/qemu/network -p 'test_*.py'
+
+      - uses: ./.github/actions/prepare-vm
+        with:
+          prebuilt: 'true'
+          network-rootfs: ${{ matrix.group == 'interfaces-ifupdown' && 'ifupdown' || 'true' }}
+
+      - name: Run selected network acceptance scenarios
+        env:
+          GROUP: ${{ matrix.group }}
+          LANE: ${{ matrix.lane }}
+          GITHUB_TOKEN: ${{ github.token }}
+          LKIT_QEMU_PREBUILT: ${{ github.workspace }}/target/release/lkit
+          LKIT_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/qemu-network-artifacts
+          LKIT_QEMU_USE_HOST_RESOLVED: '1'
+          LKIT_QEMU_TIMEOUT_SECS: ${{ github.event_name == 'schedule' && '600' || '20' }}
+        run: |
+          case "$GROUP" in
+            compat-1[4-9]|compat-2[0-9]|compat-3[01]) args=("--$GROUP") ;;
+            custom-faults|custom-bootstrap|custom-offline) args=("--$GROUP") ;;
+            takeover-only|restore-normal|restore-rollback|restore-recovery|restore-explicit) args=("--$GROUP") ;;
+            interfaces-nm|interfaces-networkd|interfaces-ifupdown) args=("--$GROUP" "$LANE") ;;
+            takeover-upgrade) args=(--pr-rollback-upgrade) ;;
+            combined) args=() ;;
+            *) echo "Unknown network group $GROUP" >&2; exit 2 ;;
+          esac
+          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ROOTFS,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED,LKIT_QEMU_TIMEOUT_SECS \
+            scripts/test-qemu-network-takeover.sh "${args[@]}"
+
+      - name: Upload VM assertions and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-network-diagnostics-${{ github.run_id }}-${{ matrix.group }}${{ matrix.lane != 'all' && format('-{0}', matrix.lane) || '' }}
+          path: ${{ runner.temp }}/qemu-network-artifacts
+          if-no-files-found: ignore
+          retention-days: 7

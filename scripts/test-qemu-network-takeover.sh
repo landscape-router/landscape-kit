@@ -899,23 +899,6 @@ journey_guest() {
     | tee -a "$artifact_dir/journey-assertions.log"
 }
 
-restore_real_backup() {
-  local mode=$1
-  journey_guest "restore-$mode"
-  wait_for_restore_cli "restore-$mode"
-  journey_guest "pending-$mode"
-  journey_guest offline
-  # These are independent LAN-client assertions while the new state is uncommitted.
-  journey_api assert
-  if [[ $mode == socket ]]; then
-    journey_guest socket-confirm
-  else
-    lan_ssh '/usr/local/bin/lkit network confirm' \
-      | tee -a "$artifact_dir/journey-assertions.log"
-  fi
-  journey_guest committed
-}
-
 reboot_restored_vm() {
   local daemon=$1
   local readiness='systemctl is-active --quiet landscape-router.service'
@@ -965,6 +948,8 @@ powercut_restored_vm() {
 
 # shellcheck source=scripts/qemu/network/restore-faults.sh
 source "$repo_root/scripts/qemu/network/restore-faults.sh"
+# shellcheck source=scripts/qemu/network/restore-journey.sh
+source "$repo_root/scripts/qemu/network/restore-journey.sh"
 
 upgrade_guest_async() {
   local action=$1
@@ -982,54 +967,6 @@ upgrade_guest_async() {
   lan_ssh "cat /var/lib/lkit-qemu/upgrade-$action.log" | tee -a "$artifact_dir/upgrade-assertions.log" || true
   echo "legacy upgrade action $action did not complete" >&2
   return 1
-}
-
-run_real_backup_journey() {
-  journey_guest identity
-  journey_api seed
-  journey_guest backup
-  scp "${ssh_common[@]}" root@192.168.10.1:/var/lib/lkit-qemu/journey/original.lkb \
-    "$test_root/journey/original.lkb"
-  chmod 0600 "$test_root/journey/original.lkb"
-  journey_api verify-backup
-  journey_api mutate
-  # Physical WAN disconnection remains effective even when restore rewrites routes.
-  journey_api link-down
-  journey_guest offline
-  restore_real_backup id
-  journey_guest remove-local-backup
-
-  # Verify the uploaded package against a live installation with edited data.
-  # Only the external backup can now restore the original build and settings.
-  journey_api mutate
-  journey_guest socket-packages
-  wait_for_restore_cli socket-packages
-  lan_ssh 'cat /var/lib/lkit-qemu/journey/socket-packages.log' | tee -a "$artifact_dir/journey-assertions.log"
-  journey_api assert-mutated
-  restore_real_backup socket
-  journey_api assert
-
-  # The fault journey ends with a confirmed external-file restore. Use that
-  # same commit to prove persistence across both subsequent reboots.
-  run_restore_fault_journey "${1:-}"
-  journey_api link-up
-  assert_confirmed_wan_plan restored
-
-  reboot_restored_vm present
-  journey_api assert
-  journey_guest committed
-  assert_confirmed_wan_plan rebooted
-  printf '%s\n' 'PASS: restored official Landscape configuration and external LAN service survive a full VM reboot' \
-    | tee -a "$artifact_dir/journey-assertions.log"
-
-  journey_guest remove-daemon
-  journey_api assert
-  reboot_restored_vm absent
-  journey_guest daemon-absent
-  journey_api assert
-  assert_confirmed_wan_plan without-daemon
-  printf '%s\n' 'PASS: committed Landscape boots from its separate filesystem without the lkit daemon and retains real LAN service' \
-    | tee -a "$artifact_dir/journey-assertions.log"
 }
 
 if [[ ${1:-} == --flare-rollback || ${1:-} == --flare-offline ]]; then
@@ -1145,6 +1082,9 @@ case ${1:-} in
   --custom-faults) run_custom_faults ;;
   --custom-bootstrap) run_custom_bootstrap ;;
   --custom-offline) run_custom_offline ;;
+  --restore-normal|--restore-rollback|--restore-explicit|--restore-recovery)
+    run_confirmation "$1"
+    ;;
   --pr-restore)
     run_confirmation --skip-restore-timeout
     ;;

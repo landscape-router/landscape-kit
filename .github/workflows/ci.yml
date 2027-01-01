@@ -9,6 +9,11 @@ on:
     - cron: '17 20 * * 0-2,4-6'
     - cron: '17 20 * * 3'
   workflow_dispatch:
+    inputs:
+      include_custom:
+        description: Include the three custom deployment groups
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -145,10 +150,9 @@ jobs:
   custom:
     needs: [plan, production, network-base]
     if: contains(fromJSON(needs.plan.outputs.suites), 'custom')
-    uses: ./.github/workflows/test-qemu-network-takeover.yml
+    uses: ./.github/workflows/test-qemu-custom.yml
     with:
       prebuilt: true
-      mode: custom
 
   network:
     needs: [plan, production, network-base]
@@ -161,15 +165,14 @@ jobs:
   interfaces:
     needs: [plan, production, network-base]
     if: contains(fromJSON(needs.plan.outputs.suites), 'interfaces')
-    uses: ./.github/workflows/test-qemu-network-takeover.yml
+    uses: ./.github/workflows/test-qemu-interfaces.yml
     with:
       prebuilt: true
-      mode: interfaces
 
   compatibility:
     needs: [plan, production, network-base]
     if: contains(fromJSON(needs.plan.outputs.suites), 'compatibility')
-    uses: ./.github/workflows/test-qemu-network-takeover.yml
+    uses: ./.github/workflows/test-qemu-compatibility.yml
     with:
       prebuilt: true
       compatibility: selected

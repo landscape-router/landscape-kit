@@ -1,0 +1,33 @@
+name: QEMU network interfaces
+
+on:
+  workflow_call:
+    inputs:
+      manager:
+        description: Network manager to exercise
+        type: string
+        default: all
+      prebuilt:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      manager:
+        description: Network manager to exercise
+        type: choice
+        default: all
+        options: [all, nm, networkd, ifupdown]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  interfaces:
+    uses: ./.github/workflows/run-qemu-network.yml
+    with:
+      groups: >-
+        ${{ inputs.manager == 'all' && '["interfaces-nm","interfaces-networkd","interfaces-ifupdown"]'
+            || format('[{0}]', toJSON(format('interfaces-{0}', inputs.manager))) }}
+      lanes: '["core","recovery","lifecycle"]'
+      prebuilt: ${{ inputs.prebuilt || false }}

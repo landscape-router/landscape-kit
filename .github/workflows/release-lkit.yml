@@ -172,7 +172,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: ./.github/workflows/test-qemu-network-takeover.yml
+    uses: ./.github/workflows/test-qemu-compatibility.yml
     with:
       compatibility: all
 

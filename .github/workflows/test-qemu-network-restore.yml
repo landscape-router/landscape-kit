@@ -1,0 +1,32 @@
+name: QEMU network restore
+
+on:
+  workflow_call:
+    inputs:
+      group:
+        type: string
+        default: all
+      prebuilt:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      group:
+        description: Offline backup and recovery scenarios
+        type: choice
+        default: all
+        options: [all, restore-normal, restore-rollback, restore-recovery, restore-explicit]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  restore:
+    uses: ./.github/workflows/run-qemu-network.yml
+    with:
+      groups: >-
+        ${{ inputs.group == 'all' && '["restore-normal","restore-rollback","restore-recovery"]'
+            || inputs.group == 'restore-no-timeout' && '["restore-normal","restore-explicit","restore-recovery"]'
+            || format('[{0}]', toJSON(inputs.group)) }}
+      prebuilt: ${{ inputs.prebuilt || false }}

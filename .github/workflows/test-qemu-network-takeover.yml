@@ -9,13 +9,6 @@ on:
       mode:
         type: string
         default: full
-      compatibility:
-        type: string
-        default: standard
-      groups:
-        description: JSON array of compat-NN groups for a selected CI run
-        type: string
-        default: ''
       prebuilt:
         type: boolean
         default: false
@@ -36,89 +29,63 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The main CI already supplies both artifacts. For standalone full
-  # compatibility runs and release tags build them once for the entire matrix.
+  # The standalone network suite shares artifacts across several domains.
+  # When called by CI the parent already prepared them.
   production:
-    if: inputs.compatibility == 'all' && !inputs.prebuilt
+    if: "!inputs.prebuilt && (!inputs.compatibility || inputs.compatibility == 'standard')"
     uses: ./.github/workflows/prepare-production.yml
 
   network-base:
-    if: inputs.compatibility == 'all' && !inputs.prebuilt
+    if: "!inputs.prebuilt && (!inputs.compatibility || inputs.compatibility == 'standard')"
     uses: ./.github/workflows/prepare-network-base.yml
 
-  qemu-network:
+  takeover:
     needs: [production, network-base]
     if: >-
-      ${{ !cancelled() && (inputs.prebuilt || inputs.compatibility != 'all' ||
+      ${{ !cancelled() && (inputs.prebuilt ||
           (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
-    name: QEMU/KVM (${{ matrix.group }}${{ matrix.lane != 'all' && format(' / {0}', matrix.lane) || '' }})
-    strategy:
-      fail-fast: false
-      matrix:
-        lane: ${{ fromJSON(inputs.mode == 'interfaces' && '["core","recovery","lifecycle"]' || '["all"]') }}
-        group: >-
-          ${{ fromJSON(inputs.compatibility == 'all' && '["compat-14","compat-15","compat-16","compat-17","compat-18","compat-19","compat-20","compat-21","compat-22","compat-23","compat-24","compat-25","compat-26","compat-27","compat-28","compat-29","compat-30","compat-31"]'
-              || inputs.compatibility == 'selected' && inputs.groups
-              || inputs.compatibility && inputs.compatibility != 'standard' && format('["compat-{0}"]', inputs.compatibility)
-              || inputs.mode == 'custom' && '["custom-faults","custom-bootstrap","custom-offline"]'
-              || inputs.mode == 'interfaces' && '["interfaces-nm","interfaces-networkd","interfaces-ifupdown"]'
-              || github.event_name == 'pull_request' && inputs.mode == 'recovery' && '["restore","rollback-upgrade"]'
-              || !inputs.prebuilt && (inputs.mode || 'full') == 'full' && '["combined","custom-bootstrap","interfaces-nm","interfaces-networkd","interfaces-ifupdown"]'
-              || '["combined"]') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
+    uses: ./.github/workflows/run-qemu-network.yml
+    with:
+      prebuilt: true
+      groups: >-
+        ${{ inputs.mode == 'takeover' && '["takeover-only"]'
+            || github.event_name == 'schedule' && '["combined"]'
+            || '["takeover-upgrade"]' }}
 
-      - name: Check VM scripts
-        run: |
-          shellcheck scripts/test-qemu-network-takeover.sh scripts/qemu/network/*.sh
-          python3 -c 'import ast,pathlib; [ast.parse(p.read_text(), filename=str(p)) for p in pathlib.Path("scripts/qemu/network").glob("*.py")]'
-          python3 -m unittest discover -s scripts/qemu/network -p 'test_*.py'
+  restore:
+    needs: [production, network-base]
+    if: >-
+      ${{ !cancelled() && github.event_name != 'schedule' && inputs.mode != 'takeover' &&
+          (inputs.prebuilt || (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
+    uses: ./.github/workflows/test-qemu-network-restore.yml
+    with:
+      prebuilt: true
+      group: ${{ inputs.mode == 'recovery' && 'restore-no-timeout' || 'all' }}
 
-      - uses: ./.github/actions/prepare-vm
-        with:
-          prebuilt: ${{ inputs.prebuilt || inputs.compatibility == 'all' }}
-          network-rootfs: ${{ matrix.group == 'interfaces-ifupdown' && 'ifupdown' || 'true' }}
+  interfaces:
+    needs: [production, network-base]
+    uses: ./.github/workflows/test-qemu-interfaces.yml
+    with:
+      prebuilt: true
 
-      - name: Run selected network acceptance scenarios
-        env:
-          MODE: ${{ inputs.mode || 'full' }}
-          GROUP: ${{ matrix.group }}
-          LANE: ${{ matrix.lane }}
-          GITHUB_TOKEN: ${{ github.token }}
-          LKIT_QEMU_PREBUILT: ${{ github.workspace }}/target/release/lkit
-          LKIT_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/qemu-network-artifacts
-          LKIT_QEMU_USE_HOST_RESOLVED: '1'
-          LKIT_QEMU_TIMEOUT_SECS: ${{ github.event_name == 'schedule' && '600' || '20' }}
-        run: |
-          case "$MODE/$GROUP" in
-            full/compat-1[4-9]|full/compat-2[0-9]|full/compat-3[01]) args=("--$GROUP") ;;
-            custom/custom-faults|custom/custom-bootstrap|custom/custom-offline|full/custom-bootstrap) args=("--$GROUP") ;;
-            interfaces/interfaces-*|full/interfaces-*) args=("--$GROUP" "$LANE") ;;
-            takeover/combined) args=(--takeover-only) ;;
-            recovery/restore) args=(--pr-restore) ;;
-            recovery/rollback-upgrade) args=(--pr-rollback-upgrade) ;;
-            recovery/combined) args=(--skip-restore-timeout) ;;
-            full/combined) args=() ;;
-            *) echo "Unknown network mode or group" >&2; exit 2 ;;
-          esac
-          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ROOTFS,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED,LKIT_QEMU_TIMEOUT_SECS \
-            scripts/test-qemu-network-takeover.sh "${args[@]}"
+  custom-bootstrap:
+    needs: [production, network-base]
+    uses: ./.github/workflows/test-qemu-custom.yml
+    with:
+      prebuilt: true
+      group: custom-bootstrap
 
-      - name: Upload VM assertions and diagnostics
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: qemu-network-diagnostics-${{ github.run_id }}-${{ matrix.group }}${{ matrix.lane != 'all' && format('-{0}', matrix.lane) || '' }}
-          path: ${{ runner.temp }}/qemu-network-artifacts
-          if-no-files-found: ignore
-          retention-days: 7
+  # Preserve the original manual compatibility entry point.
+  compatibility:
+    if: inputs.compatibility && inputs.compatibility != 'standard'
+    uses: ./.github/workflows/test-qemu-compatibility.yml
+    with:
+      compatibility: ${{ inputs.compatibility }}
 
   promotion-readiness:
     name: Report 20-run promotion readiness
     if: always() && !inputs.prebuilt && github.event_name != 'pull_request' && (!inputs.compatibility || inputs.compatibility == 'standard')
-    needs: qemu-network
+    needs: [takeover, restore, interfaces, custom-bootstrap]
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}

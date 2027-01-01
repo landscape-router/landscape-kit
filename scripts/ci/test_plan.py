@@ -1,7 +1,9 @@
 """Selection and baseline contracts, without a network or a working Git repository."""
 import itertools
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import unittest
 from unittest.mock import call, patch
@@ -47,13 +49,47 @@ class SelectionTests(unittest.TestCase):
     def test_weekly_and_manual_compatibility_cover_the_same_scripts(self):
         root = Path(__file__).resolve().parents[2]
         scripts = {p.stem for p in (root / 'scripts/qemu/network').glob('compat-*.sh')}
-        workflow = (root / '.github/workflows/test-qemu-network-takeover.yml').read_text()
+        workflow = (root / '.github/workflows/test-qemu-compatibility.yml').read_text()
         weekly = plan.event_plan('schedule', {'schedule': '17 20 * * 3'})[0].outputs()
         daily = plan.event_plan('schedule', {'schedule': '17 20 * * 0-2,4-6'})[0].outputs()
         self.assertEqual(set(weekly['compatibility']), scripts)
-        self.assertIn('["' + '","'.join(sorted(scripts)) + '"]', workflow)
+        matrix = re.search(r'\[\s*"compat-\d+"[^\]]*\]', workflow)
+        self.assertIsNotNone(matrix)
+        self.assertCountEqual(json.loads(matrix[0]), scripts)
+        options = re.search(r'options:\s*(\[[^\]]*\]|(?:-\s*\S+\s*)+)', workflow)
+        self.assertIsNotNone(options)
+        self.assertRegex(options[1], r'\ball\b')
+        self.assertCountEqual(re.findall(r'\b\d+\b', options[1]),
+                              [name.removeprefix('compat-') for name in scripts])
         self.assertEqual(daily['compatibility'], [])
         self.assertEqual(set(weekly['suites']) - {'compatibility'}, set(daily['suites']))
+
+    def test_qemu_workflow_selection(self):
+        self.assertEqual(plan.select(['scripts/qemu/network/restore-journey.sh']).outputs()['suites'], ['network'])
+        for workflow, suites in [
+            ('test-qemu-interfaces', {'interfaces'}),
+            ('test-qemu-compatibility', {'compatibility'}),
+            ('test-qemu-custom', {'custom'}),
+            ('test-qemu-network-restore', {'network'}),
+            ('test-qemu-network-takeover', {'network', 'interfaces', 'compatibility'}),
+            ('run-qemu-network', {'network', 'interfaces', 'custom', 'compatibility'}),
+        ]:
+            with self.subTest(workflow=workflow):
+                selected = plan.select([f'.github/workflows/{workflow}.yml'])
+                branch = selected.outputs()
+                pr = selected.outputs(pull_request=True)
+                self.assertEqual(branch['suites'], sorted(suites))
+                self.assertEqual(selected.compatibility,
+                                 plan.COMPATIBILITY if 'compatibility' in suites else set())
+                self.assertEqual(branch['network_mode'], 'full' if 'network' in suites else '')
+                self.assertEqual(pr, dict(branch, network_mode='recovery' if 'network' in suites else ''))
+
+    def test_full_regression_covers_shared_qemu_runner_even_with_unknown_paths(self):
+        runner = '.github/workflows/run-qemu-network.yml'
+        for paths in ([runner, 'Cargo.lock'], ['Cargo.lock', runner]):
+            selected = plan.select(paths)
+            self.assertEqual(selected, plan.Plan.full(include_custom=True))
+            self.assertIn('custom', selected.suites)
 
     def test_flare_matrix_runs_each_linux_scenario_once(self):
         directory = Path(__file__).resolve().parents[1] / 'flare'
@@ -295,7 +331,7 @@ class BaselineTests(unittest.TestCase):
             with self.subTest(parents=parents), patch.object(plan, 'git', return_value=parents), \
                  patch.object(plan, 'actions') as actions:
                 selected, _, marker = plan.event_plan('pull_request', self.event)
-                self.assertEqual(selected, plan.Plan.full())
+                self.assertEqual(selected, plan.Plan.full(include_custom=True))
                 self.assertEqual(marker, '')
                 actions.assert_not_called()
 
@@ -335,9 +371,12 @@ class BaselineTests(unittest.TestCase):
         with patch.object(plan, 'git', return_value=self.parents), \
              patch.object(plan, 'actions', side_effect=subprocess.TimeoutExpired('gh', 15)), \
              patch.object(plan, 'changes', side_effect=subprocess.CalledProcessError(1, 'git')):
-            self.assertEqual(plan.event_plan('pull_request', self.event)[0], plan.Plan.full())
-        for event in ['schedule', 'workflow_dispatch']:
-            self.assertEqual(plan.event_plan(event, {})[0], plan.Plan.full())
+            self.assertEqual(plan.event_plan('pull_request', self.event)[0], plan.Plan.full(include_custom=True))
+        self.assertEqual(plan.event_plan('schedule', {})[0], plan.Plan.full())
+        manual = plan.Plan.full()
+        manual.suites.add('custom')
+        self.assertEqual(plan.event_plan('workflow_dispatch', {})[0], plan.Plan.full())
+        self.assertEqual(plan.event_plan('workflow_dispatch', {'inputs': {'include_custom': 'true'}})[0], manual)
 
     def test_custom_branch_always_selects_all_custom_groups_without_a_baseline(self):
         event = {'ref': 'refs/heads/ci-custom-deployment-e2e'}
@@ -355,9 +394,9 @@ class BaselineTests(unittest.TestCase):
             git.assert_called_once_with('merge-base', '--is-ancestor', self.base, self.head)
             changes.assert_called_once_with(self.base, 'HEAD')
             git.side_effect = subprocess.CalledProcessError(1, 'git')
-            self.assertEqual(plan.event_plan('push', event)[0], plan.Plan.full())
+            self.assertEqual(plan.event_plan('push', event)[0], plan.Plan.full(include_custom=True))
         with patch.object(plan, 'actions', return_value={'workflow_runs': []}):
-            self.assertEqual(plan.event_plan('push', event)[0], plan.Plan.full())
+            self.assertEqual(plan.event_plan('push', event)[0], plan.Plan.full(include_custom=True))
 
 
 if __name__ == '__main__':

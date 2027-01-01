@@ -48,7 +48,11 @@ Ubuntu x86_64 的虚拟机与 musl 任务通过 [宿主依赖安装脚本](../..
 | musl | `test-musl.yml` | `test-musl.sh` | （无） | 四个目标的架构敏感测试 |
 | hostnet-ifupdown | `test-hostnet-ifupdown.yml` | （无，直接 cargo） | （无） | 编辑与回滚流程、真实 ifupdown 兼容性 |
 | qemu-alpine | `test-qemu-alpine.yml` | `test-qemu-alpine.sh`、`docker/alpine/run-tests.sh` | `qemu/alpine/` | Alpine apk 容器、真实 bpffs/OpenRC/Docker VM |
-| qemu-network-takeover | `test-qemu-network-takeover.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | KVM 双网卡整机接管和三网卡按接口接管 |
+| qemu-network-takeover | `test-qemu-network-takeover.yml` | `test-qemu-network-takeover.sh` | `qemu/network/` | 双网卡接管、回滚和旧版升级，编排常规网络验收 |
+| qemu-network-restore | `test-qemu-network-restore.yml` | `test-qemu-network-takeover.sh` | `qemu/network/restore-journey.sh` | 离线备份恢复、回滚与重启 |
+| qemu-interfaces | `test-qemu-interfaces.yml` | `test-qemu-network-takeover.sh` | `qemu/network/interfaces.sh` | 按接口接管，可手动指定管理器 |
+| qemu-compatibility | `test-qemu-compatibility.yml` | `test-qemu-network-takeover.sh` | `qemu/network/compat-*.sh` | 正式版本兼容性矩阵 |
+| qemu-custom | `test-qemu-custom.yml` | `test-qemu-network-takeover.sh` | `qemu/network/custom.sh` | 自定义部署，可手动指定分组 |
 | qemu-sysvinit | `test-qemu-sysvinit.yml` | `test-qemu-sysvinit.sh` | `qemu/sysvinit/` | Debian SysVinit daemon 生命周期与真实重启 |
 | nspawn-systemd | `test-nspawn-systemd.yml` | `test-nspawn-systemd.sh` | （无） | 真实 systemd PID 1 smoke |
 | publish-http-repository | `test-publish-http-repository.yml` | `test-publish-http-repository.sh` | （无） | RustFS 发布集成 |
@@ -119,6 +123,8 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 并行构建，两者就绪后单独运行该场景。其余各组只等原生构建，组内顺序运行，复用可执行文件
 和 Docker 镜像层。单个场景失败时继续执行同组其余
 场景，整组判为失败。完整验收按场景独立调度，手动执行可指定单个场景。
+
+五个网络工作流复用 [KVM 执行入口](../../.github/workflows/run-qemu-network.yml)，同一轮共享生产程序和 Debian 基础镜像，ifupdown 使用自己的软件包集合。普通推送和手动全量 CI 将双网卡验收分为接管升级、正常恢复、主动及超时回滚、重启及断电恢复四项。PR 的 `recovery` 只在回滚组跳过自然到期。定时完整验收保留连续执行和默认 600 秒超时。手动触发 CI 可选 `include_custom`，同时运行自定义部署三组。修改共享 KVM 工作流，或 PR、推送无法确定变更范围时，选中所有五个领域。
 
 普通的纯界面和独立发布器改动无需运行网络虚拟机。按接口接管使用独立的 `interfaces` 任务，
 由 hostnet 源码、安装、卸载、切换版本、重新初始化、备份恢复、网络、系统预检、systemd 服务管理、daemon、事务及共用虚拟机入口等改动触发。
@@ -207,13 +213,13 @@ Debian 使用 SysVinit 也不代表 Devuan 等其他发行版已经验收。
 
 ### 正式版本升级与恢复
 
-[QEMU 网络接管工作流](../../.github/workflows/test-qemu-network-takeover.yml) 的手动参数
-`compatibility` 默认为 `standard`，执行常规网络验收。选择 `14` 至 `31` 中的编号可单独运行
+[兼容性工作流](../../.github/workflows/test-qemu-compatibility.yml) 的手动参数
+`compatibility` 默认为 `all`。选择 `14` 至 `31` 中的编号可单独运行
 [对应的 JNY 场景](scenarios/README.md#第三部分正式-landscape-用户流程验收)，选择 `all` 并行执行
 十八项独立的 Debian/systemd 虚拟机验收，单个场景失败不会取消其他场景。
 
 ```sh
-gh workflow run test-qemu-network-takeover.yml --ref "$(git branch --show-current)" -f compatibility=all
+gh workflow run test-qemu-compatibility.yml --ref "$(git branch --show-current)" -f compatibility=all
 ```
 
 JNY-14 至 JNY-16、JNY-20、JNY-21、JNY-25、JNY-26 和 JNY-28 先用正式 lkit v0.6.2
