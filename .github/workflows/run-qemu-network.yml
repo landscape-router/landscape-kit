@@ -15,6 +15,10 @@ on:
         description: Use the caller's vm-programs and network-rootfs artifacts
         type: boolean
         default: false
+      max_parallel:
+        description: Concurrent runners for this matrix
+        type: number
+        default: 18
 
 permissions:
   contents: read
@@ -38,6 +42,7 @@ jobs:
     name: QEMU/KVM (${{ matrix.group }}${{ matrix.lane != 'all' && format(' / {0}', matrix.lane) || '' }})
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.max_parallel }}
       matrix:
         group: ${{ fromJSON(inputs.groups) }}
         lane: ${{ fromJSON(inputs.lanes) }}

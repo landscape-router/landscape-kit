@@ -12,6 +12,10 @@ on:
         description: JSON array of compat-NN groups when compatibility is selected
         type: string
         default: ''
+      share_runners:
+        description: Limit simultaneous batches when CI also runs the network recovery matrix
+        type: boolean
+        default: false
       prebuilt:
         type: boolean
         default: false
@@ -36,3 +40,4 @@ jobs:
             || inputs.compatibility != 'selected' && format('[{0}]', toJSON(format('compat-{0}', inputs.compatibility)))
             || inputs.groups }}
       prebuilt: ${{ inputs.prebuilt || false }}
+      max_parallel: ${{ inputs.share_runners && 12 || 18 }}

@@ -126,6 +126,9 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 
 五个网络工作流复用 [KVM 执行入口](../../.github/workflows/run-qemu-network.yml)，同一轮共享生产程序和 Debian 基础镜像，ifupdown 使用自己的软件包集合。普通推送和手动全量 CI 将双网卡验收分为接管升级、正常恢复、主动及超时回滚、重启及断电恢复四项。PR 的 `recovery` 只在回滚组跳过自然到期。定时完整验收保留连续执行和默认 600 秒超时。手动触发 CI 可选 `include_custom`，同时运行自定义部署三组。修改共享 KVM 工作流，或 PR、推送无法确定变更范围时，选中所有五个领域。
 
+双网卡四组与版本兼容性矩阵同时入选时，兼容性批次最多并发 12 项，减少网络恢复任务的排队时间。
+独立兼容性验收、正式发布和定时连续验收仍可并发 18 项。并发上限只影响调度，所有选中的批次都必须完成。
+
 普通的纯界面和独立发布器改动无需运行网络虚拟机。按接口接管使用独立的 `interfaces` 任务，
 由 hostnet 源码、安装、卸载、切换版本、重新初始化、备份恢复、网络、系统预检、systemd 服务管理、daemon、事务及共用虚拟机入口等改动触发。
 仅修改 `scripts/qemu/network/` 中的 `interfaces*.sh` 或 `interfaces*.py` 时只选按接口接管。
@@ -151,7 +154,8 @@ hostnet 包的验证包含库单测、`ifupdown_flow` 流程和 Debian 的 `ifup
   `scrypt`、`salsa20` 单独启用优化。四个 musl 目标保留相同的协议测试和派生参数，
   互相独立的协议用例使用测试框架的并发度。CLI 测试仍按模块串行执行。
   CLI 每轮只构建一次测试程序，按清单用完整名称运行。日常开发和正式发布使用各自的配置。
-- 系统虚拟机使用当次构建的原生 `lkit`、`lflare`。网络接管与 Flare 救援从本轮同一份
+- 系统虚拟机使用当次构建的原生 `lkit`、`lflare`。默认分支和手动触发的分支运行会保存
+  VM 的 Cargo 依赖缓存，每轮仍编译当前工作区。网络接管与 Flare 救援从本轮同一份
   [Debian 基础系统](qemu-network-takeover.md)各自创建磁盘。系统包准备和程序构建并行，
   按接口接管中的 ifupdown 和 SysVinit 各自使用独立的包集合。Alpine 使用 `dist` 配置和独立的 musl 编译依赖缓存。
   四个 musl 目标共享宿主工具和依赖下载。默认分支和手动分支由 x86_64 功能测试写入这份共享缓存。
@@ -160,9 +164,11 @@ hostnet 包的验证包含库单测、`ifupdown_flow` 流程和 Debian 的 `ifup
   宿主工具的缓存键独立于任务编排。冷构建仅对 `cargo-zigbuild` 自身关闭优化，保持交叉编译参数不变。
 - Flare 的 v5 互通参照按固定提交、平台、工具链和 Cargo 构建配置复用，场景调度与测试脚本不影响该缓存。
   Containerlab 的 musl 依赖缓存与原生程序分开，当前提交的程序仍由 Cargo 校验。
-- Docker 的 BuildKit 缓存按用途和原生架构分开。生命周期镜像用一次 Cargo 调用共同构建
-  发布器和 fixture 辅助程序，统一公共依赖的功能集合，再复制 CLI 源码。只改 CLI 时可以
-  复用前一层。两步都使用 `ci` 配置，在同一构建器上共享
+- Docker 的 BuildKit 缓存按用途和原生架构分开。默认分支导出包含中间层的 `mode=max` 缓存。
+  其他分支手动触发时使用 `mode=min`，仅导出最终镜像所需的层，PR 和标签不写入。每轮都执行容器测试。
+  生命周期镜像用一次 Cargo 调用共同构建
+  发布器和 fixture 辅助程序，统一公共依赖的功能集合，再复制 CLI 源码。只改 CLI 时，
+  跨运行复用前一层依赖 `mode=max` 导出的中间层。两步都使用 `ci` 配置，在同一构建器上共享
   Cargo 的第三方编译依赖。每次执行编译步骤前清理挂载目录中的工作区产物。
   [缓存挂载](https://docs.docker.com/reference/dockerfile/#run---mounttypecache)仅保存在构建器本地，
   GitHub Actions 跨运行复用的是镜像层。软件镜像只向运行阶段复制生产程序。
