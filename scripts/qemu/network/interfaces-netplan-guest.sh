@@ -40,7 +40,14 @@ if [[ $stage == baseline ]]; then
   dpkg-query -W netplan.io network-manager systemd firewalld
   dpkg --compare-versions "$(uname -r)" ge 6.9
   netplan get renderer | grep -Fx "$renderer"
-  netplan get
+  config=$(netplan get)
+  echo "$config"
+  if [[ $profiles == implicit ]]; then
+    if grep -Ei 'uuid[[:space:]]*:' <<<"$config"; then
+      echo 'Expected Netplan configuration without UUIDs' >&2
+      exit 1
+    fi
+  fi
 fi
 
 files=(/etc/netplan/*.yaml)
@@ -62,7 +69,17 @@ for dev in wan0 lan0 spare0; do
     else
       [[ ! -e /etc/NetworkManager/system-connections/netplan-$dev.nmconnection ]]
     fi
-    uuid=$(sed -n 's/^uuid=//p' "$file")
+    if [[ $stage == baseline && ( $profiles == probe || $profiles == implicit ) ]]; then
+      nmcli -g GENERAL.CON-UUID device show "$dev" >"$dev.uuid"
+    fi
+    if [[ $profiles == implicit ]]; then
+      # The runtime keyfile can omit uuid=. Use NM's first assignment.
+      uuid=$(<"$dev.uuid")
+      [[ $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+      echo "Netplan implicit $stage $dev UUID $uuid"
+    else
+      uuid=$(sed -n 's/^uuid=//p' "$file")
+    fi
     [[ -n $uuid ]]
     if [[ $taken == false || $dev == spare0 ]]; then grep -Fx "$uuid:$dev:$file" <<<"$active"; fi
   else
@@ -82,8 +99,9 @@ service_ids() {
 if [[ $stage == baseline ]]; then
   sha256sum "${files[@]}" >netplan.sha256
   service_ids >netplan-services
-  if [[ $profiles == probe ]]; then
-    echo "PASS Netplan $renderer runtime profile baseline"
+  if [[ $profiles == probe || $profiles == implicit ]]; then
+    [[ $(sort -u wan0.uuid lan0.uuid spare0.uuid | wc -l) == 3 ]]
+    echo "PASS Netplan $renderer $profiles runtime profile baseline"
     exit 0
   fi
   # Netplan NM profiles are runtime keyfiles. On systemd 255 networkd

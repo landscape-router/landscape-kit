@@ -138,6 +138,7 @@ check_interface_guest() {
   local command="bash /var/lib/lkit-qemu/interfaces-guest.sh $interface_backend $stage ${2:-192.168.10.1}"
   case $active_scenario in
     interfaces-networkd-wanonly|interfaces-networkd-multilan) command+=" ${active_scenario##*-}" ;;
+    interfaces-nm-implicit) command+=" single implicit" ;;
   esac
   echo "Checking $active_scenario $stage" | tee -a "$log"
   # A separate "ssh true" can succeed just before the real connection drops.
@@ -268,13 +269,13 @@ run_interface_takeover() {
     cases+=(wanonly multilan)
   fi
   case "$interface_backend/$lane" in
-    nm/netplan) cases+=(netplan persistent regenerate) ;;
+    nm/netplan) cases+=(netplan persistent regenerate implicit) ;;
     networkd/netplan|networkd/netplan-2604) cases+=(netplan) ;;
   esac
   if (( ${#cases[@]} == 0 )); then echo "Unsupported lane $lane for $interface_backend" >&2; return 2; fi
   for task in "${cases[@]}"; do
     case $task in
-      confirm|rollback|netplan|persistent|regenerate|wanonly|multilan|bridge|vlan|bond) ;; # Already loaded.
+      confirm|rollback|netplan|persistent|regenerate|implicit|wanonly|multilan|bridge|vlan|bond) ;; # Already loaded.
       *)
         # shellcheck disable=SC1090
         source "$repo_root/scripts/qemu/network/interfaces-$task.sh"
