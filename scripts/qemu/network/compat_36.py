@@ -108,6 +108,11 @@ def fault():
     check(not any(TX.glob('*.json')) and not any(os.path.lexists(p) for p in (ROOT, STATE, UNIT, BRIDGE)),
           'expected a blank target')
     network = original_network()
+    if NUMBER == '40':
+        route, = json.loads(output('ip', '-j', '-4', 'route', 'show', 'default'))
+        check(route.get('protocol') == 'dhcp' and route.get('prefsrc') == '10.0.2.15',
+              'expected the original NetworkManager DHCP default')
+        network['dhcp_metric'] = route.get('metric', 0)
     target = disks()
     sha = digest(ARCHIVE)
     args = [*CLI, '--lang', 'en', 'restore', '--file', ARCHIVE, '--install-dir', ROOT,
