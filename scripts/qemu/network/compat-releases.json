@@ -14,5 +14,9 @@
   "0.28.2": {
     "webserver_sha256": "b4856d8669e6578f5bf3aecde593b7cb51e208a2f92d1931caed77c16371518b",
     "static_sha256": "a3c6219b9e1055cb3ab6524df4b531739fbeece3054a6dd74b91467e3162da62"
+  },
+  "0.29.2": {
+    "webserver_sha256": "08bb89d32b847a4211b743ba770f1f1498de9cb398171e67978f7f8eec91d4f7",
+    "static_sha256": "ffd313518bfee47ae1dbfd210c7cdbdd2156268c902f56eec66301e1080a3f23"
   }
 }
