@@ -98,13 +98,14 @@ CLI = [
     ('commands/reconcile.rs', 'lifecycle', 'daemon install'),
     ('commands/service.rs', '', 'console daemon repair-service'),
     ('workflows/repair_service.rs', 'alpine sysvinit recovery', 'manager-backends self'),
-    ('workflows/reinit* commands/reinit*.rs', 'recovery', 'console reinit network'),
+    ('workflows/reinit* commands/reinit*.rs', 'recovery interfaces', 'console reinit network'),
     ('workflows/uninstall/* commands/uninstall.rs', 'lifecycle interfaces', 'console uninstall switch'),
+    ('workflows/switch* commands/switch.rs commands/update.rs', 'interfaces', ''),
     ('workflows/switch* workflows/trial.rs commands/switch.rs commands/update.rs '
      'commands/custom.rs package/* commands/package.rs', 'lifecycle',
      'switch update frontend repair console fault-matrix daemon'),
     ('backup/* commands/backup/* commands/restore.rs workflows/restore/* strict_tar.rs',
-     'lifecycle network musl', '*'),
+     'lifecycle network interfaces musl', '*'),
     ('network/* commands/network.rs', 'network interfaces rescue', 'network install reinit restore daemon console'),
     ('check/* commands/check.rs', 'takeover interfaces alpine sysvinit', 'install reinit console manager-backends'),
     ('service/openrc*.rs', 'alpine lifecycle', 'manager-backends self repair-service'),
@@ -143,7 +144,9 @@ RULES = [
     ('scripts/flare/*', 'flare', '', ''),
     ('scripts/qemu/network/* scripts/test-qemu-network-takeover.sh', 'network rescue', '', ''),
     ('scripts/test-qemu-network-takeover.sh scripts/qemu/network/build-rootfs.sh '
-     'scripts/qemu/network/install.sh scripts/qemu/network/landscape-release.json', 'interfaces', '', ''),
+     'scripts/qemu/network/install.sh scripts/qemu/network/landscape-release.json '
+     'scripts/qemu/network/journey* scripts/qemu/network/compat.sh scripts/qemu/network/compat-releases.json '
+     'scripts/qemu/network/custom_guest.py scripts/qemu/network/socket_guest.py scripts/qemu/network/restore-faults.sh', 'interfaces', '', ''),
     ('scripts/qemu/sysvinit/* scripts/test-qemu-sysvinit.sh', 'sysvinit', '', ''),
     ('scripts/qemu/alpine/* scripts/docker/alpine/* scripts/test-qemu-alpine.sh '
      'scripts/install-lkit.sh scripts/test-install-lkit.sh', 'alpine', '', ''),
@@ -286,11 +289,13 @@ def select(paths):
                 plan.add('lifecycle network interfaces rescue alpine sysvinit', '*', 'lkit-cli')
                 matched = True
         else:
-            if matches(path, 'scripts/qemu/network/interfaces*.sh'):
+            if matches(path, 'scripts/qemu/network/interfaces*.sh scripts/qemu/network/interfaces*.py'):
                 plan.add('interfaces', '', '')
                 continue
             compat = re.fullmatch(r'scripts/qemu/network/compat[-_](\d+)\.(?:sh|py)', path)
             if compat and int(compat[1]) in COMPATIBILITY:
+                if path == 'scripts/qemu/network/compat_18.py':
+                    plan.add('interfaces', '', '')
                 plan.add_compat_script(int(compat[1]))
                 continue
             if path == 'scripts/qemu/network/custom_guest.py':

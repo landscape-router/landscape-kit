@@ -81,7 +81,7 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 
 统一 CI 根据[路径规则](../../scripts/ci/plan.py)独立调度 `interfaces`，与双网卡的
 `takeover`、`recovery`、`full` 模式可以同时选中。[工作流](../../.github/workflows/test-qemu-network-takeover.yml)
-在三个独立 runner 上执行[宿主脚本](../../scripts/qemu/network/interfaces.sh)，每组创建两台干净虚拟机。
+按管理器与场景分组并行执行九项[宿主任务](../../scripts/qemu/network/interfaces.sh)。每种管理器使用八台独立虚拟机。
 每台只启用对应的管理器，禁用并屏蔽其他已安装的管理器。由 NetworkManager 或 ifupdown
 管理时，同时禁用并屏蔽 networkd 的 socket。
 
@@ -99,10 +99,17 @@ udev 按 MAC 固定三个网口名称。WAN 为 `wan0`，从 user networking 取
 
 [来宾检查](../../scripts/qemu/network/interfaces-guest.sh)比较同一次开机内管理器的 systemd
 `InvocationID`，核对第三口的 SSH 和地址、管理器归属、firewalld 和 systemd-resolved 的状态。
-第一台通过 `br_lan` 确认，整机重启并核对 boot ID 变化，再次验证管理链路与已提交状态。从第三口卸载后复核原管理器、所选网卡及服务状态，并从原 WAN 登录。
-第二台通过第三口显式回滚，从原 WAN SSH 重连并检查成功回执、原地址与默认路由、服务恢复和未提交数据清理。
-每组分别归档串口、安装记录和各阶段断言。场景见 [NET-17](scenarios/functional/network-takeover.md#net-17)
-和 [NET-18](scenarios/functional/network-takeover.md#net-18)。
+每个场景使用独立系统盘和安装盘，按组归档串口、安装记录和断言。同组内依次执行，单项失败后继续其余场景，最终报告失败。
+手动运行脚本时第二个参数可指定分组，省略时执行该管理器的全部场景。
+
+| 分组 | 场景 | 判据 |
+| --- | --- | --- |
+| `core` | NET-17、18、24 | 确认后重启和卸载、显式回滚、用户改动原配置后拒绝卸载 |
+| `recovery` | NET-19、20 | 无人确认时等待真实超时，断电时保留两块盘并在原期限内验证开机回滚 |
+| `lifecycle` | NET-21 至 23 | 正式版本升级与备份回退、变更管理地址、恢复备份，核对第三口不会被误接管 |
+
+[超时场景](../../scripts/qemu/network/interfaces-timeout.sh)在日常 CI 给来宾 daemon 配置 20 秒，定时验收使用默认 600 秒。
+断电场景保留默认窗口，以区分重启恢复和到期回滚。详细断言见 [NET-17 至 NET-24](scenarios/functional/network-takeover.md#net-17)。
 
 ## 验证边界
 
