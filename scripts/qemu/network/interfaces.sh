@@ -39,7 +39,7 @@ configure_interface_guest() {
     printf 'SUBSYSTEM=="net", ACTION=="add", KERNEL=="eth*", ATTR{address}=="52:54:00:12:34:%s", NAME="%s"\n' \
       "$suffix" "$dev" >>"$rootfs/etc/udev/rules.d/70-lkit-net.rules"
     # Ubuntu must obtain its profiles exclusively from the Netplan generator.
-    if [[ $interface_lane == netplan ]]; then continue; fi
+    if [[ $interface_lane == netplan* ]]; then continue; fi
     case $interface_backend in
       nm)
         install -d "$rootfs/etc/NetworkManager/conf.d"
@@ -113,7 +113,7 @@ EOF
     printf '[Resolve]\nDNS=10.0.2.3\n' >"$rootfs/etc/systemd/resolved.conf.d/lkit-wan.conf"
   fi
   case $interface_lane in
-    netplan)
+    netplan|netplan-2604)
       # shellcheck source=scripts/qemu/network/interfaces-netplan.sh
       source "$repo_root/scripts/qemu/network/interfaces-netplan.sh"
       configure_netplan_guest
@@ -255,17 +255,24 @@ run_interface_takeover() {
   if [[ $lane == preflight || $lane == all ]]; then
     case $interface_backend in
       nm) cases+=(auto managers) ;;
-      networkd) cases+=(topology) ;;
+      networkd)
+        # shellcheck source=scripts/qemu/network/interfaces-topology.sh
+        source "$repo_root/scripts/qemu/network/interfaces-topology.sh"
+        cases+=(bridge vlan bond)
+        ;;
     esac
   fi
   if [[ $interface_backend == networkd && ( $lane == ports || $lane == all ) ]]; then
     cases+=(wanonly multilan)
   fi
-  if [[ $lane == netplan && $interface_backend != ifupdown ]]; then cases+=(netplan); fi
+  case "$interface_backend/$lane" in
+    nm/netplan) cases+=(netplan persistent) ;;
+    networkd/netplan|networkd/netplan-2604) cases+=(netplan) ;;
+  esac
   if (( ${#cases[@]} == 0 )); then echo "Unsupported lane $lane for $interface_backend" >&2; return 2; fi
   for task in "${cases[@]}"; do
     case $task in
-      confirm|rollback|netplan|wanonly|multilan) ;; # Already loaded at image preparation.
+      confirm|rollback|netplan|persistent|wanonly|multilan|bridge|vlan|bond) ;; # Already loaded.
       *)
         # shellcheck disable=SC1090
         source "$repo_root/scripts/qemu/network/interfaces-$task.sh"

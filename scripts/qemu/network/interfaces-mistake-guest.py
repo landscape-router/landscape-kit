@@ -95,6 +95,8 @@ def pending(evidence, window, address):
 
 
 def watch(evidence):
+    print('ready', flush=True)
+    check(input() == 'probed', 'missing host LAN probe')
     identifier = evidence['transaction']
     op = evidence['operation']
     guard = evidence['guard']

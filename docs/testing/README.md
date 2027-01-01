@@ -132,7 +132,7 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 普通的纯界面和独立发布器改动无需运行网络虚拟机。按接口接管使用独立的 `interfaces` 任务，
 由 hostnet 源码、安装、卸载、切换版本、重新初始化、备份恢复、网络、系统预检、systemd 服务管理、daemon、事务及共用虚拟机入口等改动触发。
 仅修改 `scripts/qemu/network/` 中的 `interfaces*.sh`、`interfaces*.py` 或 `build-ubuntu-rootfs.sh` 时只选按接口接管。
-三种管理器分别执行四组通用场景。NetworkManager 和 networkd 各运行预检与 Ubuntu Netplan 两组，networkd 还运行选口组。共 17 项并行任务，与双网卡的 `network` 任务分别报告观察结果。
+三种管理器分别执行四组通用场景。NetworkManager 和 networkd 各运行预检与 Ubuntu 24.04 Netplan 两组，networkd 还运行 Ubuntu 26.04 和选口组。共 18 项并行任务，与双网卡的 `network` 任务分别报告观察结果。
 hostnet 包的验证包含库单测、`ifupdown_flow` 流程和 Debian 的 `ifupdown_real`，
 其源码改动还选中 CLI 检查和 `network` fixture。
 仅改动 [fixture 发布包生成器](fixture.md#release-生成器) 时，运行 fixture 工具的 Rust 检查和

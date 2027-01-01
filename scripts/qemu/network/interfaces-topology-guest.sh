@@ -93,13 +93,6 @@ case $stage in
     check_manager
     check_topology
     ;;
-  cleanup)
-    if [[ $kind != vlan ]]; then ip link set dev lan0 nomaster; fi
-    ip link delete dev "$dev"
-    ip link set dev lan0 up
-    check_manager
-    check_clean
-    ;;
   *) exit 2 ;;
 esac
 echo "PASS networkd $kind $stage"

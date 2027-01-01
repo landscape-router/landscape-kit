@@ -92,7 +92,7 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 
 统一 CI 根据[路径规则](../../scripts/ci/plan.py)独立调度 `interfaces`，与双网卡的
 `takeover`、`recovery`、`full` 模式可以同时选中。[工作流](../../.github/workflows/test-qemu-interfaces.yml)
-按管理器与场景分组并行执行 17 项[宿主任务](../../scripts/qemu/network/interfaces.sh)。
+按管理器与场景分组并行执行 18 项[宿主任务](../../scripts/qemu/network/interfaces.sh)。
 每台虚拟机初始只启用对应的管理器，禁用并屏蔽其他已安装的管理器。由 NetworkManager 或 ifupdown
 管理时，同时禁用并屏蔽 networkd 的 socket。
 
@@ -116,7 +116,7 @@ networkd 来宾在 60 秒内等待地址和接口管理状态同时就绪。交�
 `configured`，接管期间所选物理口与网桥应为 `unmanaged`，第三口仍为 `configured`。
 每个场景使用独立系统盘和安装盘，按组归档串口、安装记录和断言。同组内依次执行，单项失败后继续其余场景，最终报告失败。
 手动运行脚本时第二个参数可指定分组，省略时执行该管理器的 Debian 场景。
-`netplan` 单独构建 Ubuntu 来宾，不能传入共享的 `LKIT_QEMU_ROOTFS`。工作流按管理器选择时会包含对应的 Ubuntu 场景。
+两个 Netplan 分组单独构建 Ubuntu 来宾，不能传入共享的 `LKIT_QEMU_ROOTFS`。工作流按管理器选择时会包含对应的 Ubuntu 场景。
 
 | 分组 | 场景 | 判据 |
 | --- | --- | --- |
@@ -125,7 +125,8 @@ networkd 来宾在 60 秒内等待地址和接口管理状态同时就绪。交�
 | `lifecycle` | NET-21 至 23 | 正式版本升级与备份回退、变更管理地址、恢复备份，核对第三口不会被误接管 |
 | `preflight` | NET-25 至 27 | NetworkManager 验证自动模式和多管理器冲突，networkd 验证已有桥、VLAN 和 Bond。拒绝前后比较服务、地址、路由及用户配置 |
 | `mistake` | NET-28 | 三种管理器分别验证误填地址后未确认，超时恢复已确认的 Landscape 和业务数据 |
-| `netplan` | NET-29 | 在 Ubuntu 来宾中分别检查 Netplan 交给 NetworkManager 和 networkd 的实际配置及接管结果 |
+| `netplan` | NET-29 | Ubuntu 24.04 上验证 NetworkManager 运行时连接与持久连接的区别，以及 networkd 实际提供的默认路由字段 |
+| `netplan-2604` | NET-29 | Ubuntu 26.04 上要求 networkd 使用 Netplan 生成文件，完成接管、确认、重启和卸载 |
 | `ports` | NET-30 | networkd 下只选 WAN 或选择两个 LAN，核对未选口、桥成员和卸载恢复 |
 
 [超时场景](../../scripts/qemu/network/interfaces-timeout.sh)在日常 CI 给来宾 daemon 配置 20 秒，定时验收使用默认 600 秒。

@@ -38,5 +38,5 @@ jobs:
                 '{"group":"interfaces-nm","lane":"preflight"},{"group":"interfaces-nm","lane":"netplan"}' || '',
               inputs.manager == 'all' && ',' || '',
               (inputs.manager == 'all' || inputs.manager == 'networkd') &&
-                '{"group":"interfaces-networkd","lane":"preflight"},{"group":"interfaces-networkd","lane":"netplan"},{"group":"interfaces-networkd","lane":"ports"}' || '') }}
+                '{"group":"interfaces-networkd","lane":"preflight"},{"group":"interfaces-networkd","lane":"netplan"},{"group":"interfaces-networkd","lane":"netplan-2604"},{"group":"interfaces-networkd","lane":"ports"}' || '') }}
       prebuilt: ${{ inputs.prebuilt || false }}

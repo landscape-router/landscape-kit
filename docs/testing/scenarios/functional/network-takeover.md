@@ -278,10 +278,10 @@
 
 **Ubuntu Netplan 生成的实际配置符合接管条件时完成交接，否则保留原网络**
 
-- 测试层：QEMU/KVM、Ubuntu 24.04、Netplan、NetworkManager 和 systemd-networkd
+- 测试层：QEMU/KVM、Ubuntu 24.04 和 26.04、Netplan、NetworkManager 和 systemd-networkd
 - 状态：`已覆盖`
 - 证据：[Ubuntu 系统](../../../../scripts/qemu/network/build-ubuntu-rootfs.sh)、[接管流程](../../../../scripts/qemu/network/interfaces-netplan.sh)、[生成文件及事务](../../../../scripts/qemu/network/interfaces-netplan-guest.sh)
-- 说明：仅写 Netplan YAML，核对开机生成的配置和活动连接。NetworkManager 的运行时连接不满足持久化要求。networkd 按安装前的默认路由 JSON 判断，缺少 TOS 时应拒绝，字段符合要求时验证确认、重启和卸载。拒绝必须命中预期错误，原连接、服务实例、配置摘要和管理通道保持可用。
+- 说明：Ubuntu 24.04 上核对 Netplan 开机生成的配置和活动连接。NetworkManager 的运行时连接不满足持久化要求。另一台来宾将选中口的连接保存到磁盘，仅由 Netplan 生成 spare0 的连接，再验证接管、重启和卸载。networkd 在默认路由 JSON 缺少 TOS 时应拒绝，在 Ubuntu 26.04 必须完成接管、确认、重启和卸载。拒绝必须命中预期错误，原连接、服务实例、配置摘要和管理通道保持可用。
 
 ## NET-30
 
