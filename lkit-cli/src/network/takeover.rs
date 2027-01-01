@@ -79,8 +79,11 @@ pub(crate) fn prepare_transaction(
         boot_id: Some(current_boot_id()?),
         plan: plan.clone(),
         network_manager: Some(super::network_manager::capture(runtime, &host_services)?),
-        management_bridge_was_absent: matches!(plan.mode, NetworkMode::RoutedLan { .. })
-            && runtime.test_runtime_path.is_none()
+        backup_bridge: None,
+        management_bridge_was_absent: matches!(
+            plan.mode,
+            NetworkMode::RoutedLan { .. } | NetworkMode::Backup
+        ) && runtime.test_runtime_path.is_none()
             && !runtime
                 .sys_class_net
                 .join(super::config::MANAGEMENT_BRIDGE)
@@ -247,15 +250,25 @@ fn restore_host_network(
 fn remove_takeover_address(
     network: &transaction::NetworkTakeoverTransaction,
 ) -> Result<(), InstallError> {
-    let NetworkMode::RoutedLan { management, .. } = network.plan.mode else {
-        return Ok(());
-    };
     if !network.management_bridge_was_absent
         || network.boot_id.as_deref() != Some(current_boot_id()?.as_str())
     {
         return Ok(());
     }
-    super::discovery::remove_bridge_address(management)
+    match network.plan.mode {
+        NetworkMode::RoutedLan { management, .. } => {
+            super::discovery::remove_bridge_address(management)
+        }
+        NetworkMode::Backup => {
+            if let Some(saved) = &network.backup_bridge
+                && super::discovery::backup_bridge(&network.plan)?.as_ref() == Some(saved)
+            {
+                super::discovery::remove_bridge_address(saved.address)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn write_pending_state(
@@ -394,11 +407,15 @@ fn status(root: &InstallRoot) -> Result<(), InstallError> {
         println!(
             "network: {} {}",
             crate::tr!(crate::keys::TAKEOVER_MANAGEMENT_ADDRESS),
-            network
-                .plan
-                .management_address()
-                .map(|address| address.to_string())
-                .unwrap_or_else(|| crate::tr!(crate::keys::TAKEOVER_DHCP_LEASE))
+            if transaction.uses_backup_address() {
+                crate::tr!(crate::keys::RESTORE_NETWORK_ADDRESS)
+            } else {
+                network
+                    .plan
+                    .management_address()
+                    .map(|address| address.to_string())
+                    .unwrap_or_else(|| crate::tr!(crate::keys::TAKEOVER_DHCP_LEASE))
+            }
         );
         println!(
             "network: {} {}",
@@ -1011,6 +1028,7 @@ mod tests {
             host_services: Vec::new(),
             network_manager: Some(Vec::new()),
             management_bridge_was_absent: false,
+            backup_bridge: None,
             preserve_startup_links: true,
             confirmation_deadline: Utc::now() + chrono::Duration::minutes(3),
             rollback_service: format!("lkit-network-{}-rollback.service", tx.transaction_id),
@@ -1199,6 +1217,7 @@ mod eligibility_tests {
                 host_services: Vec::new(),
                 network_manager: Some(Vec::new()),
                 management_bridge_was_absent: false,
+                backup_bridge: None,
                 preserve_startup_links: true,
                 confirmation_deadline: Utc::now(),
                 rollback_service: "test-rollback.service".into(),

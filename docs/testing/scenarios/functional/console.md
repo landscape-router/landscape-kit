@@ -142,7 +142,7 @@
 - 说明：终端夹具 `console_restore_rejects_stale_confirmations_then_retries` 在已安装实例中创建带备注的备份，另一终端打开详情，等待自动校验成功后按 R。
   停在确认层时分别删除目标、换入另一份同版本备份，或通过 `repair static` 改变安装状态。
   按 Enter 后全屏页显示失败原因，关闭后重新选择并校验，恢复成功进入网络确认窗口，按两次 Enter 完成确认。现场和事务断言见 [RST-13](backup-and-restore.md#rst-13) 和 [RST-16](backup-and-restore.md#rst-16)。
-- 说明：未安装时隐藏创建与删除入口，按 R 打开重新部署确认层并展示目标目录、WAN/LAN 接口与 MAC 映射、网络地址和确认窗口。
+- 说明：未安装时隐藏创建与删除入口，按 R 打开重新部署确认层并展示目标目录、物理接口与 MAC 映射、备份定义管理地址的说明和确认窗口。
   终端夹具 `console_redeploy_from_retained_backup_after_uninstall` 验证目标目录已有 `data/` 时按 Enter 拒绝部署，保留用户文件。
   移走目录后按 V 重新校验，查看网络计划后按 Esc 返回同一备份的详情页，
   核对任务记录不变、安装状态文件与 `current` 均未创建。再次按 R 查看计划并确认后提交 `bootstrap`，在全屏恢复页完成网络确认。

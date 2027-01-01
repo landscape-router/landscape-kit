@@ -205,7 +205,7 @@ pub(crate) fn sample_verified_backup() -> VerifiedBackup {
 }
 
 pub(crate) fn sample_verified_bootstrap() -> VerifiedBackup {
-    use crate::network::config::{NetworkMode, NetworkPlan, SelectedInterface, WanIpv4Config};
+    use crate::network::config::{NetworkMode, NetworkPlan, SelectedInterface};
     VerifiedBackup {
         message: "verified".into(),
         confirmation: Ok(crate::commands::restore::ConfirmedRestore::Bootstrap {
@@ -215,14 +215,7 @@ pub(crate) fn sample_verified_bootstrap() -> VerifiedBackup {
                 sha256: "b".repeat(64),
                 version: "1.2.3".into(),
                 network: NetworkPlan {
-                    mode: NetworkMode::RoutedLan {
-                        wan: "eth0".into(),
-                        wan_ipv4: Some(WanIpv4Config::Dhcp),
-                        lan: vec!["eth1".into()],
-                        management: "192.168.10.1/24".parse().unwrap(),
-                        dhcp_start: "192.168.10.20".parse().unwrap(),
-                        dhcp_end: "192.168.10.100".parse().unwrap(),
-                    },
+                    mode: NetworkMode::Backup,
                     selected_macs: vec![
                         SelectedInterface {
                             name: "eth0".into(),

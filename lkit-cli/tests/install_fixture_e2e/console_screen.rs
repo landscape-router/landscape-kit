@@ -1538,7 +1538,7 @@ fn console_redeploy_from_retained_backup_after_uninstall() {
                 && s.contains(&backup_id)
                 && s.contains("52:54:00:12:34:01")
                 && s.contains("52:54:00:12:34:02")
-                && s.contains("192.168.10.1/24")
+                && s.contains("Landscape applies")
         })
         .unwrap();
     };

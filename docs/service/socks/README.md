@@ -103,7 +103,7 @@ lkit 在检查管理接口、启动或重启服务、读取状态和建立订阅
 | `GET /v1/local/backups/full` | CLI 列表使用相同结构，逐项完整校验归档。不要求当前已安装 Landscape。 |
 | `GET /v1/local/backups/{id}/show` | 校验容器和归档校验和，返回 `metadata`、`metadata_bytes`、整文件字节数 `size` 和整文件摘要 `sha256`。不要求当前已安装 Landscape。 |
 | `GET /v1/local/backups/{id}/verify` | 完整检查归档内容和配置，成功响应同 `show`。不要求当前已安装 Landscape。 |
-| `GET /v1/local/backups/{id}/review` | 控制台校验及按 ID 恢复／重新部署预检。返回 `metadata` 和 `confirmation`。完整性通过后，已安装时 `Ok` 携带绑定安装身份和文件摘要的 `restore` 上下文，未安装时 `Ok` 携带含网络计划的 `bootstrap` 上下文，`Err` 说明不能恢复或重新部署的原因。 |
+| `GET /v1/local/backups/{id}/review` | 控制台校验及按 ID 恢复／重新部署预检。返回 `metadata` 和 `confirmation`。完整性通过后，已安装时 `Ok` 携带绑定安装身份和文件摘要的 `restore` 上下文，未安装时 `Ok` 携带含物理接口身份的 `bootstrap` 上下文，`Err` 说明不能恢复或重新部署的原因。 |
 
 客户端按自身工作目录解析本地输入路径，daemon 在入队前暂存本地程序包和前端归档。
 收到受理回执后，CLI 在等待任务结果前释放自己的临时副本。

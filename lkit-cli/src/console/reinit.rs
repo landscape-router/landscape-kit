@@ -356,7 +356,7 @@ pub(crate) fn render_reinit(frame: &mut Frame<'_>, app: &mut ConsoleApp, area: R
             lines.push(Line::styled(
                 crate::tr!(
                     crate::keys::CONSOLE_REINIT_PLAN_SUMMARY,
-                    wan = plan.wan(),
+                    wan = plan.wan().unwrap_or_default(),
                     lan = lan
                 ),
                 Style::default().fg(Color::Cyan),

@@ -310,7 +310,7 @@ def bootstrap_pending(expected_window):
     guard = tx['network_takeover']
     deadline = guard['confirmation_deadline']
     check_confirmation_window(tx, deadline, int(expected_window))
-    assert_bootstrap_wan(guard['plan']['mode'], 'pending')
+    assert_bootstrap_wan(guard['plan'], 'pending')
     running(PIN['webserver_sha256'])
     durable_save(EVIDENCE, dict(transaction=tx['transaction_id'], boot=BOOT.read_text(),
                                 fault='timeout', deadline=deadline))
@@ -333,10 +333,14 @@ def validate_wan(wan, mac, addresses, routes):
           'QEMU WAN default route missing after reboot')
 
 
-def assert_bootstrap_wan(mode, stage):
-    wan = mode['wan']
-    expected = dict(mode='static', address=dict(address='10.0.2.15', prefix=24), gateway='10.0.2.2')
-    check(mode.get('wan_ipv4') == expected, f'{stage} backup lost its static WAN plan')
+def assert_bootstrap_wan(plan, stage):
+    from compat_15 import interfaces
+    wan, lan = interfaces()
+    check(plan['mode'] == {'mode': 'backup'} and
+          {nic['name']: nic['mac'] for nic in plan['selected_macs']} ==
+          {wan: '52:54:00:12:34:01', lan: '52:54:00:12:34:02'},
+          f'{stage} backup lost its physical NIC bindings')
+    check((Path('/sys/class/net/br_lan/brif') / lan).exists(), 'wrong live LAN member')
     mac = (Path('/sys/class/net') / wan / 'address').read_text().strip()
     # During confirmation the address and route must remain usable. Only a
     # fresh boot can report service readiness before installing both.
@@ -350,7 +354,7 @@ def assert_bootstrap_wan(mode, stage):
               f'unexpected {stage} WAN addresses or routes: {ipv4}, {gateways}')
         if ipv4 and gateways:
             validate_wan(wan, mac, addresses, routes)
-            print(f'PASS: {stage} static WAN plan, live address and default gateway')
+            print(f'PASS: {stage} physical NIC bindings, live static WAN and default gateway')
             return
         check(stage == 'rebooted' and time.monotonic() < deadline,
               f'{stage} missing WAN address or route: {ipv4}, {gateways}')
@@ -366,7 +370,7 @@ def bootstrap_committed(stage):
         subprocess.run(['systemctl', 'is-active', '--quiet', service], check=True)
     running(PIN['webserver_sha256'])
     cli('network', 'startup-check')
-    assert_bootstrap_wan(tx['network_takeover']['plan']['mode'], stage)
+    assert_bootstrap_wan(tx['network_takeover']['plan'], stage)
     print(f'PASS: bootstrap {stage} retained committed transaction, enabled services and running build')
 
 
@@ -376,6 +380,11 @@ def bootstrap_recovered():
     check(tx['network_takeover']['confirmation_deadline'] == evidence['deadline'], 'bootstrap deadline changed')
     check_network_timeout(tx, evidence['deadline'])
     validate_rollback(evidence, tx, BOOT.read_text())
+    check(tx['network_takeover']['backup_bridge']['address']['address'] == '192.168.10.1',
+          'new management address was not recorded before confirmation')
+    current = json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show']))
+    check(not any(a['local'] == '192.168.10.1' for dev in current for a in dev['addr_info']),
+          'unconfirmed backup left its management address behind')
     check(not any(os.path.lexists(path) for path in (STATE, LIVE, ROOT / 'data',
               Path('/etc/systemd/system') / ROUTER)), 'bootstrap left installation or service behind')
     for service in [DAEMON, 'NetworkManager', 'systemd-resolved', 'firewalld']:

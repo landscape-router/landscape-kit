@@ -199,6 +199,8 @@ pub(crate) struct NetworkTakeoverTransaction {
     pub network_manager: Option<Vec<crate::network::network_manager::Connection>>,
     #[serde(default)]
     pub management_bridge_was_absent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_bridge: Option<crate::network::discovery::BackupBridge>,
     #[serde(default)]
     pub preserve_startup_links: bool,
     pub confirmation_deadline: DateTime<Utc>,
@@ -265,6 +267,16 @@ pub(crate) struct TransactionFile {
 }
 
 impl TransactionFile {
+    pub(crate) fn uses_backup_address(&self) -> bool {
+        self.restore_confirmation.is_some()
+            || self.network_takeover.as_ref().is_some_and(|network| {
+                matches!(
+                    network.plan.mode,
+                    crate::network::config::NetworkMode::Backup
+                )
+            })
+    }
+
     pub(crate) fn confirmation_window(&self) -> Option<(DateTime<Utc>, Option<&str>)> {
         self.restore_confirmation
             .as_ref()

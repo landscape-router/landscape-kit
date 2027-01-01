@@ -228,6 +228,53 @@ fn read_addresses(ip_command: &Path) -> Result<HashMap<String, Vec<Ipv4Cidr>>, I
     Ok(addresses)
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, serde::Serialize)]
+pub(crate) struct BackupBridge {
+    index: u32,
+    members: Vec<String>,
+    pub address: Ipv4Cidr,
+}
+
+/// Only track a newly observed br_lan with a single address and known ports.
+/// An ambiguous observation never authorizes deleting an address.
+pub(crate) fn backup_bridge(plan: &NetworkPlan) -> Result<Option<BackupBridge>, InstallError> {
+    let sys = Path::new("/sys/class/net");
+    let bridge = sys.join(MANAGEMENT_BRIDGE);
+    if !bridge.join("bridge").try_exists()? {
+        return Ok(None);
+    }
+    let index = read_trimmed(bridge.join("ifindex"))?
+        .parse()
+        .map_err(|_| network_error("invalid bridge index"))?;
+    let mut members = Vec::new();
+    for entry in std::fs::read_dir(bridge.join("brif"))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let Some(nic) = plan.selected_macs.iter().find(|nic| nic.name == name) else {
+            return Ok(None);
+        };
+        let port = sys.join(&name);
+        if !is_physical_ethernet(&name, &port)?
+            || !read_trimmed(port.join("address"))?.eq_ignore_ascii_case(&nic.mac)
+        {
+            return Ok(None);
+        }
+        members.push(name);
+    }
+    members.sort();
+    let addresses = read_addresses(Path::new(HOST_IP_COMMAND))?;
+    let Some([address]) = addresses.get(MANAGEMENT_BRIDGE).map(Vec::as_slice) else {
+        return Ok(None);
+    };
+    if members.is_empty() || address.validate().is_err() {
+        return Ok(None);
+    }
+    Ok(Some(BackupBridge {
+        index,
+        members,
+        address: *address,
+    }))
+}
+
 /// Remove the planned IPv4 address and its kernel prefix route. A disappeared
 /// bridge or address is already clean when an interrupted rollback retries.
 pub(super) fn remove_bridge_address(management: Ipv4Cidr) -> Result<(), InstallError> {
@@ -355,6 +402,9 @@ fn read_trimmed(path: PathBuf) -> Result<String, InstallError> {
 
 pub(crate) fn verify_live(plan: &NetworkPlan, ip_command: &Path) -> Result<(), InstallError> {
     let (iface, expected) = match &plan.mode {
+        // MACs and service health are checked by confirm. Only the operator
+        // can confirm reachability for an externally supplied configuration.
+        NetworkMode::Backup => return Ok(()),
         NetworkMode::WanOnly { wan, address, .. } => (wan.as_str(), Some(*address)),
         NetworkMode::WanDhcp { wan } => (wan.as_str(), None),
         NetworkMode::RoutedLan { management, .. } => (MANAGEMENT_BRIDGE, Some(*management)),

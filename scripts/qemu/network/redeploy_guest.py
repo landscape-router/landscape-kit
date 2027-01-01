@@ -190,10 +190,8 @@ def verify(stage):
         subprocess.run(['systemctl', 'is-enabled', '--quiet', service], check=True)
         subprocess.run(['systemctl', 'is-active', '--quiet', service], check=True)
 
-    wan, lan = bridge('192.168.10.1')
-    mode = guard['plan']['mode']
-    check(mode['wan'] == wan and mode['lan'] == [lan], 'wrong restored NIC roles')
-    assert_bootstrap_wan(mode, stage)
+    bridge('192.168.10.1')
+    assert_bootstrap_wan(guard['plan'], stage)
     print(f'PASS: {stage} retained old data and backup, verified new release, SQLite and LAN')
 
 

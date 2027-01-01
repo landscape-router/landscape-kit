@@ -219,7 +219,7 @@ fn pending_for(tx: &TransactionFile, records: &[Record]) -> Result<Option<Pendin
         operation_id: original.map(|r| r.id.clone()),
         phase: tx.phase,
         deadline,
-        restore: tx.restore_confirmation.is_some(),
+        restore: tx.uses_backup_address(),
         management_address: tx
             .network_takeover
             .as_ref()

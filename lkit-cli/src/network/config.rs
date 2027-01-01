@@ -108,6 +108,8 @@ impl FromStr for Ipv4Cidr {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "mode")]
 pub(crate) enum NetworkMode {
+    /// A backup supplies its own init. Only physical identities are known here.
+    Backup,
     WanOnly {
         wan: String,
         address: Ipv4Cidr,
@@ -150,11 +152,12 @@ pub(crate) struct SelectedInterface {
 }
 
 impl NetworkPlan {
-    pub(crate) fn wan(&self) -> &str {
+    pub(crate) fn wan(&self) -> Result<&str, InstallError> {
         match &self.mode {
+            NetworkMode::Backup => Err(network_error("a backup cannot generate network settings")),
             NetworkMode::WanOnly { wan, .. }
             | NetworkMode::WanDhcp { wan }
-            | NetworkMode::RoutedLan { wan, .. } => wan,
+            | NetworkMode::RoutedLan { wan, .. } => Ok(wan),
         }
     }
 
@@ -169,16 +172,41 @@ impl NetworkPlan {
     pub(crate) fn management_address(&self) -> Option<Ipv4Cidr> {
         match self.mode {
             NetworkMode::WanOnly { address, .. } => Some(address),
-            NetworkMode::WanDhcp { .. } => None,
+            NetworkMode::WanDhcp { .. } | NetworkMode::Backup => None,
             NetworkMode::RoutedLan { management, .. } => Some(management),
         }
     }
 
-    /// Strict validation for new network plans, submissions, and execution.
+    pub(crate) fn validate_bootstrap(&self) -> Result<(), InstallError> {
+        if !matches!(self.mode, NetworkMode::Backup) {
+            // Read historical bootstrap records with a complete wizard plan.
+            return self.validate();
+        }
+        if self.selected_macs.is_empty() {
+            return Err(network_error("missing physical interface identities"));
+        }
+        let mut names = HashSet::new();
+        let mut macs = HashSet::new();
+        for nic in &self.selected_macs {
+            validate_plan_iface_name(&nic.name)?;
+            validate_mac(&nic.mac)?;
+            if !names.insert(&nic.name)
+                || !macs.insert(nic.mac.to_ascii_lowercase())
+                || nic.mac == "00:00:00:00:00:00"
+                || !u8::from_str_radix(&nic.mac[..2], 16).is_ok_and(|b| b & 1 == 0)
+            {
+                return Err(network_error("invalid or duplicate physical interface"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Strict validation for new wizard plans, submissions, and execution.
     pub(crate) fn validate(&self) -> Result<(), InstallError> {
         self.validate_persisted()?;
-        validate_plan_iface_name(self.wan())?;
+        validate_plan_iface_name(self.wan()?)?;
         match &self.mode {
+            NetworkMode::Backup => unreachable!("wizard plans require a WAN"),
             NetworkMode::WanOnly {
                 address, gateway, ..
             } => {
@@ -220,9 +248,11 @@ impl NetworkPlan {
     /// addresses, reserved interface names, or overlapping static WAN/LAN
     /// subnets.
     pub(crate) fn validate_persisted(&self) -> Result<(), InstallError> {
-        validate_iface_name(self.wan())?;
-        let mut expected_interfaces = vec![self.wan().as_bytes()];
+        let wan = self.wan()?;
+        validate_iface_name(wan)?;
+        let mut expected_interfaces = vec![wan.as_bytes()];
         match &self.mode {
+            NetworkMode::Backup => unreachable!("wizard plans require a WAN"),
             NetworkMode::WanOnly {
                 address, gateway, ..
             } => {
@@ -440,6 +470,7 @@ impl<'a> LandscapeInit<'a> {
         let mut route_lans = Vec::new();
         let mut static_nat_mappings_v4 = Vec::new();
         match &network.mode {
+            NetworkMode::Backup => unreachable!("validated wizard plan"),
             NetworkMode::WanOnly {
                 wan,
                 address,
@@ -543,14 +574,14 @@ impl<'a> LandscapeInit<'a> {
             ifaces,
             ipconfigs,
             firewalls: vec![InterfaceService {
-                iface_name: network.wan(),
+                iface_name: network.wan()?,
                 enable: true,
                 update_at: 0.0,
             }],
             dhcpv4_services,
             route_lans,
             route_wans: vec![InterfaceService {
-                iface_name: network.wan(),
+                iface_name: network.wan()?,
                 enable: true,
                 update_at: 0.0,
             }],

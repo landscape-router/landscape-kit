@@ -42,7 +42,7 @@ pub(crate) fn require_install_version(version: &semver::Version) -> Result<(), I
 pub(crate) fn config_subcommand_args(
     credentials: &Credentials,
     network: Option<&NetworkPlan>,
-) -> Vec<String> {
+) -> Result<Vec<String>, InstallError> {
     let mut args = vec![
         // Keep leading dashes in credential values from being parsed as options.
         format!("--admin-user={}", credentials.admin_user),
@@ -50,7 +50,7 @@ pub(crate) fn config_subcommand_args(
     ];
     let Some(network) = network else {
         args.push("--stdout".to_string());
-        return args;
+        return Ok(args);
     };
     args.extend([
         // lkit 的服务集与子命令默认值不同:WAN 上启用 firewall,不启用 nat。
@@ -60,6 +60,7 @@ pub(crate) fn config_subcommand_args(
         "nat".to_string(),
     ]);
     match &network.mode {
+        NetworkMode::Backup => return Err(package_config_error()),
         NetworkMode::WanOnly {
             wan,
             address,
@@ -113,7 +114,7 @@ pub(crate) fn config_subcommand_args(
         }
     }
     args.push("--stdout".to_string());
-    args
+    Ok(args)
 }
 
 fn push_wan_iface(args: &mut Vec<String>, wan: &str) {
@@ -300,7 +301,7 @@ mod tests {
             selected_macs: selected(&["ens3"]),
         };
         assert_eq!(
-            config_subcommand_args(&credentials(), Some(&plan)),
+            config_subcommand_args(&credentials(), Some(&plan)).unwrap(),
             vec![
                 "--admin-user=admin",
                 "--admin-pass=Secret123",
@@ -332,7 +333,7 @@ mod tests {
             selected_macs: selected(&["ens3"]),
         };
         assert_eq!(
-            config_subcommand_args(&credentials(), Some(&plan)),
+            config_subcommand_args(&credentials(), Some(&plan)).unwrap(),
             vec![
                 "--admin-user=admin",
                 "--admin-pass=Secret123",
@@ -366,7 +367,7 @@ mod tests {
             selected_macs: selected(&["ens3", "ens4", "ens5"]),
         };
         assert_eq!(
-            config_subcommand_args(&credentials(), Some(&plan)),
+            config_subcommand_args(&credentials(), Some(&plan)).unwrap(),
             vec![
                 "--admin-user=admin",
                 "--admin-pass=Secret123",
@@ -412,7 +413,7 @@ mod tests {
             },
             selected_macs: selected(&["ens3", "ens4"]),
         };
-        let args = config_subcommand_args(&credentials(), Some(&plan));
+        let args = config_subcommand_args(&credentials(), Some(&plan)).unwrap();
         assert!(args.contains(&"--wan-mode".to_string()));
         assert!(args.contains(&"dhcp".to_string()));
         assert!(!args.contains(&"--wan-ip".to_string()));
@@ -433,7 +434,7 @@ mod tests {
             selected_macs: selected(&["ens3", "ens4"]),
         };
         assert_eq!(
-            config_subcommand_args(&credentials(), Some(&plan)),
+            config_subcommand_args(&credentials(), Some(&plan)).unwrap(),
             vec![
                 "--admin-user=admin",
                 "--admin-pass=Secret123",
@@ -463,7 +464,7 @@ mod tests {
     #[test]
     fn credentials_only_omit_every_network_argument() {
         assert_eq!(
-            config_subcommand_args(&credentials(), None),
+            config_subcommand_args(&credentials(), None).unwrap(),
             ["--admin-user=admin", "--admin-pass=Secret123", "--stdout"]
         );
     }
