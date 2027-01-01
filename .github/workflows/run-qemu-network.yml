@@ -11,6 +11,10 @@ on:
         description: JSON array of scenario subsets per interface manager
         type: string
         default: '["all"]'
+      extra_cases:
+        description: JSON array of additional manager-specific group and lane pairs
+        type: string
+        default: '[]'
       prebuilt:
         description: Use the caller's vm-programs and network-rootfs artifacts
         type: boolean
@@ -46,6 +50,7 @@ jobs:
       matrix:
         group: ${{ fromJSON(inputs.groups) }}
         lane: ${{ fromJSON(inputs.lanes) }}
+        include: ${{ fromJSON(inputs.extra_cases) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -60,7 +65,7 @@ jobs:
       - uses: ./.github/actions/prepare-vm
         with:
           prebuilt: 'true'
-          network-rootfs: ${{ matrix.group == 'interfaces-ifupdown' && 'ifupdown' || 'true' }}
+          network-rootfs: ${{ (matrix.group == 'interfaces-ifupdown' || matrix.lane == 'netplan') && 'private' || 'true' }}
 
       - name: Run selected network acceptance scenarios
         env:

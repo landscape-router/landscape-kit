@@ -7,6 +7,13 @@ backend=${1:?expected manager}
 stage=${2:?expected stage}
 management=${3:-192.168.10.1}
 base=/var/lib/lkit-qemu
+topology=${4:-single}
+case $topology in
+  single) lan_ports=(lan0) ;;
+  wanonly) lan_ports=() ;;
+  multilan) lan_ports=(lan0 lan1) ;;
+  *) exit 2 ;;
+esac
 case $backend in
   nm) manager=NetworkManager.service ;;
   networkd) manager=systemd-networkd.service ;;
@@ -28,10 +35,13 @@ address_present() {
 networkd_ready() {
   local dev expected
   local -a devices=(wan0 lan0 spare0)
-  if [[ $taken == true ]]; then devices+=(br_lan); fi
+  if [[ $topology == multilan ]]; then devices+=(lan1); fi
+  if [[ $taken == true && $topology != wanonly ]]; then devices+=(br_lan); fi
   for dev in "${devices[@]}"; do
     expected=configured
-    if [[ $taken == true && $dev != spare0 ]]; then expected=unmanaged; fi
+    if [[ $taken == true && $dev != spare0 && ($dev == wan0 || $topology != wanonly) ]]; then
+      expected=unmanaged
+    fi
     networkctl --no-legend --no-pager list "$dev" | awk -v state="$expected" \
       '$NF == state { found=1 } END { exit !found }' || return 1
   done
@@ -41,13 +51,19 @@ ready() {
   address_present spare0 10.0.3.15 || return 1
   # Addresses may already be routable while networkd is still configuring links.
   if [[ $backend == networkd ]]; then networkd_ready || return 1; fi
+  address_present wan0 10.0.2.15 || return 1
   if [[ $taken == false ]]; then
+    if [[ $topology == multilan ]]; then address_present lan1 198.51.100.1 || return 1; fi
     systemctl is-active --quiet systemd-resolved.service &&
       systemctl is-active --quiet firewalld.service &&
-      address_present wan0 10.0.2.15 && address_present lan0 192.0.2.1
+      address_present lan0 192.0.2.1
   else
-    systemctl is-active --quiet landscape-router.service &&
-      address_present br_lan "$management" && address_present wan0 10.0.2.15
+    systemctl is-active --quiet landscape-router.service || return 1
+    if [[ $topology == wanonly ]]; then
+      address_present lan0 192.0.2.1
+    else
+      address_present br_lan "$management"
+    fi
   fi
 }
 until ready; do
@@ -78,7 +94,11 @@ if [[ $stage == baseline ]]; then
   for path in /sys/class/net/*; do
     if [[ -e $path/device && $(<"$path/type") == 1 ]]; then physical+=("${path##*/}"); fi
   done
-  [[ ${physical[*]} == 'lan0 spare0 wan0' ]]
+  if [[ $topology == multilan ]]; then
+    [[ ${physical[*]} == 'lan0 lan1 spare0 wan0' ]]
+  else
+    [[ ${physical[*]} == 'lan0 spare0 wan0' ]]
+  fi
 elif [[ $stage == rebooted || $stage == recovered ]]; then
   [[ $invocation != "$(<"$base/manager-invocation")" ]]
   printf '%s\n' "$invocation" >"$base/manager-invocation"
@@ -116,6 +136,9 @@ case $backend in
   networkd)
     networkctl --no-pager list
     networkd_ready
+    if [[ $topology != single ]]; then
+      python3 "$base/interfaces-ports-guest.py" "$topology" "$stage"
+    fi
     ;;
   ifupdown)
     ifquery --state | grep -Fx 'spare0=spare0'
@@ -141,16 +164,25 @@ if [[ $taken == true ]]; then
   if [[ $backend == nm ]]; then lease_backend=network_manager; fi
   # Switch, reinit and restore create their own transactions. The original
   # install must still carry its intact manager snapshot.
-  jq -se --arg phase "$phase" --arg backend "$lease_backend" '
+  expected_lan=$(jq -cn --args '$ARGS.positional' "${lan_ports[@]}")
+  jq -se --arg phase "$phase" --arg backend "$lease_backend" --argjson lan "$expected_lan" '
     map(select(.operation == "install")) | length == 1 and (.[0] |
     .schema_version == 17 and .phase == $phase and
     .network_takeover.interface_lease.origin == .transaction_id and
     .network_takeover.interface_lease.stage == "acquired" and
     (.network_takeover.interface_lease.snapshot.backend | keys == [$backend]) and
     .network_takeover.plan.mode.wan == "wan0" and
-    .network_takeover.plan.mode.lan == ["lan0"])' /root/.lkit/transactions/*.json >/dev/null
-  ip -j link show master br_lan | jq -e 'map(.ifname) == ["lan0"]' >/dev/null
-  ip -j -4 address show dev lan0 | jq -e '[.[].addr_info[]] == []' >/dev/null
+    (if $lan == [] then .network_takeover.plan.mode.mode == "wan_only" and
+       (.network_takeover.plan.mode | has("lan") | not)
+     else .network_takeover.plan.mode.lan == $lan end))' /root/.lkit/transactions/*.json >/dev/null
+  if [[ $topology == wanonly ]]; then
+    [[ ! -e /sys/class/net/lan0/master && ! -e /sys/class/net/br_lan ]]
+  else
+    ip -j link show master br_lan | jq -e --argjson lan "$expected_lan" 'map(.ifname) | sort == $lan' >/dev/null
+    for dev in "${lan_ports[@]}"; do
+      ip -j -4 address show dev "$dev" | jq -e '[.[].addr_info[]] == []' >/dev/null
+    done
+  fi
   if [[ $stage != pending ]]; then
     jq -e '.active_version != null' /root/.lkit/state/install-state.json >/dev/null
   fi

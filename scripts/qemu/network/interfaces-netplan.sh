@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Sourced by the network harness for the two Noble guests.
+# shellcheck disable=SC2154
+[[ ${BASH_SOURCE[0]} != "$0" ]] || exit 2
+
+configure_netplan_guest() {
+  local renderer dev suffix yaml=$rootfs/etc/netplan/90-lkit-qemu.yaml
+  case $interface_backend in
+    nm) renderer=NetworkManager ;;
+    networkd) renderer=networkd ;;
+    *) return 2 ;;
+  esac
+  # Keep the common MAC-to-name udev rules. Only Netplan may supply the
+  # connection profiles, which the system generator recreates on every boot.
+  install -D -m 0600 /dev/null "$yaml"
+  printf 'network:\n  version: 2\n  renderer: %s\n  ethernets:\n' "$renderer" >"$yaml"
+  for dev in wan0 lan0 spare0; do
+    printf '    %s:\n      link-local: []\n' "$dev"
+    case $dev in
+      wan0) suffix=01; echo '      dhcp4: true' ;;
+      lan0) suffix=02; echo '      addresses: [192.0.2.1/24]' ;;
+      spare0)
+        suffix=03
+        echo '      dhcp4: true'
+        echo '      dhcp4-overrides: {use-routes: false, use-dns: false}'
+        ;;
+    esac
+    if [[ $interface_backend == nm ]]; then
+      # Match the shared guest's expected UUIDs without installing keyfiles.
+      echo '      networkmanager:'
+      echo "        uuid: 1c776a18-1caf-4ac8-8f46-5573fb8db5$suffix"
+      echo '        passthrough:'
+      echo '          ipv6.method: disabled'
+      if [[ $dev == spare0 ]]; then echo '          ipv4.ignore-auto-dns: "true"'; fi
+    else
+      echo '      accept-ra: false'
+    fi
+  done >>"$yaml"
+}
+
+check_netplan_guest() {
+  spare_ssh "bash /var/lib/lkit-qemu/interfaces-netplan-guest.sh $interface_backend $1" 2>&1 |
+    tee -a "$artifact_dir/$active_scenario-assertions.log"
+}
+
+netplan_expect_refusal() {
+  local status=0 log=$artifact_dir/$active_scenario-install.log
+  wan_ssh '/usr/local/bin/lkit self install'
+  interface_install_pty >"$log" 2>&1 || status=$?
+  [[ $status == 1 ]] || { echo "Expected Netplan refusal, got exit $status" >&2; return 1; }
+  check_netplan_guest rejected
+  # Recheck the original three addresses, gateway, active profiles, enabled
+  # services and management connectivity after comparing the invocation IDs.
+  check_interface_guest baseline
+  wan_ssh true
+}
+
+run_interfaces_netplan() {
+  local expectation
+  begin_interface_case netplan baseline
+  check_netplan_guest baseline
+  expectation=$(spare_ssh 'cat /var/lib/lkit-qemu/netplan-expectation')
+  case $expectation in
+    reject) netplan_expect_refusal; return ;;
+    takeover) ;;
+    *) echo "Invalid Netplan expectation $expectation" >&2; return 1 ;;
+  esac
+
+  start_takeover "$active_scenario"
+  check_netplan_guest pending
+  lan_ssh 'lkit network confirm' | tee -a "$artifact_dir/$active_scenario-assertions.log"
+  assert_confirmed_wan_plan "$active_scenario"
+  check_interface_guest committed
+  check_netplan_guest committed
+  reboot_restored_vm present
+  check_interface_guest rebooted
+  check_netplan_guest rebooted
+  assert_confirmed_wan_plan "$active_scenario"
+  finish_interface_case
+  check_netplan_guest uninstalled
+}

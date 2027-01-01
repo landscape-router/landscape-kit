@@ -35,11 +35,15 @@ required_commands=(
   scp sha256sum ssh ssh-keygen timeout
 )
 interface_backend=
+interface_lane=
 case ${1:-} in
-  --interfaces-nm|--interfaces-networkd|--interfaces-ifupdown) interface_backend=${1#--interfaces-} ;;
+  --interfaces-nm|--interfaces-networkd|--interfaces-ifupdown)
+    interface_backend=${1#--interfaces-}
+    interface_lane=${2:-all}
+    ;;
 esac
-if [[ $interface_backend == ifupdown && -n ${LKIT_QEMU_ROOTFS:-} ]]; then
-  echo 'ifupdown needs a private rootfs, not the shared network base' >&2
+if [[ ( $interface_backend == ifupdown || $interface_lane == netplan ) && -n ${LKIT_QEMU_ROOTFS:-} ]]; then
+  echo 'ifupdown and Netplan need a private rootfs, not the shared network base' >&2
   exit 2
 fi
 if [[ -n ${LKIT_QEMU_ROOTFS:-} ]]; then
@@ -240,13 +244,15 @@ rootfs=$test_root/rootfs
 if [[ -n ${LKIT_QEMU_ROOTFS:-} ]]; then
   mkdir "$rootfs"
   tar --zstd --numeric-owner --xattrs --xattrs-include='*' --acls -xpf "$LKIT_QEMU_ROOTFS" -C "$rootfs"
+elif [[ $interface_lane == netplan ]]; then
+  bash "$repo_root/scripts/qemu/network/build-ubuntu-rootfs.sh" "$rootfs" "$interface_backend"
 elif [[ $interface_backend == ifupdown ]]; then
   bash "$repo_root/scripts/qemu/network/build-rootfs.sh" "$rootfs" ifupdown
 else
   bash "$repo_root/scripts/qemu/network/build-rootfs.sh" "$rootfs"
 fi
 [[ -x $rootfs/usr/lib/systemd/systemd && -x $rootfs/usr/sbin/sshd ]] || {
-  echo 'Invalid Debian network guest rootfs' >&2
+  echo 'Invalid network guest rootfs' >&2
   exit 1
 }
 ssh-keygen -A -f "$rootfs"
@@ -604,6 +610,14 @@ start_qemu() {
       -netdev "user,id=spare,net=10.0.3.0/24,ipv6=off,hostfwd=tcp:127.0.0.1:${spare_ssh_port}-10.0.3.15:22"
       -device "virtio-net-pci,netdev=spare,mac=52:54:00:12:34:03"
     )
+    if [[ $active_scenario == interfaces-networkd-multilan ]]; then
+      # Give the second LAN carrier without introducing another DHCP server
+      # or looping the guest bridge back into the management TAP.
+      qemu_cmd+=(
+        -netdev "hubport,id=lan1,hubid=1"
+        -device "virtio-net-pci,netdev=lan1,mac=52:54:00:12:34:04"
+      )
+    fi
   fi
   if [[ $qemu_bind_host_resolved == true ]]; then
     # Bind-mount the host systemd-resolved stub resolver read-only inside a
@@ -1070,7 +1084,7 @@ run_legacy_upgrade() {
 source "$repo_root/scripts/qemu/network/custom.sh"
 
 case ${1:-} in
-  --interfaces-nm|--interfaces-networkd|--interfaces-ifupdown) run_interface_takeover "${2:-all}" ;;
+  --interfaces-nm|--interfaces-networkd|--interfaces-ifupdown) run_interface_takeover "$interface_lane" ;;
   --compat-1[4-9]|--compat-2[0-9]|--compat-3[01])
     # shellcheck source=scripts/qemu/network/compat.sh
     source "$repo_root/scripts/qemu/network/compat.sh"
