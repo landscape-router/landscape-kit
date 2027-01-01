@@ -9,6 +9,9 @@ on:
       mode:
         type: string
         default: full
+      host_groups:
+        type: string
+        description: JSON array of additional whole-host scenarios
       prebuilt:
         type: boolean
         default: false
@@ -39,10 +42,20 @@ jobs:
     if: "!inputs.prebuilt && (!inputs.compatibility || inputs.compatibility == 'standard')"
     uses: ./.github/workflows/prepare-network-base.yml
 
-  takeover:
+  host:
     needs: [production, network-base]
     if: >-
       ${{ !cancelled() && (inputs.prebuilt ||
+          (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
+    uses: ./.github/workflows/run-qemu-network.yml
+    with:
+      prebuilt: true
+      groups: ${{ inputs.host_groups || '["initial-timeout","ubuntu-2404","ubuntu-2604","wan-only","redeploy","migrate"]' }}
+
+  takeover:
+    needs: [production, network-base]
+    if: >-
+      ${{ !cancelled() && inputs.mode != 'host' && (inputs.prebuilt ||
           (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
     uses: ./.github/workflows/run-qemu-network.yml
     with:
@@ -55,7 +68,7 @@ jobs:
   restore:
     needs: [production, network-base]
     if: >-
-      ${{ !cancelled() && github.event_name != 'schedule' && inputs.mode != 'takeover' &&
+      ${{ !cancelled() && github.event_name != 'schedule' && inputs.mode != 'takeover' && inputs.mode != 'host' &&
           (inputs.prebuilt || (needs.production.result == 'success' && needs.network-base.result == 'success')) }}
     uses: ./.github/workflows/test-qemu-network-restore.yml
     with:
@@ -79,7 +92,7 @@ jobs:
   promotion-readiness:
     name: Report 20-run promotion readiness
     if: always() && !inputs.prebuilt && github.event_name != 'pull_request' && (!inputs.compatibility || inputs.compatibility == 'standard')
-    needs: [takeover, restore, custom-bootstrap]
+    needs: [host, takeover, restore, custom-bootstrap]
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}

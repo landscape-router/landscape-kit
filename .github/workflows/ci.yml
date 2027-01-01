@@ -32,6 +32,7 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
       packages: ${{ steps.plan.outputs.packages }}
       compatibility: ${{ steps.plan.outputs.compatibility }}
+      host_groups: ${{ steps.plan.outputs.host_groups }}
       network_mode: ${{ steps.plan.outputs.network_mode }}
       flare_mode: ${{ steps.plan.outputs.flare_mode }}
     steps:
@@ -159,6 +160,7 @@ jobs:
     with:
       prebuilt: true
       mode: ${{ fromJSON(needs.plan.outputs.network_mode) }}
+      host_groups: ${{ needs.plan.outputs.host_groups }}
 
   compatibility:
     needs: [plan, production, network-base]
@@ -168,7 +170,7 @@ jobs:
       prebuilt: true
       compatibility: selected
       groups: ${{ needs.plan.outputs.compatibility }}
-      # Don't queue all 18 release VMs ahead of the four network jobs.
+      # Don't queue all 18 release VMs ahead of the network jobs.
       share_runners: >-
         ${{ github.event_name != 'schedule' &&
             contains(fromJSON(needs.plan.outputs.suites), 'network') &&

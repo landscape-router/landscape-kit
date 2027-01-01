@@ -1,6 +1,6 @@
 # QEMU 服务管理后端验收
 
-真实系统测试按发行版和 init 后端分别运行。Debian trixie/systemd、Alpine 3.22.2/OpenRC
+真实系统测试按发行版和 init 后端分别运行。Debian trixie/systemd、Ubuntu/systemd、Alpine 3.22.2/OpenRC
 与 Debian trixie/SysVinit 都使用 x86_64 KVM 虚拟机，但测试范围不同。daemon 的恢复决策
 由 lkit 实现；服务注册、开机启用、停止和进程托管仍需要对应后端的真实系统验证。
 
@@ -8,7 +8,8 @@
 
 | 发行版与后端 | 入口 | 直接验证的行为 | 验证边界 |
 | --- | --- | --- | --- |
-| Debian trixie / systemd | [QEMU 网络接管](../../scripts/test-qemu-network-takeover.sh) | 正式 provider 下载真实 Landscape；NetworkManager、firewalld、resolved 网络接管；新 LAN SSH 确认；未确认重启回滚；恢复失败重试及原连接激活 | 仅 NetworkManager 管理真实网卡；未覆盖 networkd 的真实网卡接管、确认超时、提交后重启或断电 |
+| Debian trixie / systemd | [QEMU 网络接管](../../scripts/test-qemu-network-takeover.sh) | 正式 provider 下载真实 Landscape；NetworkManager、firewalld、resolved 网络接管；新 LAN SSH 确认；未确认重启回滚；恢复失败重试及原连接激活 | 首次安装超时、单网卡 WAN 与真实迁移、重部署使用独立虚拟机 |
+| Ubuntu 24.04、26.04 / systemd | [Ubuntu 网络接管](scenarios/functional/ubuntu-networkd.md) | Netplan 与 networkd 管理双网卡，确认后重启及未确认重启回滚，核对 YAML、地址和路由 | 从官方软件源构建最小系统，不覆盖桌面版或云平台初始化 |
 | Alpine 3.22.2 / OpenRC | [Alpine QEMU](../../scripts/test-qemu-alpine.sh) | 生产 musl daemon 注册、重复安装、崩溃拉起、真实重启、bpffs 及 cgroup、真实 L2 恢复通道、OpenRC 启动顺序、自移除和 Docker 服务 | Landscape 是最小进程 fixture；没有执行真实 Landscape 网络接管；没有禁用 daemon 后重启保持停机的直接断言 |
 | Debian trixie / SysVinit | [SysVinit QEMU](../../scripts/test-qemu-sysvinit.sh) | 真实 PID 1 与后端识别；daemon 注册、启停、崩溃拉起；启用和禁用后的真实重启；自移除 | daemon 生命周期基线；没有部署 Landscape 或执行网络接管；不能外推为 Devuan 等其他发行版验收 |
 
