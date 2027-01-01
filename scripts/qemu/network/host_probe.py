@@ -34,15 +34,49 @@ def units(names):
                       '--value').splitlines() for name in names}
 
 
+def physical_clsact():
+    # Inspect only the two physical ports of this disposable VM.
+    result = {}
+    for link in ip('link', 'show'):
+        name = link['ifname']
+        if not (Path('/sys/class/net') / name / 'device').exists():
+            continue
+        qdiscs = json.loads(run('tc', '-j', 'qdisc', 'show', 'dev', name))
+        if any(q['kind'] == 'clsact' for q in qdiscs):
+            result[name] = dict(index=link['ifindex'])
+            for direction in ('ingress', 'egress'):
+                result[name][direction] = json.loads(run('tc', '-j', 'filter', 'show', 'dev', name, direction))
+    return result
+
+
+def restore_clsact(original, running):
+    # An empty clsact can survive graceful shutdown. A crash can leave filters too.
+    current = physical_clsact()
+    report('TC_BEFORE_CLEANUP', current)
+    for name, state in current.items():
+        check(BOOT.read_text() == original['boot'], 'boot changed before tc cleanup')
+        prior = running.get(name)
+        check(prior and prior['index'] == state['index'] == original['network']['physical'].get(name),
+              'cannot attribute clsact')
+        for direction in ('ingress', 'egress'):
+            for entry in state[direction]:
+                check(entry.get('kind') == 'bpf' and entry in prior[direction], 'unexpected tc filter')
+    for name in current:
+        run('tc', 'qdisc', 'del', 'dev', name, 'clsact')
+    check(not physical_clsact(), 'residual clsact on physical port')
+
+
 def snapshot():
     links = ip('-d', 'link', 'show')
+    physical = {d['ifname']: d['ifindex'] for d in links
+                if (Path('/sys/class/net') / d['ifname'] / 'device').exists()}
     members = {d['ifname']: d.get('master') for d in links if d['ifname'] != 'lo'}
     bridges = {d['ifname']: d['ifindex'] for d in links if d.get('linkinfo', {}).get('info_kind') == 'bridge'}
     addresses = {d['ifname']: sorted(f"{a['local']}/{a['prefixlen']}" for a in d['addr_info']
                                      if a['scope'] == 'global') for d in ip('addr', 'show') if d['ifname'] != 'lo'}
     routes = sorted([r['dst'], r.get('dev', ''), r.get('gateway', ''), r.get('metric', 0)]
                     for r in ip('-4', 'route', 'show', 'table', 'main'))
-    return dict(members=members, bridges=bridges, addresses=addresses, routes=routes)
+    return dict(physical=physical, members=members, bridges=bridges, addresses=addresses, routes=routes)
 
 
 def active_profiles():
@@ -64,7 +98,9 @@ def baseline():
     active = [name for name in services if run('systemctl', 'show', name, '-p', 'ActiveState', '--value') == 'active']
     check(set(services[:3]) <= set(active), 'missing active host services')
     network = snapshot()
+    check(not physical_clsact(), 'requires physical NICs without clsact')
     check(not network['bridges'] and len(network['members']) == 2, 'expected two standalone interfaces')
+    check(network['physical'].keys() == network['members'].keys(), 'expected two physical ports')
     check(any(LAN_ADDRESSES <= set(addrs) for addrs in network['addresses'].values()), 'missing LAN baseline')
     check(any(r[0] == 'default' and r[2] == '10.0.2.2' for r in network['routes']), 'missing WAN gateway')
     original = dict(boot=BOOT.read_text(), network=network, resolver=os.readlink(RESOLVER),
@@ -92,7 +128,7 @@ def matches(original):
     return (BOOT.read_text() == original['boot'] and RESOLVER.is_symlink()
             and os.readlink(RESOLVER) == original['resolver']
             and stable(current['addresses']) == stable(before['addresses'])
-            and all(current[k] == before[k] for k in ('bridges', 'members', 'routes'))
+            and all(current[k] == before[k] for k in ('physical', 'bridges', 'members', 'routes'))
             and units(original['units']) == original['units']
             and (not original['files'] or networkd_files() == original['files'])
             and (not original['profiles'] or active_profiles() == original['profiles']))
@@ -109,17 +145,20 @@ def settled(original, seconds):
     return False
 
 
-def restore(original, running):
+def restore(original, running, running_tc):
     # First try restoring only the resolver and original services. Do not touch links here.
     check(BOOT.read_text() == original['boot'], 'boot changed before recovery')
     RESOLVER.unlink(missing_ok=True)
     RESOLVER.symlink_to(original['resolver'])
     run('systemctl', 'unmask', '--runtime', *original['units'])
     run('systemctl', 'start', *original['active'])
-    automatic = settled(original, 25)
+    network_matched = settled(original, 25)
+    residual_tc = physical_clsact()
+    automatic = network_matched and not residual_tc
     current = snapshot()
-    report('SERVICES_ONLY', dict(matched=automatic, network=current))
-    if not automatic:
+    report('SERVICES_ONLY', dict(matched=automatic, network_matched=network_matched,
+                                 network=current, clsact=residual_tc))
+    if not network_matched:
         check(BOOT.read_text() == original['boot'], 'boot changed before cleanup')
         # This experiment has one producer and two isolated NICs. A link delta alone
         # would not establish ownership on a shared production host.
@@ -134,7 +173,14 @@ def restore(original, running):
         recovered = settled(original, 45)
         report('AFTER_CLEANUP', snapshot())
         check(recovered, 'network differs after cleanup')
-    report('RESTORED', dict(services_only=automatic, boot=original['boot'].strip()))
+    # Give the runner a bounded window to test a new connection before changing TC.
+    report('WAN_CHECK', {})
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not Path('/run/host-probe-wan').exists():
+        time.sleep(0.25)
+    report('WAN_BEFORE_TC', dict(connected=Path('/run/host-probe-wan').exists()))
+    restore_clsact(original, running_tc)
+    report('HOST_STATE_MATCHED', dict(services_only=automatic, boot=original['boot'].strip()))
 
 
 def probe(action):
@@ -171,6 +217,8 @@ def probe(action):
     check(list(running['members'].values()).count('br_lan') == 1, 'missing LAN member')
     check('192.168.10.1/24' in running['addresses']['br_lan'], 'missing management address')
     report('RUNNING', running)
+    running_tc = physical_clsact()
+    report('TC_RUNNING', running_tc)
     deadline = time.monotonic() + 80
     while not Path('/run/host-probe-stop').exists():
         check(time.monotonic() < deadline, 'no external LAN acknowledgement')
@@ -187,7 +235,8 @@ def probe(action):
         check(run('systemctl', 'show', ROUTER, '-p', 'ExecMainStatus', '--value') == '9', 'expected SIGKILL')
     check(run('systemctl', 'show', ROUTER, '-p', 'MainPID', '--value') == '0', 'router still running')
     report('STOPPED', dict(action=action, network=snapshot()))
-    restore(json.loads(BASELINE.read_text()), running)
+    report('TC_STOPPED', physical_clsact())
+    restore(json.loads(BASELINE.read_text()), running, running_tc)
 
 
 if __name__ == '__main__':
@@ -202,6 +251,7 @@ if __name__ == '__main__':
               'requires the disposable two-disk QEMU guest')
         if action == 'verify':
             check(matches(json.loads(BASELINE.read_text())), 'network changed on WAN reconnect')
+            check(not physical_clsact(), 'clsact returned on WAN reconnect')
             check(run('systemctl', 'show', ROUTER, '-p', 'MainPID', '--value') == '0', 'router restarted')
         else:
             check(action in ('stop', 'kill'), 'unknown termination mode')
