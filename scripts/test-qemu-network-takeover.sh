@@ -792,7 +792,7 @@ boot_vm() {
     # Start with no UUIDs on disk, even on the guest's very first boot.
     configure_netplan_guest implicit
     build_guest_disk "$active_disk"
-    configure_netplan_guest
+    configure_netplan_guest explicit
   else
     cp --reflink=auto --sparse=always "$base_disk" "$active_disk"
   fi

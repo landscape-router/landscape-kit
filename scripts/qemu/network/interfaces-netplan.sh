@@ -28,7 +28,7 @@ configure_netplan_guest() {
     if [[ $interface_backend == nm ]]; then
       # Match the shared guest's expected UUIDs without installing keyfiles.
       echo '      networkmanager:'
-      if [[ ${1:-explicit} != implicit ]]; then
+      if [[ $1 == explicit ]]; then
         echo "        uuid: 1c776a18-1caf-4ac8-8f46-5573fb8db5$suffix"
       fi
       echo '        passthrough:'
