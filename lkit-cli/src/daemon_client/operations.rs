@@ -21,7 +21,9 @@ pub(super) fn rejected(reply: Value) -> InstallError {
         }
         Some("quota_exceeded") => InstallError::QueueQuotaExceeded,
         Some("archive_changed") => InstallError::ArchiveChanged,
-        Some("corrupted_state") => InstallError::CorruptedState(crate::tr!("tasks.check_state")),
+        Some("corrupted_state") => {
+            InstallError::CorruptedInstallState(crate::tr!("tasks.check_state"))
+        }
         Some("corrupted_transaction") => {
             InstallError::CorruptedTransaction(crate::tr!("tasks.check_state"))
         }
@@ -698,6 +700,7 @@ mod tests {
             reject("archive_changed"),
             InstallError::ArchiveChanged
         ));
+        assert_eq!(reject("corrupted_state").management_exit_code(), 6);
         for code in ["corrupted_state", "corrupted_transaction"] {
             assert_eq!(crate::commands::reconcile::exit_code(&reject(code)), 6);
         }

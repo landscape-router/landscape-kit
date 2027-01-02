@@ -48,6 +48,11 @@ daemon 或 `/usr/local/bin/lkit`），`upgrade` 输出目标版本与校验结�
 - `6`：回滚失败、事务或状态损坏，或者需要人工恢复。
 - `130`：用户按 Ctrl+C，或等待中的命令收到任务已取消（`cancelled`）的回执。
 
+`switch`、`restore`、`install`、`migrate` 等管理命令读取
+`state/install-state.json` 时，如果 JSON 无法解析、结构版本不受支持或字段校验失败，
+即使尚未提交 daemon 任务也返回 `6`。文件缺失按未安装处理。普通读取错误、仓库配置
+`config.toml` 解析失败和无效的备份内容不按安装状态损坏处理。
+
 `uninstall` 没有自动回滚语义；恢复尚未完成时操作回执使用 `6`，不定义 `5`。卸载中断
 恢复采用前向完成，失败时保护 `.lkb` 与事务现场保留在 lkit 地盘，见
 [`lkit uninstall`](../commands/uninstall.md#中断恢复)。`self` 系列不创建事务、不定义

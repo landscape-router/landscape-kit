@@ -112,7 +112,7 @@ fn service_result(result: Result<(), crate::deployment::plan::InstallError>) -> 
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("lkit repair service: {error}");
-            ExitCode::FAILURE
+            super::manage::exit_code(&error)
         }
     }
 }

@@ -195,12 +195,16 @@ pub(crate) fn read_state() -> Result<Option<InstallState>, InstallError> {
         }
     };
     let state: InstallState = serde_json::from_slice(&bytes).map_err(|error| {
-        InstallError::CorruptedState(format!(
+        InstallError::CorruptedInstallState(format!(
             "{} is not a valid install state: {error}",
             path.display()
         ))
     })?;
-    validate_state(&state)?;
+    // validate_state 也用于写入前检查和事务快照，仅此处读取的是已提交状态。
+    validate_state(&state).map_err(|error| match error {
+        InstallError::CorruptedState(reason) => InstallError::CorruptedInstallState(reason),
+        other => other,
+    })?;
     Ok(Some(state))
 }
 
@@ -623,22 +627,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejects_invalid_json_and_schema_version() {
+    fn state_read_errors_are_not_content_corruption() {
+        let (_guard, territory, _) = setup("read-error");
+        std::fs::create_dir_all(layout::territory_state_path()).unwrap();
+        let error = read_state().unwrap_err();
+        assert!(matches!(error, InstallError::Io(_)));
+        assert_eq!(error.management_exit_code(), 1);
+        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+    }
+
+    #[test]
+    fn rejects_invalid_json_schema_version_and_field_values_on_disk() {
         let (_guard, territory, root) = setup("corrupt");
         let root = new_root(&root);
         std::fs::create_dir_all(territory.join("state")).unwrap();
-        std::fs::write(territory.join("state/install-state.json"), b"not json").unwrap();
-        assert!(matches!(
-            load_state(&root),
-            Err(InstallError::CorruptedState(_))
-        ));
-        assert!(matches!(read_state(), Err(InstallError::CorruptedState(_))));
-        let mut state = valid_state(&root);
-        state.schema_version = 2;
-        assert!(matches!(
-            validate_state(&state),
-            Err(InstallError::CorruptedState(_))
-        ));
+        let mut unsupported = valid_state(&root);
+        unsupported.schema_version = STATE_SCHEMA_VERSION + 1;
+        let mut invalid = valid_state(&root);
+        invalid.assets.webserver.sha256.clear();
+        for bytes in [
+            b"not json".to_vec(),
+            serde_json::to_vec(&unsupported).unwrap(),
+            serde_json::to_vec(&invalid).unwrap(),
+        ] {
+            std::fs::write(layout::territory_state_path(), bytes).unwrap();
+            let error = read_state().unwrap_err();
+            assert!(matches!(error, InstallError::CorruptedInstallState(_)));
+            assert_eq!(error.management_exit_code(), 6);
+            assert_eq!(load_state(&root).unwrap_err().management_exit_code(), 6);
+            let error = discover_landscape_root().unwrap_err();
+            assert_eq!(error.management_exit_code(), 6);
+        }
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 

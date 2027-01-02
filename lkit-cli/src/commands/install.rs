@@ -185,6 +185,6 @@ mod tests {
     async fn refuses_install_when_the_installation_state_is_corrupted() {
         let (_guard, _territory) = territory_with_state("corrupted-state", b"not json");
         let args = install_args();
-        assert_eq!(run(&args).await, ExitCode::FAILURE);
+        assert_eq!(run(&args).await, ExitCode::from(6));
     }
 }

@@ -235,6 +235,8 @@ pub(crate) enum InstallError {
     ArchiveChanged,
     SubmissionUncertain,
     QueueReaderChanged(String),
+    /// 持久化的 install-state.json 解析或校验失败。配置等错误仍用 CorruptedState。
+    CorruptedInstallState(String),
     CorruptedState(String),
     CorruptedTransaction(String),
     BlockedByTransaction(String),
@@ -267,6 +269,7 @@ impl InstallError {
     pub(crate) fn management_exit_code(&self) -> u8 {
         match self {
             Self::ParameterUsage(_) | Self::UnsupportedPlatform(_) => 2,
+            Self::CorruptedInstallState(_) => 6,
             #[cfg(target_os = "linux")]
             Self::OperationCancelled(_) => 130,
             _ => 1,
@@ -317,7 +320,7 @@ impl std::fmt::Display for InstallError {
                 "{}",
                 crate::tr!(crate::keys::PLAN_PREFLIGHT_CHECK_FAILED, reason = reason)
             ),
-            Self::CorruptedState(reason) => write!(
+            Self::CorruptedInstallState(reason) | Self::CorruptedState(reason) => write!(
                 formatter,
                 "{}",
                 crate::tr!(crate::keys::PLAN_INSTALL_STATE_CORRUPTED, reason = reason)

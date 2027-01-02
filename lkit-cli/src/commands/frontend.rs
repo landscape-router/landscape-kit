@@ -150,10 +150,7 @@ pub async fn run(args: &Frontend) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("frontend: {error}");
-            match error {
-                InstallError::ParameterUsage(_) => ExitCode::from(2),
-                _ => ExitCode::FAILURE,
-            }
+            super::manage::exit_code(&error)
         }
     }
 }
@@ -450,10 +447,7 @@ async fn run_use(args: &FrontendUse) -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("frontend: {error}");
-            match error {
-                InstallError::ParameterUsage(_) => ExitCode::from(2),
-                _ => ExitCode::FAILURE,
-            }
+            super::manage::exit_code(&error)
         }
     }
 }
@@ -666,10 +660,7 @@ async fn run_apply(args: &FrontendApply) -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("frontend: {error}");
-            match error {
-                InstallError::ParameterUsage(_) => ExitCode::from(2),
-                _ => ExitCode::FAILURE,
-            }
+            super::manage::exit_code(&error)
         }
     }
 }

@@ -301,7 +301,7 @@ mod tests {
         let interrupt = InterruptGuard::install().unwrap();
         let (_guard, _territory) = territory_with_state("corrupted-state", b"not json");
         let args = migrate_args();
-        assert_eq!(run(&args, &interrupt).await, ExitCode::FAILURE);
+        assert_eq!(run(&args, &interrupt).await, ExitCode::from(6));
     }
 
     /// 切换期间取消 → 回滚恢复旧实例 → 退出码 130(与 ^C 约定一致)。

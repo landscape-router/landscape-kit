@@ -322,6 +322,21 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
 }
 
 #[test]
+fn restart_rejects_corrupt_state_before_queueing() {
+    let work = crate::package::Work::new().unwrap();
+    let _guard = layout::test_territory(&work.0);
+    let path = layout::territory_state_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{").unwrap();
+    let restart = || call("POST", "/service/restart", json!({}));
+    assert_eq!(restart(), protocol::failure("corrupted_state"));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(restart(), protocol::failure("installation_unavailable"));
+    assert!(ops::list().unwrap().is_empty());
+}
+
+#[test]
 fn management_responses_without_an_installation_or_operations() {
     let work = crate::package::Work::new().unwrap();
     let _guard = layout::test_territory(&work.0.join("territory"));

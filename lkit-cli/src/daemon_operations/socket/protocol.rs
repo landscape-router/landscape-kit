@@ -418,15 +418,22 @@ fn check_drift(
     }
 }
 
+fn installation_error(error: InstallError) -> &'static str {
+    match error {
+        InstallError::CorruptedInstallState(_) => "corrupted_state",
+        _ => "installation_unavailable",
+    }
+}
+
 pub(super) fn installed_root() -> Result<InstallRoot, &'static str> {
     state::discover_landscape_root()
-        .map_err(|_| "installation_unavailable")?
+        .map_err(installation_error)?
         .ok_or("not_installed")
 }
 pub(super) fn installation() -> Result<(InstallRoot, state::InstallState), &'static str> {
     let root = installed_root()?;
     let installed = state::load_state(&root)
-        .map_err(|_| "installation_unavailable")?
+        .map_err(installation_error)?
         .ok_or("not_installed")?;
     Ok((root, installed))
 }

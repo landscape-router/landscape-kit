@@ -1162,10 +1162,9 @@ location = "https://repo.example.com/landscape"
     fn rejects_corrupted_config() {
         let (_guard, territory) = setup("corrupt");
         std::fs::write(territory.join("config.toml"), b"not toml [[[").unwrap();
-        assert!(matches!(
-            load_repository(),
-            Err(InstallError::CorruptedState(_))
-        ));
+        let error = load_repository().unwrap_err();
+        assert!(matches!(error, InstallError::CorruptedState(_)));
+        assert_eq!(error.management_exit_code(), 1);
         std::fs::write(
             territory.join("config.toml"),
             b"schema_version = 2\n[repository]\nkind = \"github\"\nlocation = \"x\"\n",

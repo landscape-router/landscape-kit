@@ -325,7 +325,7 @@ fn local_exit(args: &Network, result: Result<(), InstallError>) -> ExitCode {
                     ExitCode::from(2)
                 }
                 _ if matches!(&args.action, NetworkAction::Rollback { .. }) => ExitCode::from(6),
-                _ => ExitCode::FAILURE,
+                _ => ExitCode::from(error.management_exit_code()),
             }
         }
     }

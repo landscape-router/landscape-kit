@@ -138,7 +138,7 @@ pub(super) async fn run_local_request(args: &InstallRequest, runtime: InstallRun
     }
 }
 
-/// 参数或环境不匹配返回 `2`，已取消的操作返回 `130`，普通失败返回 `1`。
+/// 参数或环境不匹配返回 `2`，安装状态文件损坏返回 `6`，操作取消返回 `130`，普通失败返回 `1`。
 pub(super) fn exit_code(error: &plan::InstallError) -> ExitCode {
     ExitCode::from(error.management_exit_code())
 }
@@ -949,6 +949,66 @@ fn check_environment(runtime: &InstallRuntime) -> Result<(), plan::InstallError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_input_and_refusal_keep_their_management_exit_codes() {
+        use plan::InstallError;
+
+        let usage = InstallError::ParameterUsage("missing backup ID".into());
+        let backup = InstallError::InvalidBackup("invalid archive".into());
+        let refused = InstallError::UserRefused("cancelled".into());
+        assert_eq!(exit_code(&usage), ExitCode::from(2));
+        assert_eq!(exit_code(&backup), ExitCode::FAILURE);
+        assert_eq!(exit_code(&refused), ExitCode::FAILURE);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn management_commands_reject_corrupt_state_before_submission() {
+        use crate::cli::Cli;
+        use crate::commands::{Commands, backup, frontend, network, restore, switch};
+        use crate::deployment::layout;
+        use clap::Parser;
+
+        let work = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&work.0);
+        let path = layout::territory_state_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        let runtime = backup::tests::runtime_file(&work.0, "http://127.0.0.1");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&runtime).unwrap()).unwrap();
+        config["execution"] = "daemon".into();
+        std::fs::write(&runtime, config.to_string()).unwrap();
+
+        for args in [
+            &["switch", "--version", "0.25.1"][..],
+            &["restore", "--backup", "20260807-131500-ab12cd34", "--yes"],
+            &["frontend", "use", "official"],
+            &["network", "status"],
+        ] {
+            let argv = ["lkit"].into_iter().chain(args.iter().copied());
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let code = match cli.command.unwrap() {
+                Commands::Switch(mut args) => {
+                    args.test_runtime = Some(runtime.clone());
+                    switch::run(&args).await
+                }
+                Commands::Restore(mut args) => {
+                    args.test_runtime = Some(runtime.clone());
+                    restore::run(&args).await
+                }
+                Commands::Frontend(args) => frontend::run(&args).await,
+                Commands::Network(mut args) => {
+                    args.test_runtime = Some(runtime.clone());
+                    network::run(&args).await
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(code, ExitCode::from(6), "{args:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        }
+    }
 
     fn request_with_password(password: Option<&str>) -> InstallRequest {
         InstallRequest {

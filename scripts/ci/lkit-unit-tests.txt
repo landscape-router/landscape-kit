@@ -5,6 +5,8 @@ network::config_cli::tests
 commands::auth::tests
 commands::operation::tests
 deployment::plan::tests
+deployment::state::tests::state_read_errors_are_not_content_corruption
+deployment::state::tests::rejects_invalid_json_schema_version_and_field_values_on_disk
 workflows::install::init_config::tests
 commands::package::tests::fetch_repackages_a_verified_cross_arch_release_for_offline_use
 package::tests
