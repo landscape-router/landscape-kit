@@ -14,7 +14,7 @@ use crate::workflows::switch::approval::RepositoryApproval;
 
 #[derive(Clone, Debug, Args)]
 pub struct Update {
-    #[arg(long, value_name = "VERSION")]
+    #[arg(long, value_name = "VERSION", value_parser = super::manage::parse_target_version)]
     pub version: Option<String>,
     #[arg(long, num_args = 0..=1, value_name = "BASE_URL")]
     pub repository: Option<Option<String>>,

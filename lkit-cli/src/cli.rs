@@ -459,12 +459,42 @@ mod tests {
 
     use super::Cli;
 
+    const OPERATION_ID: &str = "01912345-6789-7abc-8def-0123456789ab";
+
+    #[test]
+    fn invalid_target_versions_are_usage_errors() {
+        for command in ["install", "switch", "update"] {
+            for value in ["bad", "v1.2", "1.2.3-rc.1", "1.2.3+build"] {
+                let args = ["lkit", command, "--version", value];
+                let error = Cli::try_parse_from(args).unwrap_err();
+                assert_eq!(error.exit_code(), 2, "{args:?}");
+            }
+            for value in ["latest", "1.2.3", "v1.2.3"] {
+                Cli::try_parse_from(["lkit", command, "--version", value]).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn operation_ids_must_be_canonical_uuids() {
+        let uppercase = OPERATION_ID.to_uppercase();
+        let compact = OPERATION_ID.replace('-', "");
+        for action in ["status", "cancel"] {
+            for id in ["id", uppercase.as_str(), compact.as_str()] {
+                let args = ["lkit", "operation", action, id];
+                let error = Cli::try_parse_from(args).unwrap_err();
+                assert_eq!(error.exit_code(), 2, "{args:?}");
+            }
+            Cli::try_parse_from(["lkit", "operation", action, OPERATION_ID]).unwrap();
+        }
+    }
+
     #[test]
     fn debug_is_global_and_does_not_enable_non_interactive_mode() {
         for args in [
             vec!["lkit", "--debug", "install"],
             vec!["lkit", "install", "--debug"],
-            vec!["lkit", "operation", "status", "id", "--debug"],
+            vec!["lkit", "operation", "status", OPERATION_ID, "--debug"],
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
             assert!(cli.debug);

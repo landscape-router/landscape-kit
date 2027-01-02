@@ -12,7 +12,7 @@ use super::manage::{InstallRequest, RequestMode};
 #[derive(Args)]
 pub struct Install {
     /// Target version: `<version>` or `latest`
-    #[arg(long, value_name = "VERSION")]
+    #[arg(long, value_name = "VERSION", value_parser = super::manage::parse_target_version)]
     pub version: Option<String>,
     /// Repository source: bare flag uses the default HTTP mirror, `github` uses the
     /// official GitHub repository, a value uses the given protocol v1 HTTP repository;

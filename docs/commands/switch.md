@@ -5,6 +5,10 @@
 时沿用既有的同版本安装校验，不执行版本切换。降级限制同时适用于精确版本和 `latest`
 解析出的版本。
 
+`switch`、`update` 和 `install` 的 `--version` 接受 `latest` 或完整的稳定版本号
+（如 `1.2.3`、`v1.2.3`）。格式错误（如版本号不完整、带预发布标识或构建信息）时返回 `2`。
+查询仓库时找不到指定版本则返回 `1`。
+
 ```text
 lkit switch --version <VERSION> [--repository [<BASE_URL>]]
             [--accept-custom-backend] [--no-probe]

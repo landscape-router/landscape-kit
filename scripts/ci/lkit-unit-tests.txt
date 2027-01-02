@@ -1,4 +1,5 @@
 # Reviewed CLI unit test filters; system-level fixtures run separately.
+cli::tests
 deployment::config::tests
 deployment::legality::tests
 network::config_cli::tests

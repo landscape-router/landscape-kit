@@ -74,6 +74,12 @@ pub(crate) struct InstallRequest {
     pub(crate) network_plan: Option<NetworkPlan>,
 }
 
+// Keep usage errors at the CLI boundary: TargetVersion::parse also reads stored targets.
+pub(super) fn parse_target_version(value: &str) -> Result<String, plan::InstallError> {
+    plan::TargetVersion::parse(value)?;
+    Ok(value.to_owned())
+}
+
 pub(crate) fn repository_override(
     value: &Option<Option<String>>,
 ) -> Option<plan::RepositoryChoice> {
@@ -1046,6 +1052,20 @@ mod tests {
             resolve_credentials(&request, unsafe { libc::geteuid() }),
             Err(plan::InstallError::InvalidPassword(_))
         ));
+    }
+
+    #[test]
+    fn non_cli_version_errors_remain_runtime_failures() {
+        use crate::release::repository::RepositoryError;
+
+        let invalid = plan::TargetVersion::parse("1.2").unwrap_err();
+        let release = RepositoryError::InvalidRelease("invalid version".into());
+        let missing = RepositoryError::VersionUnavailable {
+            version: semver::Version::new(1, 2, 3),
+        };
+        for error in [invalid, release.into(), missing.into()] {
+            assert_eq!(exit_code(&error), ExitCode::FAILURE);
+        }
     }
 
     #[test]

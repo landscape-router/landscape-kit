@@ -9,7 +9,7 @@ use super::manage::{InstallRequest, RequestMode};
 
 #[derive(Debug, Args)]
 pub struct Switch {
-    #[arg(long, value_name = "VERSION")]
+    #[arg(long, value_name = "VERSION", value_parser = super::manage::parse_target_version)]
     pub version: String,
     #[arg(long, num_args = 0..=1, value_name = "BASE_URL")]
     pub repository: Option<Option<String>>,

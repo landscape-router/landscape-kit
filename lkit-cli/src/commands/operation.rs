@@ -12,9 +12,20 @@ pub struct OperationCommand {
 }
 #[derive(Debug, Subcommand)]
 enum Action {
-    Status { id: String },
+    Status {
+        #[arg(value_parser = parse_operation_id)]
+        id: String,
+    },
     List,
-    Cancel { id: String },
+    Cancel {
+        #[arg(value_parser = parse_operation_id)]
+        id: String,
+    },
+}
+
+fn parse_operation_id(value: &str) -> Result<String, String> {
+    operations::validate_id(value).map_err(|_| crate::tr!("tasks.invalid_id"))?;
+    Ok(value.to_owned())
 }
 
 #[derive(serde::Deserialize)]
@@ -143,6 +154,30 @@ mod tests {
             "total_bytes": 100,
             "message": "ignore public fields outside progress",
         })
+    }
+
+    #[tokio::test]
+    async fn missing_record_and_offline_cancellation_remain_runtime_failures() {
+        let work = crate::package::Work::new().unwrap();
+        let _guard = crate::deployment::layout::test_territory(&work.0);
+        let id = uuid::Uuid::now_v7().to_string();
+        for action in [Action::Status { id: id.clone() }, Action::Cancel { id }] {
+            assert_eq!(run(&OperationCommand { action }).await, ExitCode::FAILURE);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_transaction_id_in_history_is_not_a_cli_error() {
+        let work = crate::package::Work::new().unwrap();
+        let _guard = crate::deployment::layout::test_territory(&work.0);
+        let _reader = crate::daemon::test_queue_reader();
+        let mut record = operations::submit(work.0.display().to_string()).unwrap();
+        record.transaction_id = Some("invalid".into());
+        let path = operations::directory().join(format!("{}.json", record.id));
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let action = Action::Status { id: record.id };
+        assert_eq!(run(&OperationCommand { action }).await, ExitCode::FAILURE);
     }
 
     #[tokio::test]
