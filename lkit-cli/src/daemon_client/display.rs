@@ -1,8 +1,13 @@
+use super::Feed;
 use crate::daemon_operations::{Status, timeline};
 use crate::daemon_protocol::{Action, Decision, Pending, Snapshot, Task};
 use crate::deployment::transaction::Phase;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use crossterm::cursor::MoveToPreviousLine;
+use crossterm::terminal::{Clear, ClearType};
 use std::fmt::Write;
+use std::time::Duration;
+use unicode_width::UnicodeWidthStr;
 
 impl Task {
     pub fn summary(&self) -> String {
@@ -51,14 +56,38 @@ impl Task {
 }
 
 impl Pending {
+    fn remaining_at(&self, now: DateTime<Utc>) -> Duration {
+        match self.phase {
+            Phase::AwaitingNetworkConfirmation | Phase::AwaitingTrialConfirmation => {
+                (self.deadline - now).to_std().unwrap_or_default()
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
+    // A positive fraction of a second still belongs to the open window.
+    // Wake at the next displayed second boundary, including the deadline.
+    fn next_refresh(&self, now: DateTime<Utc>) -> Option<Duration> {
+        let left = self.remaining_at(now);
+        match left.subsec_nanos() {
+            0 => (!left.is_zero()).then_some(Duration::from_secs(1)),
+            nanos => Some(Duration::from_nanos(nanos.into())),
+        }
+    }
+
     pub fn summary(&self) -> String {
-        let left = (self.deadline - Utc::now()).num_seconds().max(0);
+        self.summary_at(Utc::now())
+    }
+
+    fn summary_at(&self, now: DateTime<Utc>) -> String {
         if self.phase == Phase::RollingBack {
             return crate::tr!("tasks.kind.network_rollback");
         }
         if self.phase == Phase::Finalizing {
             return crate::tr!("tasks.finalizing");
         }
+        let remaining = self.remaining_at(now);
+        let left = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
         if left == 0 {
             return crate::tr!("tasks.expired");
         }
@@ -68,6 +97,25 @@ impl Pending {
             Decision::Network => crate::tr!("tasks.pending"),
         };
         format!("{title} · {:02}:{:02}", left / 60, left % 60)
+    }
+
+    fn write_actions(&self, s: &mut String, now: DateTime<Utc>) {
+        if self.remaining_at(now).is_zero() {
+            return;
+        }
+        let command = match self.kind {
+            Decision::Trial => "custom",
+            Decision::Network => "network",
+        };
+        for (action, name) in [(Action::Confirm, "confirm"), (Action::Rollback, "rollback")] {
+            if self.available_actions.contains(&action) {
+                let _ = write!(
+                    s,
+                    "\n  lkit {command} {name} --transaction {}",
+                    self.transaction_id
+                );
+            }
+        }
     }
 
     pub fn address(&self) -> String {
@@ -110,6 +158,10 @@ impl Snapshot {
     }
 
     pub fn report(&self) -> String {
+        self.report_at(Utc::now(), false)
+    }
+
+    fn report_at(&self, now: DateTime<Utc>, inline: bool) -> String {
         let d = &self.deployment;
         let version = if d.unavailable {
             crate::tr!("tasks.unknown")
@@ -129,40 +181,21 @@ impl Snapshot {
             self.queued_count
         );
         if let Some(p) = &self.pending_confirmation {
-            let _ = write!(
-                s,
-                "\n{}  {}  {}",
-                p.summary(),
-                p.transaction_id,
-                p.deadline.to_rfc3339()
-            );
+            s.push('\n');
+            if !inline {
+                let _ = write!(s, "{}  ", p.summary_at(now));
+            }
+            let _ = write!(s, "{}  {}", p.transaction_id, p.deadline.to_rfc3339());
             if let Some(id) = &p.operation_id {
                 let _ = write!(s, "\n  lkit operation status {id}");
             }
             if p.kind == Decision::Trial {
                 let _ = write!(s, "\n  lkit frontend status");
-                for (action, name) in [(Action::Confirm, "confirm"), (Action::Rollback, "rollback")]
-                {
-                    if p.allows(action) {
-                        let _ = write!(
-                            s,
-                            "\n  lkit custom {name} --transaction {}",
-                            p.transaction_id
-                        );
-                    }
-                }
             } else {
                 let _ = write!(s, "\n  {}", p.address());
-                for (action, name) in [(Action::Confirm, "confirm"), (Action::Rollback, "rollback")]
-                {
-                    if p.allows(action) {
-                        let _ = write!(
-                            s,
-                            "\n  lkit network {name} --transaction {}",
-                            p.transaction_id
-                        );
-                    }
-                }
+            }
+            if !inline {
+                p.write_actions(&mut s, now);
             }
         }
         if !self.busy() {
@@ -193,5 +226,84 @@ impl Snapshot {
             }
         }
         s
+    }
+}
+
+impl Feed {
+    pub(super) fn refresh_after(&self, now: DateTime<Utc>) -> Option<Duration> {
+        self.snapshot()?
+            .pending_confirmation
+            .as_ref()?
+            .next_refresh(now)
+    }
+}
+
+// The terminal footer contains just the action hints and the countdown.
+// Only the line widths are needed to erase it, including wrapped commands.
+#[derive(Default)]
+pub(super) struct WatchOutput {
+    action_widths: Vec<usize>,
+    summary_width: usize,
+}
+
+impl WatchOutput {
+    fn clear_footer(&mut self, out: &mut String, (cols, rows): (u16, u16), clear_actions: bool) {
+        let wrapped = |width: usize| width.div_ceil(usize::from(cols));
+        let mut erase = wrapped(std::mem::take(&mut self.summary_width));
+        if clear_actions {
+            erase += self.action_widths.drain(..).map(wrapped).sum::<usize>();
+        }
+        if erase > 0 {
+            let lines = erase.min(usize::from(rows - 1)) as u16;
+            let _ = write!(
+                out,
+                "{}{}",
+                MoveToPreviousLine(lines),
+                Clear(ClearType::FromCursorDown)
+            );
+        }
+    }
+
+    pub(super) fn render(
+        &mut self,
+        view: &Feed,
+        changed: bool,
+        now: DateTime<Utc>,
+        size: Option<(u16, u16)>,
+    ) -> String {
+        let state = view.snapshot();
+        let pending = state.and_then(|s| s.pending_confirmation.as_ref());
+        let mut out = String::new();
+        let inline = size.filter(|&(cols, rows)| cols > 0 && rows > 1);
+        if let Some(size) = inline {
+            let clear_actions = changed || pending.is_none_or(|p| p.remaining_at(now).is_zero());
+            self.clear_footer(&mut out, size, clear_actions);
+        } else {
+            *self = Self::default();
+        }
+
+        let Some(state) = state else { return out };
+        if changed {
+            let _ = writeln!(out, "{}", view.label());
+            out.push_str(&state.report_at(now, inline.is_some()));
+        }
+        if let Some(p) = pending {
+            if inline.is_some() {
+                if changed {
+                    let start = out.len();
+                    p.write_actions(&mut out, now);
+                    self.action_widths
+                        .extend(out[start..].lines().map(UnicodeWidthStr::width));
+                    out.push('\n');
+                }
+                let summary = p.summary_at(now);
+                self.summary_width = summary.width();
+                out.push_str(&summary);
+            } else if !changed {
+                let _ = write!(out, "{}  {}", p.summary_at(now), p.transaction_id);
+            }
+        }
+        out.push('\n');
+        out
     }
 }

@@ -824,6 +824,40 @@ mod terminals {
         h
     }
 
+    fn observe_countdown(h: &InstallHarness, id: &str) {
+        let mut watch = Terminal::builder()
+            .size(130, 32)
+            .env_clear()
+            .env("TERM", "xterm-256color")
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_LANG", "en")
+            .args(["status", "--watch"])
+            .timeout(Duration::from_secs(15))
+            .spawn(LKIT)
+            .unwrap();
+        // No decision, queue change or daemon restart drives this update.
+        let mut first = None;
+        watch
+            .wait_until(|screen| {
+                let text = screen.text();
+                let Some((_, tail)) = text.split_once("Verify network access · ") else {
+                    return false;
+                };
+                assert!(!tail.contains("Verify network access"), "{text}");
+                let Some(clock) = tail.split_whitespace().next() else {
+                    return false;
+                };
+                if !text.contains(id) || clock.len() != 5 || !clock.contains(':') {
+                    return false;
+                }
+                clock < first.get_or_insert_with(|| clock.to_owned()).as_str()
+            })
+            .unwrap();
+        watch.send(Key::Ctrl('c')).unwrap();
+        assert_eq!(watch.wait_exit().unwrap().code(), Some(130));
+        assert!(records(h).is_empty());
+    }
+
     fn takeover(cancel_first: bool) {
         let h = pending_takeover("dual-terminal");
         let tx = read_only_transaction(&h.territory);
@@ -835,6 +869,9 @@ mod terminals {
         let runtime = h.daemon_runtime();
         let mut daemon = h.spawn_daemon(&runtime);
         let socket = h.run_dir().join("control/daemon.sock");
+        if !cancel_first {
+            observe_countdown(&h, id);
+        }
         let mut a = terminal(&h, id);
         let mut b = terminal(&h, id);
         b.send(Key::Char('r')).unwrap();

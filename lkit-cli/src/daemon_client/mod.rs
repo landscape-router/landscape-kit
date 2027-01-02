@@ -7,6 +7,7 @@ use crate::daemon_protocol::{Snapshot, socket_path};
 use crate::deployment::plan::InstallError;
 use readiness::Problem;
 use reqwest::{Client, Response, StatusCode};
+use std::io::{IsTerminal, Write};
 use std::{process::ExitCode, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
@@ -378,6 +379,53 @@ fn describe_service(
     }
 }
 
+async fn next_view(
+    feed: &mut watch::Receiver<Feed>,
+    refresh: Option<Instant>,
+) -> Option<(Feed, bool)> {
+    let changed = if let Some(at) = refresh {
+        match tokio::time::timeout_at(at, feed.changed()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => return None,
+            Err(_) => false,
+        }
+    } else {
+        feed.changed().await.ok()?;
+        true
+    };
+    // A disconnect or replacement can arrive between the timeout and the read.
+    // Always render the latest value, including coalesced connection changes.
+    let view = feed.borrow_and_update();
+    Some((view.clone(), changed || view.has_changed()))
+}
+
+async fn watch_status(mut feed: watch::Receiver<Feed>) -> ExitCode {
+    let mut stdout = std::io::stdout();
+    let terminal = stdout.is_terminal() && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+    let mut output = display::WatchOutput::default();
+    let mut refresh = None;
+    while let Some((view, changed)) = next_view(&mut feed, refresh).await {
+        let instant = Instant::now();
+        let now = chrono::Utc::now();
+        refresh = view.refresh_after(now).map(|delay| instant + delay);
+        let size = terminal
+            .then(crossterm::terminal::size)
+            .and_then(Result::ok);
+        let frame = output.render(&view, changed, now, size);
+        if stdout
+            .write_all(frame.as_bytes())
+            .and_then(|()| stdout.flush())
+            .is_err()
+        {
+            return ExitCode::FAILURE;
+        }
+        if view.snapshot().is_none() {
+            eprintln!("{}", view.label());
+        }
+    }
+    ExitCode::FAILURE
+}
+
 pub(crate) async fn run(args: Options) -> ExitCode {
     if unsafe { libc::geteuid() } != 0 {
         eprintln!(
@@ -387,16 +435,7 @@ pub(crate) async fn run(args: Options) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if args.watch {
-        let mut feed = subscribe();
-        while feed.changed().await.is_ok() {
-            let view = feed.borrow_and_update().clone();
-            if let Some(state) = view.snapshot() {
-                println!("{}\n{}", view.label(), state.report());
-            } else {
-                eprintln!("{}", view.label());
-            }
-        }
-        return ExitCode::FAILURE;
+        return watch_status(subscribe()).await;
     }
     match checked_snapshot().await {
         Ok(state) => {
@@ -420,6 +459,9 @@ pub(crate) async fn run(args: Options) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon_protocol::{Action, Decision, Pending};
+    use crate::deployment::transaction::Phase;
+    use chrono::{DateTime, TimeDelta, Utc};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -444,6 +486,148 @@ mod tests {
             daemon_id: daemon.into(),
             seq,
             ..Default::default()
+        }
+    }
+
+    fn decision(kind: Decision, deadline: DateTime<Utc>) -> Snapshot {
+        let (phase, id) = match kind {
+            Decision::Network => (Phase::AwaitingNetworkConfirmation, "network-tx"),
+            Decision::Trial => (Phase::AwaitingTrialConfirmation, "trial-tx"),
+        };
+        Snapshot {
+            pending_confirmation: Some(Pending {
+                kind,
+                transaction_id: id.into(),
+                operation_id: None,
+                phase,
+                deadline,
+                management_address: None,
+                restore: false,
+                target_version: None,
+                available_actions: vec![Action::Confirm, Action::Rollback],
+            }),
+            ..sample(id, 1)
+        }
+    }
+
+    #[test]
+    fn decision_countdown_keeps_the_last_fraction_and_expires_without_a_snapshot() {
+        let end = Utc::now();
+        for (kind, command, label) in [
+            (Decision::Network, "network", "tasks.pending"),
+            (Decision::Trial, "custom", "tasks.trial"),
+        ] {
+            let state = Arc::new(decision(kind, end));
+            let id = &state.pending_confirmation.as_ref().unwrap().transaction_id;
+            let view = Feed::Live(state.clone());
+            let mut output = display::WatchOutput::default();
+            let now = end - TimeDelta::milliseconds(1250);
+            assert_eq!(view.refresh_after(now), Some(Duration::from_millis(250)));
+            let first = output.render(&view, true, now, None);
+            assert!(first.contains(&format!("{} · 00:02", crate::tr!(label))));
+            assert!(first.contains(&format!("lkit {command} confirm --transaction {id}")));
+            assert!(!first.contains('\x1b'));
+
+            let second = end - TimeDelta::seconds(1);
+            assert_eq!(view.refresh_after(second), Some(Duration::from_secs(1)));
+            let last = end - TimeDelta::nanoseconds(1);
+            assert_eq!(view.refresh_after(last), Some(Duration::from_nanos(1)));
+            assert_eq!(
+                output.render(&view, false, last, None),
+                format!("{} · 00:01  {id}\n", crate::tr!(label))
+            );
+            let report = output.render(&view, true, last, None);
+            assert!(report.contains(" confirm --transaction"));
+            assert!(report.contains(" rollback --transaction"));
+            assert_eq!(view.refresh_after(end), None);
+            assert_eq!(
+                output.render(&view, false, end, None),
+                format!("{}  {id}\n", crate::tr!("tasks.expired"))
+            );
+            let expired = output.render(&view, true, end, None);
+            assert!(!expired.contains("--transaction"));
+        }
+    }
+
+    #[test]
+    fn terminal_ticks_replace_only_the_clock_then_clear_wrapped_actions() {
+        let end = Utc::now();
+        let view = Feed::Polling(Arc::new(decision(Decision::Trial, end)));
+        let mut output = display::WatchOutput::default();
+        let size = Some((40, 24));
+        let first = output.render(&view, true, end - TimeDelta::seconds(2), size);
+        assert!(first.contains("lkit custom confirm --transaction trial-tx"));
+        let tick = output.render(&view, false, end - TimeDelta::seconds(1), size);
+        assert!(tick.starts_with("\x1b[1F"));
+        assert!(tick.ends_with("00:01\n"));
+        assert!(!tick.contains("lkit"));
+        let expired = output.render(&view, false, end, size);
+        assert!(expired.starts_with("\x1b[5F\x1b[J"));
+        assert!(expired.contains(&crate::tr!("tasks.expired")));
+        assert!(!expired.contains("--transaction"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn countdown_wakes_locally_and_yields_to_disconnect_or_replacement() {
+        let now = Utc::now();
+        let end = now + TimeDelta::seconds(5);
+        let old = Feed::Live(Arc::new(decision(Decision::Network, end)));
+        let (tx, mut rx) = watch::channel(old.clone());
+        let at = Instant::now() + old.refresh_after(now).unwrap();
+        assert_eq!(
+            next_view(&mut rx, Some(at)).await,
+            Some((old.clone(), false))
+        );
+        assert!(Instant::now() >= at);
+
+        let size = Some((100, 24));
+        let mut output = display::WatchOutput::default();
+        let first = output.render(&old, true, now, size);
+        assert!(first.contains("lkit network confirm --transaction network-tx"));
+        tx.send_replace(Feed::Offline);
+        let (offline, changed) = next_view(&mut rx, Some(at)).await.unwrap();
+        assert!(changed);
+        assert_eq!(offline.refresh_after(now), None);
+        assert_eq!(output.render(&offline, changed, now, size), "\x1b[3F\x1b[J");
+        assert!(
+            timeout(Duration::from_secs(10), next_view(&mut rx, None))
+                .await
+                .is_err()
+        );
+
+        tx.send_replace(old);
+        tx.send_replace(Feed::Offline);
+        tx.send_replace(Feed::Polling(Arc::new(decision(Decision::Trial, end))));
+        let (new, changed) = next_view(&mut rx, Some(at)).await.unwrap();
+        assert!(changed);
+        let report = output.render(&new, changed, now, size);
+        assert!(report.contains("lkit custom confirm --transaction trial-tx"));
+        assert!(!report.contains("network-tx"));
+        drop(tx);
+        assert!(next_view(&mut rx, Some(at)).await.is_none());
+    }
+
+    #[test]
+    fn only_waiting_decisions_schedule_ticks() {
+        let now = Utc::now();
+        let idle = Feed::Live(Arc::new(sample("idle", 1)));
+        assert_eq!(idle.refresh_after(now), None);
+        assert_eq!(Feed::Fault(Problem::Incompatible).refresh_after(now), None);
+        let mut state = decision(Decision::Network, now + TimeDelta::seconds(10));
+        state
+            .pending_confirmation
+            .as_mut()
+            .unwrap()
+            .available_actions
+            .clear();
+        let view = Feed::Live(Arc::new(state.clone()));
+        assert_eq!(view.refresh_after(now), Some(Duration::from_secs(1)));
+        assert!(!state.report().contains("--transaction"));
+        for phase in [Phase::RollingBack, Phase::Finalizing] {
+            state.pending_confirmation.as_mut().unwrap().phase = phase;
+            let view = Feed::Live(Arc::new(state.clone()));
+            assert_eq!(view.refresh_after(now), None);
+            assert!(!state.report().contains(&crate::tr!("tasks.expired")));
         }
     }
 
