@@ -102,7 +102,8 @@
 - 状态：`已覆盖`
 - 证据：[恢复前检查](../../../commands/restore.md#恢复前检查)、[保护备份阻断与授权单测](../../../../lkit-cli/src/workflows/restore/state.rs)、[`restore_retries_with_protection_after_fixing_export_token_permissions`](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
 - 说明：导出失败时默认阻断且现场不变；`--allow-no-backup` 继续时事务记录 `no_backup: true`、`backup: null`。该授权不跳过目标校验或恢复后的网络确认。
-- 说明：导出令牌权限为 `0600` 时，恢复返回 `1`，操作回执指出权限上限为 `0400`。失败事务记录目标备份，未生成保护备份，安装状态、`current`、数据和服务 PID 不变。改回 `0400` 后按原 ID 重试，新事务经网络确认提交，`backup verify` 校验其保护备份。
+- 说明：导出令牌权限为 `0600` 时，按同一备份 ID 连续恢复三次，每次都返回 `1`，独立的操作回执指出权限上限为 `0400`。每个失败事务都记录目标备份，未生成保护备份。逐次核对安装状态、`current`、数据库内容、备份后写入的标记和服务 PID 不变。改回 `0400` 后按原 ID 重试，新事务经网络确认提交，标记消失，`backup verify` 校验其保护备份。
+- 说明：在 Fixture e2e 的 `restore` 分片日志中搜索 `restore-protection-copies`。三次失败后各输出一行，修复并提交后再输出一行。每行按失败顺序列出各失败事务目录下 `target-backup.lkb` 的当前文件长度（`bytes_by_attempt`，缺失为 `null`），并汇总留存份数和字节数（`retained_copies`、`retained_bytes`）。`source_bytes` 是原备份的长度。统计排除成功事务的副本，留存数量和大小仅供观察，不作为通过条件。
 
 ## RST-05
 

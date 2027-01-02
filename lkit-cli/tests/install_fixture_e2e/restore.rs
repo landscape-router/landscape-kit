@@ -352,6 +352,40 @@ fn moved_backup_rejects_filename_and_stale_id_then_restores_by_file() {
     assert!(archived.is_file());
 }
 
+fn report_failed_restore_copies(
+    h: &InstallHarness,
+    failed_ids: &[String],
+    source_bytes: u64,
+    stage: &str,
+) {
+    use std::io::Write;
+
+    // Revisit every failed transaction so a later cleanup is visible too.
+    let mut sizes = Vec::new();
+    for id in failed_ids {
+        let path = h.transactions_dir().join(id).join("target-backup.lkb");
+        sizes.push(match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                assert!(meta.is_file(), "expected a regular file at {path:?}");
+                Some(meta.len())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("cannot inspect {path:?}: {error}"),
+        });
+    }
+    let sample = serde_json::json!({
+        "stage": stage,
+        "failures": failed_ids.len(),
+        "source_bytes": source_bytes,
+        "retained_copies": sizes.iter().flatten().count(),
+        "retained_bytes": sizes.iter().flatten().sum::<u64>(),
+        "bytes_by_attempt": sizes,
+    });
+    // Direct stderr keeps just these measurements visible in passing libtest runs.
+    let mut stderr = std::io::stderr().lock();
+    writeln!(stderr, "restore-protection-copies {sample}").unwrap();
+}
+
 #[test]
 fn restore_retries_with_protection_after_fixing_export_token_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -362,44 +396,67 @@ fn restore_retries_with_protection_after_fixing_export_token_permissions() {
     let h = InstallHarness::new("restore-protection", "healthy", 30_000);
     assert_success(&h.run());
     let source = backup(&h);
+    let source_bytes = std::fs::metadata(&source).unwrap().len();
     let id = source.file_stem().unwrap().to_str().unwrap();
-    let marker = h.install_root.join("data/after-backup");
+    let data = h.install_root.join("data");
+    let marker = data.join("after-backup");
     std::fs::write(&marker, b"later changes").unwrap();
+    let database = data.join(lkit_test_fixture::contract::DATABASE);
+    let original_data = std::fs::read(&database).unwrap();
     let state = std::fs::read(h.state_path()).unwrap();
     let current = std::fs::read_link(h.install_root.join("current")).unwrap();
     let pid = h.running_pid();
     let runtime = guarded_runtime(&h);
     let _daemon = h.spawn_daemon(&runtime);
-    let token = h.install_root.join("data/landscape_api_token");
+    let token = data.join("landscape_api_token");
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let failed = command(&h, &runtime, &source)
-        .args(["--yes", "--non-interactive"])
-        .output()
-        .unwrap();
-    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
-    let receipt = record(&h);
-    assert_eq!(receipt["status"], "failed");
-    let message = receipt["message"].as_str().unwrap();
-    assert!(
-        message.contains("landscape_api_token must not be broader than 0400"),
-        "{message}"
-    );
-    let failed_tx = transaction(&h);
-    assert_eq!(failed_tx["phase"], "failed");
-    assert_eq!(failed_tx["restore_backup"]["backup_id"], id);
-    assert!(failed_tx["backup"].is_null());
-    assert_eq!(managed_backups(&h), std::slice::from_ref(&source));
-    assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
-    assert_eq!(
-        std::fs::read_link(h.install_root.join("current")).unwrap(),
-        current
-    );
-    assert_eq!(std::fs::read(&marker).unwrap(), b"later changes");
-    assert_eq!(h.running_pid(), pid);
+    let mut failed_ids = Vec::new();
+    let mut previous = h.operation_records();
+    for _ in 0..3 {
+        let failed = command(&h, &runtime, &source)
+            .args(["--yes", "--non-interactive"])
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        let records = h.operation_records();
+        assert_eq!(records.len(), previous.len() + 1);
+        let receipt = records
+            .iter()
+            .find(|r| !previous.iter().any(|old| old["id"] == r["id"]))
+            .unwrap();
+        assert_eq!(receipt["kind"], "restore");
+        assert_eq!(receipt["status"], "failed");
+        let message = receipt["message"].as_str().unwrap();
+        assert!(
+            message.contains("landscape_api_token must not be broader than 0400"),
+            "{message}"
+        );
+        let tx_id = receipt["transaction_id"].as_str().unwrap();
+        let path = h.transactions_dir().join(format!("{tx_id}.json"));
+        let tx: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(tx["transaction_id"], tx_id);
+        assert_eq!(tx["phase"], "failed");
+        assert_eq!(tx["restore_backup"]["backup_id"], id);
+        assert!(tx["backup"].is_null());
+        assert_eq!(managed_backups(&h), std::slice::from_ref(&source));
+        assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
+        assert_eq!(
+            std::fs::read_link(h.install_root.join("current")).unwrap(),
+            current
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"later changes");
+        assert_eq!(std::fs::read(&database).unwrap(), original_data);
+        assert_eq!(h.running_pid(), pid);
+        assert!(!failed_ids.iter().any(|old| old == tx_id));
+        failed_ids.push(tx_id.to_owned());
+        report_failed_restore_copies(&h, &failed_ids, source_bytes, "failed");
+        previous = records;
+    }
 
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o400)).unwrap();
     let tx = retry_restore_and_confirm_network(&h, &runtime, &source);
-    assert_ne!(tx["transaction_id"], failed_tx["transaction_id"]);
+    let committed_id = tx["transaction_id"].as_str().unwrap();
+    assert!(!failed_ids.iter().any(|old| old == committed_id));
     assert_eq!(tx["restore_backup"]["backup_id"], id);
     assert_eq!(tx["no_backup"], false);
     let protection = tx["backup"]["backup_id"].as_str().unwrap();
@@ -413,6 +470,7 @@ fn restore_retries_with_protection_after_fixing_export_token_permissions() {
             .unwrap(),
     );
     assert!(!marker.exists());
+    report_failed_restore_copies(&h, &failed_ids, source_bytes, "committed");
 }
 
 #[test]
