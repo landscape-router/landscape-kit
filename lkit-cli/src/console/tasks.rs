@@ -114,9 +114,10 @@ impl Panel {
             .is_some_and(|s| s.pending_confirmation.is_some())
     }
     pub fn invalidate_prompt(&mut self, local: &Local, reconnected: bool) {
-        if self.prompt.is_some_and(|a| {
-            reconnected || self.current().is_none_or(|row| !row.allows(a, local))
-        }) {
+        if self
+            .prompt
+            .is_some_and(|a| reconnected || self.current().is_none_or(|row| !row.allows(a, local)))
+        {
             self.prompt = None;
             self.notice = Some(crate::tr!("tasks.changed"));
         }

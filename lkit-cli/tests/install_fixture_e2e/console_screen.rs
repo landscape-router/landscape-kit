@@ -1695,7 +1695,10 @@ fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
                 serde_json::from_str(&cli(&["status", "--json"])).unwrap();
             let pending = &state["pending_confirmation"];
             assert_eq!(pending["transaction_id"], id);
-            assert_eq!(pending["available_actions"], serde_json::json!(["rollback"]));
+            assert_eq!(
+                pending["available_actions"],
+                serde_json::json!(["rollback"])
+            );
             let report = cli(&["status"]);
             assert!(report.contains(&format!("lkit custom rollback --transaction {id}")));
             assert!(!report.contains("lkit custom confirm"), "{report}");

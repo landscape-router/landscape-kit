@@ -75,7 +75,8 @@ impl TrialProbe {
         {
             self.running = Some(start());
         }
-        self.last.filter(|o| o.at.elapsed() < Duration::from_secs(5))
+        self.last
+            .filter(|o| o.at.elapsed() < Duration::from_secs(5))
     }
 }
 
