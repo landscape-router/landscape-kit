@@ -72,7 +72,9 @@ nspawn 和 `ci-mirror` 入口保留各自权限和触发边界。普通 CI 的�
 [选测规则](../../scripts/ci/plan.py) 合并所有命中文件的影响范围。按 Cargo 包边界和
 业务依赖选择 Rust、fixture 分组、Docker、Flare、musl 与虚拟机任务。常规文档只做轻量检查，hostnet 契约文档也触发对应的兼容测试。
 问题模板、Git 忽略规则和 CI 策略单测由计划阶段检查。翻译键和语言资源执行 CLI 单测、
-国际化检查和控制台 fixture。单独修改已审核且整模块列入单测清单的测试文件或控制台预期快照时，
+国际化检查和控制台 fixture。[JNY-51](scenarios/functional/compat-51.md) 在英文终端中匹配仓库菜单、更新确认和取消提示。
+修改 `lkit-cli/` 下的 `locales/en/update.en.toml`、`locales/en/interactive.en.toml`、对应的 `src/keys/` 文件或
+`src/i18n.rs` 时也运行该场景。单独修改已审核且整模块列入单测清单的测试文件或控制台预期快照时，
 只运行 CLI 的 Rust 检查。测试文件与生产文件一起修改时保留生产文件要求的全部验证。
 未知路径、无法确认的差异及全局构建输入变动按完整矩阵处理。删除和重命名
 同时考虑旧路径。`CI Result` 汇总选中的必测任务，跳过、取消或失败都不能通过。
@@ -123,6 +125,14 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 场景，整组判为失败。完整验收按场景独立调度，手动执行可指定单个场景。
 
 四个网络工作流复用 [KVM 执行入口](../../.github/workflows/run-qemu-network.yml)，同一轮共享生产程序。Debian 任务共享基础镜像，Ubuntu 任务分版本构建。普通推送和手动全量 CI 将双网卡验收分为接管升级、正常恢复、主动及超时回滚、重启及断电恢复四项。PR 的 `recovery` 只在回滚组跳过自然到期。定时完整验收保留连续执行和默认 600 秒超时。手动触发 CI 可选 `include_custom`，同时运行自定义部署三组。修改共享 KVM 工作流，或 PR、推送无法确定变更范围时，选中所有四个领域。
+
+修改自定义部署工作流、`custom.sh`、`custom_guest.py`、其导入的 `compat_15.py` 或
+[离线首装版本](../../scripts/qemu/network/offline-source.json) 时，`custom` 三组均为必测项。
+同一差异中即使包含 `Cargo.lock`、`Cargo.toml` 或未知路径，完整矩阵也保留选中的 `custom`。
+
+当 `network` 仅运行 Ubuntu 独立场景，且未选中 `compatibility`、`custom` 或 `rescue` 时，
+CI 跳过 Debian 基础镜像构建，`CI Result` 只要求共享的 `production` 构建和其他已选必测任务成功。
+任一 Debian 独立场景、接管或恢复流程、上述三个套件及完整网络矩阵都要求 `network-base` 成功。
 
 [独立场景](qemu-network-takeover.md)按 `host_groups` 并行调度。修改卸载或迁移逻辑分别选中 `redeploy` 或 `migrate`。仅修改独立脚本时选中对应场景。Flare 异常退出救援复用 `initial_timeout.py` 和 `compat_15.py` 的宿主网络检查，修改任一文件时也选中 `rescue`。接管相关改动覆盖首次安装自然超时、单网卡、Ubuntu 24.04 和 26.04，恢复与完整回归还覆盖重部署和迁移。首次安装自然超时在 PR、推送和手动运行中等待 20 秒，定时验收等待 600 秒。
 

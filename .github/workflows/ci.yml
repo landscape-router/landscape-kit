@@ -34,6 +34,7 @@ jobs:
       compatibility: ${{ steps.plan.outputs.compatibility }}
       host_groups: ${{ steps.plan.outputs.host_groups }}
       network_mode: ${{ steps.plan.outputs.network_mode }}
+      needs_network_base: ${{ steps.plan.outputs.needs_network_base }}
       flare_mode: ${{ steps.plan.outputs.flare_mode }}
     steps:
       - uses: actions/checkout@v7
@@ -74,11 +75,7 @@ jobs:
 
   network-base:
     needs: plan
-    if: |
-      contains(fromJSON(needs.plan.outputs.suites), 'compatibility') ||
-      contains(fromJSON(needs.plan.outputs.suites), 'custom') ||
-      contains(fromJSON(needs.plan.outputs.suites), 'rescue') ||
-      contains(fromJSON(needs.plan.outputs.suites), 'network')
+    if: needs.plan.outputs.needs_network_base == 'true'
     uses: ./.github/workflows/prepare-network-base.yml
 
   rust:
@@ -155,7 +152,12 @@ jobs:
 
   network:
     needs: [plan, production, network-base]
-    if: contains(fromJSON(needs.plan.outputs.suites), 'network')
+    # A skipped Debian build is expected only for standalone Ubuntu guests.
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.production.result == 'success' &&
+          contains(fromJSON(needs.plan.outputs.suites), 'network') &&
+          (needs.network-base.result == 'success' ||
+           (needs.plan.outputs.needs_network_base == 'false' && needs.network-base.result == 'skipped')) }}
     uses: ./.github/workflows/test-qemu-network-takeover.yml
     with:
       prebuilt: true
@@ -197,7 +199,7 @@ jobs:
           selected = set(json.loads(jobs['plan']['outputs']['suites']))
           if selected & {'compatibility', 'custom', 'network', 'rescue', 'sysvinit'}:
               selected.add('production')
-          if selected & {'compatibility', 'custom', 'network', 'rescue'}:
+          if json.loads(jobs['plan']['outputs']['needs_network_base']):
               selected.add('network-base')
           if 'network' in selected:
               print('Network takeover reports separately as an observational check.')

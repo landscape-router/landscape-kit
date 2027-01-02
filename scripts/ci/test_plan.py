@@ -101,6 +101,10 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(selected['compatibility'], [name, *consumers.get(number, [])])
         self.assertEqual(daily['compatibility'], [])
         self.assertEqual(set(weekly['suites']) - {'compatibility'}, set(daily['suites']))
+        for output in (daily, weekly):
+            self.assertEqual(output['network_mode'], 'full')
+            self.assertEqual(set(output['host_groups']), plan.HOST_GUESTS)
+            self.assertTrue(output['needs_network_base'])
 
     def test_flare_crash_imports_select_rescue(self):
         for name in ('initial_timeout.py', 'compat_15.py', 'host_probe.py', 'flare_crash.py'):
@@ -130,12 +134,40 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(branch['network_mode'], 'full' if 'network' in suites else '')
                 self.assertEqual(pr, dict(branch, network_mode='recovery' if 'network' in suites else ''))
 
-    def test_full_regression_covers_shared_qemu_runner_even_with_unknown_paths(self):
-        runner = '.github/workflows/run-qemu-network.yml'
-        for paths in ([runner, 'Cargo.lock'], ['Cargo.lock', runner]):
-            selected = plan.select(paths)
-            self.assertEqual(selected, plan.Plan.full(include_custom=True))
-            self.assertIn('custom', selected.suites)
+    def test_custom_inputs_survive_full_regression_in_either_order(self):
+        for path in [
+            '.github/workflows/run-qemu-network.yml',
+            '.github/workflows/test-qemu-custom.yml',
+            'scripts/qemu/network/custom.sh',
+            'scripts/qemu/network/custom_guest.py',
+            'scripts/qemu/network/compat_15.py',
+            'scripts/qemu/network/offline-source.json',
+        ]:
+            with self.subTest(path=path):
+                self.assertIn('custom', plan.select([path]).suites)
+            for fallback in ('Cargo.lock', 'Cargo.toml', 'lkit-cli/Cargo.toml', 'unknown'):
+                for paths in itertools.permutations([path, fallback]):
+                    with self.subTest(paths=paths):
+                        self.assertEqual(plan.select(paths), plan.Plan.full(include_custom=True))
+
+    def test_update_pty_uses_english_prompts(self):
+        for path, expected in [
+            ('locales/en/update.en.toml', ['compat-51']),
+            ('locales/en/interactive.en.toml', ['compat-51']),
+            ('src/keys/update.rs', ['compat-51']),
+            ('src/keys/interactive.rs', ['compat-51']),
+            ('src/i18n.rs', ['compat-51']),
+            ('locales/zh/update.zh.toml', []),
+            ('locales/zh/interactive.zh.toml', []),
+            ('locales/en/console.en.toml', []),
+        ]:
+            with self.subTest(path=path):
+                output = plan.select(['lkit-cli/' + path]).outputs()
+                self.assertEqual(output['compatibility'], expected)
+                self.assertEqual(output['packages'], ['lkit-cli'])
+                self.assertEqual(output['shards'], ['console'])
+                suites = ['compatibility', 'fixture', 'rust'] if expected else ['fixture', 'rust']
+                self.assertEqual(output['suites'], suites)
 
     def test_flare_matrix_runs_each_linux_scenario_once(self):
         directory = Path(__file__).resolve().parents[1] / 'flare'
@@ -217,6 +249,31 @@ class SelectionTests(unittest.TestCase):
         for pr in (True, False):
             full = plan.Plan.full().outputs(pull_request=pr)
             self.assertEqual(set(full['host_groups']), plan.HOST_GUESTS)
+            self.assertTrue(full['needs_network_base'])
+
+    def test_ubuntu_guests_skip_debian_base_only_without_other_consumers(self):
+        ubuntu = 'scripts/qemu/network/ubuntu-networkd.sh'
+        for name in ('build-ubuntu-rootfs.sh', 'ubuntu-networkd.sh', 'ubuntu-networkd-guest.sh'):
+            with self.subTest(name=name):
+                output = plan.select(['scripts/qemu/network/' + name]).outputs()
+                self.assertEqual(output['suites'], ['network'])
+                self.assertEqual(output['network_mode'], 'host')
+                self.assertEqual(output['host_groups'], ['ubuntu-2404', 'ubuntu-2604'])
+                self.assertFalse(output['needs_network_base'])
+        for path in [
+            'scripts/qemu/network/initial-timeout.sh',
+            'scripts/qemu/network/compat-51.sh',
+            '.github/workflows/test-qemu-custom.yml',
+            '.github/workflows/test-flare-rescue-vm.yml',
+            'lkit-cli/src/service/preflight.rs',
+            'lkit-cli/src/proxy.rs',
+        ]:
+            for paths in ([path], [ubuntu, path]):
+                with self.subTest(paths=paths):
+                    self.assertTrue(plan.select(paths).outputs()['needs_network_base'])
+        for paths in (['README.md'], [ubuntu, '.github/workflows/test-qemu-sysvinit.yml']):
+            with self.subTest(paths=paths):
+                self.assertFalse(plan.select(paths).outputs()['needs_network_base'])
 
     def test_unit_only_inputs_have_whole_module_coverage(self):
         root = Path(__file__).resolve().parents[2]

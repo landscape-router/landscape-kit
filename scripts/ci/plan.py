@@ -34,10 +34,11 @@ FLARE_RUNNERS = (
 # Ordered by coverage. "network" is the complete VM run, including the
 # production 600-second timeout. A narrower match can never lower this level.
 NETWORK_MODES = ('', 'takeover', 'recovery', 'network')
-TAKEOVER_GUESTS = {'initial-timeout', 'ubuntu-2404', 'ubuntu-2604', 'wan-only'}
+UBUNTU_GUESTS = {'ubuntu-2404', 'ubuntu-2604'}
+TAKEOVER_GUESTS = UBUNTU_GUESTS | {'initial-timeout', 'wan-only'}
 HOST_GUESTS = TAKEOVER_GUESTS | {'migrate', 'redeploy'}
 HOST_SCRIPTS = {
-    'ubuntu-networkd.sh ubuntu-networkd-guest.sh build-ubuntu-rootfs.sh': 'ubuntu-2404 ubuntu-2604',
+    'ubuntu-networkd.sh ubuntu-networkd-guest.sh build-ubuntu-rootfs.sh': ' '.join(sorted(UBUNTU_GUESTS)),
     'initial-timeout.sh': 'initial-timeout',
     'initial_timeout.py': 'initial-timeout rescue',
     'wan-only.sh wan_only.py': 'wan-only',
@@ -106,7 +107,7 @@ COMPAT_CLI = [
     ('workflows/reinit* commands/reinit*.rs daemon_operations/reinit.rs', {47}),
     ('deployment/transaction/* network/recovery.rs commands/network.rs', {46, 47, 48, 49}),
     ('workflows/switch* commands/switch.rs release/* proxy.rs', {48, 49, 51}),
-    ('commands/update.rs', {51}),
+    ('commands/update.rs keys/update.rs keys/interactive.rs i18n.rs', {51}),
     ('commands/restore.rs workflows/restore/*', {48, 49}),
     ('backup/* commands/backup/* strict_tar.rs', {47, 48, 49, 51}),
     ('commands/auth.rs commands/custom.rs commands/package.rs package/* daemon_operations/custom.rs', {50}),
@@ -189,6 +190,7 @@ RULES = [
     ('scripts/lib/qemu-boot.sh', 'alpine sysvinit', '', ''),
     ('scripts/docker/software/* scripts/test-docker-software.sh', 'software', '', ''),
     ('scripts/flare/*', 'flare', '', ''),
+    ('scripts/qemu/network/offline-source.json', 'custom', '', ''),
     ('scripts/qemu/network/* scripts/test-qemu-network-takeover.sh', 'network rescue', '', ''),
     ('scripts/qemu/sysvinit/* scripts/test-qemu-sysvinit.sh', 'sysvinit', '', ''),
     ('scripts/qemu/alpine/* scripts/docker/alpine/* scripts/test-qemu-alpine.sh '
@@ -292,11 +294,16 @@ class Plan:
         if not self.compatibility <= COMPATIBILITY:
             raise ValueError('unknown compatibility scenario')
         suites = self.suites | ({'compatibility'} if self.compatibility else set())
+        # Ubuntu builds its own rootfs. Other suites can still need Debian in the same run.
+        ubuntu_only = network == 'host' and guests <= UBUNTU_GUESTS
+        needs_network_base = bool(suites & {'compatibility', 'custom', 'rescue'}) or (
+            'network' in suites and not ubuntu_only)
         # Start the one upstream source build early, alongside the prebuilt guests.
         ordered = sorted(self.compatibility, key=lambda n: (n != 50, n))
         return {'suites': sorted(suites), 'shards': sorted(self.shards),
                 'compatibility': [f'compat-{number}' for number in ordered],
                 'packages': packages, 'host_groups': sorted(guests),
+                'needs_network_base': needs_network_base,
                 'network_mode': network, 'flare_mode': flare if 'flare' in self.suites else ''}
 
 
@@ -323,16 +330,14 @@ def flare_matrix(mode, scenario='all'):
 
 
 def select(paths):
-    # Custom deployments have a dedicated branch. When their workflow or
-    # the shared runner changes, retain them even on a full-diff fallback.
-    paths = list(paths)
-    custom_paths = {'.github/workflows/run-qemu-network.yml', '.github/workflows/test-qemu-custom.yml',
-                    'scripts/qemu/network/custom.sh', 'scripts/qemu/network/custom_guest.py'}
-    full = Plan.full(include_custom=not custom_paths.isdisjoint(paths))
+    # Keep scanning after a full fallback: any path can still select custom,
+    # which is outside the regular full matrix.
+    full = False
     plan = Plan()
     for path in paths:
         if path.endswith('/Cargo.toml'):
-            return full
+            full = True
+            continue
         if re.fullmatch(r'scripts/ci/test_\w+\.py', path):
             # The plan job always runs these tests, including on a docs-only PR.
             continue
@@ -360,6 +365,9 @@ def select(paths):
                 plan.add('lifecycle network rescue alpine sysvinit', '*', 'lkit-cli')
                 matched = True
         else:
+            # JNY-51 matches both the English update dialogue and the numbered menu prompt.
+            if path in {'lkit-cli/locales/en/update.en.toml', 'lkit-cli/locales/en/interactive.en.toml'}:
+                plan.compatibility.add(51)
             host = next((groups for files, groups in HOST_SCRIPTS.items()
                          if path.startswith('scripts/qemu/network/') and Path(path).name in files.split()), '')
             if host:
@@ -409,7 +417,9 @@ def select(paths):
                     plan.add(suites, shards, packages)
                     matched = True
         if not matched:
-            return full
+            full = True
+    if full:
+        return Plan.full(include_custom='custom' in plan.suites)
     return plan
 
 
