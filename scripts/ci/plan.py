@@ -49,22 +49,25 @@ HOST_COMPAT_IMPORTS = {14: 'migrate', 15: 'initial-timeout redeploy rescue custo
                        18: 'redeploy', 25: 'redeploy', 30: 'redeploy'}
 # JNY-32 and JNY-33 have separate redeploy and migrate jobs.
 BOOTSTRAP_JOURNEYS = set(range(34, 46))
-COMPATIBILITY = set(range(14, 32)) | BOOTSTRAP_JOURNEYS
+LIFECYCLE_JOURNEYS = set(range(46, 52))
+COMPATIBILITY = set(range(14, 32)) | BOOTSTRAP_JOURNEYS | LIFECYCLE_JOURNEYS
 # Scenarios that source or import another scenario's helpers.
 COMPAT_CONSUMERS = {
     14: {20, 26, 29},
     15: {21, 27, 30, 34, 35, 36, 37, 45},
     16: {25},
     17: {44},
-    18: {20, 23, 24, 27, 28, 30, 45},
+    18: {20, 23, 24, 27, 28, 30, 45, 50},
     19: {22, 23},
     20: {37},
     25: {27, 28, 30, 35, 37, 45},
-    27: {39, 41, 42},
-    30: {42, 43, 44},
+    27: {39, 41, 42, 46, 47, 48, 49, 51},
+    30: {42, 43, 44, 46, 47, 48},
     31: {37, 39},
     35: {40},
     36: {40},
+    39: {48, 49},
+    45: {48},
 }
 # Match production paths after the unit-only exclusions below. Take the union
 # for changes spanning several domains (e.g. switch + restore).
@@ -98,6 +101,15 @@ COMPAT_CLI = [
     ('workflows/uninstall/* commands/uninstall.rs commands/install*.rs workflows/install/* '
      'daemon_operations/install.rs', {44}),
     ('backup/rollback.rs', {41, 42, 44, 45}),
+    ('commands/install*.rs daemon_operations/install.rs workflows/install/* network/config*.rs '
+     'network/takeover.rs network/discovery.rs', {46, 47}),
+    ('workflows/reinit* commands/reinit*.rs daemon_operations/reinit.rs', {47}),
+    ('deployment/transaction/* network/recovery.rs commands/network.rs', {46, 47, 48, 49}),
+    ('workflows/switch* commands/switch.rs release/* proxy.rs', {48, 49, 51}),
+    ('commands/update.rs', {51}),
+    ('commands/restore.rs workflows/restore/*', {48, 49}),
+    ('backup/* commands/backup/* strict_tar.rs', {47, 48, 49, 51}),
+    ('commands/auth.rs commands/custom.rs commands/package.rs package/* daemon_operations/custom.rs', {50}),
 ]
 # Only cfg(test) files with a complete, reviewed module in the unit manifest
 # can bypass their production directory's integration jobs. No *_tests globs.
@@ -122,6 +134,7 @@ CLI_UNIT_FILES = {
 # path(s), additional suites, fixture shards. Every production CLI edit also
 # runs the reviewed CLI manifest and i18n tests. Shared paths use broader rules.
 CLI = [
+    ('commands/auth.rs', '', 'console'),
     ('mirror/* commands/set_mirror.rs', '', ''),
     ('software/* commands/software.rs', 'software alpine', ''),
     ('flare/* commands/flare.rs', 'flare rescue alpine', 'daemon self network'),
@@ -279,8 +292,10 @@ class Plan:
         if not self.compatibility <= COMPATIBILITY:
             raise ValueError('unknown compatibility scenario')
         suites = self.suites | ({'compatibility'} if self.compatibility else set())
+        # Start the one upstream source build early, alongside the prebuilt guests.
+        ordered = sorted(self.compatibility, key=lambda n: (n != 50, n))
         return {'suites': sorted(suites), 'shards': sorted(self.shards),
-                'compatibility': [f'compat-{number}' for number in sorted(self.compatibility)],
+                'compatibility': [f'compat-{number}' for number in ordered],
                 'packages': packages, 'host_groups': sorted(guests),
                 'network_mode': network, 'flare_mode': flare if 'flare' in self.suites else ''}
 
@@ -352,7 +367,7 @@ def select(paths):
                 if host == 'wan-only':
                     plan.compatibility.add(38)
                 if path.endswith('/initial_timeout.py'):
-                    plan.compatibility.update({34, 35, 36, 40, 43, 44})
+                    plan.compatibility.update({34, 35, 36, 40, 43, 44, 46})
                 if path.endswith('/redeploy_guest.py'):
                     plan.compatibility.update({43, 44})
                 continue
@@ -370,11 +385,12 @@ def select(paths):
                 plan.add('custom', '', '')
                 plan.compatibility.update({18, 20, 22, 23, 24, 27, 28, 29, 30, 31})
                 plan.compatibility.update(BOOTSTRAP_JOURNEYS)
+                plan.compatibility.update(LIFECYCLE_JOURNEYS)
             if path == 'scripts/qemu/network/custom.sh':
                 plan.compatibility.update({34, 35, 36, 40, 42, 43, 44, 45})
                 plan.add('custom', '', '')
             if path == 'scripts/qemu/network/socket_guest.py':
-                plan.compatibility.update({22, 34, 35, 36, 40, 42, 43, 44, 45})
+                plan.compatibility.update({22, 34, 35, 36, 40, 42, 43, 44, 45, 46, 47, 48})
             if matches(path, 'scripts/qemu/network/compat* scripts/qemu/network/journey* '
                        'scripts/qemu/network/setup.sh scripts/qemu/network/install.sh '
                        'scripts/qemu/network/build-rootfs.sh .github/actions/prepare-vm/* '
@@ -383,7 +399,7 @@ def select(paths):
                        'scripts/test-qemu-network-takeover.sh'):
                 plan.compatibility.update(COMPATIBILITY)
             if path.startswith('crates/lkit-repository/'):
-                plan.compatibility.update({17, 22, 23, 27})
+                plan.compatibility.update({17, 22, 23, 27, 48, 49, 51})
             module = re.fullmatch(r'lkit-cli/tests/install_fixture_e2e/(\w+)\.rs', path)
             if module and fixture_domain(module[1]) in SHARDS:
                 plan.add('', fixture_domain(module[1]), '')

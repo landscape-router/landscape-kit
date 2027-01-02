@@ -121,6 +121,11 @@ HTTPS 均失联，通过串口观察 daemon 超时回滚，并从原网段重新
 [升级](scenarios/functional/compat-41.md)、[重新初始化](scenarios/functional/compat-42.md)、
 [服务修复](scenarios/functional/compat-43.md)、[卸载重装](scenarios/functional/compat-44.md)
 和[还原历史备份](scenarios/functional/compat-45.md)。
+
+`lifecycle` 组覆盖 [0.29.2 全新安装](scenarios/functional/compat-46.md)、
+[重新初始化](scenarios/functional/compat-47.md)、[恢复升级保护备份](scenarios/functional/compat-48.md)、
+[同版本原地恢复](scenarios/functional/compat-49.md)、[密码重置](scenarios/functional/compat-50.md)
+和[交互更新](scenarios/functional/compat-51.md)。只有密码重置使用单独编译的上游开发版验证成功路径。
 尚未逐一覆盖持久化写入边界，OpenRC／SysVinit 完整网络接管仍需对应验收。
 强杀 QEMU 模拟 guest 丢失内核内存，宿主缓存及物理磁盘仍正常，不等同于存储设备断电。
 Alpine QEMU 覆盖 OpenRC 的 daemon 拉起、崩溃恢复和启动顺序，Debian/SysVinit QEMU
