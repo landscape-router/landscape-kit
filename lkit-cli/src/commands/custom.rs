@@ -21,11 +21,11 @@ use std::{path::PathBuf, process::ExitCode};
 #[derive(Debug, clap::Subcommand)]
 enum Action {
     Confirm {
-        #[arg(long)]
+        #[arg(long, value_name = "ID", value_parser = super::parse_operation_or_transaction_id)]
         transaction: Option<String>,
     },
     Rollback {
-        #[arg(long)]
+        #[arg(long, value_name = "ID", value_parser = super::parse_operation_or_transaction_id)]
         transaction: Option<String>,
     },
 }

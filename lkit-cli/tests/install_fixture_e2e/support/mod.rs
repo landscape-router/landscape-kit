@@ -89,6 +89,32 @@ pub(crate) fn assert_success(output: &Output) {
     );
 }
 
+pub(crate) fn assert_invalid_transaction_ids(
+    h: &InstallHarness,
+    command: &str,
+    action: &str,
+    current_id: &str,
+) {
+    let compact = current_id.replace('-', "");
+    for (lang, id, message) in [
+        ("en", "test-id", "Invalid operation or transaction ID."),
+        ("zh", compact.as_str(), "无效"),
+    ] {
+        let out = h
+            .command()
+            .args(["--lang", lang, command, action, "--transaction", id])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--transaction") && stderr.contains(id) && stderr.contains(message),
+            "{out:?}"
+        );
+    }
+}
+
 pub(crate) fn assert_host_services_masked(harness: &InstallHarness, units: &[&str]) {
     for unit in units {
         let state = harness.host.join("systemd-state/units").join(unit);

@@ -23,7 +23,7 @@ pub enum NetworkAction {
     /// Confirm connectivity after installation, reinitialization or restore
     Confirm {
         /// Only confirm this transaction
-        #[arg(long, value_name = "ID")]
+        #[arg(long, value_name = "ID", value_parser = super::parse_operation_or_transaction_id)]
         transaction: Option<String>,
     },
     /// Roll back unconfirmed installation, reinitialization or restore
@@ -31,7 +31,12 @@ pub enum NetworkAction {
         #[arg(long, hide = true)]
         automatic: bool,
         /// Only roll back this transaction
-        #[arg(long, value_name = "ID", conflicts_with = "automatic")]
+        #[arg(
+            long,
+            value_name = "ID",
+            value_parser = super::parse_operation_or_transaction_id,
+            conflicts_with = "automatic"
+        )]
         transaction: Option<String>,
     },
 }
@@ -90,20 +95,14 @@ mod tests {
 
     #[test]
     fn decisions_can_pin_the_displayed_transaction() {
+        let id = "01912345-6789-7abc-8def-0123456789ab";
         for name in ["confirm", "rollback"] {
-            let command = parse(&["network", name, "--transaction", "test-id"]).unwrap();
-            assert_eq!(command.expected_transaction(), Some("test-id"));
+            let command = parse(&["network", name, "--transaction", id]).unwrap();
+            assert_eq!(command.expected_transaction(), Some(id));
         }
-        assert!(
-            parse(&[
-                "network",
-                "rollback",
-                "--automatic",
-                "--transaction",
-                "test-id"
-            ])
-            .is_err()
-        );
+        let args = ["network", "rollback", "--automatic", "--transaction", id];
+        let error = parse(&args).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

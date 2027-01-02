@@ -646,7 +646,6 @@ fn stale_install_decisions_leave_reinit_pending_until_rollback_with_current_id()
         "firewalld.service",
         "systemd-resolved.service",
     ];
-    let _daemon = h.spawn_daemon(&runtime);
     let assert_pending = || {
         assert_eq!(h.operation_records(), original_records);
         assert_eq!(transaction_of_operation(&h.territory, "reinit"), pending);
@@ -655,6 +654,13 @@ fn stale_install_decisions_leave_reinit_pending_until_rollback_with_current_id()
         assert_eq!(h.running_pid(), pid);
         assert_host_services_masked(&h, &units);
     };
+    // A malformed ID must fail at argument parsing even with the daemon offline.
+    for action in ["confirm", "rollback"] {
+        assert_invalid_transaction_ids(&h, "network", action, id);
+        assert_pending();
+    }
+
+    let _daemon = h.spawn_daemon(&runtime);
     let replay = decide("confirm", old_id);
     assert_success(&replay);
     assert!(

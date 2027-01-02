@@ -1639,19 +1639,28 @@ fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
             pending["available_actions"],
             serde_json::json!(["confirm", "rollback"])
         );
+        let before = h.operation_records();
+        assert_invalid_transaction_ids(&h, "custom", decision, id);
+        let stale = h
+            .command()
+            .env("LKIT_LANG", "en")
+            .args([
+                "custom",
+                decision,
+                "--transaction",
+                "01988520-c202-77ba-bbde-e90de59c6541",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(stale.status.code(), Some(2), "{stale:?}");
         assert!(
-            !h.command()
-                .args([
-                    "custom",
-                    "confirm",
-                    "--transaction",
-                    "01988520-c202-77ba-bbde-e90de59c6541"
-                ])
-                .output()
-                .unwrap()
-                .status
-                .success()
+            String::from_utf8_lossy(&stale.stderr)
+                .contains("The transaction changed or is no longer awaiting confirmation"),
+            "{stale:?}"
         );
+        assert_eq!(h.operation_records(), before);
+        let after: serde_json::Value = serde_json::from_str(&cli(&["status", "--json"])).unwrap();
+        assert_eq!(&after["pending_confirmation"], pending);
         assert!(
             !h.command()
                 .arg("reconcile")
@@ -1695,10 +1704,7 @@ fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
             "{}",
             term.screen().text()
         );
-        let history = || {
-            serde_json::from_str::<Vec<serde_json::Value>>(&cli(&["operation", "list"])).unwrap()
-        };
-        let records = history();
+        let records = h.operation_records();
         assert!(
             records.iter().any(|r| r["transaction_id"] == id
                 && r["kind"] == format!("trial_{decision}")
@@ -1706,7 +1712,7 @@ fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
             "{records:?}"
         );
         cli(&["custom", decision, "--transaction", id]);
-        assert_eq!(history().len(), records.len());
+        assert_eq!(h.operation_records().len(), records.len());
         if decision == "rollback" {
             assert_eq!(std::fs::read(h.state_path()).unwrap(), original);
         } else {

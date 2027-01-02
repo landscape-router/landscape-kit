@@ -364,4 +364,4 @@
 - 测试层：Rust 单元测试、Linux daemon 与 PTY fixture E2E
 - 状态：`已覆盖`
 - 证据：[试跑接管](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)、[决定去重与恢复](../../../../lkit-cli/src/daemon_operations/tests.rs)、[任务面板](../../../../lkit-cli/src/console/tests/tasks.rs)
-- 说明：CLI 发起同版本试跑，新终端在试跑主屏回滚，或通过 F4 保留版本。单元测试覆盖离线、决定排队、自动回滚先于任务领取和回滚失败的脱敏回执。错误的事务 ID 及待确认时的 reconcile 被拒绝。按原 ID 重复提交同一决定只返回原任务，冲突决定被拒绝。
+- 说明：CLI 发起同版本试跑，新终端在试跑主屏回滚，或通过 F4 保留版本。`custom confirm` 和 `custom rollback` 对格式错误的 `--transaction` 给出中英文参数提示，对格式正确但与试跑不符的 ID 提示事务已变更或不再等待确认。两类错误均返回 `2`，操作记录和待确认试跑保持不变。待确认时拒绝 reconcile。按原 ID 重复提交同一决定只返回原任务，冲突决定被拒绝。单元测试覆盖离线、决定排队、自动回滚先于任务领取和回滚失败的脱敏回执。

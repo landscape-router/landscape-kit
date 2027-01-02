@@ -22,7 +22,9 @@ lkit network rollback [--transaction <ID>]
   DNS 文件。首次安装接管新建的 `br_lan` 时，同次开机回滚会移除接管配置的管理 IPv4 地址，让内核撤销对应的直连路由。
   空机克隆仅在同次开机且新建网桥的接口索引、成员及唯一 IPv4 地址与启动后记录一致时移除该地址。
   失败保留 `rolling_back`，由 daemon 重试。排除故障后也可以执行 `lkit network rollback` 继续回滚。
-- `--transaction` 接受 `network status` 显示的事务 ID。提交新决定时，目标必须与当前事务匹配。
+- `--transaction` 接受 `network status` 显示的事务 ID，格式为带连字符的小写 UUID。
+  格式错误时 CLI 在解析参数时以 `2` 退出，不向 daemon 提交请求。
+  提交新决定时，目标必须与当前事务匹配，否则提示事务已变更或不再等待确认并返回 `2`。
   确认要求 `awaiting_network_confirmation`，回滚还允许 `rolling_back`。省略 ID 时选择命令执行时的当前事务。
   在其他窗口继续操作时建议指定 ID，避免处理刚出现的另一笔事务。
 - 手工确认与回滚由 daemon 执行。CLI 输出操作 ID 后观察结果。SSH 断开或 Ctrl+C 只退出观察。

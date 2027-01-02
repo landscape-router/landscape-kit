@@ -45,6 +45,11 @@ pub use switch::Switch;
 pub use uninstall::Uninstall;
 pub use update::Update;
 
+fn parse_operation_or_transaction_id(value: &str) -> Result<String, String> {
+    crate::daemon_operations::validate_id(value).map_err(|_| crate::tr!("tasks.invalid_id"))?;
+    Ok(value.to_owned())
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     Auth(auth::Auth),

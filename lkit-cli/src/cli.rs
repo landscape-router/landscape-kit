@@ -476,16 +476,25 @@ mod tests {
     }
 
     #[test]
-    fn operation_ids_must_be_canonical_uuids() {
+    fn operation_and_transaction_ids_must_be_canonical_uuids() {
         let uppercase = OPERATION_ID.to_uppercase();
         let compact = OPERATION_ID.replace('-', "");
-        for action in ["status", "cancel"] {
-            for id in ["id", uppercase.as_str(), compact.as_str()] {
-                let args = ["lkit", "operation", action, id];
-                let error = Cli::try_parse_from(args).unwrap_err();
-                assert_eq!(error.exit_code(), 2, "{args:?}");
+        let commands: [&[&str]; 6] = [
+            &["lkit", "operation", "status"],
+            &["lkit", "operation", "cancel"],
+            &["lkit", "network", "confirm", "--transaction"],
+            &["lkit", "network", "rollback", "--transaction"],
+            &["lkit", "custom", "confirm", "--transaction"],
+            &["lkit", "custom", "rollback", "--transaction"],
+        ];
+        for args in commands {
+            let parse = |id| Cli::try_parse_from(args.iter().copied().chain([id]));
+            for id in ["test-id", uppercase.as_str(), compact.as_str()] {
+                let error = parse(id).unwrap_err();
+                assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+                assert_eq!(error.exit_code(), 2, "{args:?} {id}");
             }
-            Cli::try_parse_from(["lkit", "operation", action, OPERATION_ID]).unwrap();
+            parse(OPERATION_ID).unwrap();
         }
     }
 

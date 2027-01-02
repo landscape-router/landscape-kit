@@ -13,19 +13,14 @@ pub struct OperationCommand {
 #[derive(Debug, Subcommand)]
 enum Action {
     Status {
-        #[arg(value_parser = parse_operation_id)]
+        #[arg(value_parser = super::parse_operation_or_transaction_id)]
         id: String,
     },
     List,
     Cancel {
-        #[arg(value_parser = parse_operation_id)]
+        #[arg(value_parser = super::parse_operation_or_transaction_id)]
         id: String,
     },
-}
-
-fn parse_operation_id(value: &str) -> Result<String, String> {
-    operations::validate_id(value).map_err(|_| crate::tr!("tasks.invalid_id"))?;
-    Ok(value.to_owned())
 }
 
 #[derive(serde::Deserialize)]
