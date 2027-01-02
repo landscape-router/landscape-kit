@@ -42,6 +42,15 @@ pub struct Restore {
     pub test_runtime: Option<PathBuf>,
 }
 
+impl Restore {
+    fn external_file(&self) -> Result<Option<PathBuf>, plan::InstallError> {
+        self.file
+            .as_deref()
+            .map(crate::backup::local::external_path)
+            .transpose()
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ConfirmedRestore {
     Installed(RestoreConfirmation),
@@ -138,11 +147,7 @@ async fn submit(args: &Restore, runtime: InstallRuntime) -> Result<u8, plan::Ins
             )),
         };
     }
-    let file = args
-        .file
-        .as_deref()
-        .map(crate::backup::local::external_path)
-        .transpose()?;
+    let file = args.external_file()?;
     if state::read_state()?.is_none() {
         if let Some(path) = &file {
             return submit_bootstrap_file(args, path, &runtime).await;
@@ -234,6 +239,13 @@ async fn run_inline(args: &Restore, runtime: InstallRuntime) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    let file_path = match args.external_file() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("restore: {error}");
+            return exit_code(&error);
+        }
+    };
     let normalized = match state::discover_landscape_root() {
         Ok(Some(root)) => root,
         Ok(None) => {
@@ -309,7 +321,7 @@ async fn run_inline(args: &Restore, runtime: InstallRuntime) -> ExitCode {
     };
     let args = RestoreArgs {
         backup_id: args.backup.clone(),
-        file_path: args.file.clone(),
+        file_path,
         allow_no_backup: args.allow_no_backup,
         yes: args.yes,
         console_confirmed: args.console_confirmed,

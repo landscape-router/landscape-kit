@@ -108,6 +108,8 @@ fn backup_create_retries_after_a_long_remark_and_output_path_mistakes() {
         assert!(!h.backups_dir().exists() || managed_backups(&h).is_empty());
         assert_eq!(std::fs::read(&existing).unwrap(), b"keep this file");
         assert!(!long.exists());
+        // Check without the slash so a mistakenly published regular file is visible.
+        assert!(!h.host.join("copies").exists());
         assert!(!output.exists());
     };
     let mut cli = Confirmation::start(&mut create(&long));
@@ -118,6 +120,9 @@ fn backup_create_retries_after_a_long_remark_and_output_path_mistakes() {
     for (path, reason) in [
         (&existing, "already exists"),
         (&output, "existing parent directory"),
+        (&h.host.join("copies/"), "expected a backup file"),
+        (&h.host.join("copies/."), "expected a backup file"),
+        (&h.host.join("existing.lkb/"), "expected a backup file"),
     ] {
         let failed = create(path)
             .args(["--remark", "before upgrade", "--non-interactive"])
@@ -146,7 +151,34 @@ fn backup_create_retries_after_a_long_remark_and_output_path_mistakes() {
             .lines()
             .any(|line| line == "remark: before upgrade")
     );
-    assert_eq!(managed_backups(&h).len(), 1);
+    let backups = managed_backups(&h);
+    assert_eq!(backups.len(), 1);
+    let id = backups[0].file_stem().unwrap();
+    let count = transaction_count(&h.territory);
+    let reject_path = |cmd: &mut std::process::Command| {
+        let failed = cmd.arg("--non-interactive").output().unwrap();
+        assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(error.contains("expected a backup file"), "{error}");
+    };
+    reject_path(
+        h.command()
+            .args(["backup", "export", "--backup"])
+            .arg(id)
+            .arg("--output")
+            .arg(h.host.join("exports/")),
+    );
+    assert!(!h.host.join("exports").exists());
+    let invalid_file = h.host.join("copies/manual.lkb/");
+    for action in ["show", "verify"] {
+        let mut cmd = h.command();
+        reject_path(cmd.args(["backup", action, "--file"]).arg(&invalid_file));
+    }
+    for config in [&runtime, &h.runtime_config] {
+        reject_path(command(&h, config, &invalid_file).arg("--yes"));
+    }
+    assert_eq!(transaction_count(&h.territory), count);
+    assert_eq!(managed_backups(&h), backups);
     assert_eq!(h.operation_records().len(), 1);
 }
 

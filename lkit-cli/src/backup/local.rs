@@ -61,6 +61,13 @@ impl BackupDir {
 
 /// Resolve parent aliases while keeping the final component for O_NOFOLLOW.
 pub(crate) fn external_path(path: &Path) -> Result<std::path::PathBuf, InstallError> {
+    // Path::file_name ignores trailing separators and "/.", both of which
+    // require a directory. Reject them before rebuilding the file path.
+    let raw = path.as_os_str().as_encoded_bytes();
+    let name = path
+        .file_name()
+        .filter(|_| !raw.ends_with(b"/") && !raw.ends_with(b"/."))
+        .ok_or_else(|| InstallError::ParameterUsage("expected a backup file".into()))?;
     let absolute = std::path::absolute(path)?;
     let parent = absolute
         .parent()
@@ -74,9 +81,6 @@ pub(crate) fn external_path(path: &Path) -> Result<std::path::PathBuf, InstallEr
     {
         return Err(InstallError::ParameterUsage("managed backups require --backup <ID>, use a separate file outside the backup directory".into()));
     }
-    let name = absolute
-        .file_name()
-        .ok_or_else(|| InstallError::ParameterUsage("expected a backup file".into()))?;
     Ok(parent.join(name))
 }
 

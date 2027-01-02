@@ -72,6 +72,13 @@ impl BackupOutput {
 
     fn prepare_in(target: &Path, working_directory: &Path) -> Result<Self, InstallError> {
         let target = working_directory.join(target);
+        if !target.parent().is_some_and(Path::is_dir) {
+            return Err(InstallError::ParameterUsage(crate::tr!(
+                crate::keys::BACKUP_OUTPUT_PARENT,
+                path = target.display()
+            )));
+        }
+        let target = crate::backup::local::external_path(&target)?;
         match std::fs::symlink_metadata(&target) {
             Ok(_) => {
                 return Err(InstallError::ParameterUsage(crate::tr!(
@@ -82,13 +89,6 @@ impl BackupOutput {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(InstallError::Io(error)),
         }
-        if !target.parent().is_some_and(Path::is_dir) {
-            return Err(InstallError::ParameterUsage(crate::tr!(
-                crate::keys::BACKUP_OUTPUT_PARENT,
-                path = target.display()
-            )));
-        }
-        let target = crate::backup::local::external_path(&target)?;
         let parent = target.parent().unwrap();
         let temporary = parent.join(format!(".lkit-backup-{}.tmp", uuid::Uuid::now_v7()));
         let file = OpenOptions::new()

@@ -22,6 +22,11 @@ lkit backup delete --backup <ID> [--yes]
 列表报错。创建备份时也会检查暂存目录 `backups/.tmp/`，拒绝向符号链接目录写入。
 恢复任务执行时会重新打开并检查本地备份。外部备份仍可通过 `--file <PATH>` 指定。
 
+`backup create`、`backup export` 的 `--output` 和 `backup show`、`backup verify`、`restore` 的 `--file`
+都必须写明文件名。路径以 `/`、`/.` 或 `/..` 结尾时返回参数错误 `2`。
+例如，`copies/` 尚不存在时，`backup create --output copies/` 不会提交任务或创建名为 `copies` 的文件。
+应先创建目录，再指定 `--output copies/manual.lkb`。
+
 Linux 上，创建和删除由 daemon 持锁执行。CLI 输出任务 ID，断线后可在另一个终端用
 `lkit status` 或 F4 核对进度和结果。写请求没有收到回执时先查询任务列表，避免重复创建。
 

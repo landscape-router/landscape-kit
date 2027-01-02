@@ -37,7 +37,7 @@
 - 证据：[导出规则](../../../commands/backup.md#backup-export)、[创建前检查与冲突处理](../../../../lkit-cli/src/commands/backup/create.rs)、[下载与副本写入](../../../../lkit-cli/src/commands/backup/export.rs)、[多终端导出重试](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
 - 说明：相对路径按工作目录解析，拒绝已有文件、符号链接、托管目录和缺失父目录。长度或摘要不匹配时清理临时文件，写入期间遇到同名文件时保留对方文件。中断下载后按同一备份 ID 重新导出，核对副本内容、`0600` 权限以及托管备份和任务数量。
 - 证据：[Docker S10](../../../../scripts/docker/lifecycle/run-scenarios.sh) 在导出卷空间不足时验证源备份不变、无残留副本，释放空间后按原路径重试并校验。
-- 证据：[创建并导出](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs) 验证输出文件已存在或父目录缺失时不提交任务、不覆盖文件，修正后只创建一份托管备份。
+- 证据：[创建并导出](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs) 验证输出文件已存在、父目录缺失或输出路径以 `/`、`/.` 结尾时不提交创建任务、不覆盖文件，修正后只创建一份托管备份。创建和导出到不存在的 `copies/` 或 `exports/` 时返回 `2`，不留下同名普通文件。向有效副本路径末尾追加 `/` 后，`show`、`verify` 和 `restore` 均返回 `2`，任务、事务和托管备份数量不变。
 
 ## BKP-05
 
