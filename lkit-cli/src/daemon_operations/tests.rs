@@ -833,6 +833,155 @@ fn claimed_restore(f: &Fixture, schema: u64) -> (Record, transaction::Transactio
     (record, tx)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_a_stale_confirmation_uses_the_saved_rollback_result() {
+    use crate::interaction::presentation::PresentationAction::{Close, ConfirmTakeover};
+    use tokio::sync::watch;
+
+    let f = Fixture::new();
+    let (mut restore, mut tx) = claimed_restore(&f, 14);
+    associate(&mut restore, &tx).unwrap();
+    tx.phase = transaction::Phase::AwaitingNetworkConfirmation;
+    f.write_tx(&tx);
+    reconcile(&mut restore, Some(Ok(()))).unwrap();
+    let pending = restore.clone();
+    let (sender, updates) = watch::channel(None);
+    let mut current = pending.clone();
+    let confirm = recheck_action(&updates, &mut current, ConfirmTakeover).unwrap();
+    assert_eq!(confirm, Some(ConfirmTakeover));
+
+    // A second terminal rolls back while the observer is reconnecting.
+    tx.phase = transaction::Phase::RolledBack;
+    f.write_tx(&tx);
+    reconcile(&mut restore, None).unwrap();
+    let confirm = recheck_action(&updates, &mut current, ConfirmTakeover).unwrap();
+    assert_eq!(confirm, None);
+    let close = |mut current: Record| {
+        let action = recheck_action(&updates, &mut current, Close).unwrap();
+        assert_eq!(action, Some(Close));
+        assert_eq!(observed_outcome(&current), Some((5, false)));
+    };
+    close(pending.clone());
+
+    // The terminal event was sent but the user closed before it was read.
+    let event = serde_json::json!({
+        "operation_id": restore.id, "kind": "restore", "revision": restore.revision,
+        "status": "failed"
+    });
+    sender.send_replace(Some(serde_json::from_value(event).unwrap()));
+    drop(sender);
+    close(pending);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn disconnected_observer_uses_the_latest_displayable_restore_receipt() {
+    use crate::interaction::presentation::{OperationPresentation, operation_screen};
+    use tokio::sync::watch;
+
+    // Exercise the full-screen observer without opening a real terminal.
+    let screen = || OperationPresentation::new(false, operation_screen("restore"));
+    let mut presentation = Some(screen());
+    let f = Fixture::new();
+    let (mut restore, mut tx) = claimed_restore(&f, 14);
+    let mut current = restore.clone();
+    associate(&mut restore, &tx).unwrap();
+    tx.phase = transaction::Phase::AwaitingNetworkConfirmation;
+    f.write_tx(&tx);
+    reconcile(&mut restore, Some(Ok(()))).unwrap();
+
+    let pending = serde_json::json!({
+        "operation_id": restore.id, "kind": "restore", "revision": restore.revision,
+        "status": "awaiting_confirmation"
+    });
+    let (sender, mut updates) = watch::channel(None);
+    sender.send_replace(Some(serde_json::from_value(pending.clone()).unwrap()));
+    refresh_observation(&mut updates, &mut current, &mut presentation)
+        .await
+        .unwrap();
+    assert!(presentation.is_some());
+    assert_eq!(observed_outcome(&current), Some((0, true)));
+    drop(sender);
+    refresh_observation(&mut updates, &mut current, &mut presentation)
+        .await
+        .unwrap();
+    assert!(presentation.is_none());
+    assert_eq!(observed_outcome(&current), Some((0, true)));
+    assert!(confirmation_notice(&current).is_some());
+
+    // An unread pending snapshot must not keep the confirmation dialog alive
+    // when the daemon saved a rollback failure just before disconnecting.
+    tx.phase = transaction::Phase::RollingBack;
+    f.write_tx(&tx);
+    reconcile(&mut restore, Some(Err("rollback failed".into()))).unwrap();
+    let (sender, mut updates) = watch::channel(None);
+    sender.send_replace(Some(serde_json::from_value(pending).unwrap()));
+    drop(sender);
+    let mut presentation = Some(screen());
+    refresh_observation(&mut updates, &mut current, &mut presentation)
+        .await
+        .unwrap();
+    assert!(presentation.is_none());
+    assert_eq!(observed_outcome(&current), Some((6, false)));
+    assert_eq!(current.message.as_deref(), Some("rollback failed"));
+    assert!(confirmation_notice(&current).is_none());
+
+    tx.phase = transaction::Phase::RolledBack;
+    f.write_tx(&tx);
+    reconcile(&mut restore, None).unwrap();
+    let mut updates = watch::channel(None).1;
+    let mut presentation = Some(screen());
+    refresh_observation(&mut updates, &mut current, &mut presentation)
+        .await
+        .unwrap();
+    assert!(presentation.is_some());
+    assert_eq!(observed_outcome(&current), Some((5, false)));
+    assert_eq!(list().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn disconnected_observer_requires_a_matching_displayable_receipt() {
+    use crate::daemon_client::operations::{Refresh, refresh};
+    use tokio::sync::watch;
+
+    let f = Fixture::new();
+    let mut record = f.submit();
+    let mut current = record.clone();
+    for (status, code) in [
+        (Status::Queued, None),
+        (Status::Running, Some(6)),
+        (Status::Recovering, None),
+        (Status::Recovering, Some(0)),
+        (Status::Recovering, Some(1)),
+    ] {
+        record.status = status;
+        record.exit_code = code;
+        save(&record).unwrap();
+        let mut updates = watch::channel(None).1;
+        let error = refresh(&mut updates, &mut current).await.unwrap_err();
+        assert!(error.to_string().contains(&record.id));
+    }
+    record.status = Status::Recovering;
+    record.exit_code = Some(6);
+    save(&record).unwrap();
+    let mut updates = watch::channel(None).1;
+    let result = refresh(&mut updates, &mut current).await.unwrap();
+    assert_eq!(result, Refresh::Detached);
+    assert_eq!(observed_outcome(&current), Some((6, false)));
+
+    let mut mismatched = current.clone();
+    mismatched.kind = Kind::Install;
+    let mut updates = watch::channel(None).1;
+    assert!(refresh(&mut updates, &mut mismatched).await.is_err());
+
+    std::fs::remove_file(path(&record.id).unwrap()).unwrap();
+    let mut updates = watch::channel(None).1;
+    let error = refresh(&mut updates, &mut current).await.unwrap_err();
+    assert!(error.to_string().contains(&record.id));
+}
+
 #[test]
 fn guarded_restore_waits_for_network_resolution_and_updates_both_receipts() {
     for (kind, outcome, restore_status, network_status) in [

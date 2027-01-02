@@ -405,22 +405,35 @@ fn disconnected(id: &str) -> InstallError {
     InstallError::Preflight(crate::tr!("tasks.disconnected", id = id))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refresh {
+    Updated,
+    /// A nonterminal receipt is displayable, but can no longer be followed.
+    Detached,
+}
+
 // Private messages, transaction context and exit details stay on the host.
-// Refresh them only when the daemon announces a new durable revision.
+// Read them on durable changes and once more when observation ends.
 pub(crate) async fn refresh(
     rx: &mut watch::Receiver<Option<Update>>,
     record: &mut ops::Record,
-) -> Result<(), InstallError> {
-    if rx.changed().await.is_err() {
-        *record = ops::read(&record.id)?;
-        if !record.status.terminal() {
+) -> Result<Refresh, InstallError> {
+    // changed() can deliver one unread snapshot after the sender has gone.
+    if rx.changed().await.is_err() || rx.has_changed().is_err() {
+        let latest = ops::read(&record.id).map_err(|_| disconnected(&record.id))?;
+        if latest.kind != record.kind || ops::observed_outcome(&latest).is_none() {
             return Err(disconnected(&record.id));
         }
-        return Ok(());
+        *record = latest;
+        return Ok(if record.status.terminal() {
+            Refresh::Updated
+        } else {
+            Refresh::Detached
+        });
     }
     let update = rx.borrow_and_update();
     let Some(update) = &*update else {
-        return Ok(());
+        return Ok(Refresh::Updated);
     };
     if update.revision > record.revision || update.status != record.status {
         *record = ops::read(&record.id)?;
@@ -433,7 +446,7 @@ pub(crate) async fn refresh(
         record.downloaded_bytes = done;
         record.total_bytes = update.total_bytes;
     }
-    Ok(())
+    Ok(Refresh::Updated)
 }
 
 pub(crate) async fn maintenance(

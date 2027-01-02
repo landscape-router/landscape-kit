@@ -1715,7 +1715,7 @@ pub(crate) fn resolve_switch_version(id: &str, version: &str) -> Result<(), Inst
     save(&record)
 }
 /// A displayable outcome is not necessarily terminal: pending confirmation and
-/// failed recovery must keep being observed while the full-screen page is open.
+/// failed recovery can still change while the full-screen page is connected.
 pub(crate) fn observed_outcome(record: &Record) -> Option<(u8, bool)> {
     let pending = record.status == Status::AwaitingConfirmation;
     (record.status.terminal()
@@ -1771,6 +1771,61 @@ fn confirmation_notice(record: &Record) -> Option<String> {
     ))
 }
 
+#[cfg(target_os = "linux")]
+async fn refresh_observation(
+    updates: &mut tokio::sync::watch::Receiver<Option<crate::daemon_client::operations::Update>>,
+    current: &mut Record,
+    presentation: &mut Option<crate::interaction::presentation::OperationPresentation>,
+) -> Result<(), InstallError> {
+    use crate::daemon_client::operations::{Refresh, refresh};
+
+    let tick = tokio::time::sleep(std::time::Duration::from_millis(200));
+    if current.status.terminal() {
+        tick.await;
+        return Ok(());
+    }
+    tokio::select! {
+        result = refresh(updates, current) => {
+            if result? == Refresh::Detached {
+                // Report the receipt once via the CLI. A closed watch cannot
+                // refresh a dialog or wait for another revision.
+                *presentation = None;
+                eprintln!("lkit: {}", crate::tr!("tasks.disconnected", id = &current.id));
+            }
+        }
+        _ = tick, if presentation.is_some() || crate::cli::debug_enabled() => {}
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn recheck_action(
+    updates: &tokio::sync::watch::Receiver<Option<crate::daemon_client::operations::Update>>,
+    current: &mut Record,
+    action: crate::interaction::presentation::PresentationAction,
+) -> Result<Option<crate::interaction::presentation::PresentationAction>, InstallError> {
+    use crate::interaction::presentation::PresentationAction::{Close, ConfirmTakeover};
+
+    // The stream can be reconnecting or closed with an unread final update.
+    // A close always belongs to this observer; a confirmation belongs to the
+    // exact pending transaction the user saw.
+    if matches!(action, Close | ConfirmTakeover) {
+        let latest = read(&current.id)?;
+        if latest.kind != current.kind {
+            return Err(error(format!("operation {} changed type", current.id)));
+        }
+        let same_target = latest.transaction_id == current.transaction_id;
+        *current = latest;
+        if action == Close {
+            return Ok(Some(Close));
+        }
+        if !same_target || observed_outcome(current) != Some((0, true)) {
+            return Ok(None);
+        }
+    }
+    Ok(updates.has_changed().is_ok().then_some(action))
+}
+
 async fn wait_for_result(
     record: Record,
     _capability: &str,
@@ -1809,7 +1864,6 @@ async fn wait_for_result(
     let mut debug_revision = None;
     let mut log_error_reported = false;
     loop {
-        let outcome = observed_outcome(&current);
         if presentation.is_some() || crate::cli::debug_enabled() {
             match timeline::read_events(&current.id) {
                 Ok(entries) => {
@@ -1857,7 +1911,14 @@ async fn wait_for_result(
                 }
                 last_observed = Some(observed);
             }
-            match screen.poll_action().map_err(error)? {
+            let action = screen.poll_action().map_err(error)?;
+            #[cfg(target_os = "linux")]
+            let action = match action {
+                Some(action) => recheck_action(&updates, &mut current, action)?,
+                None => None,
+            };
+            let outcome = observed_outcome(&current);
+            match action {
                 Some(PresentationAction::Stop) => match request_cancel(&current.id).await {
                     Ok(_) => screen.cancel_requested(),
                     Err(e) => {
@@ -1896,6 +1957,7 @@ async fn wait_for_result(
             presentation = None;
         }
         if presentation.is_none() {
+            let outcome = observed_outcome(&current);
             let progress = (
                 current.status,
                 current.stage,
@@ -1926,17 +1988,7 @@ async fn wait_for_result(
         }
 
         #[cfg(target_os = "linux")]
-        {
-            let tick = tokio::time::sleep(std::time::Duration::from_millis(200));
-            if current.status.terminal() {
-                tick.await;
-            } else {
-                tokio::select! {
-                    result = crate::daemon_client::operations::refresh(&mut updates, &mut current) => {result?;}
-                    _ = tick, if presentation.is_some() || crate::cli::debug_enabled() => {}
-                }
-            }
-        }
+        refresh_observation(&mut updates, &mut current, &mut presentation).await?;
         #[cfg(not(target_os = "linux"))]
         {
             if !current.status.terminal() && crate::daemon::require_capability(_capability).is_err()
