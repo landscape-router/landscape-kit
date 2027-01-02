@@ -269,7 +269,8 @@
 - 测试层：隔离单元、CI fixture E2E
 - 状态：`已覆盖`
 - 证据：[restore fixture](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)、[请求校验](../../../../lkit-cli/src/daemon_operations/tests.rs)、[`console_restore_rejects_stale_confirmations_then_retries`](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs)
-- 说明：拒绝数据损失提示时不提交操作。确认期间备份被损坏或替换为同版本的另一份有效快照时不创建事务、不修改 state；请求校验拒绝缺失摘要和相对路径，排队取消不读取备份。
+- 说明：拒绝数据损失提示时不提交操作。通过 `--backup` 选择托管备份后，在两次交互确认之间将其换成同版本的另一份有效快照，daemon 报告备份已变更。通过 `--file` 选择托管目录外的副本后，在同一阶段用过短的文件替换副本，失败回执须指向外部路径、保留原备份 ID 并报告文件过短。两种替换均不创建事务、不修改 state。
+- 说明：请求校验拒绝缺失摘要和相对路径，排队取消不读取备份。
 - 说明：停在 TUI 恢复确认层时，另一终端删除选中的备份并创建新备份，旧确认仍指向已删除的 ID。另两种冲突分别是把另一份有效快照放到同一路径、执行同版本 `repair static` 提交新的安装状态。每次按 Enter 只产生一条失败恢复回执，保留原备份 ID 和摘要，事务 ID 为空。以冲突发生后的现场为准，事务和备份数量、安装状态、`current`、Geo 缓存及服务 PID 均保持不变。
 
 ## RST-17

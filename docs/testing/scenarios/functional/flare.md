@@ -134,7 +134,7 @@
 - 测试层：lkit 单元测试、Docker 和 Containerlab 隔离网络
 - 状态：`部分覆盖`
 - 证据：[配置读写](../../../../lkit-cli/src/deployment/config.rs)、[控制台](../../../../lkit-cli/src/console/tests/daemon.rs)、[绑定选择](../../../../lkit-cli/src/flare/server.rs)、[daemon 热加载](../../../../lkit-cli/src/daemon.rs)、[缺失网卡](../../../../scripts/flare/e2e-daemon.sh)、[同网段发现](../../../../scripts/flare/e2e-containerlab.sh)
-- 说明：验证空列表简写、显式包含和排除、停用与重新启用、保留缺失的网卡以及同名接口索引变化。隔离网络中排除 B 的内网接口后只能发现 A，重新指定该接口并配置私有发现后可使用密钥连接 B，daemon PID 不变。
+- 说明：验证空列表简写、显式包含和排除、停用与重新启用、保留缺失的网卡以及同名接口索引变化。排除 B 的内网接口 `eth1` 后，客户端在该网段只能发现 A。扫描前后均核对 B 的排除配置、`Running` 状态及实际监听列表，列表中只能有管理接口 `eth0`。重新指定 `eth1` 并配置私有发现后可使用密钥连接 B，daemon PID 不变。
 - 缺口：完整模式通过容器内的 veth 验证热插拔和同名重建，物理网卡仍待实机验证。
 
 ## FLR-44

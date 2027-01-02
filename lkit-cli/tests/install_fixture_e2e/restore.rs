@@ -1,5 +1,4 @@
 use super::support::*;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -535,21 +534,36 @@ fn native_restore_rejects_backup_replacement_after_confirmation() {
     let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let h = InstallHarness::new("restore-replaced", "healthy", 30_000);
     assert_success(&h.run());
-    let backup = backup(&h);
+    let managed = backup(&h);
+    let id = managed.file_stem().unwrap().to_str().unwrap();
+    let copy = h.host.canonicalize().unwrap().join("external.lkb");
+    std::fs::copy(&managed, &copy).unwrap();
+    let replacement = h.host.join("replacement.lkb");
+    std::fs::write(&replacement, b"replaced backup").unwrap();
+    let permissions = std::fs::metadata(&copy).unwrap().permissions();
+    std::fs::set_permissions(&replacement, permissions).unwrap();
     let state = std::fs::read(h.state_path()).unwrap();
+    let count = transaction_count(&h.territory);
     let runtime = h.daemon_runtime();
     let _daemon = h.spawn_daemon(&runtime);
-    let mut pty = Pty::open();
-    let mut cmd = command(&h, &runtime, &backup);
-    attach_pty(&mut cmd, &pty);
-    let mut observer = Observer(cmd.spawn().unwrap());
-    pty.read_until("yes", Duration::from_secs(10));
-    std::fs::write(&backup, b"replaced backup").unwrap();
-    pty.master.write_all(b"yes\nyes\n").unwrap();
-    assert!(!observer.0.wait().unwrap().success());
+    let mut cli = Confirmation::start(&mut command(&h, &runtime, &copy));
+    cli.answer(&format!("restore backup {id}"), "yes");
+    std::fs::rename(&replacement, &copy).unwrap();
+    cli.answer("does not contain the SQLite data file", "yes");
+    cli.expect_exit(1);
     let result = record(&h);
     assert_eq!(result["status"], "failed");
+    assert_eq!(result["restore"]["source"], copy.to_str().unwrap());
+    assert_eq!(result["restore"]["backup_id"], id);
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("backup too short"),
+        "{result}"
+    );
     assert!(result["transaction_id"].is_null());
+    assert_eq!(transaction_count(&h.territory), count);
     assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
 }
 

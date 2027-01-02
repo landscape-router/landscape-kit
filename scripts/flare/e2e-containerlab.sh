@@ -139,13 +139,28 @@ pid_before=$(docker exec "$b" cat /root/.lkit/run/lkit.pid)
 expect_target B --target "$b_id"
 stop_client
 
-# Exclude B's LAN interface. A must still respond on the same segment.
+# B must keep its management interface bound while disappearing from the LAN.
+b_listens_on_eth0_only() {
+  local settings
+  settings=$(docker exec "$b" /opt/bin/lkit flare setup) || return 1
+  grep -Fxq 'flare: devices: exclude [eth1]' <<<"$settings" &&
+    grep -Fxq 'flare: state: Running' <<<"$settings" &&
+    grep -Fxq 'flare: listening: eth0' <<<"$settings"
+}
 docker exec "$b" /opt/bin/lkit flare setup --exclude-dev eth1
-for _ in $(seq 1 30); do
-  if scan | jq -e --arg a "$a_id" 'map(.fingerprint) == [$a]' >/dev/null; then break; fi
+for ((attempt=1; attempt<=30; attempt++)); do
+  if b_listens_on_eth0_only &&
+      scan | jq -e --arg a "$a_id" 'map(.fingerprint) == [$a]' >/dev/null; then
+    break
+  fi
   sleep 1
 done
 scan | jq -e --arg a "$a_id" 'map(.fingerprint) == [$a]'
+if (( attempt > 30 )) || ! b_listens_on_eth0_only; then
+  echo 'Expected B to keep listening on eth0 after excluding eth1' >&2
+  docker exec "$b" /opt/bin/lkit flare setup >&2
+  exit 1
+fi
 # Include B's LAN interface again and require private discovery.
 key=fixture-discovery-key
 docker exec "$b" /opt/bin/lkit flare setup --dev eth1 --psk "$key"
