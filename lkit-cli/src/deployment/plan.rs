@@ -337,11 +337,13 @@ impl std::fmt::Display for InstallError {
                 "{}",
                 crate::tr!(crate::keys::PLAN_INSTALL_STATE_CORRUPTED, reason = reason)
             ),
-            Self::CorruptedTransactionRecord(reason) | Self::CorruptedTransaction(reason) => write!(
-                formatter,
-                "{}",
-                crate::tr!(crate::keys::PLAN_TRANSACTION_CORRUPTED, reason = reason)
-            ),
+            Self::CorruptedTransactionRecord(reason) | Self::CorruptedTransaction(reason) => {
+                write!(
+                    formatter,
+                    "{}",
+                    crate::tr!(crate::keys::PLAN_TRANSACTION_CORRUPTED, reason = reason)
+                )
+            }
             Self::BlockedByTransaction(reason) => write!(
                 formatter,
                 "{}",

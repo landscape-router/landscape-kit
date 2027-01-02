@@ -245,7 +245,10 @@ fn corrupt_or_foreign_transaction_cannot_be_reported_as_success() {
     std::fs::write(path, "broken").unwrap();
     reconcile(&mut record, None).unwrap();
     assert_eq!(record.status, Status::Recovering);
-    assert_eq!(observed_outcome(&read(&record.id).unwrap()), Some((6, false)));
+    assert_eq!(
+        observed_outcome(&read(&record.id).unwrap()),
+        Some((6, false))
+    );
     assert!(record.message.as_deref().unwrap().contains(".json"));
     assert!(claim().unwrap().is_none());
     tx.canonical_install_root.clone_from(&record.install_root);
