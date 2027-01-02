@@ -2,6 +2,7 @@ uninstall.requires_existing_installation = "uninstall 需要一个已存在且�
 uninstall.already_completed = "卸载已由之前中断的卸载事务完成"
 uninstall.confirm_plan = "卸载 Landscape 版本 %{version}？（输入 yes 继续）"
 uninstall.confirm_data_loss = "数据库、API token、日志和指标将被永久删除；config.toml、backups/ 与 transactions/ 会被保留。是否继续？"
+uninstall.confirm_keep_data = "使用 --keep-data 卸载将移除 Landscape 服务和程序文件，保留整个 data/ 目录（包括数据库和 API token）。config.toml、backups/ 与 transactions/ 也会保留。是否继续？"
 uninstall.confirm_host_network = "警告：宿主网络服务（NetworkManager、networking.service、firewalld 或 systemd-resolved）呈停止、disable 或 mask 状态，疑似网络接管所致；卸载不会恢复这些服务。是否继续？"
 uninstall.confirm_stop_with_own_manager = "请用你自己的进程管理器停止 Landscape 实例，然后确认"
 uninstall.warning_no_protection_backup = "警告：无法创建当前实例的保护备份，将继续但不带可移植配置快照：%{error}"

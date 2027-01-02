@@ -223,7 +223,7 @@ fn validate_args(_args: &UninstallArgs) -> Result<(), InstallError> {
     Ok(())
 }
 
-/// 交互模式确认卸载计划与数据损失范围;检测到网络接管特征时追加警告确认。
+/// 交互模式确认卸载计划与数据处理方式，检测到网络接管特征时追加警告确认。
 /// 非交互模式必须显式 `--yes`。
 pub(crate) fn confirm_plan(
     args: &UninstallArgs,
@@ -251,7 +251,12 @@ pub(crate) fn confirm_plan(
             "user refused the uninstall plan".into(),
         ));
     }
-    let accepted = confirm(&crate::tr!(crate::keys::UNINSTALL_CONFIRM_DATA_LOSS))?;
+    let data_prompt = if args.keep_data {
+        crate::tr!(crate::keys::UNINSTALL_CONFIRM_KEEP_DATA)
+    } else {
+        crate::tr!(crate::keys::UNINSTALL_CONFIRM_DATA_LOSS)
+    };
+    let accepted = confirm(&data_prompt)?;
     if !accepted {
         return Err(InstallError::UserRefused(
             "user refused the uninstall plan".into(),

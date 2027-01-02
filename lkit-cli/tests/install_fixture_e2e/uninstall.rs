@@ -129,9 +129,12 @@ fn queued_uninstall_cannot_delete_data_retained_by_the_first_terminal() {
         cmd.args(["uninstall", "--test-runtime"]).arg(&runtime);
         cmd
     };
-    let mut keep_data = uninstall();
-    keep_data.args(["--keep-data", "--yes", "--non-interactive"]);
-    let first = Confirmation::start(&mut keep_data);
+    let mut first = Confirmation::start(uninstall().arg("--keep-data"));
+    first.answer("type yes to continue", "yes");
+    let prompt = first.answer("Continue?", "yes");
+    assert!(prompt.contains("keeps the entire data/"), "{prompt}");
+    assert!(prompt.contains("database and API token"), "{prompt}");
+    assert!(!prompt.contains("permanently deleted"), "{prompt}");
     wait_for_checkpoint(&h, point, "uninstall");
     let tx = transaction_of_operation(&h.territory, "uninstall");
     assert_eq!(tx["uninstall_keep_data"], true);
@@ -415,6 +418,23 @@ fn declining_uninstall_at_each_prompt_preserves_the_running_installation() {
         cli.expect_exit(1);
         unchanged();
     }
+
+    let mut cli = Confirmation::start(uninstall().arg("--keep-data"));
+    cli.answer("type yes to continue", "yes");
+    cli.answer("keeps the entire data/ directory", "no");
+    cli.expect_exit(1);
+    unchanged();
+
+    let mut cli = Confirmation::start(uninstall().args(["--keep-data", "--lang", "zh"]));
+    cli.answer("输入 yes 继续", "yes");
+    let prompt = cli.answer("是否继续？", "yes");
+    assert!(prompt.contains("保留整个 data/ 目录"), "{prompt}");
+    assert!(prompt.contains("数据库和 API token"), "{prompt}");
+    assert!(!prompt.contains("永久删除"), "{prompt}");
+    cli.answer("卸载不会恢复这些服务", "no");
+    cli.expect_exit(1);
+    unchanged();
+
     assert_success(
         &uninstall()
             .args(["--non-interactive", "--yes"])

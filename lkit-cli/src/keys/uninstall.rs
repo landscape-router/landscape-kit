@@ -3,6 +3,7 @@ pub(crate) const UNINSTALL_REQUIRES_EXISTING_INSTALLATION: &str =
 pub(crate) const UNINSTALL_ALREADY_COMPLETED: &str = "uninstall.already_completed";
 pub(crate) const UNINSTALL_CONFIRM_PLAN: &str = "uninstall.confirm_plan";
 pub(crate) const UNINSTALL_CONFIRM_DATA_LOSS: &str = "uninstall.confirm_data_loss";
+pub(crate) const UNINSTALL_CONFIRM_KEEP_DATA: &str = "uninstall.confirm_keep_data";
 pub(crate) const UNINSTALL_CONFIRM_HOST_NETWORK: &str = "uninstall.confirm_host_network";
 pub(crate) const UNINSTALL_CONFIRM_STOP_WITH_OWN_MANAGER: &str =
     "uninstall.confirm_stop_with_own_manager";

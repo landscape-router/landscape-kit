@@ -34,7 +34,7 @@ daemon 不属于卸载范围(见 [`lkit self`](self.md))。
 - 状态：`已覆盖`
 - 证据：[终端确认](../../../../lkit-cli/tests/install_fixture_e2e/uninstall.rs)、[`lkit uninstall`](../../../commands/uninstall.md)、[输出与退出码](../../../commands/output-and-exit-codes.md)、
   `requires_yes_in_non_interactive_mode`（lkit-cli/src/workflows/uninstall/mod.rs）
-- 说明：`--yes` 覆盖卸载计划、数据损失与网络接管警告确认。
+- 说明：`--yes` 覆盖卸载计划、数据处理方式与网络接管警告确认。
 
 ## UNI-04
 
@@ -80,7 +80,8 @@ daemon 不属于卸载范围(见 [`lkit self`](self.md))。
   `keep_data_preserves_data_and_removes_the_rest`（lkit-cli/src/workflows/uninstall/cleanup.rs）、
   [双终端卸载](../../../../lkit-cli/tests/install_fixture_e2e/uninstall.rs)
 - 说明：`install-state.json` 被删除；再次 `lkit install` 视为全新首次安装。
-- 说明：终端 A 用 `--keep-data` 卸载，停服前终端 B 确认默认卸载。B 排队期间服务 PID、
+- 说明：终端 A 用 `--keep-data` 交互卸载，英文提示保留整个 `data/`（含数据库和 API token），
+  不出现永久删除警告。停服前终端 B 确认默认卸载的永久删除警告。B 排队期间服务 PID、
   安装状态和用户数据保持不变。A 提交后 B 提示找不到安装，以 1 退出且没有关联事务。
   核对两个任务各自的回执、唯一的提交事务和保留数据，再通过原 daemon 按 ID 校验 A 的保护备份。
 
@@ -171,7 +172,8 @@ daemon 不属于卸载范围(见 [`lkit self`](self.md))。
 - 测试层：CI fixture E2E
 - 状态：`已覆盖`
 - 证据：[逐步拒绝确认](../../../../lkit-cli/tests/install_fixture_e2e/uninstall.rs)、[升级后提交过期确认](../../../../lkit-cli/tests/install_fixture_e2e/switch.rs)
-- 说明：在卸载计划、数据损失和宿主网络警告任一步拒绝时不入队，保留运行实例、用户数据与接管状态。另一终端完成版本切换后，旧确认提交到 daemon 时失败，不创建卸载事务或停止新服务。
+- 说明：默认卸载时逐步拒绝卸载计划、数据删除或宿主网络警告。`--keep-data` 下拒绝英文保留提示，或确认中文保留提示后拒绝宿主网络警告。中文提示明确保留整个 `data/`（含数据库和 API token），不出现永久删除警告。
+- 说明：拒绝任一步都不入队、不创建事务或备份，保留运行实例、用户数据与接管状态。另一终端完成版本切换后，旧确认提交到 daemon 时失败，不创建卸载事务或停止新服务。
 
 ## UNI-16
 
