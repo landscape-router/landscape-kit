@@ -15,7 +15,7 @@ on:
         description: Offline backup and recovery scenarios
         type: choice
         default: all
-        options: [all, restore-normal, restore-rollback, restore-recovery, restore-explicit]
+        options: [all, restore-normal, restore-rollback, restore-recovery, restore-explicit, restore-timing]
 
 permissions:
   contents: read
@@ -27,6 +27,7 @@ jobs:
     with:
       groups: >-
         ${{ inputs.group == 'all' && '["restore-normal","restore-rollback","restore-recovery"]'
+            || inputs.group == 'restore-timing' && '["restore-timing-15","restore-timing-10","restore-timing-5"]'
             || inputs.group == 'restore-no-timeout' && '["restore-normal","restore-explicit","restore-recovery"]'
             || format('[{0}]', toJSON(inputs.group)) }}
       prebuilt: ${{ inputs.prebuilt || false }}

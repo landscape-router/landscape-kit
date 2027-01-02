@@ -114,6 +114,7 @@ jobs:
             compat-1[4-9]|compat-2[0-9]|compat-3[014-9]|compat-4[0-9]|compat-5[01]) args=("--$GROUP") ;;
             custom-faults|custom-bootstrap|custom-offline) args=("--$GROUP") ;;
             takeover-only|restore-normal|restore-rollback|restore-recovery|restore-explicit) args=("--$GROUP") ;;
+            restore-timing-15|restore-timing-10|restore-timing-5) args=("--$GROUP") ;;
             initial-timeout|ubuntu-2404|ubuntu-2604|wan-only|redeploy|migrate) args=("--$GROUP") ;;
             debian-probe-*|ubuntu-2404-probe-*|ubuntu-2604-probe-*) args=("--$GROUP") ;;
             takeover-upgrade) args=(--pr-rollback-upgrade) ;;

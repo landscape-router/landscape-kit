@@ -150,6 +150,14 @@ PY
   _fault-rollback)
     run_and_record rollback lkit network rollback
     ;;
+  restore-timing)
+    rm -f "$journey/restore-timing.exit" "$journey/restore-timing.phase"
+    bash "$0" fault-start timeout file
+    nohup bash "$0" _restore-timing "$2" </dev/null >"$journey/restore-timing.log" 2>&1 &
+    ;;
+  _restore-timing)
+    run_and_record restore-timing python3 -u "$base/restore_timing.py" "$2"
+    ;;
   runtime-enable)
     cp /root/.lkit/state/install-state.json "$journey/state-before-runtime.json"
     chmod 0600 "$journey/state-before-runtime.json"

@@ -1,5 +1,9 @@
 name: QEMU network takeover
-run-name: ${{ inputs.probe && 'Whole-host recovery probes' || inputs.compatibility && inputs.compatibility != 'standard' && format('Release compatibility {0}', inputs.compatibility) || 'QEMU network takeover' }}
+run-name: >-
+  ${{ inputs.probe && 'Whole-host recovery probes'
+      || inputs.compatibility == 'restore-timing' && 'Restore confirmation timing'
+      || inputs.compatibility && inputs.compatibility != 'standard' && format('Release compatibility {0}', inputs.compatibility)
+      || 'QEMU network takeover' }}
 
 on:
   schedule:
@@ -22,10 +26,10 @@ on:
         type: boolean
         default: false
       compatibility:
-        description: Real release compatibility scenario (standard keeps the full network suite)
+        description: Network suite (standard), restore-timing experiment or release compatibility
         type: choice
         default: standard
-        options: [standard, all, after-restore, lifecycle, '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48', '49', '50', '51']
+        options: [standard, all, restore-timing, after-restore, lifecycle, '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48', '49', '50', '51']
 
 permissions:
   contents: read
@@ -95,9 +99,15 @@ jobs:
       prebuilt: true
       group: custom-bootstrap
 
+  restore-timing:
+    if: ${{ !inputs.probe && inputs.compatibility == 'restore-timing' }}
+    uses: ./.github/workflows/test-qemu-network-restore.yml
+    with:
+      group: restore-timing
+
   # Preserve the original manual compatibility entry point.
   compatibility:
-    if: ${{ !inputs.probe && inputs.compatibility && inputs.compatibility != 'standard' }}
+    if: ${{ !inputs.probe && inputs.compatibility && inputs.compatibility != 'standard' && inputs.compatibility != 'restore-timing' }}
     uses: ./.github/workflows/test-qemu-compatibility.yml
     with:
       compatibility: ${{ inputs.compatibility }}
@@ -114,7 +124,7 @@ jobs:
         run: |
           conclusions=$(gh api \
             "repos/${GITHUB_REPOSITORY}/actions/workflows/test-qemu-network-takeover.yml/runs?status=completed&per_page=100" \
-            --jq '[.workflow_runs[] | select(.display_title != "Whole-host recovery probes") | select(.display_title | startswith("Release compatibility ") | not) | .conclusion][:20]')
+            --jq '[.workflow_runs[] | select(.display_title != "Whole-host recovery probes" and .display_title != "Restore confirmation timing") | select(.display_title | startswith("Release compatibility ") | not) | .conclusion][:20]')
           count=$(jq 'length' <<<"$conclusions")
           successes=$(jq '[.[] | select(. == "success")] | length' <<<"$conclusions")
           if [[ $count -eq 20 && $successes -eq 20 ]]; then

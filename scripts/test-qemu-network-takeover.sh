@@ -14,7 +14,7 @@ if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   exit 2
 fi
 
-# Only the scenarios deliberately waiting for expiration use a shorter window.
+# Only timeout scenarios and the manual confirmation experiment use a shorter window.
 case "${LKIT_QEMU_TIMEOUT_SECS:=600}" in
   20|600) ;;
   *) echo 'LKIT_QEMU_TIMEOUT_SECS must be 20 or 600' >&2; exit 2 ;;
@@ -1105,7 +1105,7 @@ case ${1:-} in
   --custom-faults) run_custom_faults ;;
   --custom-bootstrap) run_custom_bootstrap ;;
   --custom-offline) run_custom_offline ;;
-  --restore-normal|--restore-rollback|--restore-explicit|--restore-recovery)
+  --restore-normal|--restore-rollback|--restore-explicit|--restore-recovery|--restore-timing-15|--restore-timing-10|--restore-timing-5)
     run_confirmation "$1"
     ;;
   --pr-restore)

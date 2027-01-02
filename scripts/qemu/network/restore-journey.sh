@@ -69,6 +69,29 @@ run_restore_rollback() {
   fi
 }
 
+run_restore_timing() {
+  local target=$1 phase result=0
+  prepare_standalone_restore_faults
+  journey_guest "timeout-window 20"
+  journey_guest "restore-timing $target"
+  # Confirmation runs independently of LAN reconnects and this DNS probe.
+  wait_for_restore_cli restore-file
+  journey_api assert-restored-dns
+  wait_for_restore_cli restore-timing || result=$?
+  lan_ssh 'cat /var/lib/lkit-qemu/journey/restore-timing.log' | tee -a "${artifact_dir:?}/journey-assertions.log"
+  (( result == 0 )) || return "$result"
+  phase=$(lan_ssh 'cat /var/lib/lkit-qemu/journey/restore-timing.phase')
+  case "$phase" in
+    committed)
+      journey_guest committed
+      journey_api assert
+      ;;
+    rolled_back) journey_api assert-mutated ;;
+    *) echo "Unexpected restore timing outcome: $phase" >&2; return 1 ;;
+  esac
+  journey_guest "timeout-window default"
+}
+
 run_restore_recovery() {
   run_restore_faults reboot powercut
   journey_guest backup-after-faults
@@ -106,6 +129,7 @@ run_real_backup_journey() {
 
   case "$mode" in
     --restore-normal) run_restore_normal ;;
+    --restore-timing-*) run_restore_timing "${mode##*-}" ;;
     --restore-rollback|--restore-explicit)
       prepare_standalone_restore_faults
       run_restore_rollback "$mode"

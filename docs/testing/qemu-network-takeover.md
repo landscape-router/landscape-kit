@@ -33,7 +33,7 @@ boot rollback 恢复 WAN SSH 和三个宿主服务，并断言事务为 `rolled_
 不重复提交。非零或损坏的回执立即失败。默认窗口内核对成功回执、事务与操作记录及独立 LAN 验证。
 等待回滚时只重试仍在进行的阶段和 SSH 连接中断，事务身份、截止时间或终态错误直接报告。
 超时用例核对待确认事务的截止时间和原始回执，并等待自然回滚。手动和推送触发的
-CI 使用 `LKIT_QEMU_TIMEOUT_SECS=20`，只在超时场景的来宾中通过临时 systemd 配置
+CI 使用 `LKIT_QEMU_TIMEOUT_SECS=20`，在超时场景的来宾中通过临时 systemd 配置
 为 `lkit.service` 设置 [20 秒确认窗口](../network/takeover.md#确认窗口)。
 到期回滚后清除覆盖。连续执行时，后续重启与断电场景还会验证默认窗口。分组执行时，这些场景使用独立虚拟机。定时任务及未设置该变量的脚本保留
 600 秒默认值。主机脚本仅接受 20 或 600，不修改来宾时钟和事务截止时间。
@@ -69,7 +69,7 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 
 `--takeover-only` 和 `--skip-restore-timeout` 分别对应 takeover 和 recovery 的基线流程。PR 选中 `full` 时运行
 `recovery`。常规推送和手动完整验收在四个基线任务之外并行调度六个独立任务。每组从干净磁盘启动，
-[恢复工作流](../../.github/workflows/test-qemu-network-restore.yml) 可手动选择下列恢复分组或全部三组。
+[恢复工作流](../../.github/workflows/test-qemu-network-restore.yml) 的 `all` 包含三个常规恢复分组。
 
 | 任务 | 覆盖范围 |
 | --- | --- |
@@ -92,12 +92,36 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 
 独立运行常规网络验收时，同时调度 `custom-bootstrap`。
 [网络接管工作流](../../.github/workflows/test-qemu-network-takeover.yml) 的手动选项
-`compatibility` 默认为 `standard`，指定批次或 `all` 时只转发到[正式版本兼容性工作流](README.md#正式版本升级与恢复)。
+`compatibility` 默认为 `standard`，指定版本批次或 `all` 时只转发到[正式版本兼容性工作流](README.md#正式版本升级与恢复)。
 每个场景使用独立的虚拟机和磁盘，保留对应的断言与诊断文件。
 工作流只授予 `contents: read` 与 `actions: read`。网络接管单独报告观察结果。
 独立工作流通过只读 API 从最近 100 次已完成的运行中选取最近 20 次常规网络验收，
-按影响范围选测的 CI 和手动选择的正式版本兼容性场景不计入该窗口。
+按影响范围选测的 CI、手动选择的正式版本兼容性场景和确认时机实验不计入该窗口。
 连续 20 次成功后才由管理员考虑提升为 required check。
+
+## 手动测量已有安装的恢复确认时机
+
+在 GitHub Actions 的 **QEMU network takeover** 选择包含实验的分支，保持 `probe=false`，
+将 `compatibility` 设为 `restore-timing`。若默认分支的表单尚未列出此选项，可用 GitHub CLI
+指定分支调度同一个工作流。将 `BRANCH` 和 `RUN_ID` 分别替换为分支名和运行编号。
+
+```sh
+gh workflow run test-qemu-network-takeover.yml --ref BRANCH -f compatibility=restore-timing
+gh run list --workflow test-qemu-network-takeover.yml --branch BRANCH --event workflow_dispatch
+gh run view RUN_ID --log | grep RESTORE_TIMING
+```
+
+运行标题为 **Restore confirmation timing**。[JNY-06](scenarios/functional/real-install-recovery.md#jny-06)
+单独调用恢复工作流，三个独立 KVM 任务 `restore-timing-15`、`restore-timing-10`、`restore-timing-5`
+各用一个已完成安装的 Debian 来宾。常规 `all`、连续流程和定时任务均不调度该实验。
+在 **Run selected network acceptance scenarios** 步骤搜索 `RESTORE_TIMING`，或下载每个任务的
+`qemu-network-diagnostics-<RUN_ID>-restore-timing-<秒数>`，查看 `journey-assertions.log`。
+
+来宾仅为恢复阶段的 `lkit.service` 设置 20 秒确认窗口。日志的 `remaining_s` 表示相应时刻距原始
+截止时间的实测秒数，负值表示已经过期。`enqueue_remaining_s` 以 daemon 创建确认回执的 UUIDv7
+时间戳计算，与目标相差超过 2 秒时报告采样失败。对照 CLI 启动、daemon 的 `confirm_event`、CLI 返回和
+`terminal_at`，可分别观察排队、校验和事务收尾。用 `phase` 和两份回执判断最终提交或回滚，
+并查看紧随其后的 LAN 业务断言。各档均允许提交或自动回滚，单次测量不能确定通用的最晚确认时间。
 
 ## 验证边界
 
