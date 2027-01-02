@@ -121,6 +121,20 @@ async fn once(client: &Client) -> Result<Snapshot, Feed> {
     decode(get(client, "state").await?).await
 }
 
+// One-shot CLI queries already have a durable record. Bound the entire
+// optional lookup, including the response body, without opening an SSE stream.
+pub(crate) async fn operation_snapshot<T: serde::de::DeserializeOwned>(id: &str) -> Option<T> {
+    crate::daemon_operations::validate_id(id).ok()?;
+    timeout(Duration::from_secs(1), async {
+        let client = client().ok()?;
+        let response = get(&client, &format!("operations/{id}")).await.ok()?;
+        decode(response).await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn decode<T: serde::de::DeserializeOwned>(mut response: Response) -> Result<T, Feed> {
     timeout(REQUEST, async {
         let mut data = Vec::new();

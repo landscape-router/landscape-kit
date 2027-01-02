@@ -3,6 +3,7 @@ deployment::config::tests
 deployment::legality::tests
 network::config_cli::tests
 commands::auth::tests
+commands::operation::tests
 deployment::plan::tests
 workflows::install::init_config::tests
 commands::package::tests::fetch_repackages_a_verified_cross_arch_release_for_offline_use

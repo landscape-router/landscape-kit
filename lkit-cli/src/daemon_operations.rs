@@ -257,19 +257,28 @@ pub(crate) fn live_download_progress(id: &str) -> Option<(u64, Option<u64>)> {
         .map(|(_, done, total)| (*done, *total))
 }
 
-fn clear_download_progress(id: &str) -> Option<(u64, Option<u64>)> {
-    let mut taken = None;
+fn capture_download_progress(record: &mut Record) -> bool {
+    if record.status == Status::Running
+        && record.stage == Stage::Downloading
+        && let Some((done, total)) = live_download_progress(&record.id)
+        && (done, total) != (record.downloaded_bytes, record.total_bytes)
+    {
+        record.downloaded_bytes = done;
+        record.total_bytes = total;
+        return true;
+    }
+    false
+}
+
+fn clear_download_progress(id: &str) {
     DOWNLOAD_PROGRESS.send_if_modified(|slot| {
         if slot.as_ref().is_some_and(|(op_id, _, _)| op_id == id) {
-            if let Some((_, done, total)) = slot.take() {
-                taken = Some((done, total));
-            }
+            *slot = None;
             true
         } else {
             false
         }
     });
-    taken
 }
 
 pub(crate) fn subscribe_cancel() -> tokio::sync::watch::Receiver<Option<String>> {
@@ -615,7 +624,7 @@ fn scan_queue() -> Result<(Vec<Record>, bool), InstallError> {
     Ok((records, has_private_inputs))
 }
 #[cfg(test)]
-fn submit(root: String) -> Result<Record, InstallError> {
+pub(crate) fn submit(root: String) -> Result<Record, InstallError> {
     submit_request(root, Kind::Service, None)
 }
 fn submit_request(
@@ -766,6 +775,7 @@ pub(crate) fn cancel(id: &str) -> Result<Record, InstallError> {
                 CANCEL_NOTIFY.send_replace(Some(record.id.clone()));
                 return Ok(record);
             }
+            capture_download_progress(&mut record);
         }
         _ => {
             return Err(InstallError::ParameterUsage(
@@ -937,12 +947,7 @@ pub(crate) fn set_stage(id: &str, stage: Stage) -> Result<(), InstallError> {
     if record.cancel_requested {
         return Err(error("download cancellation requested"));
     }
-    if stage != Stage::Downloading
-        && let Some((done, total)) = live_download_progress(id)
-    {
-        record.downloaded_bytes = done;
-        record.total_bytes = total;
-    }
+    capture_download_progress(&mut record);
     record.stage = stage;
     record.cancellable = stage == Stage::Downloading && record.kind != Kind::Service;
     record.revision += 1;
@@ -1073,18 +1078,21 @@ pub(crate) fn record_trial_rollback_failure(
 
 /// Reconcile durable evidence, never replay the workflow after a crash.
 fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<(), InstallError> {
-    clear_download_progress(&record.id);
     reinit::remove_input(record)?;
     frontend::remove_pkg(record)?;
     let exit_code = record.exit_code;
     {
         let _guard = queue_lock()?;
         *record = read(&record.id)?;
-        if record.cancellable {
+        // Cancellation and failure can bypass set_stage. Fold the last sample
+        // into the write that closes cancellation, after reloading its intent.
+        let progress_changed = capture_download_progress(record);
+        if record.cancellable || progress_changed {
             record.cancellable = false;
             record.revision += 1;
             save(record)?;
         }
+        clear_download_progress(&record.id);
     }
     let before = (
         record.status,

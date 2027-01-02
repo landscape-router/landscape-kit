@@ -16,6 +16,11 @@ SSH 断开或关闭观察页后，已提交给 daemon 的任务仍由 daemon 处
 查询成功只表示已读到记录。先看 `status`，任务结束后再看 `exit_code`。
 关联事务时，`transaction_id` 标识该事务，与操作 ID 用途不同。
 
+在 Linux 上，`status <id>` 和 `list` 会向 daemon 查询正在下载的任务，用实时快照补充
+`downloaded_bytes` 和 `total_bytes`。总量未知时 `total_bytes` 为 `null`。
+daemon 不可达、请求超时或快照与本地记录不匹配时，命令仍返回本地记录，字节数可能滞后。
+下载结束、取消或失败后，记录保留 daemon 收尾时已知的最后进度。
+
 ## 全局状态（Linux）
 
 root 用户可直接查看

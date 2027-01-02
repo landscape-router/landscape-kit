@@ -356,10 +356,17 @@ fn cancellation_wins_before_preparation_and_cannot_be_overwritten() {
     let mut record = claim().unwrap().unwrap();
     let tx = preparing_asset(&f, &mut record);
     set_stage(&record.id, Stage::Downloading).unwrap();
+    set_progress(&record.id, 3, 10).unwrap();
     let accepted = cancel(&record.id).unwrap();
     assert!(accepted.cancel_requested);
+    assert_eq!(
+        (accepted.downloaded_bytes, accepted.total_bytes),
+        (3, Some(10))
+    );
     assert_eq!(cancel(&record.id).unwrap().revision, accepted.revision);
     assert_eq!(accepted.status, Status::Running);
+    // The download may report one more sample before it observes cancellation.
+    set_progress(&record.id, 5, 10).unwrap();
     assert!(set_stage(&record.id, Stage::Preparing).is_err());
     let dir = layout::territory_transactions_dir().join(&tx.transaction_id);
     std::fs::create_dir_all(&dir).unwrap();
@@ -368,10 +375,32 @@ fn cancellation_wins_before_preparation_and_cannot_be_overwritten() {
     assert_eq!(record.status, Status::Cancelled);
     assert_eq!(record.exit_code, Some(130));
     assert!(record.cancel_cleaned);
+    let saved = read(&record.id).unwrap();
+    assert_eq!((saved.downloaded_bytes, saved.total_bytes), (5, Some(10)));
+    assert_eq!(live_download_progress(&record.id), None);
     assert!(!dir.exists());
     assert_eq!(cancel(&record.id).unwrap().status, Status::Cancelled);
     assert!(!execute_next(|_| panic!("cancelled request must not execute")).unwrap());
 }
+
+#[test]
+fn failed_download_keeps_the_last_sample_without_a_stage_transition() {
+    let f = Fixture::new();
+    queued_asset(&f, Kind::Static);
+    let mut record = claim().unwrap().unwrap();
+    set_stage(&record.id, Stage::Downloading).unwrap();
+    set_progress(&record.id, 17, 0).unwrap();
+    reconcile(&mut record, Some(Err("download failed".into()))).unwrap();
+
+    let saved = read(&record.id).unwrap();
+    assert_eq!(saved.status, Status::Failed);
+    assert_eq!(saved.stage, Stage::Finished);
+    assert_eq!((saved.downloaded_bytes, saved.total_bytes), (17, None));
+    assert_eq!(live_download_progress(&record.id), None);
+    set_progress(&record.id, 20, 25).unwrap();
+    assert_eq!(read(&record.id).unwrap().downloaded_bytes, 17);
+}
+
 #[test]
 fn preparation_wins_before_cancel_and_terminal_progress_is_immutable() {
     let f = Fixture::new();
@@ -482,10 +511,12 @@ fn interrupted_cancel_retries_cleanup_and_cannot_hide_modified_transactions() {
     let mut tx = preparing_asset(&f, &mut record);
     set_stage(&record.id, Stage::Downloading).unwrap();
     cancel(&record.id).unwrap();
+    set_progress(&record.id, 8, 12).unwrap();
     let dir = layout::territory_transactions_dir().join(&tx.transaction_id);
     std::fs::write(&dir, "cannot remove as directory").unwrap();
     reconcile(&mut record, None).unwrap();
     assert_eq!(record.status, Status::Recovering);
+    assert_eq!(read(&record.id).unwrap().downloaded_bytes, 8);
     assert!(!record.cancel_cleaned);
     assert!(claim().unwrap().is_none());
     std::fs::remove_file(&dir).unwrap();
@@ -501,6 +532,7 @@ fn interrupted_cancel_retries_cleanup_and_cannot_hide_modified_transactions() {
     f.write_tx(&tx);
     reconcile(&mut record, None).unwrap();
     assert_eq!(record.status, Status::Cancelled);
+    assert_eq!((record.downloaded_bytes, record.total_bytes), (8, Some(12)));
 }
 #[tokio::test]
 async fn cooperative_download_cancellation_drops_the_pending_future() {
