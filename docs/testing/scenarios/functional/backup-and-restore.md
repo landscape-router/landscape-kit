@@ -100,10 +100,11 @@
 
 - 测试层：CLI fixture E2E、Rust workflow
 - 状态：`已覆盖`
-- 证据：[恢复前检查](../../../commands/restore.md#恢复前检查)、[保护备份阻断与授权单测](../../../../lkit-cli/src/workflows/restore/state.rs)、[`restore_retries_with_protection_after_fixing_export_token_permissions`](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
-- 说明：导出失败时默认阻断且现场不变；`--allow-no-backup` 继续时事务记录 `no_backup: true`、`backup: null`。该授权不跳过目标校验或恢复后的网络确认。
+- 证据：[恢复前检查](../../../commands/restore.md#恢复前检查)、[保护备份阻断与授权单测](../../../../lkit-cli/src/workflows/restore/state.rs)、[终态写入与副本清理单测](../../../../lkit-cli/src/workflows/restore/backup.rs)、[`restore_retries_with_protection_after_fixing_export_token_permissions`](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
+- 说明：导出失败时默认阻断且现场不变。单测核对按 ID 直接引用的受管备份内容不变。指定 `--allow-no-backup` 继续恢复外部文件时，事务记录 `no_backup: true`、`backup: null`，原文件与事务副本均保留。该授权不跳过目标校验或恢复后的网络确认。
 - 说明：导出令牌权限为 `0600` 时，按同一备份 ID 连续恢复三次，每次都返回 `1`，独立的操作回执指出权限上限为 `0400`。每个失败事务都记录目标备份，未生成保护备份。逐次核对安装状态、`current`、数据库内容、备份后写入的标记和服务 PID 不变。改回 `0400` 后按原 ID 重试，新事务经网络确认提交，标记消失，`backup verify` 校验其保护备份。
-- 说明：在 Fixture e2e 的 `restore` 分片日志中搜索 `restore-protection-copies`。三次失败后各输出一行，修复并提交后再输出一行。每行按失败顺序列出各失败事务目录下 `target-backup.lkb` 的当前文件长度（`bytes_by_attempt`，缺失为 `null`），并汇总留存份数和字节数（`retained_copies`、`retained_bytes`）。`source_bytes` 是原备份的长度。统计排除成功事务的副本，留存数量和大小仅供观察，不作为通过条件。
+- 说明：Fixture e2e 的 `restore` 分片在每次失败后和重试提交后各输出一行 `restore-protection-copies`。四次均要求所有失败事务的 `target-backup.lkb` 已缺失，`bytes_by_attempt` 按失败顺序全部为 `null`，`retained_copies` 和 `retained_bytes` 均为零。原备份长度（`source_bytes`）和 SHA-256 保持不变。逐次核对失败事务记录的目标路径和摘要，成功事务的副本单独校验，内容须与原备份一致。
+- 说明：单测模拟写入终态失败，要求事务保持 `preparing` 并保留副本。清理拒绝替换文件及软硬链接，保留原始失败原因并报告清理错误。副本已删除时重复清理成功。
 
 ## RST-05
 

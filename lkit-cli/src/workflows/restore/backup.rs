@@ -1,13 +1,73 @@
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+use rustix::fs::{AtFlags, FileType, fstat, statat, unlinkat};
 
 use super::super::backup as lkb;
 use super::super::backup::{BackupArchitecture, BackupMetadata};
 use super::super::plan::InstallError;
 use super::super::root::InstallRoot;
 use super::super::state::{InstallState, StateArchitecture};
+use super::super::transaction::{self, Phase, TransactionFile};
 use super::RestoreArgs;
-use std::fs::File;
-use std::os::unix::fs::OpenOptionsExt;
+
+pub(super) const TARGET_COPY: &str = "target-backup.lkb";
+
+/// Protection failed before stopping the service. Keep the target reference
+/// for diagnosis and the file itself if recovery may still see a live transaction.
+pub(super) fn fail_protection(
+    root: &InstallRoot,
+    tx: &TransactionFile,
+    private_copy: Option<&File>,
+    cause: InstallError,
+) -> InstallError {
+    let id = &tx.transaction_id;
+    if let Err(error) = transaction::mark_phase(root, tx, Phase::Failed) {
+        return InstallError::RecoveryRequired(format!(
+            "{cause}; could not record failed restore transaction {id}: {error}"
+        ));
+    }
+    if let Some(copy) = private_copy
+        && let Err(error) = remove_target_copy(id, copy)
+    {
+        return InstallError::Preflight(format!(
+            "{cause}; could not clean up transactions/{id}/{TARGET_COPY}: {error}"
+        ));
+    }
+    cause
+}
+
+fn remove_target_copy(id: &str, copy: &File) -> Result<(), InstallError> {
+    // Never resolve a path from a backup reference.
+    let path = super::rollback_util::validate_transaction_dir(id)?;
+    match unlink_target_copy(&path, copy) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result.map_err(InstallError::Io),
+    }
+}
+
+fn unlink_target_copy(path: &Path, copy: &File) -> io::Result<()> {
+    // Under the install lock, pin the private directory and compare the entry
+    // with the verified file kept open across the export.
+    let dir = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let expected = fstat(copy)?;
+    let entry = statat(&dir, TARGET_COPY, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile
+        || (entry.st_dev, entry.st_ino) != (expected.st_dev, expected.st_ino)
+        || entry.st_nlink != 1
+    {
+        return Err(io::Error::other(
+            "restore target copy was replaced or is no longer private",
+        ));
+    }
+    unlinkat(&dir, TARGET_COPY, AtFlags::empty())?;
+    dir.sync_all()
+}
 
 /// 解析目标备份:ID 只解析 lkit 地盘 `backups/`,外部文件必须 root 所有、
 /// 权限不宽于 `0600` 的普通文件。持有已验证的文件句柄。
@@ -110,8 +170,97 @@ mod tests {
         export_server, install_state, interactive_guard, none_health, setup_current, temp_root,
     };
     use super::super::{RestoreArgs, RestoreOptions, restore_version};
+    use crate::deployment::layout;
     use crate::deployment::state::write_state;
     use crate::deployment::transaction::find_unfinished;
+
+    #[test]
+    fn protection_failure_keeps_copy_until_failed_is_durable_and_reports_replacement() {
+        use std::fs;
+
+        let temp = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&temp.0.join("territory"));
+        let root = InstallRoot {
+            install_root: temp.0.clone(),
+            canonical: temp.0.clone(),
+        };
+        let version = semver::Version::new(1, 2, 3);
+        let mut tx = TransactionFile::new_restore(&root, &version, &version).unwrap();
+        let id = &tx.transaction_id;
+        tx.restore_backup = Some(transaction::BackupRef {
+            backup_id: "20260801-163000-1234abcd".into(),
+            path: format!("transactions/{id}/{TARGET_COPY}"),
+            sha256: "a".repeat(64),
+        });
+        transaction::begin(&root, &tx).unwrap();
+        let path = super::super::rollback_util::ensure_transaction_dir(id)
+            .unwrap()
+            .join(TARGET_COPY);
+        fs::write(&path, b"verified copy").unwrap();
+        let copy = File::open(&path).unwrap();
+        let fail = || {
+            let cause = InstallError::ExportFailed("export unavailable".into());
+            fail_protection(&root, &tx, Some(&copy), cause)
+        };
+        // A missing log prevents mark_phase from publishing the failed record.
+        let log = layout::territory_relative(&tx.log_path);
+        let saved = temp.0.join("saved.log");
+        fs::rename(&log, &saved).unwrap();
+        let error = fail();
+        assert!(matches!(error, InstallError::RecoveryRequired(_)));
+        assert!(error.to_string().contains("export unavailable"));
+        let pending = find_unfinished(&root).unwrap().unwrap();
+        assert_eq!(pending.phase, Phase::Preparing);
+        assert_eq!(fs::read(&path).unwrap(), b"verified copy");
+
+        fs::rename(saved, log).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"unrelated file").unwrap();
+        let message = fail().to_string();
+        assert!(message.contains("export unavailable"), "{message}");
+        assert!(message.contains(TARGET_COPY), "{message}");
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated file");
+        let record = layout::territory_transactions_dir().join(format!("{id}.json"));
+        let failed = transaction::read_record(&record).unwrap();
+        assert_eq!(failed.phase, Phase::Failed);
+        assert_eq!(failed.restore_backup, tx.restore_backup);
+    }
+
+    #[test]
+    fn target_cleanup_rejects_links_and_only_removes_the_open_copy() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let temp = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&temp.0.join("territory"));
+        let id = "restore-copy";
+        let dir = super::super::rollback_util::ensure_transaction_dir(id).unwrap();
+        let path = dir.join(TARGET_COPY);
+        let source = temp.0.join("source.lkb");
+        fs::write(&source, b"original").unwrap();
+        fs::copy(&source, &path).unwrap();
+        let copy = File::open(&path).unwrap();
+        let other = dir.join("other.lkb");
+        fs::hard_link(&path, &other).unwrap();
+        assert!(remove_target_copy(id, &copy).is_err());
+        fs::remove_file(&other).unwrap();
+        fs::rename(&path, &other).unwrap();
+        symlink(&source, &path).unwrap();
+        assert!(remove_target_copy(id, &copy).is_err());
+        assert_eq!(fs::read_link(&path).unwrap(), source);
+        fs::rename(other, &path).unwrap();
+        let moved = temp.0.join("moved");
+        fs::rename(&dir, &moved).unwrap();
+        symlink(&moved, &dir).unwrap();
+        assert!(remove_target_copy(id, &copy).is_err());
+        assert!(moved.join(TARGET_COPY).is_file());
+        fs::remove_file(&dir).unwrap();
+        fs::rename(moved, dir).unwrap();
+        remove_target_copy(id, &copy).unwrap();
+        remove_target_copy(id, &copy).unwrap();
+        assert!(!path.try_exists().unwrap());
+        assert_eq!(fs::read(source).unwrap(), b"original");
+    }
 
     #[tokio::test]
     async fn rejects_malformed_backup_ids_before_creating_a_transaction() {

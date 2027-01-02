@@ -3,7 +3,7 @@ use std::io::{Read, Seek};
 use std::path::PathBuf;
 
 use super::artifacts::{hash_file, hash_str};
-use super::backup::{BackupMetadata, create_secure_dir, extract_lkb, verify_lkb};
+use super::backup::{BackupMetadata, extract_lkb, verify_lkb};
 use super::health::{DocsProbe, HealthOptions, StartupOptions};
 use super::manager::{ManagedService, ServiceManager};
 use super::operation_control as control;
@@ -27,7 +27,7 @@ mod state;
 pub(crate) use self::backup::check_architecture;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use self::backup::read_backup_file;
-use self::backup::resolve_target_backup;
+use self::backup::{TARGET_COPY, fail_protection, resolve_target_backup};
 pub(crate) use self::backup::{open_backup_file, validate_backup_file};
 pub(crate) use self::rollback::{restore_previous_data, rollback_restore, write_file_atomic};
 use self::state::build_restore_state;
@@ -216,7 +216,9 @@ async fn restore_prepared<P: DocsProbe>(
     super::transaction::begin(root, &transaction)?;
     let tx_dir = layout::territory_transactions_dir().join(&transaction.transaction_id);
 
-    // 外部备份先复制进事务目录并重新自校验,事务只记录 lkit 地盘相对路径。
+    // Only the snapshot branch owns a disposable file. An inline ID restore
+    // keeps the original managed backup open instead.
+    let mut private_copy = None;
     let target_backup = match (&args.backup_id, &args.file_path) {
         (Some(id), None) if !native => BackupRef {
             backup_id: id.clone(),
@@ -224,18 +226,16 @@ async fn restore_prepared<P: DocsProbe>(
             sha256: prepared.sha256.clone(),
         },
         (None, Some(_)) | (Some(_), None) => {
-            create_secure_dir(&tx_dir, 0o700)?;
-            let copied = tx_dir.join("target-backup.lkb");
+            rollback_util::ensure_transaction_dir(&transaction.transaction_id)?;
+            let copied = tx_dir.join(TARGET_COPY);
             if let Err(error) = prepared.snapshot(&copied) {
                 let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
                 return Err(error);
             }
+            private_copy = Some(&prepared.file);
             BackupRef {
                 backup_id: metadata.backup_id.clone(),
-                path: format!(
-                    "transactions/{}/target-backup.lkb",
-                    transaction.transaction_id
-                ),
+                path: format!("transactions/{}/{TARGET_COPY}", transaction.transaction_id),
                 sha256: prepared.sha256.clone(),
             }
         }
@@ -273,8 +273,7 @@ async fn restore_prepared<P: DocsProbe>(
             );
         }
         Err(error) => {
-            let _ = super::transaction::mark_phase(root, &transaction, Phase::Failed);
-            return Err(error);
+            return Err(fail_protection(root, &transaction, private_copy, error));
         }
     }
     super::transaction::persist(root, &transaction)?;

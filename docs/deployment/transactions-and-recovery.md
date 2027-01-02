@@ -120,6 +120,13 @@ null。目标备份在进入 `prepared` 前必须已经完整验证并放入 lki
 `restore_backup.path` 与 `backup.path` 都必须是 lkit 地盘内的安全相对路径；外部备份先复制
 到本次 restore 事务目录并完成自校验，事务只记录复制后的路径、backup ID 和文件 checksum。
 
+保护备份失败且未授权继续时，服务尚未停止。只有成功持久化 `failed` 后，才清理本次
+复制的 `transactions/<id>/target-backup.lkb`。终态记录中的 `restore_backup` 保留
+目标 ID、摘要和当时的副本路径，供事后核对。删除前核对事务目录和本次打开的文件，
+拒绝符号链接、额外硬链接和被替换的文件。副本已缺失视为
+清理完成，清理错误随保护备份错误报告，事务仍为 `failed`。清理不扫描历史事务，
+也不处理获准继续、等待确认、回滚中或已提交事务的副本。
+
 `no_backup` 是布尔字段，表示用户显式允许缺少保护 `.lkb`，此时 `backup` 必须为 null。
 `switch` 仅对已经停止的受管服务允许此例外；`restore` 在保护备份无法创建且用户指定
 `--allow-no-backup` 时使用该例外。卸载和 reinit 的显式无备份选项同样记录此字段。

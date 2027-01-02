@@ -135,7 +135,7 @@ mod tests {
         let systemd = installed_systemd(&install_root);
         let state = install_state(&install_root, "1.3.0", PAYLOAD_1_3_0, ZIP_1_3_0);
         write_state(&install_root, &state).unwrap();
-        let (backup_ref, _) = create_target_backup(&install_root);
+        let (backup_ref, original) = create_target_backup(&install_root);
         let server = TestServer::start(|_| TestResponse::status(500, "boom", Vec::new()));
         let options = RestoreOptions {
             export_base_url: server.base.clone(),
@@ -155,6 +155,10 @@ mod tests {
                 .await
                 .is_err()
         );
+        // Inline ID restores directly reference the managed backup.
+        let source = territory.join(backup_ref.path);
+        assert_eq!(std::fs::read(source).unwrap(), original);
+        assert!(find_unfinished(&install_root).unwrap().is_none());
         assert_eq!(
             std::fs::read_link(install_root.canonical.join("current")).unwrap(),
             std::path::PathBuf::from("releases/1.3.0")
@@ -188,7 +192,9 @@ mod tests {
         let watcher = init_watcher(install_root.canonical.join("data"), stop.clone());
         let state = install_state(&install_root, "1.3.0", PAYLOAD_1_3_0, ZIP_1_3_0);
         write_state(&install_root, &state).unwrap();
-        let (backup_ref, _) = create_target_backup(&install_root);
+        let (backup_ref, original) = create_target_backup(&install_root);
+        let source = root.join("external.lkb");
+        std::fs::rename(territory.join(backup_ref.path), &source).unwrap();
         let server = TestServer::start(|_| TestResponse::status(500, "boom", Vec::new()));
         let options = RestoreOptions {
             export_base_url: server.base.clone(),
@@ -197,8 +203,8 @@ mod tests {
             health: &none_health(),
         };
         let args = RestoreArgs {
-            backup_id: Some(backup_ref.backup_id),
-            file_path: None,
+            backup_id: None,
+            file_path: Some(source.clone()),
             allow_no_backup: true,
             yes: true,
             console_confirmed: false,
@@ -225,7 +231,10 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["no_backup"], true);
         assert!(value["backup"].is_null());
-        assert!(value["restore_backup"].is_object());
+        let copy = format!("transactions/{tx_id}/target-backup.lkb");
+        assert_eq!(value["restore_backup"]["path"], copy);
+        assert_eq!(std::fs::read(territory.join(copy)).unwrap(), original);
+        assert_eq!(std::fs::read(source).unwrap(), original);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

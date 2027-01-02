@@ -392,7 +392,7 @@ fn moved_backup_rejects_filename_and_stale_id_then_restores_by_file() {
     assert!(archived.is_file());
 }
 
-fn report_failed_restore_copies(
+fn assert_no_failed_restore_copies(
     h: &InstallHarness,
     failed_ids: &[String],
     source_bytes: u64,
@@ -400,7 +400,7 @@ fn report_failed_restore_copies(
 ) {
     use std::io::Write;
 
-    // Revisit every failed transaction so a later cleanup is visible too.
+    // Require immediate removal, including zero-length files, on every attempt.
     let mut sizes = Vec::new();
     for id in failed_ids {
         let path = h.transactions_dir().join(id).join("target-backup.lkb");
@@ -424,6 +424,7 @@ fn report_failed_restore_copies(
     // Direct stderr keeps just these measurements visible in passing libtest runs.
     let mut stderr = std::io::stderr().lock();
     writeln!(stderr, "restore-protection-copies {sample}").unwrap();
+    assert!(sizes.iter().all(Option::is_none), "{sample}");
 }
 
 #[test]
@@ -436,7 +437,7 @@ fn restore_retries_with_protection_after_fixing_export_token_permissions() {
     let h = InstallHarness::new("restore-protection", "healthy", 30_000);
     assert_success(&h.run());
     let source = backup(&h);
-    let source_bytes = std::fs::metadata(&source).unwrap().len();
+    let original = sha256(&std::fs::read(&source).unwrap());
     let id = source.file_stem().unwrap().to_str().unwrap();
     let data = h.install_root.join("data");
     let marker = data.join("after-backup");
@@ -477,8 +478,14 @@ fn restore_retries_with_protection_after_fixing_export_token_permissions() {
         assert_eq!(tx["transaction_id"], tx_id);
         assert_eq!(tx["phase"], "failed");
         assert_eq!(tx["restore_backup"]["backup_id"], id);
+        assert_eq!(tx["restore_backup"]["sha256"], original.0);
+        assert_eq!(
+            tx["restore_backup"]["path"],
+            format!("transactions/{tx_id}/target-backup.lkb")
+        );
         assert!(tx["backup"].is_null());
         assert_eq!(managed_backups(&h), std::slice::from_ref(&source));
+        assert_eq!(sha256(&std::fs::read(&source).unwrap()), original);
         assert_eq!(std::fs::read(h.state_path()).unwrap(), state);
         assert_eq!(
             std::fs::read_link(h.install_root.join("current")).unwrap(),
@@ -489,7 +496,7 @@ fn restore_retries_with_protection_after_fixing_export_token_permissions() {
         assert_eq!(h.running_pid(), pid);
         assert!(!failed_ids.iter().any(|old| old == tx_id));
         failed_ids.push(tx_id.to_owned());
-        report_failed_restore_copies(&h, &failed_ids, source_bytes, "failed");
+        assert_no_failed_restore_copies(&h, &failed_ids, original.1, "failed");
         previous = records;
     }
 
@@ -498,11 +505,16 @@ fn restore_retries_with_protection_after_fixing_export_token_permissions() {
     let committed_id = tx["transaction_id"].as_str().unwrap();
     assert!(!failed_ids.iter().any(|old| old == committed_id));
     assert_eq!(tx["restore_backup"]["backup_id"], id);
+    let copy = format!("transactions/{committed_id}/target-backup.lkb");
+    assert_eq!(tx["restore_backup"]["path"], copy);
+    assert_eq!(tx["restore_backup"]["sha256"], original.0);
+    let copied = std::fs::read(h.territory.join(copy)).unwrap();
+    assert_eq!(sha256(&copied), original);
     assert_eq!(tx["no_backup"], false);
     let protection = tx["backup"]["backup_id"].as_str().unwrap();
     assert_ne!(protection, id);
     assert_eq!(managed_backups(&h).len(), 2);
-    assert!(source.is_file());
+    assert_eq!(sha256(&std::fs::read(&source).unwrap()), original);
     assert_success(
         &h.command()
             .args(["backup", "verify", "--backup", protection])
@@ -510,7 +522,7 @@ fn restore_retries_with_protection_after_fixing_export_token_permissions() {
             .unwrap(),
     );
     assert!(!marker.exists());
-    report_failed_restore_copies(&h, &failed_ids, source_bytes, "committed");
+    assert_no_failed_restore_copies(&h, &failed_ids, original.1, "committed");
 }
 
 #[test]
