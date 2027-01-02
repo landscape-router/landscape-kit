@@ -120,7 +120,7 @@ fn disconnect_and_expiry_cannot_confirm_stale_target() {
 #[test]
 fn reconnect_requires_a_new_decision_even_if_watch_skips_offline() {
     let work = crate::package::Work::new().unwrap();
-    let _guard = layout::test_territory(&work.0);
+    let _guard = layout::test_territory(&work.0.join("territory"));
     for replacement in [true, false] {
         for kind in [Decision::Network, Decision::Trial] {
             for key in ['c', 'r'] {
@@ -346,7 +346,7 @@ fn shared_backup_refresh_skips_local_receipt_and_preserves_selection() {
 #[test]
 fn trial_confirmation_does_not_follow_a_replacement_transaction() {
     let work = crate::package::Work::new().unwrap();
-    let _guard = layout::test_territory(&work.0);
+    let _guard = layout::test_territory(&work.0.join("territory"));
     let mut app = ConsoleApp::new();
     let trial = |id| {
         let mut s = pending(id).snapshot().unwrap().clone();
