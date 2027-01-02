@@ -151,7 +151,7 @@ PY
     run_and_record rollback lkit network rollback
     ;;
   restore-timing)
-    rm -f "$journey/restore-timing.exit" "$journey/restore-timing.phase"
+    rm -f "$journey/restore-timing.exit"
     bash "$0" fault-start timeout file
     nohup bash "$0" _restore-timing "$2" </dev/null >"$journey/restore-timing.log" 2>&1 &
     ;;

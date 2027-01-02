@@ -134,6 +134,17 @@ fn guarded_restore_schema_rejects_unbound_paths_boots_and_transaction_ids() {
 }
 
 #[test]
+fn confirmation_uses_the_locked_start_time_and_requires_the_same_boot() {
+    let fixture = Fixture::new();
+    let guard = fixture.tx.restore_confirmation.as_ref().unwrap();
+    let deadline = guard.confirmation_deadline;
+    let started = deadline - chrono::Duration::seconds(5);
+    check_window_at(guard, started, || Ok(ORIGINAL_BOOT.into())).unwrap();
+    assert!(check_window_at(guard, started, || Ok(REBOOTED.into())).is_err());
+    assert!(check_window_at(guard, deadline, || Ok(ORIGINAL_BOOT.into())).is_err());
+}
+
+#[test]
 fn restore_deadline_and_reboot_rollback_but_accepted_confirmation_finishes() {
     let mut fixture = Fixture::new();
     let deadline = fixture

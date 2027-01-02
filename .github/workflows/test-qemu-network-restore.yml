@@ -26,8 +26,8 @@ jobs:
     uses: ./.github/workflows/run-qemu-network.yml
     with:
       groups: >-
-        ${{ inputs.group == 'all' && '["restore-normal","restore-rollback","restore-recovery"]'
+        ${{ inputs.group == 'all' && '["restore-normal","restore-rollback","restore-recovery","restore-timing-5"]'
             || inputs.group == 'restore-timing' && '["restore-timing-15","restore-timing-10","restore-timing-5"]'
-            || inputs.group == 'restore-no-timeout' && '["restore-normal","restore-explicit","restore-recovery"]'
+            || inputs.group == 'restore-no-timeout' && '["restore-normal","restore-explicit","restore-recovery","restore-timing-5"]'
             || format('[{0}]', toJSON(inputs.group)) }}
       prebuilt: ${{ inputs.prebuilt || false }}

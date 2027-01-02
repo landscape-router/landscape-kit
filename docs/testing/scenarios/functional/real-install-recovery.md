@@ -114,15 +114,13 @@ CI 的只读 GitHub token 通过虚拟机内 `0600` 的临时环境文件供 lki
 
 **在 20 秒恢复确认窗口剩余约 15、10、5 秒时分别提交确认**
 
-- 测试层：手动调度的 Debian/systemd QEMU/KVM、生产 daemon、正式 Landscape、独立 LAN 客户端
-- 状态：`部分覆盖`
+- 测试层：Debian/systemd QEMU/KVM、生产 daemon、正式 Landscape、独立 LAN 客户端
+- 状态：`已覆盖`
 - 证据：[调度和日志](../../qemu-network-takeover.md#手动测量已有安装的恢复确认时机)、[恢复编排](../../../../scripts/qemu/network/restore-journey.sh)、[来宾计时和回执](../../../../scripts/qemu/network/restore_timing.py)、[业务断言](../../../../scripts/qemu/network/journey.py)
 - 说明：每档在独立来宾完成 JNY-01，删除本地备份、修改 DNS 和 DHCP、断开 WAN，再从外部文件恢复。
   验证 daemon 发布的 20 秒窗口、原安装状态未提前提交以及 LAN 能查到备份中的 DNS 答案。
   来宾按事务原始截止时间启动一次 `lkit network confirm --transaction <ID>`，记录启动和返回时间、
   退出码、确认操作时间线及原事务终态。确认回执创建时剩余秒数与目标相差超过 2 秒的样本无效。
-- 说明：不按目标秒数预设结果。提交要求两份操作回执成功、跨过截止时间后事务仍为 `committed`，
-  安装状态对应待提交内容，LAN 验证备份数据。自动回滚要求确认失败、原恢复操作失败且退出码为 5，
-  原事务在截止时间后成为 `rolled_back`，安装身份和 LAN 配置恢复为备份后编辑的状态。
-  两条路径都核对 daemon、在运行的官方二进制、登录、前端、配置导出、DNS 答案和 DHCP 配置。
-- 缺口：每档只测一次，未覆盖其他服务管理器或不同负载下的耗时分布。
+- 说明：三档都要求确认和恢复回执成功、原事务跨过截止时间后仍为 `committed`，安装状态对应待提交内容。
+  5 秒档纳入常规分组验收，要求最终提交晚于原截止时间。三档均核对 daemon、在运行的官方二进制、
+  登录、前端、配置导出、DNS 答案和 DHCP 配置。

@@ -68,14 +68,15 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 | `full` | 全部基线和独立场景，等待配置的确认窗口自然到期 | 恢复、事务、网络核心、测试基础设施及完整回归 |
 
 `--takeover-only` 和 `--skip-restore-timeout` 分别对应 takeover 和 recovery 的基线流程。PR 选中 `full` 时运行
-`recovery`。常规推送和手动完整验收在四个基线任务之外并行调度六个独立任务。每组从干净磁盘启动，
-[恢复工作流](../../.github/workflows/test-qemu-network-restore.yml) 的 `all` 包含三个常规恢复分组。
+`recovery`。常规推送和手动完整验收在五个基线任务之外并行调度六个独立任务。每组从干净磁盘启动，
+[恢复工作流](../../.github/workflows/test-qemu-network-restore.yml) 的 `all` 包含四个常规恢复分组。
 
 | 任务 | 覆盖范围 |
 | --- | --- |
 | `takeover-upgrade` | 首次安装未确认重启回滚、旧版安装迁移和升级 |
 | `restore-normal` | 离线按 ID 恢复、删除本地备份、通过 socket 部署和恢复外部备份 |
 | `restore-rollback` | 主动回滚和自然到期。选中 `recovery` 时使用 `restore-explicit`，仅做主动回滚 |
+| `restore-timing-5` | 剩约 5 秒时确认，完整稳定性观察跨过期限后仍须成功提交 |
 | `restore-recovery` | 重启与断电回滚、再次备份、外部文件恢复确认、重启和移除 daemon 后重启 |
 | `initial-timeout` | [首次接管失联与自然超时](scenarios/functional/initial-timeout.md)，同次启动恢复后重装 |
 | `ubuntu-2404`、`ubuntu-2604` | [Ubuntu 整机接管](scenarios/functional/ubuntu-networkd.md)，确认及未确认两条重启路径 |
@@ -101,7 +102,7 @@ sudo env LKIT_QEMU_PREBUILT="$PWD/target/release/lkit" \
 
 ## 手动测量已有安装的恢复确认时机
 
-在 GitHub Actions 的 **QEMU network takeover** 选择包含实验的分支，保持 `probe=false`，
+在 GitHub Actions 的 **QEMU network takeover** 选择待验证分支，保持 `probe=false`，
 将 `compatibility` 设为 `restore-timing`。若默认分支的表单尚未列出此选项，可用 GitHub CLI
 指定分支调度同一个工作流。将 `BRANCH` 和 `RUN_ID` 分别替换为分支名和运行编号。
 
@@ -113,15 +114,15 @@ gh run view RUN_ID --log | grep RESTORE_TIMING
 
 运行标题为 **Restore confirmation timing**。[JNY-06](scenarios/functional/real-install-recovery.md#jny-06)
 单独调用恢复工作流，三个独立 KVM 任务 `restore-timing-15`、`restore-timing-10`、`restore-timing-5`
-各用一个已完成安装的 Debian 来宾。常规 `all`、连续流程和定时任务均不调度该实验。
+各用一个已完成安装的 Debian 来宾。常规 `all` 和 `restore-no-timeout` 也运行 5 秒档，连续流程保持原确认窗口。
 在 **Run selected network acceptance scenarios** 步骤搜索 `RESTORE_TIMING`，或下载每个任务的
 `qemu-network-diagnostics-<RUN_ID>-restore-timing-<秒数>`，查看 `journey-assertions.log`。
 
 来宾仅为恢复阶段的 `lkit.service` 设置 20 秒确认窗口。日志的 `remaining_s` 表示相应时刻距原始
 截止时间的实测秒数，负值表示已经过期。`enqueue_remaining_s` 以 daemon 创建确认回执的 UUIDv7
 时间戳计算，与目标相差超过 2 秒时报告采样失败。对照 CLI 启动、daemon 的 `confirm_event`、CLI 返回和
-`terminal_at`，可分别观察排队、校验和事务收尾。用 `phase` 和两份回执判断最终提交或回滚，
-并查看紧随其后的 LAN 业务断言。各档均允许提交或自动回滚，单次测量不能确定通用的最晚确认时间。
+`terminal_at`，可分别观察排队、校验和事务收尾。三档都要求确认与恢复两份回执成功、事务为 `committed`，
+并通过 LAN 业务断言。5 秒档还要求事务完成时间晚于原截止时间。
 
 ## 验证边界
 

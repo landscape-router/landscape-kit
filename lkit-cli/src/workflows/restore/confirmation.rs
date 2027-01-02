@@ -39,7 +39,15 @@ pub(crate) fn check_window_in_boot(
     guard: &RestoreConfirmation,
     boot: impl FnOnce() -> Result<String, InstallError>,
 ) -> Result<(), InstallError> {
-    if Utc::now() >= guard.confirmation_deadline || boot()? != guard.boot_id {
+    check_window_at(guard, Utc::now(), boot)
+}
+
+fn check_window_at(
+    guard: &RestoreConfirmation,
+    started: chrono::DateTime<Utc>,
+    boot: impl FnOnce() -> Result<String, InstallError>,
+) -> Result<(), InstallError> {
+    if started >= guard.confirmation_deadline || boot()? != guard.boot_id {
         return Err(InstallError::ParameterUsage("restore confirmation expired or host restarted; wait for automatic rollback or run `lkit network rollback`".into()));
     }
     Ok(())
@@ -100,6 +108,9 @@ pub(crate) async fn confirm(
             "restore is not awaiting confirmation".into(),
         ));
     }
+    // The worker holds the installation lock. A queued request alone cannot
+    // reserve the window, and an interrupted check leaves no durable decision.
+    let started = Utc::now();
     let mut installed = read_pending(root, tx)?;
     let manager = runtime.service_manager.as_ref();
     if manager.kind() != installed.service.manager {
@@ -109,7 +120,7 @@ pub(crate) async fn confirm(
     }
     if tx.phase == Phase::AwaitingNetworkConfirmation {
         let guard = tx.restore_confirmation.as_ref().unwrap();
-        check_window(guard)?;
+        check_window_at(guard, started, crate::network::takeover::current_boot_id)?;
         let health = runtime.health_options()?;
         let pid = manager.main_pid(ManagedService::LandscapeRouter)?;
         if pid == 0 {
@@ -130,7 +141,9 @@ pub(crate) async fn confirm(
         health::wait_for_startup(&startup).await?;
         health::observe_stable(&startup).await?;
         super::verify_restore_identity(root, &installed, manager, pid)?;
-        check_window(guard)?;
+        // Keep the entire stability observation even if it crosses the deadline.
+        // Recheck the boot identity before publishing a durable decision.
+        check_window_at(guard, started, crate::network::takeover::current_boot_id)?;
         transaction::mark_phase(root, tx, Phase::Finalizing)?;
         #[cfg(feature = "test-support")]
         crate::workflows::operation_control::checkpoint("restore-finalizing")?;

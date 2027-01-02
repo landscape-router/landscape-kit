@@ -70,7 +70,7 @@ run_restore_rollback() {
 }
 
 run_restore_timing() {
-  local target=$1 phase result=0
+  local target=$1 result=0
   prepare_standalone_restore_faults
   journey_guest "timeout-window 20"
   journey_guest "restore-timing $target"
@@ -80,15 +80,8 @@ run_restore_timing() {
   wait_for_restore_cli restore-timing || result=$?
   lan_ssh 'cat /var/lib/lkit-qemu/journey/restore-timing.log' | tee -a "${artifact_dir:?}/journey-assertions.log"
   (( result == 0 )) || return "$result"
-  phase=$(lan_ssh 'cat /var/lib/lkit-qemu/journey/restore-timing.phase')
-  case "$phase" in
-    committed)
-      journey_guest committed
-      journey_api assert
-      ;;
-    rolled_back) journey_api assert-mutated ;;
-    *) echo "Unexpected restore timing outcome: $phase" >&2; return 1 ;;
-  esac
+  journey_guest committed
+  journey_api assert
   journey_guest "timeout-window default"
 }
 

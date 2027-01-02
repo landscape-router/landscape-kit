@@ -124,7 +124,7 @@ Flare 的 8 个 Linux 场景在 PR 上按耗时分为 4 组。Containerlab 需�
 和 Docker 镜像层。单个场景失败时继续执行同组其余
 场景，整组判为失败。完整验收按场景独立调度，手动执行可指定单个场景。
 
-四个网络工作流复用 [KVM 执行入口](../../.github/workflows/run-qemu-network.yml)，同一轮共享生产程序。Debian 任务共享基础镜像，Ubuntu 任务分版本构建。普通推送和手动全量 CI 将双网卡验收分为接管升级、正常恢复、主动及超时回滚、重启及断电恢复四项。PR 的 `recovery` 只在回滚组跳过自然到期。定时完整验收保留连续执行和默认 600 秒超时。手动触发 CI 可选 `include_custom`，同时运行自定义部署三组。修改共享 KVM 工作流，或 PR、推送无法确定变更范围时，选中所有四个领域。
+四个网络工作流复用 [KVM 执行入口](../../.github/workflows/run-qemu-network.yml)，同一轮共享生产程序。Debian 任务共享基础镜像，Ubuntu 任务分版本构建。普通推送和手动全量 CI 将双网卡验收分为接管升级、正常恢复、主动及超时回滚、重启及断电恢复、临近截止确认五项。PR 的 `recovery` 只在回滚组跳过自然到期。定时完整验收保留连续执行和默认 600 秒超时。手动触发 CI 可选 `include_custom`，同时运行自定义部署三组。修改共享 KVM 工作流，或 PR、推送无法确定变更范围时，选中所有四个领域。
 
 修改自定义部署工作流、`custom.sh`、`custom_guest.py`、其导入的 `compat_15.py` 或
 [离线首装版本](../../scripts/qemu/network/offline-source.json) 时，`custom` 三组均为必测项。

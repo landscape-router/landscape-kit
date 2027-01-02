@@ -12,7 +12,7 @@ from journey import PIN, check, fault_evidence, timestamp
 from socket_guest import JOURNEY, OPS, request, wait
 
 
-def verify_receipts(tx, restore, deadline, code, committed):
+def verify_receipts(tx, restore, deadline, code):
     decisions = [op for op in map(read, OPS.glob('*.json')) if op.get('network_transaction') == tx]
     check(len(decisions) == 1 and decisions[0]['kind'] == 'network_confirm', 'expected one confirm receipt')
     decision = decisions[0]
@@ -29,17 +29,14 @@ def verify_receipts(tx, restore, deadline, code, committed):
         for entry in read(events):
             print(f"RESTORE_TIMING confirm_event={entry['event']} at={entry['at']} "
                   f"remaining_s={(deadline - timestamp(entry['at'])).total_seconds():.3f}")
-    check((code == 0) == committed and code >= 0, 'confirm CLI disagrees with transaction')
-    status = 'succeeded' if committed else 'failed'
-    confirm = wait(decision['id'], 'network_confirm', status, code)
-    receipt = wait(restore, 'restore', status, 0 if committed else 5)
+    check(code == 0, 'confirmation failed despite starting within the window')
+    confirm = wait(decision['id'], 'network_confirm', 'succeeded', 0)
+    receipt = wait(restore, 'restore', 'succeeded', 0)
     print(f"RESTORE_TIMING restore={restore} status={receipt['status']} exit={receipt['exit_code']} "
           f"stage={receipt['stage']}")
-    # An expired request can fail validation before the worker associates it.
-    associated = decision['transaction_id']
     check(confirm['stage'] == receipt['stage'] == 'finished'
           and read(OPS / f'{restore}.json')['transaction_id'] == tx
-          and (associated == tx or (not committed and associated is None)), 'inconsistent restore receipts')
+          and decision['transaction_id'] == tx, 'inconsistent restore receipts')
     return remaining
 
 
@@ -84,23 +81,21 @@ def measure(target):
           f"terminal_remaining_s={(deadline - timestamp(record['updated_at'])).total_seconds():.3f}")
     check(record['transaction_id'] == tx and record['restore_confirmation']['confirmation_deadline'] == context['deadline']
           and BOOT.read_text().strip() == boot, 'restore identity, deadline or boot changed')
-    committed = phase == 'committed'
-    enqueue_remaining = verify_receipts(tx, restore, deadline, code, committed)
-    if committed:
-        # Check the published decision again after the original timer expires.
-        time.sleep(max(0, (deadline - datetime.now(timezone.utc)).total_seconds() + 1))
-        check(read(path) == record, 'committed restore changed across expiration')
-        installed = read(STATE)
-        check(installed['last_transaction_id'] == tx and installed['committed_at']
-              and installed == dict(candidate, committed_at=installed['committed_at']), 'wrong committed state')
-    else:
-        fault_evidence(TX.parent, JOURNEY, 'timeout', 'rolled-back', boot)
+    enqueue_remaining = verify_receipts(tx, restore, deadline, code)
+    check(phase == 'committed', 'timely confirmation must commit')
+    if target == 5:
+        check(timestamp(record['updated_at']) > deadline, 'observation did not cross the deadline')
+    # Check the published decision again after the original timer expires.
+    time.sleep(max(0, (deadline - datetime.now(timezone.utc)).total_seconds() + 1))
+    check(read(path) == record, 'committed restore changed across expiration')
+    installed = read(STATE)
+    check(installed['last_transaction_id'] == tx and installed['committed_at']
+          and installed == dict(candidate, committed_at=installed['committed_at']), 'wrong committed state')
     for unit in (DAEMON, ROUTER):
         subprocess.run(['systemctl', 'is-active', '--quiet', unit], check=True)
     running(PIN['webserver_sha256'])
     check(not request('GET', '/state').get('pending_confirmation'), 'daemon still shows a pending decision')
     check(abs(enqueue_remaining - target) <= 2, 'enqueue missed target by more than two seconds')
-    (JOURNEY / 'restore-timing.phase').write_text(phase)
     print(f'PASS: RESTORE_TIMING target_s={target} phase={phase} receipts, installation and services agree')
 
 
