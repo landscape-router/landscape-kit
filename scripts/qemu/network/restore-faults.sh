@@ -84,9 +84,10 @@ run_restore_faults() {
     if [[ $scenario == timeout ]]; then
       journey_guest watch-network-timeout
     fi
-    # The full offline and LAN probes can outlive the short timeout. The
-    # socket receipt and pending transaction already identify the applied backup.
-    if [[ $window == 600 ]]; then
+    # Probe the changed record directly, without HTTPS readiness retries.
+    if [[ $window == 20 ]]; then
+      journey_api assert-restored-dns
+    else
       journey_guest offline
       journey_api assert
     fi
@@ -99,6 +100,10 @@ run_restore_faults() {
       timeout)
         remaining=$(lan_ssh 'bash /var/lib/lkit-qemu/journey-guest.sh fault-deadline timeout')
         [[ $remaining =~ ^[0-9]+$ ]] || { echo 'Invalid restore confirmation time remaining' >&2; return 1; }
+        if [[ $window == 20 && $remaining == 0 ]]; then
+          echo 'Could not verify restored DNS before the confirmation deadline' >&2
+          return 1
+        fi
         echo "Waiting for the $window-second confirmation window with the original deadline"
         ;;
       reboot)

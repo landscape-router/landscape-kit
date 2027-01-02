@@ -49,6 +49,7 @@ def check_lease(tap, pool=POOL):
     mac = b"\x02\x25" + secrets.token_bytes(4)
     xid = secrets.token_bytes(4)
     server = socket.inet_aton(SERVER)
+    lease_options = {3: server, 6: server, 51: struct.pack("!I", pool["address_lease_time"])}
     cookie = b"\x63\x82\x53\x63"
     header = struct.pack("!4B4sHH16x6s202x", 1, 1, 6, 0, xid, 0, 0x8000, mac) + cookie
 
@@ -71,20 +72,21 @@ def check_lease(tap, pool=POOL):
                 if expected == 5 and options[53] == b"\x02":
                     continue  # Delayed OFFER after retransmitting DISCOVER.
                 check(options[53] == bytes([expected]), "wrong DHCP reply type")
-                return reply[16:20], options
+                label = "OFFER" if expected == 2 else "ACK"
+                for code, value in lease_options.items():
+                    check(options.get(code) == value, f"DHCP {label} option {code} missing or incorrect")
+                return reply[16:20]
         raise AssertionError(f"no LAN DHCP response for message type {kind}")
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, tap.encode() + b"\0")
         client.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         client.bind(("", 68))
-        offered, _ = exchange(client, 1, 2)
+        offered = exchange(client, 1, 2)
         check(socket.inet_aton(pool["ip_range_start"]) <= offered < socket.inet_aton(pool["ip_range_end"]),
               "DHCP offer outside the configured pool")
-        address, ack = exchange(client, 3, 5, bytes([50, 4]) + offered + bytes([54, 4]) + server)
-        check(address == offered and ack[3] == ack[6] == server
-              and ack[51] == struct.pack("!I", pool["address_lease_time"]),
-              "DHCP ACK changed the address, gateway, DNS or lease duration")
+        address = exchange(client, 3, 5, bytes([50, 4]) + offered + bytes([54, 4]) + server)
+        check(address == offered, "DHCP ACK changed the offered address")
     print(f"PASS: LAN DHCP OFFER and ACK for {socket.inet_ntoa(address)}, gateway, DNS and lease")
 
 

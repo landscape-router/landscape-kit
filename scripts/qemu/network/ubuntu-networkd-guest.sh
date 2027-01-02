@@ -88,6 +88,25 @@ host_network() {
   done
 }
 
+confirmed_wan() {
+  local defaults chosen deadline=$((SECONDS + 45))
+  # After reboot, LAN SSH can return before the router has installed its WAN route.
+  # A route lookup exercises policy routing without sending traffic off the guest.
+  until defaults=$(ip -j -4 route show table main default) &&
+      chosen=$(ip -j -4 route get 198.51.100.1 2>/dev/null) &&
+      jq -e --arg wan "$wan" --argjson chosen "$chosen" '
+        def via_wan: .dev == $wan and .gateway == "10.0.2.2";
+        length > 0 and all(.[]; .dst == "default" and via_wan) and
+        ($chosen | length == 1 and (.[0] | via_wan and .prefsrc == "10.0.2.15"))' <<<"$defaults" >/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "Unexpected WAN defaults: $defaults, route to 198.51.100.1: ${chosen:-unreachable}" >&2
+      return 1
+    fi
+    sleep 1
+  done
+  echo "WAN defaults: $defaults, route to 198.51.100.1: $chosen"
+}
+
 if [[ $stage == baseline ]]; then
   host_network
   echo 'PASS Ubuntu Netplan networkd baseline'
@@ -138,13 +157,14 @@ else
   done
   ip -j link show master br_lan | jq -e --arg lan "$lan" 'map(.ifname) == [$lan]' >/dev/null
   ip -4 -o address show dev br_lan | grep -F ' inet 192.168.10.1/24 '
-  ip -4 -o address show dev "$wan" | grep -F ' inet 10.0.2.15/24 '
   [[ -z $(ip -4 -o address show dev "$lan") ]]
   if [[ $stage == pending ]]; then
     [[ ! -e /root/.lkit/state/install-state.json ]]
   else
+    confirmed_wan
     jq -e --arg tx "$tx" --arg version "$(jq -er .version landscape-release.json)" \
       '.last_transaction_id == $tx and .active_version == $version' /root/.lkit/state/install-state.json >/dev/null
   fi
+  ip -4 -o address show dev "$wan" | grep -F ' inet 10.0.2.15/24 '
 fi
 echo "PASS Ubuntu Netplan networkd $stage"

@@ -14,7 +14,8 @@
 - 说明：在旧版写入后、候选接管后、升级完成后和整机重启后，核对实际运行程序及静态资源摘要，
   用原管理员重新登录，读取 HTTPS 首页、业务 API、DHCP 服务状态和配置导出，查询 LAN DNS 的 A 记录。
   客户端在 QEMU 的 LAN TAP 上以新的客户端身份发送 DHCPDISCOVER 和 DHCPREQUEST，
-  核对 OFFER 和 ACK 的地址、服务器标识及 ACK 中的网关、DNS 和租期。
+  OFFER 的地址须在池内，ACK 须确认同一地址。两份报文的服务器标识、网关和 DNS 均须为
+  `192.168.10.1`，租期均须为 1800 秒。
 - 说明：只读检查 SQLite 的 DNS、DHCP 业务行和数据库 inode，核对初始 TOML 与初始化锁保持原样。
   检查 `seaql_migrations` 保留原记录及时间戳，精确匹配两版间的四条迁移。
   核对旧 WAN 接口的 IPv4 模式、默认路由与防火墙设置迁入 `wan_links`，检查链 ID、

@@ -207,9 +207,18 @@ def restart_during_upload():
     supervisor, child = pid(DAEMON), daemon_pid()
     with begin('backup', BACKUP) as (client, uid):
         with BACKUP.open('rb') as source:
-            client.send(source.read(4096))
+            prefix = source.read(4096)
+        check(prefix.startswith(b'LKB1') and len(prefix) < BACKUP.stat().st_size, 'expected a partial backup')
+        client.send(prefix)
+        # Reservation alone creates a full-sized, zero-filled file and reports busy.
         partial = OPS / f'.upload-{uid}.part'
-        check(partial.is_file(), 'partial upload not staged')
+        deadline = time.monotonic() + 10
+        while True:
+            with partial.open('rb') as staged:
+                if staged.read(len(prefix)) == prefix:
+                    break
+            check(time.monotonic() < deadline, 'daemon did not write the uploaded backup prefix')
+            time.sleep(0.05)
         request('GET', f'/uploads/{uid}', expected=503, error='busy')
         interrupt_daemon(child)
     await_replacement(supervisor, child)

@@ -78,6 +78,9 @@ CI 的只读 GitHub token 通过虚拟机内 `0600` 的临时环境文件供 lki
 - 证据：[故障编排](../../../../scripts/qemu/network/restore-faults.sh)、[持久化证据与业务断言](../../../../scripts/qemu/network/journey.py)、[虚拟机启动与强制终止入口](../../../../scripts/test-qemu-network-takeover.sh)
 - 说明：修改 DNS 与 DHCP 后保存语义快照，应用原备份并确认已进入待确认状态、旧安装 state 未被提交覆盖。
   超时场景通过 [socket](../../../../scripts/qemu/network/socket_guest.py) 上传并确认恢复，其余场景通过 CLI 从文件恢复。
+  在 20 秒待确认窗口内，LAN 客户端直接查询 `restored-a.lkit-journey.test`，要求在 6 秒内收到
+  备份中的 `198.51.100.41`，恢复前和回滚后的答案均为 `198.51.100.99`。600 秒窗口内验证 WAN 断开、
+  LAN 登录、前端、DNS 与 DHCP 配置、配置导出和两条备份 DNS 记录。
   分别执行 `network rollback`、等待[确认窗口](../../qemu-network-takeover.md)自然到期、正常整机重启和强杀
   QEMU 后使用同一两块磁盘冷启动。冷启动前保持 WAN 断开，不更改事务截止时间或运行测试版 daemon。
   每次核对原事务和操作身份、回滚终态、安装身份、登录、前端、DNS 答案及导出配置；

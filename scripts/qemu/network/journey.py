@@ -131,12 +131,12 @@ def skip_name(message, offset):
     raise AssertionError("DNS name is too long")
 
 
-def dns_answers(server, domain):
+def dns_answers(server, domain, timeout=3):
     identity = int.from_bytes(os.urandom(2), "big")
     question = b"".join(bytes([len(label)]) + label.encode() for label in domain.split(".")) + b"\0"
     query = struct.pack("!6H", identity, 0x0100, 1, 0, 0, 0) + question + struct.pack("!HH", 1, 1)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
-        client.settimeout(3)
+        client.settimeout(timeout)
         client.connect((server, 53))
         client.send(query)
         answer = client.recv(4096)
@@ -159,16 +159,16 @@ def dns_answers(server, domain):
     return addresses
 
 
-def assert_dns(server, domain, address):
-    deadline = time.monotonic() + 45
-    while time.monotonic() < deadline:
+def assert_dns(server, domain, address, *, timeout=45):
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            if dns_answers(server, domain) == {address}:
+            if dns_answers(server, domain, min(3, remaining)) == {address}:
                 print(f"PASS: external LAN DNS {domain} = {address}", flush=True)
                 return
         except (OSError, AssertionError, struct.error):
             pass
-        time.sleep(1)
+        time.sleep(max(0, min(1, deadline - time.monotonic())))
     raise AssertionError(f"external LAN DNS did not return the expected address for {domain}")
 
 
@@ -452,7 +452,10 @@ def set_link(path, name, up):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["seed", "mutate", "assert", "assert-mutated", "verify-backup", "verify-mutated-backup", "link-up", "link-down", "lan-up", "lan-down", "fault-state"])
+    parser.add_argument("action", choices=[
+        "seed", "mutate", "assert", "assert-restored-dns", "assert-mutated", "verify-backup",
+        "verify-mutated-backup", "link-up", "link-down", "lan-up", "lan-down", "fault-state",
+    ])
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--password-file", type=Path)
     parser.add_argument("--address", default="https://192.168.10.1:6443")
@@ -465,6 +468,9 @@ def main():
     args = parser.parse_args()
     if args.action.startswith(("link-", "lan-")):
         set_link(args.qmp, "lan" if args.action.startswith("lan-") else "wan", args.action.endswith("-up"))
+    elif args.action == "assert-restored-dns":
+        # The pre-restore and rolled-back service both answer .99 for this name.
+        assert_dns(args.dns_server, DOMAIN_A, "198.51.100.41", timeout=6)
     elif args.action == "verify-backup":
         verify_backup(args.directory)
     elif args.action == "verify-mutated-backup":
