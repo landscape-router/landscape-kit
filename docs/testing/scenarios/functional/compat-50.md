@@ -12,11 +12,12 @@
   `lkit --non-interactive auth reset-password --password-file <路径>`，须返回 `2` 并明确提示缺少
   `auth reset-password --stdin` 能力。原密码仍能登录，新密码须收到 `401 auth.invalid_credentials`，
   数据库中没有开发版账号迁移记录。
-- 说明：CI 从上游提交 `62760d36d23e219d5eb4f7b358e8db86ad29760b` 编译版本号为 0.29.2 的后端。
-  宿主机通过 `LKIT_QEMU_AUTH_BINARY` 取得其绝对路径，用 SCP 传入虚机并核对 SHA-256。
-  虚机用 `lkit package create` 将该后端与原官方 `static.zip` 打包，通过
+- 说明：CI 从上游提交 `62760d36d23e219d5eb4f7b358e8db86ad29760b` 构建版本号为 0.29.2 的后端和配套前端。
+  开发版的 `/api/docs` 跳转到前端提供的 `/docs/`，须包含实际的 `static/docs/index.html`。
+  宿主机通过 `LKIT_QEMU_AUTH_BINARY` 取得后端和同目录的 `static.zip`，用 SCP 传入虚机并分别核对 SHA-256。
+  虚机用 `lkit package create` 将同一次构建的前后端打包，通过
   `lkit custom <程序包> --allow-same-version --no-probe --yes --expect-sha256 <摘要>` 部署。核对已提交的同版本
-  切换事务、自动保护备份、活动进程与安装记录中的后端摘要、提交号和官方静态包摘要。开发构建的
+  切换事务、自动保护备份、活动进程与安装记录中的后端摘要、提交号和配套静态包摘要。开发构建的
   官方验证状态须为 `unverified`。
 - 说明：原 SQLite 数据库须已应用 `m20261226_000002_auth_users_and_settings`，`auth.bootstrap`
   记录来源为 `toml`，且只有一个启用的超级管理员。原密码登录后，通过

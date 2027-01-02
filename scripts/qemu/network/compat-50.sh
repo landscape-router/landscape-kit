@@ -4,9 +4,10 @@
 
 run_compat_50() {
   local binary=${LKIT_QEMU_AUTH_BINARY:?} guest=/var/lib/lkit-qemu/compat_50.py
-  local log=${artifact_dir:?}/compat-50-assertions.log sha status=0
-  [[ $binary == /* && -f $binary && -s $binary ]] || {
-    echo 'Expected an absolute path to the CI-built Landscape webserver' >&2
+  local archive=${binary%/*}/static.zip
+  local log=${artifact_dir:?}/compat-50-assertions.log sha ui_sha status=0
+  [[ $binary == /* && -s $binary && -s $archive ]] || {
+    echo 'Expected the CI-built Landscape server and matching static.zip' >&2
     return 1
   }
   local landscape_version=0.29.2
@@ -19,9 +20,11 @@ run_compat_50() {
   compat_identity 0.29.2
 
   sha=$(sha256sum <"$binary")
+  ui_sha=$(sha256sum <"$archive")
   # shellcheck disable=SC2154
   scp "${ssh_common[@]}" "$binary" root@192.168.10.1:/var/lib/lkit-qemu/auth-webserver
-  lan_ssh "python3 -B $guest package ${sha%% *}" | tee -a "$log"
+  scp "${ssh_common[@]}" "$archive" root@192.168.10.1:/var/lib/lkit-qemu/auth-static.zip
+  lan_ssh "python3 -B $guest package ${sha%% *} ${ui_sha%% *}" | tee -a "$log"
 
   # The managed switch can interrupt LAN access. Submit once and wait for
   # the original CLI result before probing the migrated account.
