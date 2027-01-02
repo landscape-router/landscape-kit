@@ -1391,6 +1391,7 @@ mod tests {
             std::fs::create_dir_all(directory(&tx)).unwrap();
             snapshot(&root, &tx, ServiceManagerKind::Sysvinit).unwrap();
             tx.systemd_before = Some(ensure_clean_first_install_service(&manager).unwrap());
+            tx.network_takeover = Some(transaction::test_takeover(&tx.transaction_id));
             transaction::persist(&root, &tx).unwrap();
             transaction::mark_phase(&root, &tx, Phase::AwaitingNetworkConfirmation).unwrap();
             tx.phase = Phase::AwaitingNetworkConfirmation;

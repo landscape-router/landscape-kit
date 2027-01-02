@@ -411,30 +411,7 @@ mod tests {
                     }
                     transaction::Operation::Uninstall => 10,
                     transaction::Operation::Reinit => {
-                        use crate::network::config::{NetworkMode, NetworkPlan, SelectedInterface};
-
-                        let id = &tx.transaction_id;
-                        tx.network_takeover = Some(transaction::NetworkTakeoverTransaction {
-                            boot_id: Some(uuid::Uuid::now_v7().to_string()),
-                            plan: NetworkPlan {
-                                mode: NetworkMode::WanDhcp { wan: "eth0".into() },
-                                selected_macs: vec![SelectedInterface {
-                                    name: "eth0".into(),
-                                    mac: "02:00:00:00:00:01".into(),
-                                }],
-                            },
-                            host_services: vec![],
-                            network_manager: None,
-                            management_bridge_was_absent: false,
-                            backup_bridge: None,
-                            preserve_startup_links: false,
-                            confirmation_deadline: chrono::Utc::now(),
-                            rollback_service: "lkit-test.service".into(),
-                            rollback_timer: "lkit-test.timer".into(),
-                            boot_rollback_service: "lkit-test-boot.service".into(),
-                            recovery_binary: "service/lkit-network-recovery".into(),
-                            pending_state: format!("transactions/{id}/pending-install-state.json"),
-                        });
+                        tx.network_takeover = Some(transaction::test_takeover(&tx.transaction_id));
                         11
                     }
                     _ => unreachable!(),
