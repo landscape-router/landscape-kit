@@ -57,6 +57,29 @@ jobs:
           prebuilt: 'true'
           network-rootfs: ${{ startsWith(matrix.group, 'ubuntu-') && 'ubuntu' || 'true' }}
 
+      # v0.29.2 predates the local password-reset CLI. Exercise both the
+      # official release and a fixed upstream revision that implements it.
+      - name: Check out Landscape with password recovery
+        if: matrix.group == 'compat-50'
+        uses: actions/checkout@v7
+        with:
+          repository: ThisSeanZhang/landscape
+          ref: 62760d36d23e219d5eb4f7b358e8db86ad29760b
+          path: target/landscape-auth
+          persist-credentials: false
+
+      - name: Build the password recovery backend for JNY-50
+        if: matrix.group == 'compat-50'
+        env:
+          CLANG: clang-19
+          CARGO_PROFILE_FAST_INCREMENTAL: 'false'
+          CARGO_PROFILE_FAST_STRIP: symbols
+        run: |
+          bash scripts/ci/install-runner-tools.sh clang-19 libelf-dev libseccomp-dev libzstd-dev zlib1g-dev
+          cd target/landscape-auth
+          cargo build --locked --profile fast --no-default-features -p landscape-webserver
+          echo "LKIT_QEMU_AUTH_BINARY=$PWD/target/fast/landscape-webserver" >> "$GITHUB_ENV"
+
       - name: Run selected network acceptance scenarios
         env:
           GROUP: ${{ matrix.group }}
@@ -67,7 +90,7 @@ jobs:
           LKIT_QEMU_TIMEOUT_SECS: ${{ github.event_name == 'schedule' && '600' || '20' }}
         run: |
           case "$GROUP" in
-            compat-1[4-9]|compat-2[0-9]|compat-3[014-9]|compat-4[0-5]) args=("--$GROUP") ;;
+            compat-1[4-9]|compat-2[0-9]|compat-3[014-9]|compat-4[0-9]|compat-5[01]) args=("--$GROUP") ;;
             custom-faults|custom-bootstrap|custom-offline) args=("--$GROUP") ;;
             takeover-only|restore-normal|restore-rollback|restore-recovery|restore-explicit) args=("--$GROUP") ;;
             initial-timeout|ubuntu-2404|ubuntu-2604|wan-only|redeploy|migrate) args=("--$GROUP") ;;
@@ -76,7 +99,7 @@ jobs:
             combined) args=() ;;
             *) echo "Unknown network group $GROUP" >&2; exit 2 ;;
           esac
-          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ROOTFS,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED,LKIT_QEMU_TIMEOUT_SECS \
+          sudo --preserve-env=GITHUB_TOKEN,LKIT_QEMU_PREBUILT,LKIT_QEMU_ROOTFS,LKIT_QEMU_ARTIFACT_DIR,LKIT_QEMU_USE_HOST_RESOLVED,LKIT_QEMU_TIMEOUT_SECS,LKIT_QEMU_AUTH_BINARY \
             scripts/test-qemu-network-takeover.sh "${args[@]}"
 
       - name: Upload VM assertions and diagnostics

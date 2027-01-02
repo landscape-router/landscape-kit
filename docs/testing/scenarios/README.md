@@ -108,6 +108,12 @@ systemd smoke 只验证 fake systemctl 无法证明的真实 manager 契约，�
 | 空机恢复后修复服务 | `JNY-43` | [compat-43.md](functional/compat-43.md) |
 | 空机恢复后卸载并全新安装 | `JNY-44` | [compat-44.md](functional/compat-44.md) |
 | 空机恢复后还原另一份历史备份 | `JNY-45` | [compat-45.md](functional/compat-45.md) |
+| 0.29.2 全新安装与重启 | `JNY-46` | [compat-46.md](functional/compat-46.md) |
+| 0.29.2 重新初始化与 DHCP 校验 | `JNY-47` | [compat-47.md](functional/compat-47.md) |
+| 从升级保护备份恢复 0.28.3 | `JNY-48` | [compat-48.md](functional/compat-48.md) |
+| 0.29.2 原地还原业务配置 | `JNY-49` | [compat-49.md](functional/compat-49.md) |
+| 正式版密码重置能力检查与开发版改密 | `JNY-50` | [compat-50.md](functional/compat-50.md) |
+| 交互式更新取消与重试 | `JNY-51` | [compat-51.md](functional/compat-51.md) |
 
 ## 当前优先缺口
 
