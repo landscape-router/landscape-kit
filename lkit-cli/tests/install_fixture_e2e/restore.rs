@@ -1109,7 +1109,7 @@ fn cancel_queued_protection_backup_deletion_during_restore_confirmation() {
             .unwrap(),
     );
     h.wait_for_status(&deletion, "cancelled", RESTORE_TIMEOUT);
-    assert!(!wait_for_cli(&mut cli.0).success());
+    assert_eq!(wait_for_cli(&mut cli.0).code(), Some(130));
     assert_success(&confirm_command(&h, &runtime).output().unwrap());
     h.wait_for_status(&pending, "succeeded", RESTORE_TIMEOUT);
     assert_eq!(std::fs::read(&protection).unwrap(), bytes);

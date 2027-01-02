@@ -437,10 +437,18 @@ pub(crate) async fn refresh(
 pub(crate) async fn maintenance(
     id: &str,
     expected: &str,
+    progress: impl FnMut(crate::backup::lkb::BackupProgress),
+) -> Result<Option<String>, InstallError> {
+    wait_for_maintenance(id, expected, track(id)?, progress).await
+}
+
+async fn wait_for_maintenance(
+    id: &str,
+    expected: &str,
+    mut updates: watch::Receiver<Option<Update>>,
     mut progress: impl FnMut(crate::backup::lkb::BackupProgress),
 ) -> Result<Option<String>, InstallError> {
     use crate::backup::lkb::BackupProgress;
-    let mut updates = track(id)?;
     while updates.changed().await.is_ok() {
         let Some(update) = updates.borrow_and_update().clone() else {
             continue;
@@ -448,16 +456,11 @@ pub(crate) async fn maintenance(
         if update.kind != expected {
             return Err(unknown());
         }
-        if update.status == Status::Succeeded {
-            return Ok(update.backup_id);
-        }
         if update.status.terminal() {
             // Private diagnostic text is intentionally absent from public events.
-            let message = ops::read(id)
-                .ok()
-                .and_then(|record| record.message)
-                .unwrap_or_else(|| format!("{:?}", update.status));
-            return Err(InstallError::Preflight(format!("{id}: {message}")));
+            return maintenance_result(id, update.status, update.backup_id, || {
+                ops::read(id).ok().and_then(|record| record.message)
+            });
         }
         if let Some(p) = update.progress {
             match p.phase.as_str() {
@@ -482,16 +485,25 @@ fn final_maintenance_result(id: &str, expected: &str) -> Result<Option<String>, 
     if record.public_kind() != expected {
         return Err(unknown());
     }
-    if !record.status.terminal() {
-        return Err(disconnected(id));
+    let backup_id = record.public_backup_id().map(str::to_owned);
+    maintenance_result(id, record.status, backup_id, || record.message)
+}
+
+fn maintenance_result(
+    id: &str,
+    status: Status,
+    backup_id: Option<String>,
+    message: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>, InstallError> {
+    match status {
+        Status::Succeeded => Ok(backup_id),
+        Status::Cancelled => Err(InstallError::OperationCancelled(id.to_owned())),
+        Status::Failed | Status::Interrupted => {
+            let message = message().unwrap_or_else(|| format!("{status:?}"));
+            Err(InstallError::Preflight(format!("{id}: {message}")))
+        }
+        _ => Err(disconnected(id)),
     }
-    if record.status == Status::Succeeded {
-        return Ok(record.public_backup_id().map(str::to_owned));
-    }
-    let message = record
-        .message
-        .unwrap_or_else(|| format!("{:?}", record.status));
-    Err(InstallError::Preflight(format!("{id}: {message}")))
 }
 
 #[cfg(test)]
@@ -499,6 +511,48 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn live_maintenance_reports_cancellation_without_a_local_receipt() {
+        let work = crate::package::Work::new().unwrap();
+        let _guard = crate::deployment::layout::test_territory(&work.0);
+        let id = uuid::Uuid::now_v7().to_string();
+        let updates = |kind: &str, status: Status| {
+            let (tx, rx) = watch::channel(None);
+            tx.send_replace(Some(Update {
+                operation_id: id.clone(),
+                kind: kind.into(),
+                backup_id: None,
+                revision: 2,
+                status,
+                downloaded_bytes: None,
+                total_bytes: None,
+                progress: None,
+            }));
+            rx
+        };
+        for kind in ["backup_create", "backup_delete", "service_restart"] {
+            let rx = updates(kind, Status::Cancelled);
+            let error = wait_for_maintenance(&id, kind, rx, |_| panic!())
+                .await
+                .unwrap_err();
+            assert_eq!(error.management_exit_code(), 130);
+            assert!(error.to_string().contains(&id));
+        }
+        let rx = updates("backup_create", Status::Cancelled);
+        let mismatch = wait_for_maintenance(&id, "backup_delete", rx, |_| panic!())
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch.to_string(), unknown().to_string());
+        for status in [Status::Failed, Status::Interrupted] {
+            let rx = updates("backup_create", status);
+            let error = wait_for_maintenance(&id, "backup_create", rx, |_| panic!())
+                .await
+                .unwrap_err();
+            assert_eq!(error.management_exit_code(), 1);
+            assert!(error.to_string().contains(&format!("{id}: {status:?}")));
+        }
+    }
 
     #[test]
     fn disconnected_maintenance_only_accepts_a_matching_final_receipt() {
@@ -514,7 +568,7 @@ mod tests {
                 "install_root": work.0, "message": "worker diagnostic",
                 "maintenance": {
                     "state_identity": "a".repeat(64), "action": {"kind":"create","remark":""},
-                    "created_backup_id": backup
+                    "created_backup_id": (status != "cancelled").then_some(backup)
                 }
             });
             std::fs::write(&path, record.to_string()).unwrap();
@@ -523,13 +577,18 @@ mod tests {
         assert!(result().is_err());
         write("running");
         assert!(result().unwrap_err().to_string().contains(&id));
-        write("failed");
-        assert!(
-            result()
-                .unwrap_err()
-                .to_string()
-                .contains("worker diagnostic")
-        );
+        for status in ["failed", "interrupted"] {
+            write(status);
+            let error = result().unwrap_err();
+            assert_eq!(error.management_exit_code(), 1);
+            assert!(error.to_string().contains("worker diagnostic"));
+        }
+        write("cancelled");
+        let error = result().unwrap_err();
+        assert_eq!(error.management_exit_code(), 130);
+        assert!(error.to_string().contains(&id));
+        let mismatch = final_maintenance_result(&id, "backup_delete").unwrap_err();
+        assert_eq!(mismatch.to_string(), unknown().to_string());
         write("succeeded");
         assert!(final_maintenance_result(&id, "backup_delete").is_err());
         assert_eq!(result().unwrap().as_deref(), Some(backup));

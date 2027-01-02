@@ -249,7 +249,7 @@
 - 证据：[`backup delete`](../../../commands/backup.md#backup-delete)、`deletes_a_valid_backup_file`、`refuses_unsafe_or_missing_backups_on_delete`、`delete_requires_yes_in_non_interactive_mode`、`delete_rejects_malformed_ids_before_submitting`（lkit-cli/src/commands/backup/）、`backup_delete_waits_for_daemon_and_does_not_resubmit_on_enter`、`backup_delete_esc_cancels_confirmation`（lkit-cli/src/console/tests/backup.rs）
 - 说明：`backup delete` 只接受格式合法的备份 ID；目标必须是 root 所有、权限不宽于 `0600` 的普通文件（符号链接与权限不安全条目拒绝删除，不跟随链接）；交互模式要求输入 `yes` 确认、`--yes` 跳过、非交互缺 `--yes` 返回参数错误 `2`，删除前持安装锁。控制台列表/详情按 D 打开删除确认层（展示 ID、版本与永久删除提示），按 Enter 向 daemon 提交删除任务，等待期间再次按 Enter 不会重复提交。任务成功后自动刷新列表。在确认层按 Esc 可取消。
 - 说明：单元测试验证 `rolling_back` 引用的保护备份和准备中的恢复目标均拒绝删除；事务终结后允许删除，事务损坏时保留备份。恢复周期释放安装锁不解除引用保护。
-- 证据：[终端删除](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs) 验证非交互缺少授权、空输入、`y`、`no` 与完整 `yes`。拒绝时备份字节和操作清单不变。[恢复等待期间](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs) 从另一终端取消排队的保护备份删除请求，确认恢复后核对文件，再显式删除。
+- 证据：[终端删除](../../../../lkit-cli/tests/install_fixture_e2e/console_screen.rs) 验证非交互缺少授权、空输入、`y`、`no` 与完整 `yes`。拒绝时备份字节和操作清单不变。[恢复等待期间](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs) 从另一终端取消排队的保护备份删除请求，取消命令返回 `0`，原删除命令返回 `130`。确认恢复后核对文件，再显式删除。
 
 
 ## RST-15

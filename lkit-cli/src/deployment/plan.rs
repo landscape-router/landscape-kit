@@ -228,6 +228,8 @@ pub(crate) enum InstallError {
     InvalidAdminUser,
     ParameterUsage(String),
     UserRefused(String),
+    #[cfg(target_os = "linux")]
+    OperationCancelled(String),
     Preflight(String),
     QueueQuotaExceeded,
     ArchiveChanged,
@@ -265,6 +267,8 @@ impl InstallError {
     pub(crate) fn management_exit_code(&self) -> u8 {
         match self {
             Self::ParameterUsage(_) | Self::UnsupportedPlatform(_) => 2,
+            #[cfg(target_os = "linux")]
+            Self::OperationCancelled(_) => 130,
             _ => 1,
         }
     }
@@ -297,6 +301,12 @@ impl std::fmt::Display for InstallError {
                 formatter,
                 "{}",
                 crate::tr!(crate::keys::PLAN_REFUSED, reason = reason)
+            ),
+            #[cfg(target_os = "linux")]
+            Self::OperationCancelled(id) => write!(
+                formatter,
+                "{id}: {}",
+                crate::tr!(crate::keys::operation::STATUS_CANCELLED)
             ),
             Self::QueueQuotaExceeded => formatter.write_str(&crate::tr!("tasks.quota")),
             Self::ArchiveChanged => formatter.write_str(&crate::tr!("tasks.archive_changed")),

@@ -138,8 +138,7 @@ pub(super) async fn run_local_request(args: &InstallRequest, runtime: InstallRun
     }
 }
 
-/// 按错误类型映射退出码:`ParameterUsage` 与 `UnsupportedPlatform` 属于参数或
-/// 环境不匹配错误,返回 `2`;其余普通失败返回 `1`。
+/// 参数或环境不匹配返回 `2`，已取消的操作返回 `130`，普通失败返回 `1`。
 pub(super) fn exit_code(error: &plan::InstallError) -> ExitCode {
     ExitCode::from(error.management_exit_code())
 }
