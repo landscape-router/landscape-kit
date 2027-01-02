@@ -245,14 +245,7 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
                 ));
             }
             if let Some(network) = &transaction.network_takeover {
-                if matches!(
-                    network.plan.mode,
-                    crate::network::config::NetworkMode::Backup
-                ) {
-                    network.plan.validate_bootstrap()?;
-                } else {
-                    network.plan.validate_persisted()?;
-                }
+                network.plan.validate_persisted_install()?;
                 if transaction.schema_version < 3 {
                     return Err(corrupted(
                         "network takeover install requires transaction schema version 3".into(),

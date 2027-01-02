@@ -177,9 +177,18 @@ impl NetworkPlan {
         }
     }
 
+    /// Bootstrap receipts and install transactions may contain either
+    /// backup interface identities or a complete wizard plan.
+    pub(crate) fn validate_persisted_install(&self) -> Result<(), InstallError> {
+        match self.mode {
+            NetworkMode::Backup => self.validate_bootstrap(),
+            _ => self.validate_persisted(),
+        }
+    }
+
+    /// Strict validation for backup review, submission, and execution.
     pub(crate) fn validate_bootstrap(&self) -> Result<(), InstallError> {
         if !matches!(self.mode, NetworkMode::Backup) {
-            // Read historical bootstrap records with a complete wizard plan.
             return self.validate();
         }
         if self.selected_macs.is_empty() {
@@ -245,8 +254,8 @@ impl NetworkPlan {
     /// Structural validation for persisted transaction and operation records.
     /// Enforces prefix-range, interface-syntax, MAC, gateway, and DHCP
     /// invariants without rejecting existing records that use non-host CIDR
-    /// addresses, reserved interface names, or overlapping static WAN/LAN
-    /// subnets.
+    /// addresses, reserved interface names, equal DHCP endpoints, or
+    /// overlapping static WAN/LAN subnets.
     pub(crate) fn validate_persisted(&self) -> Result<(), InstallError> {
         let wan = self.wan()?;
         validate_iface_name(wan)?;

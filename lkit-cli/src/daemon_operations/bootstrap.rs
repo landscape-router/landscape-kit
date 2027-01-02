@@ -4,6 +4,11 @@ use crate::workflows::bootstrap::Request;
 pub(crate) const CAPABILITY: &str = "bootstrap-v2.pid";
 
 pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
+    let request = validate_payload(record)?;
+    request.network.validate_persisted_install()
+}
+
+fn validate_payload(record: &Record) -> Result<&Request, InstallError> {
     let args = record
         .bootstrap
         .as_ref()
@@ -27,7 +32,7 @@ pub(super) fn validate(record: &Record) -> Result<(), InstallError> {
     {
         return Err(error("invalid backup installation request"));
     }
-    args.network.validate_bootstrap()
+    Ok(args)
 }
 pub(super) fn submit(root: String, request: Request) -> Result<Record, InstallError> {
     let _guard = submission_lock(CAPABILITY)?;
@@ -63,7 +68,7 @@ pub(super) fn submit(root: String, request: Request) -> Result<Record, InstallEr
         total_bytes: None,
         exit_code: None,
     };
-    validate(&record)?;
+    validate_payload(&record)?.network.validate_bootstrap()?;
     save(&record)?;
     Ok(record)
 }
@@ -89,6 +94,71 @@ mod tests {
         NetworkTakeoverTransaction, Operation, Phase, TransactionFile,
     };
     use crate::network::config::{NetworkMode, NetworkPlan, SelectedInterface};
+
+    #[test]
+    fn legacy_equal_dhcp_endpoints_are_readable_but_rejected_on_submit_and_execution() {
+        use crate::service::{host_network::TestInitManager, manager::ServiceManagerKind};
+
+        let work = crate::package::Work::new().unwrap();
+        let _guard = layout::test_territory(&work.0.join("territory"));
+        let _reader = crate::daemon::test_queue_reader();
+        let root = work.0.join("target").display().to_string();
+        let request = Request {
+            source: work.0.join("file.lkb"),
+            sha256: "a".repeat(64),
+            version: "1.2.3".into(),
+            network: NetworkPlan {
+                mode: NetworkMode::Backup,
+                selected_macs: vec![
+                    SelectedInterface {
+                        name: "eth0".into(),
+                        mac: "02:00:00:00:00:01".into(),
+                    },
+                    SelectedInterface {
+                        name: "eth1".into(),
+                        mac: "02:00:00:00:00:02".into(),
+                    },
+                ],
+            },
+        };
+        let mut queued = submit(root.clone(), request).unwrap();
+        let mut legacy = read(&queued.id).unwrap().bootstrap.unwrap();
+        let network = &mut queued.bootstrap.as_mut().unwrap().network;
+        network.selected_macs.clear();
+        assert!(validate(&queued).is_err());
+
+        let routed = |end: &str| NetworkMode::RoutedLan {
+            wan: "eth0".into(),
+            wan_ipv4: None,
+            lan: vec!["eth1".into()],
+            management: "192.168.10.1/24".parse().unwrap(),
+            dhcp_start: "192.168.10.100".parse().unwrap(),
+            dhcp_end: end.parse().unwrap(),
+        };
+        legacy.network.mode = routed("192.168.10.100");
+        assert!(submit(root, legacy.clone()).is_err());
+        queued.bootstrap = Some(legacy.clone());
+        save(&queued).unwrap();
+
+        assert_eq!(read(&queued.id).unwrap().bootstrap, Some(legacy));
+        let records = list().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, queued.id);
+        let manager = TestInitManager::new(ServiceManagerKind::Openrc, &work.0.join("etc"));
+        let runtime = InstallRuntime::with_test_manager(Box::new(manager));
+        assert!(process_one(&runtime).unwrap());
+        let failed = read(&queued.id).unwrap();
+        assert_eq!(failed.status, Status::Failed);
+        assert!(failed.transaction_id.is_none());
+        let message = failed.message.unwrap();
+        assert!(message.contains("DHCP range end is exclusive"));
+        assert_eq!(list().unwrap()[0].status, Status::Failed);
+
+        queued.bootstrap.as_mut().unwrap().network.mode = routed("192.168.10.99");
+        save(&queued).unwrap();
+        assert!(read(&queued.id).is_err());
+        assert!(list().unwrap().is_empty());
+    }
 
     #[test]
     fn only_first_install_can_finish_a_bootstrap_and_it_waits_for_network_confirmation() {

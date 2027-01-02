@@ -402,6 +402,7 @@ pub(crate) async fn run_operation(
 ) -> Result<u8, InstallError> {
     control::step(Step::CheckingInstallation);
     let (admin, network) = if let Some(request) = &record.bootstrap {
+        request.network.validate_bootstrap()?;
         (None, Some(&request.network))
     } else if let Some(a) = &record.custom {
         (
