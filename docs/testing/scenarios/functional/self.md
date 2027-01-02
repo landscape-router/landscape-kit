@@ -22,6 +22,7 @@
 - 测试层：Fixture E2E（`install_fixture_e2e::self_cmd`）
 - 状态：`已覆盖`
 - 证据：[`lkit self`](../../../commands/self.md)、[self fixture](../../../../lkit-cli/tests/install_fixture_e2e/self_cmd.rs)
+- 说明：事务记录损坏时，`self remove` 返回 `1`，保留损坏文件、服务定义和注册链接。
 - 说明：断言 daemon 进程退出、注册链接与全局 unit 原件删除、unit 状态恢复 inactive；
   不删除 `/usr/local/bin/lkit`，不修改 lkit 地盘元数据。注册冲突时拒绝停止、禁用或删除外部服务，
   保留原件；修正注册后可重试，重复移除成功。禁用与 daemon-reload 故障注入验证

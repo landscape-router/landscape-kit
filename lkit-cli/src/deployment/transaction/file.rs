@@ -35,20 +35,39 @@ pub(super) fn write_transaction(
     Ok(())
 }
 
+pub(crate) fn read_record(path: &Path) -> Result<TransactionFile, InstallError> {
+    let bytes = std::fs::read(path)?;
+    let transaction: TransactionFile = serde_json::from_slice(&bytes).map_err(|error| {
+        InstallError::CorruptedTransactionRecord(format!("{}: {error}", path.display()))
+    })?;
+    // 嵌套的网络配置等校验器也用于命令行输入。只有来自磁盘的字段错误属于记录损坏。
+    validate_transaction(&transaction).map_err(|error| {
+        let reason = match error {
+            InstallError::CorruptedTransaction(reason)
+            | InstallError::ParameterUsage(reason)
+            | InstallError::Preflight(reason) => reason,
+            other => other.to_string(),
+        };
+        InstallError::CorruptedTransactionRecord(format!("{}: {reason}", path.display()))
+    })?;
+    if path.file_stem().and_then(|name| name.to_str()) != Some(&transaction.transaction_id)
+        || !Path::new(&transaction.canonical_install_root).is_absolute()
+    {
+        return Err(InstallError::CorruptedTransactionRecord(format!(
+            "{} has an invalid transaction identity",
+            path.display()
+        )));
+    }
+    Ok(transaction)
+}
+
 pub(super) fn load_transaction_file(
     root: &InstallRoot,
     path: &Path,
 ) -> Result<TransactionFile, InstallError> {
-    let bytes = std::fs::read(path).map_err(InstallError::Io)?;
-    let transaction: TransactionFile = serde_json::from_slice(&bytes).map_err(|error| {
-        InstallError::CorruptedTransaction(format!(
-            "{} is not a valid transaction: {error}",
-            path.display()
-        ))
-    })?;
-    validate_transaction(&transaction)?;
+    let transaction = read_record(path)?;
     if Path::new(&transaction.canonical_install_root) != root.canonical {
-        return Err(InstallError::CorruptedTransaction(format!(
+        return Err(InstallError::CorruptedTransactionRecord(format!(
             "{} records canonical_install_root {} which does not match the real install root {}",
             path.display(),
             transaction.canonical_install_root,

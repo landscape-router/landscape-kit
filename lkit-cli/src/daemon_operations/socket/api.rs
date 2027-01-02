@@ -361,9 +361,8 @@ async fn local_submit(
                     InstallError::ParameterUsage(_)
                     | InstallError::InvalidPassword(_)
                     | InstallError::InvalidAdminUser => "invalid_params",
-                    InstallError::CorruptedInstallState(_) => "corrupted_state",
-                    InstallError::CorruptedTransaction(_) => "corrupted_transaction",
                     InstallError::SubmissionUncertain => "submission_failed",
+                    _ if e.is_persisted_corruption() => protocol::installation_error(e),
                     _ => "submission_rejected",
                 })
             })

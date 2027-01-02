@@ -240,12 +240,18 @@ fn corrupt_or_foreign_transaction_cannot_be_reported_as_success() {
     f.write_tx(&tx);
     reconcile(&mut record, None).unwrap();
     assert_eq!(record.status, Status::Recovering);
+    assert_eq!(observed_outcome(&record), Some((6, false)));
     let path = layout::territory_transactions_dir().join(format!("{}.json", tx.transaction_id));
     std::fs::write(path, "broken").unwrap();
     reconcile(&mut record, None).unwrap();
     assert_eq!(record.status, Status::Recovering);
-    assert!(record.message.as_deref().unwrap().contains("unreadable"));
+    assert_eq!(observed_outcome(&read(&record.id).unwrap()), Some((6, false)));
+    assert!(record.message.as_deref().unwrap().contains(".json"));
     assert!(claim().unwrap().is_none());
+    tx.canonical_install_root.clone_from(&record.install_root);
+    f.write_tx(&tx);
+    reconcile(&mut record, None).unwrap();
+    assert_eq!(observed_outcome(&record), Some((0, false)));
 }
 #[test]
 fn live_failure_is_terminal_and_committed_evidence_wins_over_returned_error() {

@@ -150,7 +150,11 @@ pub(super) async fn run_locked(
     let root = crate::deployment::root::normalize_install_root(std::path::Path::new(
         &record.install_root,
     ))?;
-    let installed = state::load_state(&root)?.ok_or_else(|| error("missing installation"))?;
+    let installed = match &request.action {
+        Action::Reconcile { .. } => crate::commands::reconcile::load_state(&root),
+        _ => state::load_state(&root),
+    }?
+    .ok_or_else(|| error("missing installation"))?;
     if installation_identity(&installed)? != request.state_identity {
         return Err(error("installation changed since submission"));
     }

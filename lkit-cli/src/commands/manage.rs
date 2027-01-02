@@ -144,7 +144,7 @@ pub(super) async fn run_local_request(args: &InstallRequest, runtime: InstallRun
     }
 }
 
-/// 参数或环境不匹配返回 `2`，安装状态文件损坏返回 `6`，操作取消返回 `130`，普通失败返回 `1`。
+/// 参数或环境不匹配返回 `2`，安装状态或事务记录损坏返回 `6`，操作取消返回 `130`，普通失败返回 `1`。
 pub(super) fn exit_code(error: &plan::InstallError) -> ExitCode {
     ExitCode::from(error.management_exit_code())
 }

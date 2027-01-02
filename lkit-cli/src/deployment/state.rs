@@ -228,28 +228,7 @@ pub(crate) fn discover_landscape_root_from_unfinished_transaction()
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(InstallError::Io(error)),
     };
-    for entry in entries {
-        let entry = entry.map_err(InstallError::Io)?;
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(content) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(transaction) =
-            serde_json::from_slice::<super::transaction::TransactionFile>(&content)
-        else {
-            continue;
-        };
-        if transaction.phase.is_terminal() {
-            continue;
-        }
-        let root =
-            super::root::normalize_install_root(Path::new(&transaction.canonical_install_root))?;
-        return Ok(Some(root));
-    }
-    Ok(None)
+    super::transaction::discover_unfinished_root(entries.map(|entry| entry.map(|e| e.path())))
 }
 
 pub(crate) fn validate_state(state: &InstallState) -> Result<(), InstallError> {
@@ -758,6 +737,8 @@ pub(crate) mod tests {
             load_state(&root),
             Err(InstallError::CorruptedState(_))
         ));
+        let error = crate::commands::reconcile::load_state(&root).unwrap_err();
+        assert_eq!(error.management_exit_code(), 6);
         let _ = std::fs::remove_dir_all(territory.parent().unwrap());
     }
 

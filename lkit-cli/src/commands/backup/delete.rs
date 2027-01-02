@@ -106,24 +106,12 @@ fn ensure_unreferenced(backup_id: &str) -> Result<(), InstallError> {
             continue;
         }
         if !entry.file_type().map_err(InstallError::Io)?.is_file() {
-            return Err(InstallError::CorruptedTransaction(format!(
+            return Err(InstallError::CorruptedTransactionRecord(format!(
                 "{} is not a regular transaction file; cannot safely delete backups",
                 path.display()
             )));
         }
-        let bytes = std::fs::read(&path).map_err(InstallError::Io)?;
-        let tx: transaction::TransactionFile = serde_json::from_slice(&bytes).map_err(|error| {
-            InstallError::CorruptedTransaction(format!(
-                "{}: {error}; cannot safely delete backups",
-                path.display()
-            ))
-        })?;
-        transaction::validate_transaction(&tx)?;
-        if path.file_stem().and_then(|name| name.to_str()) != Some(&tx.transaction_id) {
-            return Err(InstallError::CorruptedTransaction(
-                "transaction filename identity mismatch".into(),
-            ));
-        }
+        let tx = transaction::read_record(&path)?;
         if !tx.phase.is_terminal()
             && [tx.backup.as_ref(), tx.restore_backup.as_ref()]
                 .into_iter()
@@ -217,7 +205,7 @@ mod tests {
         std::fs::write(&tx_path, b"broken transaction").unwrap();
         assert!(matches!(
             delete_backup(&root, backup_id),
-            Err(InstallError::CorruptedTransaction(_))
+            Err(InstallError::CorruptedTransactionRecord(_))
         ));
         assert!(file.exists());
         std::fs::remove_dir_all(territory.parent().unwrap()).unwrap();

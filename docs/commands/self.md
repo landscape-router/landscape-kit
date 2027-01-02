@@ -136,7 +136,7 @@ Landscape 服务定义由 `lkit repair service` 管理；升级 lkit 二进制�
 安装根与 lkit 地盘元数据(`config.toml`、`backups/`、`transactions/` 保留)。Landscape
 的 systemd 启动副本、注册和启用状态同样保留；它们属于 Landscape 安装。
 
-存在未完成事务时 `self remove` 拒绝移除 daemon，须先完成事务恢复。
+存在未完成事务或事务记录损坏时，`self remove` 拒绝移除 daemon，返回 `1`，须先完成事务恢复。
 已提交的 Landscape 不以 daemon 存活为持续运行条件；移除 daemon 后，服务启动仍
 调用保留的 lkit CLI 执行恢复检查。启用的 systemd 服务在整机重启时从系统盘启动副本
 读取定义，等待安装根挂载后正常启动，不需要 daemon 补拉起。手工停止的服务不会因

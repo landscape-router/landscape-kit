@@ -310,6 +310,20 @@ fn queued_backup_create_list_restore_and_delete_use_the_same_installation() {
     let receipt = ops::read(restart_id).unwrap();
     assert_eq!(receipt.status, Status::Failed);
     assert!(receipt.message.unwrap().contains("installation changed"));
+    let blocked = call("DELETE", &format!("/backups/{backup_id}"), Value::Null);
+    let transaction = layout::territory_transactions_dir().join("bad.json");
+    fs::create_dir_all(transaction.parent().unwrap()).unwrap();
+    fs::write(&transaction, b"{").unwrap();
+    assert_eq!(
+        call("POST", "/backups", json!({})),
+        protocol::failure("corrupted_transaction")
+    );
+    assert!(ops::process_one(&runtime).unwrap());
+    let failed = ops::read(blocked["operation_id"].as_str().unwrap()).unwrap();
+    assert_eq!(failed.status, Status::Failed);
+    assert_eq!(failed.exit_code, Some(6));
+    assert!(path.is_file());
+    fs::remove_file(transaction).unwrap();
     let deleted = call("DELETE", &format!("/backups/{backup_id}"), Value::Null);
     assert!(ops::process_one(&runtime).unwrap());
     assert_eq!(

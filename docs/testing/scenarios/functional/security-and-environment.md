@@ -26,6 +26,7 @@
 - 状态：`部分覆盖`
 - 证据：[network fixture](../../../../lkit-cli/tests/install_fixture_e2e/network.rs)、[reinit fixture](../../../../lkit-cli/tests/install_fixture_e2e/reinit.rs)、[退出码](../../../commands/output-and-exit-codes.md)
 - 说明：`0/1/2/5` 有分层覆盖。`network` 和 `reinit` 的 CLI 测试直接断言回滚失败返回 `6`。
+  [TX-04](reconcile-and-transactions.md#tx-04) 验证持久化事务记录损坏返回 `6`，配置损坏和无待确认事务分别返回 `1` 和 `2`。
   [REI-08](reinit.md#rei-08) 区分新配置激活失败后成功回滚（`5`）和回滚复检失败（`6`）。
 - 缺口：`repair`、`switch`、`restore` 和 `migrate` 的回滚失败仍缺 CLI 退出码 `6` 的直接断言。
 

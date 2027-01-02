@@ -25,7 +25,7 @@ pub(super) fn rejected(reply: Value) -> InstallError {
             InstallError::CorruptedInstallState(crate::tr!("tasks.check_state"))
         }
         Some("corrupted_transaction") => {
-            InstallError::CorruptedTransaction(crate::tr!("tasks.check_state"))
+            InstallError::CorruptedTransactionRecord(crate::tr!("tasks.check_state"))
         }
         Some("plan_changed") => InstallError::Preflight(crate::tr!("tasks.plan_changed")),
         Some("backend_unavailable") => {
@@ -327,6 +327,7 @@ pub(crate) struct Update {
     backup_id: Option<String>,
     pub revision: u64,
     pub status: Status,
+    exit_code: Option<u8>,
     #[serde(default)]
     pub downloaded_bytes: Option<u64>,
     #[serde(default)]
@@ -473,9 +474,13 @@ async fn wait_for_maintenance(
         }
         if update.status.terminal() {
             // Private diagnostic text is intentionally absent from public events.
-            return maintenance_result(id, update.status, update.backup_id, || {
-                ops::read(id).ok().and_then(|record| record.message)
-            });
+            return maintenance_result(
+                id,
+                update.status,
+                update.exit_code,
+                update.backup_id,
+                || ops::read(id).ok().and_then(|record| record.message),
+            );
         }
         if let Some(p) = update.progress {
             match p.phase.as_str() {
@@ -501,12 +506,15 @@ fn final_maintenance_result(id: &str, expected: &str) -> Result<Option<String>, 
         return Err(unknown());
     }
     let backup_id = record.public_backup_id().map(str::to_owned);
-    maintenance_result(id, record.status, backup_id, || record.message)
+    maintenance_result(id, record.status, record.exit_code, backup_id, || {
+        record.message
+    })
 }
 
 fn maintenance_result(
     id: &str,
     status: Status,
+    exit_code: Option<u8>,
     backup_id: Option<String>,
     message: impl FnOnce() -> Option<String>,
 ) -> Result<Option<String>, InstallError> {
@@ -515,7 +523,12 @@ fn maintenance_result(
         Status::Cancelled => Err(InstallError::OperationCancelled(id.to_owned())),
         Status::Failed | Status::Interrupted => {
             let message = message().unwrap_or_else(|| format!("{status:?}"));
-            Err(InstallError::Preflight(format!("{id}: {message}")))
+            let message = format!("{id}: {message}");
+            if exit_code == Some(6) {
+                Err(InstallError::RecoveryRequired(message))
+            } else {
+                Err(InstallError::Preflight(message))
+            }
         }
         _ => Err(disconnected(id)),
     }
@@ -532,7 +545,7 @@ mod tests {
         let work = crate::package::Work::new().unwrap();
         let _guard = crate::deployment::layout::test_territory(&work.0);
         let id = uuid::Uuid::now_v7().to_string();
-        let updates = |kind: &str, status: Status| {
+        let updates = |kind: &str, status: Status, exit_code| {
             let (tx, rx) = watch::channel(None);
             tx.send_replace(Some(Update {
                 operation_id: id.clone(),
@@ -540,6 +553,7 @@ mod tests {
                 backup_id: None,
                 revision: 2,
                 status,
+                exit_code,
                 downloaded_bytes: None,
                 total_bytes: None,
                 progress: None,
@@ -547,20 +561,25 @@ mod tests {
             rx
         };
         for kind in ["backup_create", "backup_delete", "service_restart"] {
-            let rx = updates(kind, Status::Cancelled);
+            let rx = updates(kind, Status::Cancelled, None);
             let error = wait_for_maintenance(&id, kind, rx, |_| panic!())
                 .await
                 .unwrap_err();
             assert_eq!(error.management_exit_code(), 130);
             assert!(error.to_string().contains(&id));
+            let rx = updates(kind, Status::Failed, Some(6));
+            let error = wait_for_maintenance(&id, kind, rx, |_| panic!())
+                .await
+                .unwrap_err();
+            assert_eq!(error.management_exit_code(), 6);
         }
-        let rx = updates("backup_create", Status::Cancelled);
+        let rx = updates("backup_create", Status::Cancelled, None);
         let mismatch = wait_for_maintenance(&id, "backup_delete", rx, |_| panic!())
             .await
             .unwrap_err();
         assert_eq!(mismatch.to_string(), unknown().to_string());
         for status in [Status::Failed, Status::Interrupted] {
-            let rx = updates("backup_create", status);
+            let rx = updates("backup_create", status, None);
             let error = wait_for_maintenance(&id, "backup_create", rx, |_| panic!())
                 .await
                 .unwrap_err();
@@ -577,10 +596,10 @@ mod tests {
         let backup = "20260101-000000-1234abcd";
         std::fs::create_dir_all(ops::directory()).unwrap();
         let path = ops::directory().join(format!("{id}.json"));
-        let write = |status: &str| {
+        let write = |status: &str, exit_code: Option<u8>| {
             let record = json!({
                 "id": id, "schema_version": 13, "kind": "maintenance", "status": status,
-                "install_root": work.0, "message": "worker diagnostic",
+                "install_root": work.0, "message": "worker diagnostic", "exit_code": exit_code,
                 "maintenance": {
                     "state_identity": "a".repeat(64), "action": {"kind":"create","remark":""},
                     "created_backup_id": (status != "cancelled").then_some(backup)
@@ -590,21 +609,23 @@ mod tests {
         };
         let result = || final_maintenance_result(&id, "backup_create");
         assert!(result().is_err());
-        write("running");
+        write("running", None);
         assert!(result().unwrap_err().to_string().contains(&id));
         for status in ["failed", "interrupted"] {
-            write(status);
+            write(status, None);
             let error = result().unwrap_err();
             assert_eq!(error.management_exit_code(), 1);
             assert!(error.to_string().contains("worker diagnostic"));
         }
-        write("cancelled");
+        write("failed", Some(6));
+        assert_eq!(result().unwrap_err().management_exit_code(), 6);
+        write("cancelled", None);
         let error = result().unwrap_err();
         assert_eq!(error.management_exit_code(), 130);
         assert!(error.to_string().contains(&id));
         let mismatch = final_maintenance_result(&id, "backup_delete").unwrap_err();
         assert_eq!(mismatch.to_string(), unknown().to_string());
-        write("succeeded");
+        write("succeeded", None);
         assert!(final_maintenance_result(&id, "backup_delete").is_err());
         assert_eq!(result().unwrap().as_deref(), Some(backup));
     }
@@ -713,10 +734,11 @@ mod tests {
             reject("archive_changed"),
             InstallError::ArchiveChanged
         ));
-        assert_eq!(reject("corrupted_state").management_exit_code(), 6);
         for code in ["corrupted_state", "corrupted_transaction"] {
-            assert_eq!(crate::commands::reconcile::exit_code(&reject(code)), 6);
+            assert_eq!(reject(code).management_exit_code(), 6);
         }
+        assert_eq!(reject("invalid_params").management_exit_code(), 2);
+        assert_eq!(reject("transaction_pending").management_exit_code(), 1);
         for code in [
             "plan_changed",
             "backend_unavailable",
@@ -784,6 +806,7 @@ mod tests {
             backup_id: None,
             revision,
             status,
+            exit_code: None,
             downloaded_bytes,
             total_bytes,
             progress: None,

@@ -336,6 +336,34 @@ fn corrupted_config_blocks_repository_commands_but_not_plain_reconcile() {
 
     let daemon_runtime = harness.daemon_runtime();
     let _daemon = harness.spawn_daemon(&daemon_runtime);
+    // A damaged committed transaction blocks local reads and daemon submissions.
+    let state = std::fs::read(harness.state_path()).unwrap();
+    let mut tx = read_only_transaction(&harness.territory);
+    let id = tx["transaction_id"].as_str().unwrap().to_owned();
+    let path = harness.transactions_dir().join(format!("{id}.json"));
+    let original = std::fs::read(&path).unwrap();
+    tx["schema_version"] = 999.into();
+    let damaged = serde_json::to_vec(&tx).unwrap();
+    std::fs::write(&path, &damaged).unwrap();
+    let status = harness.network_command(&["status"]);
+    assert_eq!(status.status.code(), Some(6), "{status:?}");
+    let reconcile = harness.command().arg("reconcile").output().unwrap();
+    assert_eq!(reconcile.status.code(), Some(6), "{reconcile:?}");
+    let confirm = harness
+        .command()
+        .args(["network", "confirm", "--transaction", &id, "--test-runtime"])
+        .arg(&daemon_runtime)
+        .output()
+        .unwrap();
+    assert_eq!(confirm.status.code(), Some(6), "{confirm:?}");
+    assert!(harness.operation_records().is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    assert_eq!(std::fs::read(harness.state_path()).unwrap(), state);
+    std::fs::write(&path, original).unwrap();
+    assert_success(&harness.network_command(&["status"]));
+    let absent = harness.network_command(&["confirm"]);
+    assert_eq!(absent.status.code(), Some(2), "{absent:?}");
+
     // 普通 reconcile 不读取配置,损坏配置不影响它。
     let reconcile = harness.command().arg("reconcile").output().unwrap();
     assert!(

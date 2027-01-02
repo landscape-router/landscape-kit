@@ -1007,17 +1007,16 @@ fn read_transaction_by_id(
     id: &str,
 ) -> Result<Option<transaction::TransactionFile>, InstallError> {
     validate_id(id)?;
-    let bytes = match std::fs::read(layout::territory_transactions_dir().join(format!("{id}.json")))
-    {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(InstallError::Io(e)),
+    let path = layout::territory_transactions_dir().join(format!("{id}.json"));
+    let tx = match transaction::read_record(&path) {
+        Ok(tx) => tx,
+        Err(InstallError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
-    let tx: transaction::TransactionFile = serde_json::from_slice(&bytes)
-        .map_err(|e| error(format!("unreadable transaction: {e}")))?;
-    transaction::validate_transaction(&tx)?;
-    if tx.transaction_id != id || !matches_transaction(record, &tx) {
-        return Err(error("transaction identity mismatch"));
+    if !matches_transaction(record, &tx) {
+        return Err(InstallError::CorruptedTransactionRecord(
+            "transaction identity mismatch".into(),
+        ));
     }
     Ok(Some(tx))
 }
@@ -1191,10 +1190,17 @@ fn reconcile(record: &mut Record, result: Option<Result<(), String>>) -> Result<
             _ => Status::Interrupted,
         },
         Err(e) => {
+            if e.is_persisted_corruption() {
+                record.exit_code = Some(6);
+            }
             record.message = Some(e.to_string());
             Status::Recovering
         }
     };
+    if previous_status == Status::Recovering && record.status == Status::AwaitingConfirmation {
+        record.exit_code = None;
+        record.message = None;
+    }
     if let Some(Err(message)) = result {
         if record.status == Status::Recovering {
             record.exit_code = Some(6);
@@ -1282,6 +1288,19 @@ pub(crate) fn process_one(runtime: &InstallRuntime) -> Result<bool, InstallError
     ))
 }
 
+fn ready_root() -> Result<Option<crate::deployment::root::InstallRoot>, InstallError> {
+    let root = match state::discover_landscape_root()? {
+        Some(root) => Some(root),
+        None => state::discover_landscape_root_from_unfinished_transaction()?,
+    };
+    if let Some(root) = &root
+        && let Some(tx) = transaction::find_unfinished(root)?
+    {
+        return Err(InstallError::BlockedByTransaction(tx.transaction_id));
+    }
+    Ok(root)
+}
+
 pub(crate) fn process_one_outcome(
     runtime: &InstallRuntime,
 ) -> Result<ProcessOutcome, InstallError> {
@@ -1333,16 +1352,15 @@ pub(crate) fn process_one_outcome(
             return Ok(ProcessOutcome::Blocked);
         }
     }
-    let root = match state::discover_landscape_root()? {
-        Some(root) => Some(root),
-        None => state::discover_landscape_root_from_unfinished_transaction()?,
+    // Keep transient I/O failures retryable. Persist corruption as the queued
+    // request's failure so its observer can exit without executing the workflow.
+    let root = match ready_root() {
+        Err(InstallError::BlockedByTransaction(_)) => return Ok(ProcessOutcome::Idle),
+        Err(e) if !e.is_persisted_corruption() => return Err(e),
+        result => result,
     };
-    if let Some(root) = &root
-        && transaction::find_unfinished(root)?.is_some()
-    {
-        return Ok(ProcessOutcome::Idle);
-    }
     let executed = execute_next(|record| {
+        let root = root?;
         if !matches!(
             record.kind,
             Kind::Install | Kind::Bootstrap | Kind::Migrate | Kind::Custom
@@ -1410,7 +1428,7 @@ pub(crate) fn process_one_outcome(
     })
 }
 fn execute_next(
-    execute: impl FnMut(&mut Record) -> Result<(), InstallError>,
+    execute: impl FnOnce(&mut Record) -> Result<(), InstallError>,
 ) -> Result<bool, InstallError> {
     let Some(record) = claim()? else {
         return Ok(false);
@@ -1424,21 +1442,14 @@ pub(crate) fn invalidate_service_status() {
 
 fn execute_record(
     mut record: Record,
-    mut execute: impl FnMut(&mut Record) -> Result<(), InstallError>,
+    execute: impl FnOnce(&mut Record) -> Result<(), InstallError>,
 ) -> Result<bool, InstallError> {
     timeline::record(&record.id, timeline::Event::Status(Status::Running));
     let language = record.language.unwrap_or_else(crate::i18n::current);
     let result = crate::i18n::with_language(language, || execute(&mut record)).map_err(|e| {
-        record.exit_code.get_or_insert_with(|| {
-            if matches!(
-                record.maintenance.as_ref().map(|m| &m.action),
-                Some(maintenance::Action::Reconcile { .. })
-            ) {
-                crate::commands::reconcile::exit_code(&e)
-            } else {
-                e.management_exit_code()
-            }
-        });
+        record
+            .exit_code
+            .get_or_insert_with(|| e.management_exit_code());
         e.to_string()
     });
     #[cfg(feature = "test-support")]

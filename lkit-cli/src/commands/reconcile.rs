@@ -19,15 +19,6 @@ pub struct Reconcile {
     pub test_runtime: Option<std::path::PathBuf>,
 }
 
-// CorruptedState also represents user configuration errors elsewhere. Only
-// reconciliation treats it as evidence that the deployment needs recovery.
-pub(crate) fn exit_code(error: &InstallError) -> u8 {
-    match error {
-        InstallError::CorruptedState(_) | InstallError::CorruptedTransaction(_) => 6,
-        _ => error.management_exit_code(),
-    }
-}
-
 pub async fn run(args: &Reconcile) -> ExitCode {
     #[cfg(feature = "test-support")]
     if let Some(path) = args.test_runtime.as_deref() {
@@ -44,7 +35,7 @@ pub async fn run(args: &Reconcile) -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("reconcile: {error}");
-            ExitCode::from(exit_code(&error))
+            super::manage::exit_code(&error)
         }
     }
 }
@@ -56,6 +47,15 @@ fn observe_pending(root: &InstallRoot, installed: &state::InstallState) -> bool 
         && data.join("landscape.toml").is_file()
 }
 
+// Reconcile also reports a broken current link or installation root as a
+// recovery failure. Limit this rule to the activation check, never config.
+pub(crate) fn load_state(root: &InstallRoot) -> Result<Option<state::InstallState>, InstallError> {
+    state::load_state(root).map_err(|error| match error {
+        InstallError::CorruptedState(_) => InstallError::RecoveryRequired(error.to_string()),
+        other => other,
+    })
+}
+
 async fn submit(args: &Reconcile) -> Result<u8, InstallError> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(InstallError::UnsupportedPlatform(crate::tr!(
@@ -65,7 +65,7 @@ async fn submit(args: &Reconcile) -> Result<u8, InstallError> {
     crate::daemon::require_capability("operations-v3.pid")?;
     let missing = || InstallError::ParameterUsage("no installed landscape found".into());
     let root = state::discover_landscape_root()?.ok_or_else(missing)?;
-    let installed = state::load_state(&root)?.ok_or_else(missing)?;
+    let installed = load_state(&root)?.ok_or_else(missing)?;
     let repository = super::manage::repository_override(&args.repository);
     if let Some(choice) = &repository {
         choice.clone().resolve()?;

@@ -186,6 +186,21 @@ fn network_takeover_confirms_from_any_ssh_session() {
         transaction["network_takeover"]["plan"]["mode"]["mode"],
         "routed_lan"
     );
+    // Before the first commit this record is the only source of the installation root.
+    let id = transaction["transaction_id"].as_str().unwrap();
+    let path = harness.transactions_dir().join(format!("{id}.json"));
+    let original = std::fs::read(&path).unwrap();
+    let mut invalid = transaction.clone();
+    invalid["network_takeover"]["plan"]["mode"]["management"]["prefix"] = 0.into();
+    for damaged in [b"{".to_vec(), serde_json::to_vec(&invalid).unwrap()] {
+        std::fs::write(&path, &damaged).unwrap();
+        let status = harness.network_command(&["status"]);
+        assert_eq!(status.status.code(), Some(6), "{status:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        assert!(!harness.state_path().exists());
+    }
+    std::fs::write(&path, original).unwrap();
+    assert_success(&harness.network_command(&["status"]));
     assert!(
         !harness.config_path().exists(),
         "the repository record must not be written before network confirmation"

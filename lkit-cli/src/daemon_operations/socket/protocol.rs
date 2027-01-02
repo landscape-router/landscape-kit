@@ -97,6 +97,7 @@ pub(super) fn failure(code: &str) -> Value {
 pub(super) fn submission_error(err: InstallError) -> &'static str {
     match err {
         InstallError::QueueReaderChanged(_) => "daemon_changed",
+        _ if err.is_persisted_corruption() => installation_error(err),
         _ => "submission_failed",
     }
 }
@@ -330,7 +331,7 @@ fn submit_backup(action: Action) -> Reply {
     // Do not defer a manual snapshot until after an undecided restore.
     if matches!(action, Action::Create { .. })
         && transaction::find_unfinished(&root)
-            .map_err(|_| "installation_unavailable")?
+            .map_err(installation_error)?
             .is_some()
     {
         return Err("transaction_pending");
@@ -418,9 +419,10 @@ fn check_drift(
     }
 }
 
-fn installation_error(error: InstallError) -> &'static str {
+pub(super) fn installation_error(error: InstallError) -> &'static str {
     match error {
         InstallError::CorruptedInstallState(_) => "corrupted_state",
+        InstallError::CorruptedTransactionRecord(_) => "corrupted_transaction",
         _ => "installation_unavailable",
     }
 }
@@ -587,7 +589,7 @@ fn upgrade(resolved: update::ResolvedUpdate, apply: Option<Apply>) -> Reply {
 
 fn ensure_no_unfinished_transaction(root: &InstallRoot) -> Result<(), &'static str> {
     if transaction::find_unfinished(root)
-        .map_err(|_| "installation_unavailable")?
+        .map_err(installation_error)?
         .is_some()
     {
         return Err("transaction_pending");

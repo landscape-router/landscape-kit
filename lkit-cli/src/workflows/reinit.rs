@@ -714,7 +714,7 @@ fn persisted_phase(tx: &TransactionFile) -> Result<Phase, InstallError> {
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_file() => {}
         Ok(_) => {
-            return Err(InstallError::CorruptedTransaction(format!(
+            return Err(InstallError::CorruptedTransactionRecord(format!(
                 "transaction file {} is not a regular file",
                 path.display()
             )));
@@ -722,24 +722,7 @@ fn persisted_phase(tx: &TransactionFile) -> Result<Phase, InstallError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(tx.phase),
         Err(error) => return Err(InstallError::Io(error)),
     }
-    let persisted: TransactionFile = serde_json::from_slice(
-        &std::fs::read(&path).map_err(InstallError::Io)?,
-    )
-    .map_err(|error| {
-        InstallError::CorruptedTransaction(format!(
-            "{} is not a valid transaction: {error}",
-            path.display()
-        ))
-    })?;
-    super::transaction::validate_transaction(&persisted)?;
-    if persisted.transaction_id != tx.transaction_id {
-        return Err(InstallError::CorruptedTransaction(format!(
-            "{} records mismatched transaction_id {}",
-            path.display(),
-            persisted.transaction_id
-        )));
-    }
-    Ok(persisted.phase)
+    Ok(super::transaction::read_record(&path)?.phase)
 }
 
 /// Preserve the pre-activation fact before changing an older journal (without data-recovery.json)

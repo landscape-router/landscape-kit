@@ -230,6 +230,7 @@ pub(crate) enum InstallError {
     UserRefused(String),
     #[cfg(target_os = "linux")]
     OperationCancelled(String),
+    RecoveryRequired(String),
     Preflight(String),
     QueueQuotaExceeded,
     ArchiveChanged,
@@ -238,6 +239,8 @@ pub(crate) enum InstallError {
     /// 持久化的 install-state.json 解析或校验失败。配置等错误仍用 CorruptedState。
     CorruptedInstallState(String),
     CorruptedState(String),
+    /// 读取持久化事务记录时发现内容或身份损坏。写入前校验仍用 CorruptedTransaction。
+    CorruptedTransactionRecord(String),
     CorruptedTransaction(String),
     BlockedByTransaction(String),
     ActivationDrift(String),
@@ -266,10 +269,18 @@ pub(crate) enum InstallError {
 }
 
 impl InstallError {
+    pub(crate) fn is_persisted_corruption(&self) -> bool {
+        matches!(
+            self,
+            Self::CorruptedInstallState(_) | Self::CorruptedTransactionRecord(_)
+        )
+    }
+
     pub(crate) fn management_exit_code(&self) -> u8 {
         match self {
             Self::ParameterUsage(_) | Self::UnsupportedPlatform(_) => 2,
-            Self::CorruptedInstallState(_) => 6,
+            _ if self.is_persisted_corruption() => 6,
+            Self::RecoveryRequired(_) => 6,
             #[cfg(target_os = "linux")]
             Self::OperationCancelled(_) => 130,
             _ => 1,
@@ -305,6 +316,7 @@ impl std::fmt::Display for InstallError {
                 "{}",
                 crate::tr!(crate::keys::PLAN_REFUSED, reason = reason)
             ),
+            Self::RecoveryRequired(message) => formatter.write_str(message),
             #[cfg(target_os = "linux")]
             Self::OperationCancelled(id) => write!(
                 formatter,
@@ -325,7 +337,7 @@ impl std::fmt::Display for InstallError {
                 "{}",
                 crate::tr!(crate::keys::PLAN_INSTALL_STATE_CORRUPTED, reason = reason)
             ),
-            Self::CorruptedTransaction(reason) => write!(
+            Self::CorruptedTransactionRecord(reason) | Self::CorruptedTransaction(reason) => write!(
                 formatter,
                 "{}",
                 crate::tr!(crate::keys::PLAN_TRANSACTION_CORRUPTED, reason = reason)

@@ -23,6 +23,7 @@ pub(crate) use self::cleanup::{
     cleanup_failed_first_install, cleanup_uncommitted_network_install,
     restore_uncommitted_network_systemd,
 };
+pub(crate) use self::file::read_record;
 use self::file::{append_log, load_transaction_file, write_transaction};
 
 pub(crate) const TRANSACTION_SCHEMA_VERSION: u64 = 5;
@@ -677,7 +678,7 @@ fn persisted_updated_at(
             )));
         }
         Ok(_) => {
-            return Err(InstallError::CorruptedTransaction(format!(
+            return Err(InstallError::CorruptedTransactionRecord(format!(
                 "{} is not a regular transaction file",
                 path.display()
             )));
@@ -685,16 +686,7 @@ fn persisted_updated_at(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(InstallError::Io(error)),
     }
-    let existing = load_transaction_file(root, &path)?;
-    if existing.transaction_id != transaction_id {
-        return Err(InstallError::CorruptedTransaction(format!(
-            "{} records transaction_id {} which does not match expected {}",
-            path.display(),
-            existing.transaction_id,
-            transaction_id
-        )));
-    }
-    Ok(Some(existing.updated_at))
+    Ok(Some(load_transaction_file(root, &path)?.updated_at))
 }
 
 pub(crate) fn mark_phase(
@@ -797,8 +789,42 @@ fn is_foreign_terminal_transaction(path: &Path, root: &InstallRoot) -> bool {
         .get("canonical_install_root")
         .and_then(|value| value.as_str())
     {
-        Some(canonical) => Path::new(canonical) != root.canonical,
+        Some(canonical) => {
+            let path = Path::new(canonical);
+            path.is_absolute() && path != root.canonical
+        }
         None => false,
+    }
+}
+
+pub(super) fn discover_unfinished_root(
+    paths: impl IntoIterator<Item = std::io::Result<std::path::PathBuf>>,
+) -> Result<Option<InstallRoot>, InstallError> {
+    // An unsupported terminal record may belong to a previous installation.
+    // Defer its error until we know which root's history must be validated.
+    let mut deferred = None;
+    for path in paths {
+        let path = path?;
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let transaction = match read_record(&path) {
+            Ok(transaction) => transaction,
+            Err(error @ InstallError::CorruptedTransactionRecord(_)) => {
+                deferred.get_or_insert(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if !transaction.phase.is_terminal() {
+            let path = Path::new(&transaction.canonical_install_root);
+            let root = super::root::normalize_install_root(path)?;
+            return Ok(find_unfinished(&root)?.map(|_| root));
+        }
+    }
+    match deferred {
+        Some(error) => Err(error),
+        None => Ok(None),
     }
 }
 
@@ -809,6 +835,8 @@ pub(crate) fn find_unfinished(root: &InstallRoot) -> Result<Option<TransactionFi
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(InstallError::Io(error)),
     };
+    // A pending transaction must not hide damaged records later in directory order.
+    let mut pending = None;
     for entry in entries {
         let entry = entry.map_err(InstallError::Io)?;
         let path = entry.path();
@@ -819,11 +847,11 @@ pub(crate) fn find_unfinished(root: &InstallRoot) -> Result<Option<TransactionFi
             continue;
         }
         let transaction = load_transaction_file(root, &path)?;
-        if !transaction.phase.is_terminal() {
-            return Ok(Some(transaction));
+        if !transaction.phase.is_terminal() && pending.is_none() {
+            pending = Some(transaction);
         }
     }
-    Ok(None)
+    Ok(pending)
 }
 
 /// 查找指定 operation 的已提交事务(用于识别已被中断恢复完成的卸载)。
@@ -1051,6 +1079,34 @@ mod tests {
     }
 
     #[test]
+    fn root_discovery_ignores_foreign_terminal_schema_in_either_order() {
+        let (_guard, territory, root) = setup("discovery-order");
+        let root = new_root(&root);
+        let pending = install_transaction(&root);
+        begin(&root, &pending).unwrap();
+        let dir = layout::territory_transactions_dir();
+        let current = dir.join(format!("{}.json", pending.transaction_id));
+        let mut old = install_transaction(&new_root(&root.canonical.join("previous")));
+        old.phase = Phase::Committed;
+        old.schema_version = u64::MAX;
+        let foreign = dir.join(format!("{}.json", old.transaction_id));
+        std::fs::write(&foreign, serde_json::to_vec(&old).unwrap()).unwrap();
+        for paths in [[&foreign, &current], [&current, &foreign]] {
+            let found = discover_unfinished_root(paths.map(|path| Ok(path.clone())))
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.canonical, root.canonical);
+        }
+        old.canonical_install_root = pending.canonical_install_root;
+        std::fs::write(&foreign, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(matches!(
+            discover_unfinished_root([Ok(current), Ok(foreign)]),
+            Err(InstallError::CorruptedTransactionRecord(_))
+        ));
+        let _ = std::fs::remove_dir_all(territory.parent().unwrap());
+    }
+
+    #[test]
     fn ignores_terminal_transactions_of_other_roots() {
         let (_guard, territory, root) = setup("foreign");
         let foreign_root = new_root(&root.join("previous"));
@@ -1196,17 +1252,19 @@ mod tests {
             .join(format!("{}.json", transaction.transaction_id));
         let log_path = territory.join(&transaction.log_path);
         let initial_log = std::fs::read_to_string(&log_path).unwrap();
+        let assert_corrupt_record = || {
+            for error in [
+                persist(&root, &transaction).unwrap_err(),
+                mark_phase(&root, &transaction, Phase::Prepared).unwrap_err(),
+            ] {
+                assert!(matches!(error, InstallError::CorruptedTransactionRecord(_)));
+                assert_eq!(error.management_exit_code(), 6);
+            }
+        };
 
         // 1. Corrupted JSON on disk must be propagated, not silently ignored.
         std::fs::write(&tx_path, b"{not-json").unwrap();
-        assert!(matches!(
-            persist(&root, &transaction),
-            Err(InstallError::CorruptedTransaction(_))
-        ));
-        assert!(matches!(
-            mark_phase(&root, &transaction, Phase::Prepared),
-            Err(InstallError::CorruptedTransaction(_))
-        ));
+        assert_corrupt_record();
         assert_eq!(
             std::fs::read_to_string(&log_path).unwrap(),
             initial_log,
@@ -1217,27 +1275,13 @@ mod tests {
         let mut inverted = transaction.clone();
         inverted.updated_at = inverted.started_at - chrono::Duration::seconds(10);
         std::fs::write(&tx_path, serde_json::to_vec(&inverted).unwrap()).unwrap();
-        assert!(matches!(
-            persist(&root, &transaction),
-            Err(InstallError::CorruptedTransaction(_))
-        ));
-        assert!(matches!(
-            mark_phase(&root, &transaction, Phase::Prepared),
-            Err(InstallError::CorruptedTransaction(_))
-        ));
+        assert_corrupt_record();
 
         // 3. Mismatched transaction_id inside the existing file must be rejected.
         let other = install_transaction(&root);
         assert_ne!(other.transaction_id, transaction.transaction_id);
         std::fs::write(&tx_path, serde_json::to_vec(&other).unwrap()).unwrap();
-        assert!(matches!(
-            persist(&root, &transaction),
-            Err(InstallError::CorruptedTransaction(_))
-        ));
-        assert!(matches!(
-            mark_phase(&root, &transaction, Phase::Prepared),
-            Err(InstallError::CorruptedTransaction(_))
-        ));
+        assert_corrupt_record();
 
         // 4. Unreadable existing transaction (directory at file path, symlink, and chmod 000
         //    when non-root) must propagate an error instead of falling back to None.
@@ -1256,14 +1300,7 @@ mod tests {
         let outside = territory.join("outside.json");
         std::fs::write(&outside, serde_json::to_vec(&transaction).unwrap()).unwrap();
         std::os::unix::fs::symlink(&outside, &tx_path).unwrap();
-        assert!(matches!(
-            persist(&root, &transaction),
-            Err(InstallError::CorruptedTransaction(_))
-        ));
-        assert!(matches!(
-            mark_phase(&root, &transaction, Phase::Prepared),
-            Err(InstallError::CorruptedTransaction(_))
-        ));
+        assert_corrupt_record();
         std::fs::remove_file(&tx_path).unwrap();
 
         if unsafe { libc::geteuid() } != 0 {

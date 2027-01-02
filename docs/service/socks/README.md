@@ -276,7 +276,7 @@ daemon 按[本地备份规则](../../commands/backup.md)检查目录、文件类
 | `backup_unavailable` | 列表读取、恢复预检或下载打开文件失败 |
 | `archive_changed` | 暂存源文件不可读或与确认时内容不一致，检查路径并重新预览 |
 | `corrupted_state` | 持久化安装状态内容损坏，管理命令（含 `service restart`）返回 `6` |
-| `corrupted_transaction` | 本机提交前发现事务损坏，`reconcile` 退出码为 `6` |
+| `corrupted_transaction` | 提交前发现持久化事务记录损坏，管理命令（含 `reconcile`、网络确认和回滚）返回 `6`，不创建操作回执 |
 | `daemon_changed`、`submission_rejected` | 入队前 daemon 身份检查或请求预检未通过 |
 | `submission_failed`、`internal_error` | 提交或内部处理失败，核对任务列表及 daemon 日志 |
 

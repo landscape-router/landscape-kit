@@ -126,6 +126,15 @@ fn self_remove_preserves_foreign_registration_and_retries_after_conflict_is_reso
     // Registration can be repaired by the administrator, then removal is retryable.
     std::fs::remove_file(&registration).unwrap();
     std::os::unix::fs::symlink(&origin, &registration).unwrap();
+    let damaged = harness.transactions_dir().join("broken.json");
+    std::fs::create_dir_all(harness.transactions_dir()).unwrap();
+    std::fs::write(&damaged, b"{").unwrap();
+    let blocked = remove();
+    assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
+    assert_eq!(std::fs::read(&damaged).unwrap(), b"{");
+    assert_eq!(std::fs::read_link(&registration).unwrap(), origin);
+    assert!(origin.is_file());
+    std::fs::remove_file(damaged).unwrap();
     assert_success(&remove());
     assert!(!origin.exists());
     assert!(std::fs::symlink_metadata(&registration).is_err());

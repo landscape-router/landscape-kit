@@ -84,10 +84,7 @@ pub(crate) fn startup_check_at(boot: &str, now: DateTime<Utc>) -> Result<(), Ins
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let tx: TransactionFile =
-            serde_json::from_slice(&std::fs::read(&path).map_err(InstallError::Io)?)
-                .map_err(|error| InstallError::CorruptedTransaction(error.to_string()))?;
-        transaction::validate_transaction(&tx)?;
+        let tx = transaction::read_record(&path)?;
         if tx.phase.is_terminal() {
             continue;
         }

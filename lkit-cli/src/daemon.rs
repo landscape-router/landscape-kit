@@ -594,30 +594,9 @@ fn discover_recovery_root() -> Option<crate::deployment::root::InstallRoot> {
     if let Ok(Some(root)) = state::discover_landscape_root() {
         return Some(root);
     }
-    let dir = layout::territory_transactions_dir();
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(content) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(tx) = serde_json::from_slice::<transaction::TransactionFile>(&content) else {
-            continue;
-        };
-        if tx.phase.is_terminal() {
-            continue;
-        }
-        let Ok(root) =
-            crate::deployment::root::normalize_install_root(Path::new(&tx.canonical_install_root))
-        else {
-            continue;
-        };
-        return Some(root);
-    }
-    None
+    state::discover_landscape_root_from_unfinished_transaction()
+        .ok()
+        .flatten()
 }
 
 fn write_pidfile(pidfile: &Path) -> Result<(), InstallError> {

@@ -139,6 +139,18 @@ pub(crate) fn validate_transaction(transaction: &TransactionFile) -> Result<(), 
             "network confirmation phases require schema version 3".into(),
         ));
     }
+    if matches!(
+        transaction.phase,
+        Phase::AwaitingNetworkConfirmation | Phase::Finalizing
+    ) && matches!(
+        transaction.operation,
+        Operation::Install | Operation::Reinit
+    ) && transaction.network_takeover.is_none()
+    {
+        return Err(corrupted(
+            "network confirmation requires a network takeover record".into(),
+        ));
+    }
     if let Some(workspace) = &transaction.install_workspace
         && (workspace != &format!("releases/.lkit-transactions/{}", transaction.transaction_id)
             || uuid::Uuid::parse_str(&transaction.transaction_id).is_err()
@@ -631,14 +643,15 @@ mod tests {
         let _guard = crate::deployment::layout::test_territory(&territory);
         std::fs::create_dir_all(territory.join("transactions")).unwrap();
         std::fs::write(territory.join("transactions/bad.json"), b"not json").unwrap();
-        assert!(matches!(
-            find_unfinished(&root),
-            Err(InstallError::CorruptedTransaction(_))
-        ));
+        let error = find_unfinished(&root).unwrap_err();
+        assert!(matches!(error, InstallError::CorruptedTransactionRecord(_)));
+        assert_eq!(error.management_exit_code(), 6);
 
         let mut transaction = install_transaction(&root);
         transaction.schema_version = 14;
-        assert!(validate_transaction(&transaction).is_err());
+        let error = validate_transaction(&transaction).unwrap_err();
+        assert!(matches!(error, InstallError::CorruptedTransaction(_)));
+        assert_eq!(error.management_exit_code(), 1);
 
         let mut transaction = install_transaction(&root);
         transaction.log_path = "../escape.log".into();
@@ -769,6 +782,23 @@ mod tests {
             TransactionFile::new_reinit(&root, &semver::Version::new(1, 2, 3)).unwrap();
         invalid.from_version = None;
         assert!(validate_transaction(&invalid).is_err());
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn pending_install_and_reinit_require_network_takeover() {
+        let temp = temp_root("missing-network");
+        let root = new_root(&temp);
+        let version = semver::Version::new(1, 2, 3);
+        let mut reinit = TransactionFile::new_reinit(&root, &version).unwrap();
+        reinit.no_backup = true;
+        for mut tx in [install_transaction(&root), reinit] {
+            for phase in [Phase::AwaitingNetworkConfirmation, Phase::Finalizing] {
+                tx.phase = phase;
+                let error = validate_transaction(&tx).unwrap_err();
+                assert!(error.to_string().contains("network takeover record"));
+            }
+        }
         let _ = std::fs::remove_dir_all(&temp);
     }
 
