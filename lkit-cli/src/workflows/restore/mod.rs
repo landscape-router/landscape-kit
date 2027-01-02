@@ -32,6 +32,10 @@ pub(crate) use self::backup::{open_backup_file, validate_backup_file};
 pub(crate) use self::rollback::{restore_previous_data, rollback_restore, write_file_atomic};
 use self::state::build_restore_state;
 use crate::backup::snapshot::{self, Purpose};
+
+pub(crate) const YES_REQUIRED: &str =
+    "--yes is required in non-interactive mode to confirm the restore";
+
 /// restore 运行参数。
 pub(crate) struct RestoreArgs {
     /// `--backup <ID>` 只解析 lkit 地盘 `backups/` 下的备份 ID。
@@ -547,9 +551,7 @@ pub(crate) fn confirm_plan(
     }
     if crate::interaction::interactive::is_non_interactive() {
         if !args.yes {
-            return Err(InstallError::ParameterUsage(
-                "--yes is required in non-interactive mode to confirm the restore".into(),
-            ));
+            return Err(InstallError::ParameterUsage(YES_REQUIRED.into()));
         }
         return Ok(());
     }

@@ -200,17 +200,18 @@ fn restore_retries_a_bad_copy_then_rolls_back_when_the_user_chose_the_wrong_snap
     let pid = h.running_pid();
     let count = transaction_count(&h.territory);
     let runtime = guarded_runtime(&h);
-    let _daemon = h.spawn_daemon(&runtime);
-    let attempt = |yes: bool| {
-        let mut cmd = command(&h, &runtime, &copy);
+    let attempt = |input: &Path, yes: bool| {
+        let mut cmd = command(&h, &runtime, input);
         if yes {
             cmd.arg("--yes");
         }
-        cmd.arg("--non-interactive").output().unwrap()
+        cmd.env_remove("LKIT_LANG")
+            .arg("--non-interactive")
+            .output()
+            .unwrap()
     };
-    let reject = |yes, code, reason: &str| {
-        let failed = attempt(yes);
-        assert_eq!(failed.status.code(), Some(code));
+    let reject = |failed: std::process::Output, code, reason: &str| {
+        assert_eq!(failed.status.code(), Some(code), "{failed:?}");
         let error = String::from_utf8_lossy(&failed.stderr);
         assert!(error.contains(reason), "{error}");
         assert!(h.operation_records().is_empty());
@@ -224,9 +225,47 @@ fn restore_retries_a_bad_copy_then_rolls_back_when_the_user_chose_the_wrong_snap
         assert_eq!(std::fs::read(&marker).unwrap(), b"later changes");
         assert_eq!(h.running_pid(), pid);
     };
+    // Even the language lookup must stay offline. Check the socket before
+    // operation_records() runs its own CLI command.
+    let control = h.run_dir().join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let socket = control.join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let missing = attempt(&h.host.join("missing/copy.lkb"), false);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(listener);
+    std::fs::remove_file(socket).unwrap();
+    std::fs::remove_dir(control).unwrap();
+    reject(missing, 2, "--yes is required");
+    assert!(!h.host.join("missing").exists());
+
+    // A valid managed ID would require a daemon to review the backup.
+    let original = sha256(&std::fs::read(&source).unwrap());
+    reject(attempt(&source, false), 2, "--yes is required");
+    let managed_file = h
+        .command()
+        .args(["restore", "--non-interactive", "--file"])
+        .arg(&source)
+        .arg("--test-runtime")
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    reject(managed_file, 2, "--yes is required");
+    let bare_flag = command(&h, &runtime, &source)
+        .args(["--non-interactive", "--console-confirmed"])
+        .output()
+        .unwrap();
+    reject(bare_flag, 2, "missing restore confirmation context");
+    assert_eq!(sha256(&std::fs::read(&source).unwrap()), original);
+
+    let _daemon = h.spawn_daemon(&runtime);
     std::fs::copy(&source, &copy).unwrap();
     std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
-    reject(true, 1, "must not be broader than 0600");
+    reject(attempt(&copy, true), 1, "must not be broader than 0600");
     std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::File::options()
         .write(true)
@@ -234,11 +273,12 @@ fn restore_retries_a_bad_copy_then_rolls_back_when_the_user_chose_the_wrong_snap
         .unwrap()
         .set_len(64 * 1024)
         .unwrap();
-    reject(true, 1, "backup too short");
+    reject(attempt(&copy, false), 2, "--yes is required");
+    reject(attempt(&copy, true), 1, "backup too short");
     std::fs::copy(&source, &copy).unwrap();
-    reject(false, 2, "--yes is required");
+    reject(attempt(&copy, false), 2, "--yes is required");
 
-    assert_success(&attempt(true));
+    assert_success(&attempt(&copy, true));
     let pending = record(&h);
     assert_eq!(pending["status"], "awaiting_confirmation");
     assert!(!marker.exists());
@@ -1094,10 +1134,16 @@ fn post_uninstall_retained_backup_can_be_inspected_exported_and_redeployed_by_id
     );
 
     let redeploy_root = h.world.path("redeployed");
-    // Uninstalled restore rejects --allow-no-backup and requires --accept-network-config.
-    for extra in [
-        &["--allow-no-backup", "--accept-network-config", "--yes"][..],
-        &["--yes"][..],
+    // Uninstalled restore rejects --allow-no-backup and names both confirmations.
+    let required = "--yes and --accept-network-config";
+    for (extra, reason) in [
+        (
+            &["--allow-no-backup", "--accept-network-config", "--yes"][..],
+            "--allow-no-backup",
+        ),
+        (&["--yes"][..], required),
+        (&[][..], required),
+        (&["--accept-network-config"][..], required),
     ] {
         let out = h
             .command()
@@ -1109,6 +1155,8 @@ fn post_uninstall_retained_backup_can_be_inspected_exported_and_redeployed_by_id
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(reason), "{error}");
     }
 
     // Redeploy by backup ID into a clean root without touching the repository.

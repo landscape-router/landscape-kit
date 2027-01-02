@@ -35,6 +35,12 @@ pub(crate) async fn configured_language(cli: &Cli) -> Option<Language> {
     if cli.lang.is_some() || std::env::var(crate::i18n::LANGUAGE_ENV).is_ok_and(|v| !v.is_empty()) {
         return None;
     }
+    // Reject an unconfirmed restore without even querying the daemon's UI preferences.
+    if let Some(Commands::Restore(args)) = &cli.command
+        && args.missing_yes(cli.non_interactive)
+    {
+        return None;
+    }
     #[cfg(target_os = "linux")]
     if !matches!(cli.command, Some(Commands::Daemon(_)))
         && crate::daemon_protocol::socket_path().exists()

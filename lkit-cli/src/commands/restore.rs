@@ -5,12 +5,15 @@ use std::process::ExitCode;
 use clap::Args;
 
 use crate::deployment::runtime::InstallRuntime;
+use crate::deployment::{layout, plan, state};
 #[cfg(feature = "test-support")]
 use crate::deployment::{lock, transaction};
-use crate::deployment::{plan, state};
 use crate::workflows::restore::RestoreArgs;
 #[cfg(feature = "test-support")]
 use crate::workflows::restore::{RestoreOptions, RestoreOutcome};
+
+const BOOTSTRAP_CONFIRMATION_REQUIRED: &str =
+    "empty-host restore requires --yes and --accept-network-config in non-interactive mode";
 
 #[derive(Debug, Args)]
 pub struct Restore {
@@ -48,6 +51,11 @@ impl Restore {
             .as_deref()
             .map(crate::backup::local::external_path)
             .transpose()
+    }
+
+    pub(crate) fn missing_yes(&self, non_interactive: bool) -> bool {
+        let confirmed = self.console_confirmed && self.confirmed.is_some();
+        non_interactive && !self.yes && !confirmed
     }
 }
 
@@ -90,6 +98,19 @@ pub async fn run(args: &Restore) -> ExitCode {
     if args.console_confirmed && args.confirmed.is_none() {
         eprintln!("restore: missing restore confirmation context");
         return ExitCode::from(2);
+    }
+    if args.missing_yes(crate::interaction::interactive::is_non_interactive()) {
+        // Only use the state file's presence to choose the empty-host hint.
+        let reason = if (args.file.is_some() || args.backup.is_some())
+            && matches!(layout::territory_state_path().try_exists(), Ok(false))
+        {
+            BOOTSTRAP_CONFIRMATION_REQUIRED
+        } else {
+            crate::workflows::restore::YES_REQUIRED
+        };
+        let error = plan::InstallError::ParameterUsage(reason.into());
+        eprintln!("restore: {error}");
+        return exit_code(&error);
     }
     let runtime = match InstallRuntime::for_command(
         #[cfg(feature = "test-support")]
@@ -406,8 +427,7 @@ fn check_bootstrap_args(args: &Restore) -> Result<(), plan::InstallError> {
     }
     if interactive::is_non_interactive() && (!args.yes || !args.accept_network_config) {
         return Err(InstallError::ParameterUsage(
-            "empty-host restore requires --yes and --accept-network-config in non-interactive mode"
-                .into(),
+            BOOTSTRAP_CONFIRMATION_REQUIRED.into(),
         ));
     }
     Ok(())

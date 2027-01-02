@@ -142,7 +142,8 @@
 - 测试层：Rust 工作流、CLI fixture E2E
 - 状态：`已覆盖`
 - 证据：[恢复前检查](../../../commands/restore.md#恢复前检查)、[事务 schema](../../../deployment/transactions-and-recovery.md)、[交互拒绝和非交互缺少确认](../../../../lkit-cli/tests/install_fixture_e2e/restore.rs)
-- 说明：非交互缺 `--yes` 返回参数错误 `2`；`transactions/` 无新增文件，`--file` 不产生暂存拷贝，服务与 current 不变。
+- 说明：非交互缺 `--yes` 时，`--file` 指向父目录不存在的路径、截断副本、完整副本或托管目录中的文件，以及 daemon 离线时按有效托管 ID 恢复，均返回参数错误 `2` 并提示缺少 `--yes`。用临时 Unix 套接字验证 CLI 不连接 daemon 查询语言。补上 `--yes` 后，截断副本返回 `1` 并提示文件过短。
+- 说明：拒绝时无操作回执、无新增事务或保护备份，安装状态、`current`、备份后写入的数据及服务 PID 均不变。空机缺任一确认参数时，提示同时列出 `--yes` 和 `--accept-network-config`。
 
 ## RST-09
 
