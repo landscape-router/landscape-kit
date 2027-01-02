@@ -42,8 +42,19 @@ impl<'a> Row<'a> {
             Self::Operation(t) => t.summary(),
         }
     }
-    fn allows(self, a: Action) -> bool {
+    fn allows(self, a: Action, local: &Local) -> bool {
         match self {
+            Self::Decision(p) if p.kind == Decision::Trial => {
+                a != Action::Cancel
+                    && p.allows(a)
+                    && match local {
+                        Local::Trial(trial) => {
+                            trial.id == p.transaction_id && trial.allows(a == Action::Confirm)
+                        }
+                        // A damaged installation can still be rolled back by ID.
+                        _ => a == Action::Rollback,
+                    }
+            }
             Self::Decision(p) => a != Action::Cancel && p.allows(a),
             Self::Operation(t) => a == Action::Cancel && t.available_actions.contains(&a),
         }
@@ -102,7 +113,16 @@ impl Panel {
         self.state()
             .is_some_and(|s| s.pending_confirmation.is_some())
     }
-    pub fn key(&mut self, key: KeyCode) -> Option<ConsoleAction> {
+    pub fn invalidate_prompt(&mut self, local: &Local, reconnected: bool) {
+        if self.prompt.is_some_and(|a| {
+            reconnected || self.current().is_none_or(|row| !row.allows(a, local))
+        }) {
+            self.prompt = None;
+            self.notice = Some(crate::tr!("tasks.changed"));
+        }
+    }
+
+    pub fn key(&mut self, key: KeyCode, local: &Local) -> Option<ConsoleAction> {
         if !self.open {
             self.open = true;
             self.selected = self.rows().first().map(|r| r.id().to_owned());
@@ -117,7 +137,7 @@ impl Panel {
                 return None;
             }
             self.prompt = None;
-            let Some(row) = self.current().filter(|r| r.allows(action)) else {
+            let Some(row) = self.current().filter(|r| r.allows(action, local)) else {
                 self.notice = Some(crate::tr!("tasks.changed"));
                 return None;
             };
@@ -182,7 +202,9 @@ impl Panel {
                     KeyCode::Char('r' | 'R') => Action::Rollback,
                     _ => return None,
                 };
-                if self.cancelling.is_none() && self.current().is_some_and(|r| r.allows(action)) {
+                if self.cancelling.is_none()
+                    && self.current().is_some_and(|r| r.allows(action, local))
+                {
                     self.prompt = Some(action);
                 }
             }
@@ -247,7 +269,7 @@ impl Panel {
         );
     }
 
-    pub fn render(&self, frame: &mut Frame<'_>) {
+    pub fn render(&self, frame: &mut Frame<'_>, local: &Local) {
         let area = frame.area();
         let block = Block::bordered().title(format!(
             " {} · {} ",
@@ -295,7 +317,7 @@ impl Panel {
                 lines.push(Line::raw(p.deadline.to_rfc3339()));
             }
             let trial = matches!(row, Row::Decision(p) if p.kind == Decision::Trial);
-            if let Some(action) = self.prompt {
+            if let Some(action) = self.prompt.filter(|&a| row.allows(a, local)) {
                 let msg = match action {
                     Action::Confirm if trial => crate::tr!("tasks.keep_trial"),
                     Action::Rollback if trial => crate::tr!("tasks.undo_trial"),
@@ -318,7 +340,7 @@ impl Panel {
                     (Action::Rollback, "tasks.revert"),
                     (Action::Cancel, "tasks.cancel"),
                 ] {
-                    if row.allows(action) {
+                    if row.allows(action, local) {
                         hints.push(crate::tr!(label));
                     }
                 }
@@ -387,11 +409,27 @@ impl ConsoleApp {
             old.daemon_id != new.daemon_id || old.connection_epoch != new.connection_epoch
         });
         let refresh = next.is_some_and(|s| {
+            // ConsoleApp::new just inspected this build. The first matching
+            // frame needn't hash the same files again on the terminal thread.
+            if matches!(self.tasks.feed, Some(Feed::Connecting))
+                && let Local::Trial(trial) = &self.snapshot
+                && let Some(p) = &s.pending_confirmation
+                && p.kind == Decision::Trial
+                && p.transaction_id == trial.id
+                && p.deadline == trial.deadline
+                && p.allows(Action::Confirm) == trial.can_confirm()
+            {
+                return false;
+            }
             previous.is_none_or(|old| {
                 old.deployment.version != s.deployment.version
                     || old.deployment.unavailable != s.deployment.unavailable
                     || old.deployment.phase != s.deployment.phase
                     || old.pending_confirmation != s.pending_confirmation
+                    || (old.deployment.service_active != s.deployment.service_active
+                        && s.pending_confirmation
+                            .as_ref()
+                            .is_some_and(|p| p.kind == Decision::Trial))
                     || reconnected
             })
         });
@@ -436,14 +474,6 @@ impl ConsoleApp {
             self.notice = Notice::Error(crate::tr!("tasks.changed"));
         }
         self.tasks.feed = Some(feed);
-        if self
-            .tasks
-            .prompt
-            .is_some_and(|a| reconnected || self.tasks.current().is_none_or(|row| !row.allows(a)))
-        {
-            self.tasks.prompt = None;
-            self.tasks.notice = Some(crate::tr!("tasks.changed"));
-        }
         if self.tasks.open && self.tasks.selected.is_none() {
             self.tasks.selected = self.tasks.rows().first().map(|r| r.id().to_owned());
         }
@@ -464,6 +494,7 @@ impl ConsoleApp {
                 }
             }
         }
+        self.tasks.invalidate_prompt(&self.snapshot, reconnected);
         self.reset_disabled_menu_focus();
         if (self.takeover_pending() && !self.takeover_confirm_allowed())
             || (matches!(self.snapshot, Local::Trial(_)) && self.trial_actions().next().is_none())

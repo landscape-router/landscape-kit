@@ -220,20 +220,23 @@ pub(crate) fn set_rollback_failure(
     }
 }
 
-pub(super) fn verify_service(pending: &InstallState) -> Result<(), InstallError> {
-    verify_service_with(
-        pending,
-        &crate::deployment::runtime::InstallRuntime::production(),
-    )
-}
-fn verify_service_with(
+pub(super) fn verify_service_with(
     pending: &InstallState,
     runtime: &crate::deployment::runtime::InstallRuntime,
 ) -> Result<(), InstallError> {
     let manager = &runtime.service_manager;
-    if manager.kind() != pending.service.manager
-        || !manager.is_active(ManagedService::LandscapeRouter)?
-    {
+    if !manager.is_active(ManagedService::LandscapeRouter)? {
+        return Err(invalid("trial deployment changed or stopped"));
+    }
+    verify_identity(pending, runtime)
+}
+
+pub(super) fn verify_identity(
+    pending: &InstallState,
+    runtime: &crate::deployment::runtime::InstallRuntime,
+) -> Result<(), InstallError> {
+    let manager = &runtime.service_manager;
+    if manager.kind() != pending.service.manager {
         return Err(invalid("trial deployment changed or stopped"));
     }
     crate::deployment::legality::verify_running_backend(

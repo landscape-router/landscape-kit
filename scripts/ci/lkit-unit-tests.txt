@@ -123,6 +123,7 @@ daemon_operations::custom::tests
 daemon_operations::bootstrap::tests
 daemon_operations::socket::server::tests
 daemon_operations::socket::events::tests
+daemon_operations::socket::events::state::tests
 daemon_client::tests
 daemon_client::readiness::tests
 daemon_client::operations::tests

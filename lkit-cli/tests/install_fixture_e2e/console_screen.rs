@@ -1588,7 +1588,25 @@ fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
     let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let h = InstallHarness::new("trial-handoff", "healthy", 30_000);
     assert_success(&h.run());
-    let _daemon = h.spawn_daemon(&h.daemon_runtime());
+    let runtime = h.daemon_runtime();
+    let _daemon = h.spawn_daemon(&runtime);
+    let open = || {
+        termlens::Terminal::builder()
+            .size(120, 32)
+            .env_clear()
+            .env(
+                lkit_test_fixture::SYSTEMCTL_CONFIG_ENV,
+                &h.world.systemctl_config,
+            )
+            .env("LKIT_TERRITORY", &h.territory)
+            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
+            .env("LKIT_INSTALL_DIR", &h.install_root)
+            .env("LKIT_TEST_CONSOLE_RUNTIME", &runtime)
+            .env("LKIT_LANG", "en")
+            .timeout(Duration::from_secs(45))
+            .spawn(LKIT)
+            .unwrap()
+    };
     let cli = |args: &[&str]| {
         let out = h
             .command()
@@ -1629,6 +1647,9 @@ fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
             "--no-probe",
             "--yes",
         ]);
+        // A cold subscription can see rollback before verification completes.
+        let mut term = open();
+        term.wait_until(|s| s.contains("Keep trial build")).unwrap();
         let state: serde_json::Value = serde_json::from_str(&cli(&["status", "--json"])).unwrap();
         let pending = &state["pending_confirmation"];
         let id = pending["transaction_id"]
@@ -1669,34 +1690,93 @@ fn daemon_trial_handoff_confirms_and_rolls_back_by_transaction() {
                 .status
                 .success()
         );
-        let mut term = termlens::Terminal::builder()
-            .size(120, 32)
-            .env_clear()
-            .env("LKIT_TERRITORY", &h.territory)
-            .env("LKIT_GLOBAL_DIR", h.host.join("usr/local"))
-            .env("LKIT_LANG", "en")
-            .timeout(Duration::from_secs(45))
-            .spawn(LKIT)
+        let rollback_only = || {
+            let state: serde_json::Value =
+                serde_json::from_str(&cli(&["status", "--json"])).unwrap();
+            let pending = &state["pending_confirmation"];
+            assert_eq!(pending["transaction_id"], id);
+            assert_eq!(pending["available_actions"], serde_json::json!(["rollback"]));
+            let report = cli(&["status"]);
+            assert!(report.contains(&format!("lkit custom rollback --transaction {id}")));
+            assert!(!report.contains("lkit custom confirm"), "{report}");
+        };
+        term.send(Key::F(4)).unwrap();
+        term.wait_until(|s| s.contains(id) && s.contains("Keep trial version"))
+            .unwrap();
+        term.send(Key::Char('c')).unwrap();
+        term.wait_until(|s| s.contains("Keep this trial version?"))
             .unwrap();
         if decision == "rollback" {
-            // Use the blocking screen itself. The fake manager may not
-            // verify the candidate, leaving rollback as the sole action.
-            term.wait_until(|s| s.contains("Roll back now")).unwrap();
-            if term.screen().contains("Keep trial build") {
-                term.send(Key::Down).unwrap();
-                term.wait_until(|s| s.contains("> Keep trial build"))
-                    .unwrap();
+            // Drift while a confirmation prompt is open, without any queue event.
+            let page = live.join("static/index.html");
+            let saved = std::fs::read(&page).unwrap();
+            std::fs::write(&page, "changed").unwrap();
+            term.wait_until(|s| {
+                s.contains("Target changed")
+                    && s.contains("R Roll back")
+                    && !s.contains("Keep this trial")
+                    && !s.contains("Keep trial version")
+            })
+            .unwrap();
+            rollback_only();
+            term.send(Key::Enter).unwrap();
+            term.send(Key::Esc).unwrap();
+            term.wait_until(|s| s.contains("Cannot verify trial pages"))
+                .unwrap();
+            assert!(!term.screen().contains("Keep trial build"));
+            // A direct request still has to pass the worker's final inspection.
+            let rejected = h
+                .command()
+                .args(["custom", "confirm", "--transaction", id])
+                .output()
+                .unwrap();
+            assert!(!rejected.status.success());
+            assert_eq!(std::fs::read(h.state_path()).unwrap(), original);
+            std::fs::write(&page, saved).unwrap();
+            term.wait_until(|s| s.contains("Keep trial build")).unwrap();
+            // Missing on-disk candidate, but the managed process is still running.
+            let executable = live.join("landscape-webserver");
+            let saved_binary = live.join("candidate.saved");
+            std::fs::rename(&executable, &saved_binary).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let state: serde_json::Value =
+                    serde_json::from_str(&cli(&["status", "--json"])).unwrap();
+                let pending = &state["pending_confirmation"];
+                if pending["available_actions"] == serde_json::json!(["rollback"]) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < until, "{state}");
+                std::thread::sleep(Duration::from_millis(200));
             }
+            assert!(cli(&["service", "status"]).contains("Running"));
+            std::fs::rename(&saved_binary, &executable).unwrap();
+            term.wait_until(|s| s.contains("Keep trial build")).unwrap();
+            assert_success(&systemctl(&h.world, &["stop", "landscape-router.service"]));
+            term.wait_until(|s| s.contains("Cannot verify the running trial"))
+                .unwrap();
+            rollback_only();
+            term.send(Key::Esc).unwrap();
+            assert!(term.wait_exit().unwrap().success());
+
+            term = open();
+            term.wait_until(|s| s.contains("Cannot verify the running trial"))
+                .unwrap();
+            assert!(!term.screen().contains("Keep trial build"));
+            term.send(Key::F(4)).unwrap();
+            term.wait_until(|s| s.contains(id) && s.contains("R Roll back"))
+                .unwrap();
+            assert!(!term.screen().contains("Keep trial version"));
+            term.send(Key::Char('c')).unwrap();
+            term.send(Key::Char('r')).unwrap();
+            term.wait_until(|s| s.contains("Restore the previous version?"))
+                .unwrap();
+            term.send(Key::Esc).unwrap();
+            term.wait_until(|s| s.contains("R Roll back")).unwrap();
+            term.send(Key::Esc).unwrap();
+            term.wait_until(|s| s.contains("Roll back now")).unwrap();
             term.send(Key::Down).unwrap();
             term.wait_until(|s| s.contains("> Roll back now")).unwrap();
-        } else {
-            term.wait_until(|s| s.contains("F4")).unwrap();
-            term.send(Key::F(4)).unwrap();
-            term.wait_until(|s| s.contains(id) && s.contains("Keep trial version"))
-                .unwrap();
-            term.send(Key::Char('c')).unwrap();
-            term.wait_until(|s| s.contains("Keep this trial version?"))
-                .unwrap();
         }
         term.send(Key::Enter).unwrap();
         assert!(

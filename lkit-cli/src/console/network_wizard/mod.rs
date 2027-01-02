@@ -406,7 +406,13 @@ impl Snapshot {
             return Self::RootRequired;
         }
         use crate::workflows::status::Deployment;
-        match Deployment::load() {
+        let deployment = Deployment::load_with(|| {
+            crate::deployment::runtime::InstallRuntime::for_command(
+                #[cfg(feature = "test-support")]
+                crate::console::test_runtime_path().as_deref(),
+            )
+        });
+        match deployment {
             Err(error) => Self::Unavailable(error.to_string()),
             Ok(Deployment::Absent) => Self::NotInstalled,
             Ok(Deployment::Trial(trial)) => Self::Trial(trial),

@@ -160,7 +160,7 @@ impl ConsoleApp {
             let Snapshot::Trial(trial) = &self.snapshot else {
                 return false;
             };
-            if !trial.window_open() || (confirm && !trial.can_confirm()) {
+            if !trial.allows(confirm) {
                 return false;
             }
             #[cfg(target_os = "linux")]
@@ -231,7 +231,10 @@ impl ConsoleApp {
 
     pub(super) fn update(&mut self) {
         #[cfg(target_os = "linux")]
-        self.tasks.poll_cancel();
+        {
+            self.tasks.poll_cancel();
+            self.tasks.invalidate_prompt(&self.snapshot, false);
+        }
         #[cfg(target_os = "linux")]
         self.flare.poll();
         if self.takeover_pending()

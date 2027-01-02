@@ -10,9 +10,9 @@ use crate::deployment::{
     transaction::{self, Phase, TransactionFile},
 };
 use crate::service::manager::ManagedService;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::time::Instant;
 
 pub(in crate::daemon_operations::socket) type Frame = Option<Arc<Snapshot>>;
@@ -22,6 +22,7 @@ pub(in crate::daemon_operations::socket) struct Hub {
     id: String,
     pub frames: watch::Sender<Frame>,
     writer: Mutex<Writer>,
+    probe_done: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -30,6 +31,103 @@ struct Writer {
     service_epoch: u64,
     seq: u64,
     service: Option<(Instant, Option<bool>)>,
+    trial: Option<TrialProbe>,
+}
+
+#[derive(Clone, Copy)]
+struct Observation {
+    at: Instant,
+    verified: bool,
+}
+
+// All subscribers share one check. Refresh before expiry so a normal recheck
+// doesn't withdraw and then re-offer Confirm under the user's cursor.
+struct TrialProbe {
+    id: String,
+    deadline: DateTime<Utc>,
+    last: Option<Observation>,
+    running: Option<watch::Receiver<Option<Observation>>>,
+}
+
+impl TrialProbe {
+    fn finished(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(true))
+    }
+
+    fn update(
+        &mut self,
+        start: impl FnOnce() -> watch::Receiver<Option<Observation>>,
+    ) -> Option<Observation> {
+        if self.finished()
+            && let Some(rx) = self.running.take()
+        {
+            self.last = Some(rx.borrow().unwrap_or_else(|| Observation {
+                at: Instant::now(),
+                verified: false,
+            }));
+        }
+        if self.running.is_none()
+            && self
+                .last
+                .is_none_or(|o| o.at.elapsed() >= Duration::from_secs(3))
+        {
+            self.running = Some(start());
+        }
+        self.last.filter(|o| o.at.elapsed() < Duration::from_secs(5))
+    }
+}
+
+impl Writer {
+    fn apply_trial(&mut self, hub: &Hub, snapshot: &mut Snapshot) {
+        let Some(p) = snapshot
+            .pending_confirmation
+            .as_mut()
+            .filter(|p| p.kind == Decision::Trial && p.allows(Action::Rollback))
+        else {
+            self.trial = None;
+            return;
+        };
+        if snapshot.deployment.service_active != Some(true) {
+            self.trial = None;
+            return;
+        }
+        let Some(runtime) = &hub.runtime else { return };
+        if self
+            .trial
+            .as_ref()
+            .is_some_and(|probe| probe.id != p.transaction_id || probe.deadline != p.deadline)
+        {
+            self.trial = None;
+        }
+        let probe = self.trial.get_or_insert_with(|| TrialProbe {
+            id: p.transaction_id.clone(),
+            deadline: p.deadline,
+            last: None,
+            running: None,
+        });
+        let check = probe.update(|| {
+            let (tx, rx) = watch::channel(None);
+            let runtime = runtime.clone();
+            let done = hub.probe_done.clone();
+            let id = p.transaction_id.clone();
+            let deadline = p.deadline;
+            tokio::task::spawn_blocking(move || {
+                let verified =
+                    crate::workflows::status::Deployment::probe_trial(&runtime, &id, deadline);
+                tx.send_replace(Some(Observation {
+                    at: Instant::now(),
+                    verified,
+                }));
+                done.notify_one();
+            });
+            rx
+        });
+        if check.is_some_and(|check| check.verified) {
+            p.available_actions.insert(0, Action::Confirm);
+        }
+    }
 }
 
 impl Hub {
@@ -39,7 +137,33 @@ impl Hub {
             id: uuid::Uuid::now_v7().to_string(),
             frames: watch::channel(None).0,
             writer: Mutex::default(),
+            probe_done: Arc::default(),
         }
+    }
+
+    // A one-shot GET can briefly await the shared check. Neither the publisher
+    // nor another subscriber waits behind a large tree hash or a slow manager.
+    pub async fn snapshot(&self) -> Frame {
+        let frame = self.refresh().await?;
+        if !frame
+            .pending_confirmation
+            .as_ref()
+            .is_some_and(|p| p.kind == Decision::Trial)
+        {
+            return Some(frame);
+        }
+        let running = self
+            .writer
+            .lock()
+            .await
+            .trial
+            .as_ref()
+            .and_then(|p| p.running.clone());
+        let Some(mut probe) = running else {
+            return self.frames.borrow().clone();
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), probe.changed()).await;
+        self.refresh().await
     }
 
     pub async fn refresh(&self) -> Frame {
@@ -48,11 +172,16 @@ impl Hub {
         if writer.service_epoch != epoch {
             writer.service_epoch = epoch;
             writer.service = None;
+            writer.trial = None;
             writer.refreshed = None;
         }
         if writer
             .refreshed
             .is_some_and(|last| last.elapsed() < Duration::from_millis(100))
+            && !writer
+                .trial
+                .as_ref()
+                .is_some_and(|p| p.finished() || p.deadline <= Utc::now())
         {
             return self.frames.borrow().clone();
         }
@@ -64,10 +193,12 @@ impl Hub {
             tokio::task::spawn_blocking(move || collect(runtime.as_deref(), service)).await;
         writer.refreshed = Some(Instant::now());
         let Ok(Ok((mut snapshot, service))) = result else {
+            writer.trial = None;
             self.frames.send_replace(None);
             return None;
         };
         writer.service = service;
+        writer.apply_trial(self, &mut snapshot);
         snapshot.daemon_id.clone_from(&self.id);
         snapshot.seq = writer.seq;
         if let Some(old) = self.frames.borrow().as_ref()
@@ -93,6 +224,7 @@ impl Hub {
                 }
                 _ = live.changed() => {}
                 _ = download.changed() => {}
+                _ = self.probe_done.notified() => {}
                 result = async {
                     let Some(fd) = &changes else {return std::future::pending().await};
                     fd.async_io(tokio::io::Interest::READABLE, |fd| rustix::io::read(fd, &mut [0u8;4096][..]).map_err(std::io::Error::from)).await
@@ -211,7 +343,10 @@ fn pending_for(tx: &TransactionFile, records: &[Record]) -> Result<Option<Pendin
             Decision::Trial => crate::workflows::trial::validate_decision(tx, true).is_ok(),
         }
     {
-        actions.extend([Action::Confirm, Action::Rollback]);
+        if kind == Decision::Network {
+            actions.push(Action::Confirm);
+        }
+        actions.push(Action::Rollback);
     }
     Ok(Some(Pending {
         kind,
@@ -276,5 +411,83 @@ fn assemble(
             .take(10)
             .map(Task::from_record)
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_trial_check_preserves_service_status() {
+        use crate::service::{host_network::TestInitManager, manager::ServiceManagerKind};
+
+        let work = crate::package::Work::new().unwrap();
+        let manager = TestInitManager::new(ServiceManagerKind::Openrc, &work.0.join("etc"));
+        let runtime = InstallRuntime::with_test_manager(Box::new(manager));
+        let hub = Hub::new(Some(Arc::new(runtime)));
+        let deadline = Utc::now() + chrono::Duration::minutes(5);
+        let pending = Pending {
+            kind: Decision::Trial,
+            transaction_id: "trial".into(),
+            operation_id: None,
+            phase: Phase::AwaitingTrialConfirmation,
+            deadline,
+            management_address: None,
+            restore: false,
+            target_version: None,
+            available_actions: vec![Action::Rollback],
+        };
+        let mut snapshot = assemble(&[], Deployment::default(), Some(pending));
+        snapshot.deployment.service_active = Some(true);
+        let (_sender, running) = watch::channel(None);
+        let mut writer = Writer {
+            trial: Some(TrialProbe {
+                id: "trial".into(),
+                deadline,
+                last: None,
+                running: Some(running),
+            }),
+            ..Writer::default()
+        };
+        tokio::time::advance(Duration::from_secs(6)).await;
+        writer.apply_trial(&hub, &mut snapshot);
+        assert_eq!(snapshot.deployment.service_active, Some(true));
+        let pending = snapshot.pending_confirmation.unwrap();
+        assert!(pending.allows(Action::Rollback));
+        assert!(!pending.allows(Action::Confirm));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trial_probe_shares_work_and_expires_while_a_recheck_is_slow() {
+        let mut probe = TrialProbe {
+            id: "trial".into(),
+            deadline: Utc::now() + chrono::Duration::minutes(5),
+            last: None,
+            running: None,
+        };
+        fn unexpected() -> watch::Receiver<Option<Observation>> {
+            panic!("duplicate trial probe")
+        }
+        let (first, rx) = watch::channel(None);
+        assert!(probe.update(|| rx).is_none());
+        assert!(probe.update(unexpected).is_none());
+        first.send_replace(Some(Observation {
+            at: Instant::now(),
+            verified: true,
+        }));
+        drop(first);
+        assert!(probe.update(unexpected).unwrap().verified);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let (second, rx) = watch::channel(None);
+        assert!(probe.update(|| rx).unwrap().verified);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(probe.update(unexpected).is_none());
+        second.send_replace(Some(Observation {
+            at: Instant::now(),
+            verified: false,
+        }));
+        assert!(!probe.update(unexpected).unwrap().verified);
+        assert!(!probe.update(unexpected).unwrap().verified);
     }
 }

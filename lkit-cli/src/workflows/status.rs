@@ -2,6 +2,7 @@
 use crate::deployment::{
     plan::InstallError,
     root::normalize_install_root,
+    runtime::InstallRuntime,
     state::{self, InstallState},
     transaction::{self, Phase, TransactionFile},
 };
@@ -32,8 +33,12 @@ pub(crate) struct TrialStatus {
 }
 
 impl TrialStatus {
+    pub fn allows(&self, confirm: bool) -> bool {
+        self.window_open() && (!confirm || (self.service_verified && self.frontend_verified))
+    }
+
     pub fn can_confirm(&self) -> bool {
-        self.window_open() && self.service_verified && self.frontend_verified
+        self.allows(true)
     }
 
     pub fn window_open(&self) -> bool {
@@ -43,9 +48,28 @@ impl TrialStatus {
 
 impl Deployment {
     pub fn load() -> Result<Self, InstallError> {
+        Self::load_with(|| Ok(InstallRuntime::production()))
+    }
+
+    pub fn load_with(
+        runtime: impl FnOnce() -> Result<InstallRuntime, InstallError>,
+    ) -> Result<Self, InstallError> {
         Self::read(current_boot_id, |pending| {
-            super::trial::verify_service(pending).is_ok()
+            runtime()
+                .and_then(|runtime| super::trial::verify_service_with(pending, &runtime))
+                .is_ok()
         })
+    }
+
+    /// The daemon already checked activity with its own service manager.
+    /// A slow or failed identity check must only affect the Confirm action.
+    #[cfg(target_os = "linux")]
+    pub fn probe_trial(runtime: &InstallRuntime, id: &str, deadline: DateTime<Utc>) -> bool {
+        let deployment = Self::read(current_boot_id, |pending| {
+            super::trial::verify_identity(pending, runtime).is_ok()
+        });
+        matches!(deployment, Ok(Self::Trial(view))
+            if view.id == id && view.deadline == deadline && view.can_confirm())
     }
 
     fn read(
@@ -191,6 +215,7 @@ mod tests {
                 };
                 assert_eq!(view.window_open(), boot == "boot");
                 assert_eq!(view.can_confirm(), allowed);
+                assert_eq!(view.allows(false), boot == "boot");
                 assert_eq!(view.committed, installed);
                 assert_eq!(view.candidate, candidate);
                 assert_eq!(view.id, tx.transaction_id);
@@ -203,6 +228,7 @@ mod tests {
                 };
                 assert!(view.window_open() && view.service_verified);
                 assert!(!view.frontend_verified && !view.can_confirm());
+                assert!(view.allows(false));
                 assert!(trial::verify_frontend(&root, &candidate).is_err());
             };
             fs::write(&archive, "bad").unwrap();

@@ -29,6 +29,21 @@ fn press(app: &mut ConsoleApp, code: KeyCode) -> Option<ConsoleAction> {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
+fn local_trial(root: &std::path::Path, id: &str) -> Snapshot {
+    use crate::deployment::{root, state};
+    use crate::workflows::status::TrialStatus;
+    let root = root::normalize_install_root(root).unwrap();
+    Snapshot::Trial(Box::new(TrialStatus {
+        id: id.into(),
+        committed: state::tests::valid_state(&root),
+        candidate: state::tests::valid_state(&root),
+        deadline: chrono::Utc::now() + chrono::Duration::minutes(5),
+        same_boot: true,
+        service_verified: true,
+        frontend_verified: true,
+    }))
+}
+
 #[test]
 fn overview_and_details_preserve_a_draft_and_bind_the_visible_transaction() {
     let work = crate::package::Work::new().unwrap();
@@ -119,6 +134,9 @@ fn reconnect_requires_a_new_decision_even_if_watch_skips_offline() {
                 state.daemon_id = "old".into();
                 state.seq = 42;
                 app.apply_feed(Feed::Live(Arc::new(state.clone())));
+                if kind == Decision::Trial {
+                    app.snapshot = local_trial(&work.0, "same-tx");
+                }
                 press(&mut app, KeyCode::F(4));
                 press(&mut app, KeyCode::Char(key));
                 if replacement {
@@ -128,6 +146,9 @@ fn reconnect_requires_a_new_decision_even_if_watch_skips_offline() {
                     state.connection_epoch += 1;
                 }
                 app.apply_feed(Feed::Polling(Arc::new(state.clone())));
+                if kind == Decision::Trial {
+                    app.snapshot = local_trial(&work.0, "same-tx");
+                }
                 assert!(press(&mut app, KeyCode::Enter).is_none());
                 assert!(app.tasks.open);
                 press(&mut app, KeyCode::Char(key));
@@ -335,9 +356,11 @@ fn trial_confirmation_does_not_follow_a_replacement_transaction() {
         Feed::Live(Arc::new(s))
     };
     app.apply_feed(trial("trial-a"));
+    app.snapshot = local_trial(&work.0, "trial-a");
     press(&mut app, KeyCode::F(4));
     press(&mut app, KeyCode::Char('c'));
     app.apply_feed(trial("trial-b"));
+    app.snapshot = local_trial(&work.0, "trial-b");
     assert!(press(&mut app, KeyCode::Enter).is_none());
     for key in ['c', 'r'] {
         press(&mut app, KeyCode::Esc);
@@ -354,24 +377,11 @@ fn trial_confirmation_does_not_follow_a_replacement_transaction() {
 
 #[test]
 fn trial_screen_requires_a_live_matching_decision_and_resets_on_disconnect() {
-    use crate::deployment::{root, state};
-    use crate::workflows::status::TrialStatus;
     let work = crate::package::Work::new().unwrap();
     let _guard = layout::test_territory(&work.0.join("territory"));
     let _language = LanguageGuard::set(Language::En);
-    let root = root::normalize_install_root(&work.0).unwrap();
     let mut app = ConsoleApp::new();
-    let local = || {
-        Snapshot::Trial(Box::new(TrialStatus {
-            id: "trial-a".into(),
-            committed: state::tests::valid_state(&root),
-            candidate: state::tests::valid_state(&root),
-            deadline: chrono::Utc::now() + chrono::Duration::minutes(5),
-            same_boot: true,
-            service_verified: true,
-            frontend_verified: true,
-        }))
-    };
+    let local = || local_trial(&work.0, "trial-a");
     let mut s = pending("trial-a").snapshot().unwrap().clone();
     let p = s.pending_confirmation.as_mut().unwrap();
     p.kind = Decision::Trial;
@@ -380,10 +390,42 @@ fn trial_screen_requires_a_live_matching_decision_and_resets_on_disconnect() {
     app.snapshot = local();
     press(&mut app, KeyCode::Down);
     assert_eq!(app.takeover_choice, 1);
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    press(&mut app, KeyCode::F(4));
+    for service_verified in [false, true] {
+        app.snapshot = local();
+        press(&mut app, KeyCode::Char('c'));
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(terminal_content(&terminal).contains("Keep this trial version?"));
+        // A fresh local inspection can veto a cached daemon hint.
+        let Snapshot::Trial(t) = &mut app.snapshot else {
+            unreachable!()
+        };
+        t.service_verified = service_verified;
+        t.frontend_verified = !service_verified;
+        app.update();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let view = terminal_content(&terminal);
+        assert!(view.contains("R Roll back"), "{view}");
+        assert!(!view.contains("Keep trial version") && !view.contains("Keep this trial"));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+    }
+    press(&mut app, KeyCode::Char('r'));
+    let Snapshot::Trial(t) = &mut app.snapshot else {
+        unreachable!()
+    };
+    t.deadline = chrono::Utc::now();
+    app.update();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let view = terminal_content(&terminal);
+    assert!(!view.contains("Restore the previous version?") && !view.contains("R Roll back"));
+    assert!(press(&mut app, KeyCode::Enter).is_none());
+    press(&mut app, KeyCode::Esc);
+    app.snapshot = local();
     let p = s.pending_confirmation.as_mut().unwrap();
     p.available_actions.clear();
     assert!(p.summary().contains("Waiting"));
-    let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
     for feed in [
         Feed::Offline,
         Feed::Connecting,

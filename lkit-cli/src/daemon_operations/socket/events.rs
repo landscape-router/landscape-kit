@@ -155,7 +155,7 @@ pub(super) async fn snapshot(
     Extension(hub): Extension<Arc<Hub>>,
 ) -> Result<Json<crate::daemon_protocol::Snapshot>, Error> {
     let state = hub
-        .refresh()
+        .snapshot()
         .await
         .ok_or_else(|| error("state_unavailable"))?;
     Ok(Json((*state).clone()))

@@ -48,7 +48,7 @@ impl ConsoleApp {
         if self.tasks.open
             || (key.code == KeyCode::F(4) && self.tasks.enabled() && !self.tasks.restart_prompt)
         {
-            return self.tasks.key(key.code);
+            return self.tasks.key(key.code, &self.snapshot);
         }
         #[cfg(target_os = "linux")]
         if self.tasks.restart_prompt {

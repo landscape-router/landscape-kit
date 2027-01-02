@@ -45,7 +45,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &mut ConsoleApp) {
     }
     #[cfg(target_os = "linux")]
     if app.tasks.open {
-        app.tasks.render(frame);
+        app.tasks.render(frame, &app.snapshot);
         return;
     }
     if matches!(
