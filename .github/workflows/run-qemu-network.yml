@@ -68,17 +68,38 @@ jobs:
           path: target/landscape-auth
           persist-credentials: false
 
-      - name: Build the password recovery backend for JNY-50
+      - uses: actions/setup-node@v6
+        if: matrix.group == 'compat-50'
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v6
+        if: matrix.group == 'compat-50'
+        with:
+          package_json_file: target/landscape-auth/package.json
+
+      - name: Build the password recovery backend and matching Web UI for JNY-50
         if: matrix.group == 'compat-50'
         env:
           CLANG: clang-19
           CARGO_PROFILE_FAST_INCREMENTAL: 'false'
           CARGO_PROFILE_FAST_STRIP: symbols
+          NODE_OPTIONS: --max-old-space-size=8192
         run: |
-          bash scripts/ci/install-runner-tools.sh clang-19 libelf-dev libseccomp-dev libzstd-dev zlib1g-dev
+          bash scripts/ci/install-runner-tools.sh clang-19 libelf-dev libseccomp-dev libzstd-dev zlib1g-dev zip
           cd target/landscape-auth
-          cargo build --locked --profile fast --no-default-features -p landscape-webserver
-          echo "LKIT_QEMU_AUTH_BINARY=$PWD/target/fast/landscape-webserver" >> "$GITHUB_ENV"
+          args=(--locked --profile fast --no-default-features --features container -p landscape-webserver)
+          cargo build "${args[@]}"
+          # Upstream generates its Web UI client from this revision's schema.
+          cargo test "${args[@]}" export_openapi_json -- --ignored
+          pnpm install --frozen-lockfile
+          pnpm --filter @landscape-router/types generate
+          pnpm --filter landscape-webui build
+          # /api/docs redirects to this page in the development release.
+          test -s landscape-webui/dist/docs/index.html
+          mv landscape-webui/dist target/fast/static
+          cd target/fast
+          zip -qr static.zip static
+          echo "LKIT_QEMU_AUTH_BINARY=$PWD/landscape-webserver" >> "$GITHUB_ENV"
 
       - name: Run selected network acceptance scenarios
         env:

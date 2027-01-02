@@ -24,6 +24,7 @@ PIN = read(Path(__file__).with_name('compat-releases.json'))[VERSION]
 OLD = BASE / 'password'
 NEW = BASE / 'compat-50-password'
 BINARY = BASE / 'auth-webserver'
+ARCHIVE = BASE / 'auth-static.zip'
 PACKAGE = BASE / 'auth.lkp'
 BEFORE = BASE / 'compat-50-before.json'
 AFTER = BASE / 'compat-50-after.json'
@@ -137,14 +138,13 @@ def official():
     print('PASS: official 0.29.2 rejected reset with exit 2, original admin and services unchanged')
 
 
-def package(sha):
+def package(sha, ui_sha):
     check(digest(BINARY) == sha != PIN['webserver_sha256'], 'expected a distinct CI build')
-    archive = LIVE / 'static.zip'
-    check(digest(archive) == PIN['static_sha256'], 'expected the official archive')
-    subprocess.run([*CLI, 'package', 'create', '--binary', BINARY, '--static', archive,
+    check(digest(ARCHIVE) == ui_sha != PIN['static_sha256'], 'expected the matching development UI')
+    subprocess.run([*CLI, 'package', 'create', '--binary', BINARY, '--static', ARCHIVE,
                     '--version', VERSION, '--commit', COMMIT, '-o', PACKAGE],
                    check=True, capture_output=True, timeout=300)
-    print('PASS: packaged the pinned development server with the original official static.zip')
+    print('PASS: packaged the pinned development server and UI from the same commit')
 
 
 def deploy():
@@ -171,7 +171,8 @@ def deployment(sha, *, rebooted):
           and backend['sha256'] == sha and backend['commit'] == COMMIT
           and backend['official_verification']['status'] == 'unverified'
           and state['frontend']['origin'] == 'package'
-          and state['assets']['static_archive']['sha256'] == digest(LIVE / 'static.zip') == PIN['static_sha256'],
+          and state['assets']['static_archive']['sha256'] == digest(LIVE / 'static.zip') == digest(ARCHIVE)
+          and (LIVE / 'static/docs/index.html').is_file(),
           'wrong same-version transaction, backend or frontend')
     protection(tx, VERSION)
     running(sha)
